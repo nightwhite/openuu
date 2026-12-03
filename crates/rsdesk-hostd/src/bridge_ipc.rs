@@ -1,0 +1,502 @@
+use std::collections::HashMap;
+use std::io::{BufRead as _, BufReader, Write as _};
+use std::path::{Path, PathBuf};
+use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, mpsc};
+
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD;
+use rsdesk_core::input::{DisplayRect, InjectedAction};
+use rsdesk_core::ledger::{PlacedWindowRecord, SavedDisplayModeRecord};
+use rsdesk_core::protocol::MouseButtonKind;
+use rsdesk_core::virtual_display::DisplayModePlan;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use tokio::sync::broadcast;
+
+use crate::{BridgePermissions, DaemonError, SystemBridge, WindowSnapshot};
+
+#[derive(Debug, Clone)]
+pub enum MediaEvent {
+    VideoH264 { pts_us: i64, annex_b: Vec<u8> },
+    AudioOpus { pts_us: i64, opus: Vec<u8> },
+    Error(String),
+}
+
+#[derive(Debug, Deserialize)]
+struct RawBridgeResponse {
+    id: u64,
+    ok: bool,
+    data: Option<Value>,
+    error: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct RawBridgeEvent {
+    event: String,
+    pts_us: Option<String>,
+    h264_b64: Option<String>,
+    opus_b64: Option<String>,
+    error: Option<String>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct BridgeModeSpec {
+    width: i64,
+    height: i64,
+    refresh_rate: f64,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct BridgeSavedMode {
+    #[serde(rename = "displayID")]
+    display_id: u32,
+    width: i64,
+    height: i64,
+    pixel_width: i64,
+    pixel_height: i64,
+    refresh_rate: f64,
+    #[serde(rename = "ioModeID")]
+    io_mode_id: i32,
+    permanently: bool,
+}
+
+struct BridgeProcess {
+    stdin: ChildStdin,
+    child: Child,
+}
+
+pub struct SubprocessSystemBridge {
+    bridge_bin: PathBuf,
+    helper_bin: PathBuf,
+    process: Mutex<BridgeProcess>,
+    pending: Arc<Mutex<HashMap<u64, mpsc::Sender<RawBridgeResponse>>>>,
+    next_id: AtomicU64,
+    pub media_tx: broadcast::Sender<MediaEvent>,
+}
+
+impl SubprocessSystemBridge {
+    pub fn spawn(bridge_bin: &Path, helper_bin: &Path) -> Result<Self, DaemonError> {
+        let pending: Arc<Mutex<HashMap<u64, mpsc::Sender<RawBridgeResponse>>>> =
+            Arc::new(Mutex::new(HashMap::new()));
+        let (media_tx, _) = broadcast::channel(64);
+        let process = Self::start_child(bridge_bin, helper_bin, &pending, &media_tx)?;
+
+        Ok(Self {
+            bridge_bin: bridge_bin.to_path_buf(),
+            helper_bin: helper_bin.to_path_buf(),
+            process: Mutex::new(process),
+            pending,
+            next_id: AtomicU64::new(1),
+            media_tx,
+        })
+    }
+
+    fn start_child(
+        bridge_bin: &Path,
+        helper_bin: &Path,
+        pending: &Arc<Mutex<HashMap<u64, mpsc::Sender<RawBridgeResponse>>>>,
+        media_tx: &broadcast::Sender<MediaEvent>,
+    ) -> Result<BridgeProcess, DaemonError> {
+        let mut child = Command::new(bridge_bin)
+            .arg("--helper")
+            .arg(helper_bin)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::inherit())
+            .spawn()
+            .map_err(|e| DaemonError::Bridge(format!("failed to spawn bridge: {e}")))?;
+
+        let stdin = child
+            .stdin
+            .take()
+            .ok_or_else(|| DaemonError::Bridge("missing bridge stdin".into()))?;
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| DaemonError::Bridge("missing bridge stdout".into()))?;
+
+        let pending_reader = Arc::clone(pending);
+        let media_reader = media_tx.clone();
+        std::thread::spawn(move || {
+            let reader = BufReader::new(stdout);
+            for line in reader.lines().map_while(Result::ok) {
+                if line.trim().is_empty() {
+                    continue;
+                }
+                if let Ok(resp) = serde_json::from_str::<RawBridgeResponse>(&line) {
+                    if let Some(tx) = pending_reader.lock().unwrap().remove(&resp.id) {
+                        let _ = tx.send(resp);
+                    }
+                } else if let Ok(ev) = serde_json::from_str::<RawBridgeEvent>(&line) {
+                    match ev.event.as_str() {
+                        "video_frame" => {
+                            if let (Some(pts), Some(b64)) = (ev.pts_us, ev.h264_b64) {
+                                if let (Ok(pts_us), Ok(annex_b)) =
+                                    (pts.parse::<i64>(), STANDARD.decode(b64))
+                                {
+                                    let _ = media_reader
+                                        .send(MediaEvent::VideoH264 { pts_us, annex_b });
+                                }
+                            }
+                        }
+                        "audio_opus" => {
+                            if let (Some(pts), Some(b64)) = (ev.pts_us, ev.opus_b64) {
+                                if let (Ok(pts_us), Ok(opus)) =
+                                    (pts.parse::<i64>(), STANDARD.decode(b64))
+                                {
+                                    let _ = media_reader.send(MediaEvent::AudioOpus { pts_us, opus });
+                                }
+                            }
+                        }
+                        "media_error" => {
+                            if let Some(err) = ev.error {
+                                let _ = media_reader.send(MediaEvent::Error(err));
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        });
+
+        Ok(BridgeProcess { stdin, child })
+    }
+
+    fn write_line_supervised(&self, line: &str) -> Result<(), DaemonError> {
+        let mut proc = self.process.lock().unwrap();
+        let needs_restart = matches!(proc.child.try_wait(), Ok(Some(_)) | Err(_));
+        if needs_restart {
+            *proc = Self::start_child(
+                &self.bridge_bin,
+                &self.helper_bin,
+                &self.pending,
+                &self.media_tx,
+            )?;
+        }
+        if let Err(err) = proc
+            .stdin
+            .write_all(line.as_bytes())
+            .and_then(|_| proc.stdin.flush())
+        {
+            *proc = Self::start_child(
+                &self.bridge_bin,
+                &self.helper_bin,
+                &self.pending,
+                &self.media_tx,
+            )?;
+            proc.stdin
+                .write_all(line.as_bytes())
+                .and_then(|_| proc.stdin.flush())
+                .map_err(|_| DaemonError::Bridge(err.to_string()))?;
+        }
+        Ok(())
+    }
+
+    fn send_fire_and_forget(&self, mut payload: Value) -> Result<(), DaemonError> {
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        payload["id"] = json!(id);
+        let mut line = serde_json::to_string(&payload)
+            .map_err(|e| DaemonError::Bridge(e.to_string()))?;
+        line.push('\n');
+        self.write_line_supervised(&line)
+    }
+
+    fn call(&self, mut payload: Value) -> Result<Option<Value>, DaemonError> {
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        payload["id"] = json!(id);
+        let (tx, rx) = mpsc::channel();
+        self.pending.lock().unwrap().insert(id, tx);
+
+        let mut line = serde_json::to_string(&payload)
+            .map_err(|e| DaemonError::Bridge(e.to_string()))?;
+        line.push('\n');
+        if let Err(e) = self.write_line_supervised(&line) {
+            self.pending.lock().unwrap().remove(&id);
+            return Err(e);
+        }
+
+        let resp = rx
+            .recv_timeout(std::time::Duration::from_secs(12))
+            .map_err(|e| {
+                self.pending.lock().unwrap().remove(&id);
+                DaemonError::Bridge(format!("bridge call timeout: {e}"))
+            })?;
+        if resp.ok {
+            Ok(resp.data)
+        } else {
+            Err(DaemonError::Bridge(
+                resp.error.unwrap_or_else(|| "bridge call failed".into()),
+            ))
+        }
+    }
+}
+
+fn modes_from_plan(plan: &DisplayModePlan) -> (Vec<BridgeModeSpec>, i64, u32, u32) {
+    let modes: Vec<BridgeModeSpec> = plan
+        .registration_order
+        .iter()
+        .map(|m| BridgeModeSpec {
+            width: m.width as i64,
+            height: m.height as i64,
+            refresh_rate: 60.0,
+        })
+        .collect();
+    let target_h = ((plan.base_width as f64) * plan.ratio).round() as i64;
+    let max_w = plan
+        .registration_order
+        .iter()
+        .map(|m| m.width * 2)
+        .max()
+        .unwrap_or((plan.base_width * 2).max(1080));
+    let max_h = plan
+        .registration_order
+        .iter()
+        .map(|m| m.height * 2)
+        .max()
+        .unwrap_or(((target_h.max(525) as u32) * 2).max(1900));
+    (modes, target_h, max_w, max_h)
+}
+
+impl SystemBridge for SubprocessSystemBridge {
+    fn check_permissions(&self) -> Result<BridgePermissions, DaemonError> {
+        let val = self
+            .call(json!({"op": "check_permissions"}))?
+            .ok_or_else(|| DaemonError::Bridge("missing check_permissions data".into()))?;
+        serde_json::from_value(val).map_err(|e| DaemonError::Bridge(e.to_string()))
+    }
+
+    fn list_display_modes(&self) -> Result<Vec<SavedDisplayModeRecord>, DaemonError> {
+        let val = self
+            .call(json!({"op": "list_display_modes"}))?
+            .unwrap_or_else(|| json!([]));
+        let list: Vec<BridgeSavedMode> =
+            serde_json::from_value(val).map_err(|e| DaemonError::Bridge(e.to_string()))?;
+        Ok(list
+            .into_iter()
+            .map(|m| SavedDisplayModeRecord {
+                display_id: m.display_id,
+                mode_json: serde_json::to_string(&m).unwrap_or_default(),
+                saved_at: 0,
+            })
+            .collect())
+    }
+
+    fn list_windows(
+        &self,
+        virtual_display_id: Option<u32>,
+    ) -> Result<Vec<WindowSnapshot>, DaemonError> {
+        let val = self
+            .call(json!({"op": "list_windows", "displayID": virtual_display_id}))?
+            .unwrap_or_else(|| json!([]));
+        serde_json::from_value(val).map_err(|e| DaemonError::Bridge(e.to_string()))
+    }
+
+    fn display_bounds(&self, display_id: u32) -> Result<DisplayRect, DaemonError> {
+        let val = self
+            .call(json!({"op": "display_bounds", "displayID": display_id}))?
+            .ok_or_else(|| DaemonError::Bridge("missing display_bounds data".into()))?;
+        serde_json::from_value(val).map_err(|e| DaemonError::Bridge(e.to_string()))
+    }
+
+    fn create_virtual_display(&self, plan: &DisplayModePlan, name: &str) -> Result<u32, DaemonError> {
+        let (modes, target_h, max_w, max_h) = modes_from_plan(plan);
+        let val = self
+            .call(json!({
+                "op": "create_virtual_display",
+                "name": name,
+                "modes": modes,
+                "targetWidth": plan.base_width,
+                "targetHeight": target_h,
+                "maxPixelsWide": max_w,
+                "maxPixelsHigh": max_h,
+            }))?
+            .ok_or_else(|| DaemonError::Bridge("missing display id".into()))?;
+        val.as_u64()
+            .map(|v| v as u32)
+            .ok_or_else(|| DaemonError::Bridge("invalid display id".into()))
+    }
+
+    fn reshape_virtual_display(
+        &self,
+        display_id: u32,
+        plan: &DisplayModePlan,
+    ) -> Result<(), DaemonError> {
+        let (modes, target_h, _, _) = modes_from_plan(plan);
+        let val = self
+            .call(json!({
+                "op": "reshape_virtual_display",
+                "displayID": display_id,
+                "modes": modes,
+                "targetWidth": plan.base_width,
+                "targetHeight": target_h,
+            }))?
+            .unwrap_or_else(|| json!(false));
+        if val.as_bool() == Some(true) {
+            Ok(())
+        } else {
+            Err(DaemonError::Bridge("reshape_virtual_display failed".into()))
+        }
+    }
+
+    fn move_window(
+        &self,
+        pid: i32,
+        window_id: u32,
+        display_id: u32,
+        bottom_inset: f64,
+        font_steps: i32,
+    ) -> Result<bool, DaemonError> {
+        let val = self
+            .call(json!({
+                "op": "move_window",
+                "pid": pid,
+                "windowID": window_id,
+                "displayID": display_id,
+                "bottomSafeInset": bottom_inset,
+                "fontSteps": font_steps,
+            }))?
+            .unwrap_or_else(|| json!(false));
+        Ok(val.as_bool().unwrap_or(false))
+    }
+
+    fn undo_font(&self, pid: i32, window_id: u32, steps: i32) -> Result<(), DaemonError> {
+        self.call(json!({
+            "op": "undo_font",
+            "pid": pid,
+            "windowID": window_id,
+            "fontSteps": steps,
+        }))?;
+        Ok(())
+    }
+
+    fn restore_window(&self, record: &PlacedWindowRecord) -> Result<bool, DaemonError> {
+        let val = self
+            .call(json!({
+                "op": "restore_window",
+                "restoreWindow": {
+                    "pid": record.pid,
+                    "windowID": record.window_id,
+                    "origX": record.orig_x,
+                    "origY": record.orig_y,
+                    "origW": record.orig_w,
+                    "origH": record.orig_h,
+                    "wasFullscreen": record.was_fullscreen,
+                    "wasMinimized": record.was_minimized,
+                }
+            }))?
+            .unwrap_or_else(|| json!(false));
+        Ok(val.as_bool().unwrap_or(false))
+    }
+
+    fn restore_display_mode(&self, mode: &SavedDisplayModeRecord) -> Result<bool, DaemonError> {
+        let parsed: Value = serde_json::from_str(&mode.mode_json)
+            .map_err(|e| DaemonError::Bridge(e.to_string()))?;
+        let val = self
+            .call(json!({
+                "op": "restore_display_mode",
+                "savedMode": parsed,
+            }))?
+            .unwrap_or_else(|| json!(false));
+        Ok(val.as_bool().unwrap_or(false))
+    }
+
+    fn retire_virtual_display(&self, screen_id: u32) -> Result<bool, DaemonError> {
+        let val = self
+            .call(json!({
+                "op": "retire_virtual_display",
+                "displayID": screen_id,
+            }))?
+            .unwrap_or_else(|| json!(false));
+        Ok(val.as_bool().unwrap_or(false))
+    }
+
+    fn inject_action(&self, action: &InjectedAction) -> Result<(), DaemonError> {
+        match action {
+            InjectedAction::Move { x, y, .. } => {
+                self.send_fire_and_forget(json!({"op": "inject_move", "x": x, "y": y}))
+            }
+            InjectedAction::Button {
+                x,
+                y,
+                button,
+                pressed,
+            } => {
+                let b = match button {
+                    MouseButtonKind::Left => "left",
+                    MouseButtonKind::Right => "right",
+                    MouseButtonKind::Middle => "middle",
+                };
+                self.send_fire_and_forget(json!({
+                    "op": "inject_button",
+                    "x": x,
+                    "y": y,
+                    "button": b,
+                    "down": pressed,
+                }))
+            }
+            InjectedAction::Wheel { dx, dy, precise } => self.send_fire_and_forget(json!({
+                "op": "inject_wheel",
+                "dx": dx,
+                "dy": dy,
+                "precise": precise,
+            })),
+            InjectedAction::Key {
+                key_code,
+                modifiers,
+                down,
+            } => self.send_fire_and_forget(json!({
+                "op": "inject_key",
+                "keyCode": key_code,
+                "modifiers": modifiers,
+                "down": down,
+            })),
+            InjectedAction::UnicodeText(text) => {
+                self.send_fire_and_forget(json!({"op": "inject_text", "text": text}))
+            }
+        }
+    }
+
+    fn start_media(&self, display_id: u32, width: u32, height: u32) -> Result<(), DaemonError> {
+        self.call(json!({
+            "op": "start_media",
+            "displayID": display_id,
+            "encodeWidth": width,
+            "encodeHeight": height,
+        }))?;
+        Ok(())
+    }
+
+    fn reconfigure_media(
+        &self,
+        display_id: u32,
+        width: u32,
+        height: u32,
+    ) -> Result<(), DaemonError> {
+        self.call(json!({
+            "op": "reconfigure_media",
+            "displayID": display_id,
+            "encodeWidth": width,
+            "encodeHeight": height,
+        }))?;
+        Ok(())
+    }
+
+    fn stop_media(&self) -> Result<(), DaemonError> {
+        self.call(json!({"op": "stop_media"}))?;
+        Ok(())
+    }
+
+    fn set_clipboard(&self, text: &str) -> Result<(), DaemonError> {
+        self.call(json!({"op": "set_clipboard", "text": text}))?;
+        Ok(())
+    }
+
+    fn release_stuck_inputs_on_recovery(&self) -> Result<(), DaemonError> {
+        self.call(json!({"op": "release_stuck_inputs"}))?;
+        Ok(())
+    }
+}

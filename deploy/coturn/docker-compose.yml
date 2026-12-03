@@ -1,0 +1,30 @@
+services:
+  rsdesk-signal:
+    build:
+      context: ../..
+      dockerfile: deploy/coturn/Dockerfile.signal
+    restart: unless-stopped
+    environment:
+      RSDESK_SIGNAL_BIND: "0.0.0.0:8443"
+      RSDESK_TURN_SECRET: "${RSDESK_TURN_SECRET:?set RSDESK_TURN_SECRET in .env}"
+      RSDESK_STUN_URLS: "${RSDESK_STUN_URLS:-stun:stun.example.com:3478}"
+      RSDESK_TURN_URLS: "${RSDESK_TURN_URLS:-turns:turn.example.com:5349?transport=tcp,turn:turn.example.com:3478?transport=udp}"
+    ports:
+      - "8443:8443"
+
+  coturn:
+    image: coturn/coturn:4.6-alpine
+    restart: unless-stopped
+    command:
+      - "-c"
+      - "/etc/coturn/turnserver.conf"
+      - "--static-auth-secret=${RSDESK_TURN_SECRET:?set RSDESK_TURN_SECRET in .env}"
+      - "--realm=${RSDESK_TURN_REALM:-turn.example.com}"
+    volumes:
+      - ./turnserver.conf:/etc/coturn/turnserver.conf:ro
+      - ./certs:/etc/coturn/certs:ro
+    ports:
+      - "3478:3478/udp"
+      - "3478:3478/tcp"
+      - "5349:5349/tcp"
+      - "49152-65535:49152-65535/udp"

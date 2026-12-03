@@ -1,0 +1,847 @@
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use anyhow::bail;
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD;
+use futures_util::{SinkExt as _, StreamExt as _};
+use rand::RngCore as _;
+use rsdesk_core::auth::{DeviceSubkeyVerifyingKey, SignedChallenge, verify_device_challenge};
+use rsdesk_core::ledger::TrustedDeviceRecord;
+use rsdesk_core::protocol::{ControlMessage, PointerMessage, SignalMessage};
+use rsdesk_core::session::SessionDirective;
+use serde::Deserialize;
+use tokio::sync::{broadcast, mpsc};
+use tokio::time::{interval, timeout};
+use tokio_tungstenite::tungstenite::Message;
+use webrtc::api::APIBuilder;
+use webrtc::api::interceptor_registry::register_default_interceptors;
+use webrtc::api::media_engine::MediaEngine;
+use webrtc::ice_transport::ice_candidate::RTCIceCandidateInit;
+use webrtc::ice_transport::ice_server::RTCIceServer;
+use webrtc::interceptor::registry::Registry;
+use webrtc::peer_connection::RTCPeerConnection;
+use webrtc::peer_connection::configuration::RTCConfiguration;
+use webrtc::peer_connection::peer_connection_state::RTCPeerConnectionState;
+use webrtc::peer_connection::policy::ice_transport_policy::RTCIceTransportPolicy;
+use webrtc::peer_connection::sdp::session_description::RTCSessionDescription;
+use webrtc::rtp::codecs::h264::H264Payloader;
+use webrtc::rtp::codecs::opus::OpusPayloader;
+use webrtc::rtp::header::Header;
+use webrtc::rtp::packet::Packet;
+use webrtc::rtp::packetizer::Payloader as _;
+use webrtc::rtp_transceiver::RTCPFeedback;
+use webrtc::rtp_transceiver::rtp_codec::{RTCRtpCodecCapability, RTCRtpCodecParameters, RTPCodecType};
+use webrtc::stats::StatsReportType;
+use webrtc::track::track_local::TrackLocalWriter as _;
+use webrtc::track::track_local::track_local_static_rtp::TrackLocalStaticRTP;
+
+use crate::bridge_ipc::MediaEvent;
+use crate::{DaemonError, HostDaemon, HostDaemonConfig};
+
+#[derive(Debug, Deserialize)]
+struct IceConfigPayload {
+    stun: Vec<String>,
+    turn: Vec<TurnServerPayload>,
+}
+
+#[derive(Debug, Deserialize)]
+struct TurnServerPayload {
+    urls: Vec<String>,
+    username: String,
+    credential: String,
+}
+
+#[derive(Default)]
+struct MediaTelemetry {
+    video_frames: AtomicU64,
+    video_bytes: AtomicU64,
+}
+
+pub async fn fetch_ice_servers(
+    signal_url: &str,
+    host_id: &str,
+) -> anyhow::Result<Vec<RTCIceServer>> {
+    let mut url = url::Url::parse(signal_url)?;
+    let http_scheme = match url.scheme() {
+        "ws" => "http",
+        "wss" => "https",
+        "http" => "http",
+        "https" => "https",
+        other => bail!("unsupported signaling URL scheme: {other}"),
+    };
+    url.set_scheme(http_scheme)
+        .map_err(|_| anyhow::anyhow!("failed to convert signaling scheme to HTTP"))?;
+    url.set_path("/v1/ice-config");
+    url.query_pairs_mut()
+        .clear()
+        .append_pair("user", &format!("host-{host_id}"))
+        .append_pair("host_id", host_id);
+
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(5))
+        .build()?;
+    let payload: IceConfigPayload = client
+        .get(url)
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+
+    let mut out = Vec::new();
+    if !payload.stun.is_empty() {
+        out.push(RTCIceServer {
+            urls: payload.stun,
+            ..Default::default()
+        });
+    }
+    for turn in payload.turn {
+        out.push(RTCIceServer {
+            urls: turn.urls,
+            username: turn.username,
+            credential: turn.credential,
+        });
+    }
+    Ok(out)
+}
+
+fn now_unix_secs() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs() as i64
+}
+
+fn now_millis() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64
+}
+
+fn device_verifying_key_from_bytes(bytes: &[u8]) -> Result<DeviceSubkeyVerifyingKey, String> {
+    if bytes.len() == 32 {
+        let mut arr = [0u8; 32];
+        arr.copy_from_slice(bytes);
+        // Validate curve point decoding upfront by wrapping in ed25519::VerifyingKey via probe.
+        if ed25519_dalek::VerifyingKey::from_bytes(&arr).is_ok() {
+            return Ok(DeviceSubkeyVerifyingKey::Ed25519(arr));
+        }
+        return Err("invalid ed25519 device public key".into());
+    }
+    if bytes.is_empty() {
+        return Err("empty device public key".into());
+    }
+    Ok(DeviceSubkeyVerifyingKey::P256SpkiDer(bytes.to_vec()))
+}
+
+pub async fn run_signaling_loop(
+    daemon: Arc<Mutex<HostDaemon>>,
+    config: HostDaemonConfig,
+    media_tx: broadcast::Sender<MediaEvent>,
+) -> anyhow::Result<()> {
+    let (ws, _) = tokio_tungstenite::connect_async(&config.signal_url).await?;
+    let (mut ws_sink, mut ws_stream) = ws.split();
+    let (out_tx, mut out_rx) = mpsc::channel::<String>(128);
+
+    let (host_pubkey_b64, abort_notify, audio_enabled) = {
+        let d = daemon.lock().unwrap();
+        (
+            STANDARD.encode(d.identity.public_key_bytes()),
+            Arc::clone(&d.session_abort_notify),
+            Arc::clone(&d.audio_enabled),
+        )
+    };
+    let register = SignalMessage::RegisterHost {
+        host_id: config.host_id.clone(),
+        host_name: config.host_name.clone(),
+        host_pubkey_b64: host_pubkey_b64.clone(),
+    };
+    ws_sink
+        .send(Message::Text(serde_json::to_string(&register)?.into()))
+        .await?;
+
+    let mut active_pc: Option<Arc<RTCPeerConnection>> = None;
+    let mut active_peer_alive: Option<Arc<AtomicBool>> = None;
+    let mut active_telemetry: Option<Arc<MediaTelemetry>> = None;
+    let mut active_ctrl_dc: Option<Arc<Mutex<Option<Arc<webrtc::data_channel::RTCDataChannel>>>>> = None;
+    let mut active_device: Option<String> = None;
+    let mut pending_nonces: HashMap<String, ([u8; 32], i64)> = HashMap::new();
+    let mut authenticated_devices: HashMap<String, i64> = HashMap::new();
+    let mut last_tick_at = Instant::now();
+    let mut prev_frames = 0u64;
+    let mut prev_bytes = 0u64;
+
+    let mut tick = interval(Duration::from_millis(500));
+
+    loop {
+        tokio::select! {
+            _ = abort_notify.notified() => {
+                let (revoked_devs, active_revoked) = {
+                    let d = daemon.lock().unwrap();
+                    let ledger = d.ledger.lock().unwrap();
+                    let revs: Vec<String> = authenticated_devices
+                        .keys()
+                        .filter(|dev| ledger.is_device_revoked(dev).ok().flatten().unwrap_or(true))
+                        .cloned()
+                        .collect();
+                    let active_is_revoked = active_device
+                        .as_deref()
+                        .is_some_and(|dev| ledger.is_device_revoked(dev).ok().flatten().unwrap_or(true));
+                    (revs, active_is_revoked)
+                };
+                for dev in revoked_devs {
+                    authenticated_devices.remove(&dev);
+                    pending_nonces.remove(&dev);
+                }
+                if active_revoked {
+                    if let Some(alive) = active_peer_alive.take() {
+                        alive.store(false, Ordering::SeqCst);
+                    }
+                    active_device = None;
+                    active_ctrl_dc = None;
+                    active_telemetry = None;
+                    if let Some(pc) = active_pc.take() {
+                        let _ = pc.close().await;
+                    }
+                    let mut d = daemon.lock().unwrap();
+                    let _ = d.end_session_and_restore();
+                }
+            }
+            _ = tick.tick() => {
+                let (lock_msg, grace_expired) = {
+                    let mut d = daemon.lock().unwrap();
+                    let lm = d.poll_lock_state().ok().flatten();
+                    let ge = d.tick_grace(now_millis()).unwrap_or(false);
+                    (lm, ge)
+                };
+                if grace_expired {
+                    if let Some(alive) = active_peer_alive.take() {
+                        alive.store(false, Ordering::SeqCst);
+                    }
+                    if let Some(pc) = active_pc.take() {
+                        let _ = pc.close().await;
+                    }
+                    active_ctrl_dc = None;
+                    active_device = None;
+                    active_telemetry = None;
+                }
+                if let (Some(msg), Some(dc_slot)) = (lock_msg, &active_ctrl_dc) {
+                    let dc = dc_slot.lock().unwrap().clone();
+                    if let Some(dc) = dc {
+                        if let Ok(json) = serde_json::to_vec(&msg) {
+                            let _ = dc.send(&json.into()).await;
+                        }
+                    }
+                }
+                let elapsed_secs = last_tick_at.elapsed().as_secs_f64().max(0.1);
+                last_tick_at = Instant::now();
+                if let (Some(pc), Some(dc_slot), Some(tel)) = (&active_pc, &active_ctrl_dc, &active_telemetry) {
+                    let cur_frames = tel.video_frames.load(Ordering::Relaxed);
+                    let cur_bytes = tel.video_bytes.load(Ordering::Relaxed);
+                    let df = cur_frames.saturating_sub(prev_frames);
+                    let db = cur_bytes.saturating_sub(prev_bytes);
+                    prev_frames = cur_frames;
+                    prev_bytes = cur_bytes;
+                    let fps = (df as f64 / elapsed_secs) as f32;
+                    let bitrate_kbps = (((db as f64) * 8.0) / elapsed_secs / 1000.0).round() as u32;
+
+                    let stats = pc.get_stats().await;
+                    let mut relayed = false;
+                    let mut rtt_ms = 0u32;
+                    let mut found_pair = false;
+                    for (_id, report) in &stats.reports {
+                        if let StatsReportType::CandidatePair(cp) = report {
+                            if cp.nominated {
+                                found_pair = true;
+                                rtt_ms = (cp.current_round_trip_time * 1000.0).round() as u32;
+                                if let Some(StatsReportType::LocalCandidate(lc)) = stats.reports.get(&cp.local_candidate_id) {
+                                    if format!("{:?}", lc.candidate_type).to_lowercase().contains("relay") {
+                                        relayed = true;
+                                    }
+                                }
+                                if let Some(StatsReportType::RemoteCandidate(rc)) = stats.reports.get(&cp.remote_candidate_id) {
+                                    if format!("{:?}", rc.candidate_type).to_lowercase().contains("relay") {
+                                        relayed = true;
+                                    }
+                                }
+                                break;
+                            }
+                        }
+                    }
+                    if found_pair {
+                        {
+                            let mut d = daemon.lock().unwrap();
+                            d.session.on_ice_state(false, now_millis(), true, relayed, true);
+                        }
+                        let dc = dc_slot.lock().unwrap().clone();
+                        if let Some(dc) = dc {
+                            let report = ControlMessage::PathReport {
+                                relayed,
+                                rtt_ms,
+                                fps,
+                                bitrate_kbps,
+                            };
+                            if let Ok(json) = serde_json::to_vec(&report) {
+                                let _ = dc.send(&json.into()).await;
+                            }
+                        }
+                    }
+                }
+            }
+            Some(msg_str) = out_rx.recv() => {
+                if ws_sink.send(Message::Text(msg_str.into())).await.is_err() {
+                    break;
+                }
+            }
+            inbound = ws_stream.next() => {
+                let Some(Ok(Message::Text(txt))) = inbound else { break };
+                let Ok(signal) = serde_json::from_str::<SignalMessage>(&txt) else { continue };
+                match signal {
+                    SignalMessage::PairRequest { host_id, device_id, device_name, platform, device_pubkey_b64, code_6digit } => {
+                        if host_id != config.host_id { continue; }
+                        let now = now_unix_secs();
+                        let resp = {
+                            let mut d = daemon.lock().unwrap();
+                            let pk_bytes = STANDARD.decode(&device_pubkey_b64).unwrap_or_default();
+                            let (approved, reason) = match device_verifying_key_from_bytes(&pk_bytes) {
+                                Err(err) => (false, Some(err)),
+                                Ok(_) => match &d.current_pairing {
+                                    Some(tok) => match tok.verify_submission(&code_6digit, now) {
+                                        Ok(()) => {
+                                            let rec = TrustedDeviceRecord {
+                                                device_id: device_id.clone(),
+                                                name: device_name,
+                                                platform,
+                                                pubkey_pem: pk_bytes,
+                                                created_at: now,
+                                                last_seen_at: now,
+                                                revoked: false,
+                                            };
+                                            let write_res = d.ledger.lock().unwrap().upsert_trusted_device(&rec);
+                                            match write_res {
+                                                Ok(()) => {
+                                                    d.current_pairing = None;
+                                                    (true, None)
+                                                }
+                                                Err(e) => (false, Some(format!("ledger write failed: {e}"))),
+                                            }
+                                        }
+                                        Err(e) => (false, Some(e.to_string())),
+                                    },
+                                    None => (false, Some("pairing not active".into())),
+                                },
+                            };
+                            SignalMessage::PairApprove {
+                                host_id,
+                                device_id,
+                                approved,
+                                host_pubkey_b64: host_pubkey_b64.clone(),
+                                reason,
+                            }
+                        };
+                        let _ = out_tx.send(serde_json::to_string(&resp)?).await;
+                    }
+                    SignalMessage::ConnectHello { host_id, device_id } => {
+                        if host_id != config.host_id { continue; }
+                        let msg = {
+                            let d = daemon.lock().unwrap();
+                            let ledger = d.ledger.lock().unwrap();
+                            let dev = ledger
+                                .list_trusted_devices()
+                                .unwrap_or_default()
+                                .into_iter()
+                                .find(|x| x.device_id == device_id);
+                            match dev {
+                                Some(rec) if !rec.revoked => {
+                                    let mut nonce = [0u8; 32];
+                                    rand::rngs::OsRng.fill_bytes(&mut nonce);
+                                    let host_sig = d.identity.sign_handshake_nonce(&nonce, &device_id);
+                                    pending_nonces.insert(device_id.clone(), (nonce, now_unix_secs() + 120));
+                                    SignalMessage::ConnectChallenge {
+                                        host_id,
+                                        device_id,
+                                        nonce_b64: STANDARD.encode(nonce),
+                                        host_pubkey_b64: host_pubkey_b64.clone(),
+                                        host_sig_b64: STANDARD.encode(host_sig),
+                                    }
+                                }
+                                Some(_) => SignalMessage::Error {
+                                    code: "device_revoked".into(),
+                                    message: "device has been revoked".into(),
+                                    host_id: Some(host_id),
+                                    device_id: Some(device_id),
+                                },
+                                None => SignalMessage::Error {
+                                    code: "unauthorized".into(),
+                                    message: "device not paired".into(),
+                                    host_id: Some(host_id),
+                                    device_id: Some(device_id),
+                                },
+                            }
+                        };
+                        let _ = out_tx.send(serde_json::to_string(&msg)?).await;
+                    }
+                    SignalMessage::ConnectResponse { host_id, device_id, nonce_b64, device_sig_b64 } => {
+                        if host_id != config.host_id { continue; }
+                        let now = now_unix_secs();
+                        let auth_err = match pending_nonces.remove(&device_id) {
+                            None => Some("missing challenge nonce".to_string()),
+                            Some((_, exp)) if now > exp => Some("challenge expired".to_string()),
+                            Some((expected_nonce, _)) => {
+                                let d = daemon.lock().unwrap();
+                                let ledger = d.ledger.lock().unwrap();
+                                let dev = ledger
+                                    .list_trusted_devices()
+                                    .unwrap_or_default()
+                                    .into_iter()
+                                    .find(|x| x.device_id == device_id);
+                                match dev {
+                                    None => Some("unknown device".into()),
+                                    Some(rec) => match device_verifying_key_from_bytes(&rec.pubkey_pem) {
+                                        Err(e) => Some(e),
+                                        Ok(key) => {
+                                            let nonce_bytes = STANDARD.decode(&nonce_b64).unwrap_or_default();
+                                            let sig_bytes = STANDARD.decode(&device_sig_b64).unwrap_or_default();
+                                            match <[u8; 32]>::try_from(nonce_bytes) {
+                                                Ok(nonce_arr) => {
+                                                    let challenge = SignedChallenge {
+                                                        device_id: device_id.clone(),
+                                                        nonce: nonce_arr,
+                                                        signature: sig_bytes,
+                                                        issued_at_unix: now,
+                                                    };
+                                                    match verify_device_challenge(&key, &challenge, &expected_nonce, rec.revoked) {
+                                                        Ok(()) => {
+                                                            authenticated_devices.insert(device_id.clone(), now + 300);
+                                                            None
+                                                        }
+                                                        Err(e) => Some(e.to_string()),
+                                                    }
+                                                }
+                                                Err(_) => Some("invalid nonce bytes".into()),
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        };
+                        if let Some(reason) = auth_err {
+                            let err = SignalMessage::Error {
+                                code: "auth_failed".into(),
+                                message: reason,
+                                host_id: Some(host_id),
+                                device_id: Some(device_id),
+                            };
+                            let _ = out_tx.send(serde_json::to_string(&err)?).await;
+                        }
+                    }
+                    SignalMessage::Offer { host_id, device_id, sdp } => {
+                        if host_id != config.host_id { continue; }
+                        let now = now_unix_secs();
+                        let is_auth = authenticated_devices
+                            .get(&device_id)
+                            .is_some_and(|&exp| now <= exp);
+                        let is_revoked = {
+                            let d = daemon.lock().unwrap();
+                            let ledger = d.ledger.lock().unwrap();
+                            ledger.is_device_revoked(&device_id).ok().flatten().unwrap_or(true)
+                        };
+                        if !is_auth || is_revoked {
+                            authenticated_devices.remove(&device_id);
+                            let err = SignalMessage::Error {
+                                code: "unauthorized".into(),
+                                message: "device must pass ConnectChallenge before Offer".into(),
+                                host_id: Some(host_id),
+                                device_id: Some(device_id),
+                            };
+                            let _ = out_tx.send(serde_json::to_string(&err)?).await;
+                            continue;
+                        }
+                        let ice_servers = match fetch_ice_servers(&config.signal_url, &config.host_id).await {
+                            Ok(servers) => servers,
+                            Err(err) => {
+                                let msg = SignalMessage::Error {
+                                    code: "ice_config_failed".into(),
+                                    message: err.to_string(),
+                                    host_id: Some(host_id),
+                                    device_id: Some(device_id),
+                                };
+                                let _ = out_tx.send(serde_json::to_string(&msg)?).await;
+                                continue;
+                            }
+                        };
+
+                        if let Some(alive) = active_peer_alive.take() {
+                            alive.store(false, Ordering::SeqCst);
+                        }
+                        if let Some(prev) = active_pc.take() {
+                            if let Some(prev_dev) = active_device.take() {
+                                if prev_dev != device_id {
+                                    let notice = SignalMessage::TakeoverNotice {
+                                        host_id: host_id.clone(),
+                                        new_device_id: device_id.clone(),
+                                        target_device_id: Some(prev_dev),
+                                    };
+                                    let _ = out_tx.send(serde_json::to_string(&notice)?).await;
+                                }
+                            }
+                            let _ = prev.close().await;
+                        }
+
+                        let peer_alive = Arc::new(AtomicBool::new(true));
+                        let telemetry = Arc::new(MediaTelemetry::default());
+                        let (pc, ctrl_dc, answer_sdp) = accept_webrtc_offer(
+                            sdp,
+                            ice_servers,
+                            Arc::clone(&daemon),
+                            media_tx.subscribe(),
+                            host_id.clone(),
+                            device_id.clone(),
+                            out_tx.clone(),
+                            Arc::clone(&peer_alive),
+                            Arc::clone(&audio_enabled),
+                            Arc::clone(&telemetry),
+                        )
+                        .await?;
+                        active_pc = Some(pc);
+                        active_peer_alive = Some(peer_alive);
+                        active_telemetry = Some(telemetry);
+                        active_ctrl_dc = Some(ctrl_dc);
+                        active_device = Some(device_id.clone());
+                        prev_frames = 0;
+                        prev_bytes = 0;
+                        last_tick_at = Instant::now();
+
+                        let ans = SignalMessage::Answer {
+                            host_id,
+                            device_id,
+                            sdp: answer_sdp,
+                        };
+                        let _ = out_tx.send(serde_json::to_string(&ans)?).await;
+                    }
+                    SignalMessage::IceCandidate { host_id, device_id, candidate, sdp_mid, sdp_mline_index } => {
+                        if host_id != config.host_id { continue; }
+                        if active_device.as_deref() == Some(device_id.as_str()) {
+                            if let Some(pc) = &active_pc {
+                                let _ = pc.add_ice_candidate(RTCIceCandidateInit {
+                                    candidate,
+                                    sdp_mid,
+                                    sdp_mline_index,
+                                    username_fragment: None,
+                                }).await;
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+async fn accept_webrtc_offer(
+    offer_sdp: String,
+    ice_servers: Vec<RTCIceServer>,
+    daemon: Arc<Mutex<HostDaemon>>,
+    mut media_rx: broadcast::Receiver<MediaEvent>,
+    host_id: String,
+    device_id: String,
+    out_tx: mpsc::Sender<String>,
+    peer_alive: Arc<AtomicBool>,
+    audio_enabled: Arc<AtomicBool>,
+    telemetry: Arc<MediaTelemetry>,
+) -> anyhow::Result<(
+    Arc<RTCPeerConnection>,
+    Arc<Mutex<Option<Arc<webrtc::data_channel::RTCDataChannel>>>>,
+    String,
+)> {
+    let mut engine = MediaEngine::default();
+    let h264_codec = RTCRtpCodecCapability {
+        mime_type: "video/H264".into(),
+        clock_rate: 90_000,
+        sdp_fmtp_line: "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e01f".into(),
+        rtcp_feedback: vec![
+            RTCPFeedback { typ: "nack".into(), parameter: String::new() },
+            RTCPFeedback { typ: "nack".into(), parameter: "pli".into() },
+        ],
+        ..Default::default()
+    };
+    engine.register_codec(
+        RTCRtpCodecParameters {
+            capability: h264_codec.clone(),
+            payload_type: 102,
+            ..Default::default()
+        },
+        RTPCodecType::Video,
+    )?;
+
+    let opus_codec = RTCRtpCodecCapability {
+        mime_type: "audio/opus".into(),
+        clock_rate: 48_000,
+        channels: 2,
+        sdp_fmtp_line: "minptime=10;useinbandfec=1".into(),
+        ..Default::default()
+    };
+    engine.register_codec(
+        RTCRtpCodecParameters {
+            capability: opus_codec.clone(),
+            payload_type: 111,
+            ..Default::default()
+        },
+        RTPCodecType::Audio,
+    )?;
+
+    let registry = register_default_interceptors(Registry::new(), &mut engine)?;
+    let api = APIBuilder::new()
+        .with_media_engine(engine)
+        .with_interceptor_registry(registry)
+        .build();
+    let pc = Arc::new(
+        api.new_peer_connection(RTCConfiguration {
+            ice_servers,
+            ice_transport_policy: RTCIceTransportPolicy::All,
+            ..Default::default()
+        })
+        .await?,
+    );
+
+    let video_track = Arc::new(TrackLocalStaticRTP::new(
+        h264_codec,
+        "video".into(),
+        "rsdesk".into(),
+    ));
+    let _video_sender = pc.add_track(Arc::clone(&video_track) as _).await?;
+
+    let audio_track = Arc::new(TrackLocalStaticRTP::new(
+        opus_codec,
+        "audio".into(),
+        "rsdesk".into(),
+    ));
+    let _audio_sender = pc.add_track(Arc::clone(&audio_track) as _).await?;
+
+    let ice_out = out_tx.clone();
+    let ice_host = host_id.clone();
+    let ice_dev = device_id.clone();
+    pc.on_ice_candidate(Box::new(move |cand| {
+        let tx = ice_out.clone();
+        let h = ice_host.clone();
+        let d = ice_dev.clone();
+        Box::pin(async move {
+            if let Some(c) = cand {
+                if let Ok(json_cand) = c.to_json() {
+                    let msg = SignalMessage::IceCandidate {
+                        host_id: h,
+                        device_id: d,
+                        candidate: json_cand.candidate,
+                        sdp_mid: json_cand.sdp_mid,
+                        sdp_mline_index: json_cand.sdp_mline_index,
+                    };
+                    if let Ok(s) = serde_json::to_string(&msg) {
+                        let _ = tx.send(s).await;
+                    }
+                }
+            }
+        })
+    }));
+
+    let ctrl_dc_slot: Arc<Mutex<Option<Arc<webrtc::data_channel::RTCDataChannel>>>> =
+        Arc::new(Mutex::new(None));
+    let ctrl_dc_register = Arc::clone(&ctrl_dc_slot);
+    let daemon_dc = Arc::clone(&daemon);
+    let authenticated_dev = device_id.clone();
+
+    pc.on_data_channel(Box::new(move |dc| {
+        let daemon = Arc::clone(&daemon_dc);
+        let ctrl_dc_register = Arc::clone(&ctrl_dc_register);
+        let expected_dev = authenticated_dev.clone();
+        Box::pin(async move {
+            let label = dc.label().to_string();
+            if label == "control" {
+                *ctrl_dc_register.lock().unwrap() = Some(Arc::clone(&dc));
+            }
+            let dc_reply = Arc::clone(&dc);
+            dc.on_message(Box::new(move |msg| {
+                let daemon = Arc::clone(&daemon);
+                let dc_reply = Arc::clone(&dc_reply);
+                let expected_dev = expected_dev.clone();
+                let label = label.clone();
+                Box::pin(async move {
+                    if label == "control" {
+                        if let Ok(ctrl) = ControlMessage::decode_checked(&msg.data) {
+                            let (reply_windows, reply_locked) = {
+                                let mut d = daemon.lock().unwrap();
+                                match ctrl {
+                                    ControlMessage::Handshake { device_id, platform, viewport } => {
+                                        if device_id == expected_dev {
+                                            let now = now_millis();
+                                            match d.handle_handshake(device_id, platform, viewport, now, true) {
+                                                Ok(SessionDirective::Takeover { .. }) | Ok(_) => {
+                                                    d.session.on_ice_state(false, now, false, false, true);
+                                                    (d.list_window_summaries().ok(), None)
+                                                }
+                                                Err(DaemonError::SessionLocked) => {
+                                                    (None, Some(ControlMessage::SessionLocked { locked: true }))
+                                                }
+                                                Err(e) => {
+                                                    eprintln!("[rsdesk-hostd] handle_handshake failed: {e}");
+                                                    (None, None)
+                                                }
+                                            }
+                                        } else {
+                                            (None, None)
+                                        }
+                                    }
+                                    other => {
+                                        let _ = d.handle_control_message(&other);
+                                        if matches!(other, ControlMessage::SwitchWindow { .. } | ControlMessage::RestorePhysicalDisplay { .. }) {
+                                            (d.list_window_summaries().ok(), None)
+                                        } else {
+                                            (None, None)
+                                        }
+                                    }
+                                }
+                            };
+                            if let Some(locked_msg) = reply_locked {
+                                if let Ok(json) = serde_json::to_vec(&locked_msg) {
+                                    let _ = dc_reply.send(&json.into()).await;
+                                }
+                            }
+                            if let Some(windows) = reply_windows {
+                                if let Ok(json) = serde_json::to_vec(&ControlMessage::WindowList { windows }) {
+                                    let _ = dc_reply.send(&json.into()).await;
+                                }
+                            }
+                        }
+                    } else if label == "pointer" {
+                        if let Ok(ptr_msg) = PointerMessage::decode_checked(&msg.data) {
+                            let mut d = daemon.lock().unwrap();
+                            let _ = d.handle_pointer_message(&ptr_msg);
+                        }
+                    }
+                })
+            }));
+        })
+    }));
+
+    let daemon_state = Arc::clone(&daemon);
+    let alive_state = Arc::clone(&peer_alive);
+    pc.on_peer_connection_state_change(Box::new(move |state| {
+        let daemon = Arc::clone(&daemon_state);
+        let alive = Arc::clone(&alive_state);
+        Box::pin(async move {
+            if matches!(
+                state,
+                RTCPeerConnectionState::Closed
+                    | RTCPeerConnectionState::Failed
+                    | RTCPeerConnectionState::Disconnected
+            ) {
+                if !alive.swap(false, Ordering::SeqCst) {
+                    return;
+                }
+                let mut d = daemon.lock().unwrap();
+                let _ = d.on_peer_disconnected(now_millis());
+            }
+        })
+    }));
+
+    let alive_media = Arc::clone(&peer_alive);
+    tokio::spawn(async move {
+        let mut h264 = H264Payloader::default();
+        let mut opus = OpusPayloader;
+        let mut v_seq = rand::random::<u16>();
+        let mut a_seq = rand::random::<u16>();
+        let mut last_v_pts: Option<i64> = None;
+        let mut last_a_pts: Option<i64> = None;
+        let mut v_ts = 0u32;
+        let mut a_ts = 0u32;
+
+        loop {
+            if !alive_media.load(Ordering::Relaxed) {
+                break;
+            }
+            let ev = match media_rx.recv().await {
+                Ok(ev) => ev,
+                Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(broadcast::error::RecvError::Closed) => break,
+            };
+            if !alive_media.load(Ordering::Relaxed) {
+                break;
+            }
+            match ev {
+                MediaEvent::VideoH264 { pts_us, annex_b } => {
+                    let step = match last_v_pts {
+                        Some(prev) => (((pts_us - prev).max(0) as u128 * 90_000) / 1_000_000) as u32,
+                        None => 0,
+                    };
+                    last_v_pts = Some(pts_us);
+                    v_ts = v_ts.wrapping_add(step);
+                    let byte_len = annex_b.len() as u64;
+                    if let Ok(chunks) = h264.payload(1180, &annex_b.into()) {
+                        let count = chunks.len();
+                        for (idx, payload) in chunks.into_iter().enumerate() {
+                            v_seq = v_seq.wrapping_add(1);
+                            let pkt = Packet {
+                                header: Header {
+                                    version: 2,
+                                    marker: idx + 1 == count,
+                                    payload_type: 102,
+                                    sequence_number: v_seq,
+                                    timestamp: v_ts,
+                                    ssrc: 0x5253_0001,
+                                    ..Default::default()
+                                },
+                                payload,
+                            };
+                            let _ = video_track.write_rtp(&pkt).await;
+                        }
+                        telemetry.video_frames.fetch_add(1, Ordering::Relaxed);
+                        telemetry.video_bytes.fetch_add(byte_len, Ordering::Relaxed);
+                    }
+                }
+                MediaEvent::AudioOpus { pts_us, opus: opus_pkt } => {
+                    if !audio_enabled.load(Ordering::Relaxed) {
+                        continue;
+                    }
+                    let step = match last_a_pts {
+                        Some(prev) => (((pts_us - prev).max(0) as u128 * 48_000) / 1_000_000) as u32,
+                        None => 960,
+                    };
+                    last_a_pts = Some(pts_us);
+                    a_ts = a_ts.wrapping_add(step.max(1));
+                    if let Ok(chunks) = opus.payload(1200, &opus_pkt.into()) {
+                        for payload in chunks {
+                            a_seq = a_seq.wrapping_add(1);
+                            let pkt = Packet {
+                                header: Header {
+                                    version: 2,
+                                    marker: true,
+                                    payload_type: 111,
+                                    sequence_number: a_seq,
+                                    timestamp: a_ts,
+                                    ssrc: 0x5253_0002,
+                                    ..Default::default()
+                                },
+                                payload,
+                            };
+                            let _ = audio_track.write_rtp(&pkt).await;
+                        }
+                    }
+                }
+                MediaEvent::Error(_) => {}
+            }
+        }
+    });
+
+    pc.set_remote_description(RTCSessionDescription::offer(offer_sdp)?).await?;
+    let answer = pc.create_answer(None).await?;
+    let mut gathered = pc.gathering_complete_promise().await;
+    pc.set_local_description(answer).await?;
+    let _ = timeout(Duration::from_secs(8), gathered.recv()).await;
+    let sdp = pc.local_description().await.map(|d| d.sdp).unwrap_or_default();
+    Ok((pc, ctrl_dc_slot, sdp))
+}

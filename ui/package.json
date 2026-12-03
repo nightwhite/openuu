@@ -1,0 +1,8 @@
+{
+  "name": "rsdesk-ui",
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "lucide": "1.75.0"
+  }
+}

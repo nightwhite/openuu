@@ -1,0 +1,393 @@
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+
+pub const MAX_TEXT_COMMIT_BYTES: usize = 512;
+pub const MAX_CONTROL_FRAME_BYTES: usize = 65_536;
+pub const MAX_POINTER_FRAME_BYTES: usize = 256;
+pub const MAX_WHEEL_DELTA: f64 = 10_000.0;
+pub const MAX_MAC_KEY_CODE: u16 = 0xFF;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DevicePlatform {
+    Ios,
+    IpadOs,
+    Android,
+    MacOs,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Orientation {
+    Portrait,
+    Landscape,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MouseButtonKind {
+    Left,
+    Right,
+    Middle,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum KeyAction {
+    Down,
+    Up,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ViewportSpec {
+    pub width: u32,
+    pub height: u32,
+    pub scale: f64,
+    pub orientation: Orientation,
+    pub virtual_display: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WindowSummary {
+    pub window_id: u32,
+    pub pid: i32,
+    pub app_name: String,
+    pub title: String,
+    pub is_on_virtual_display: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum SignalMessage {
+    RegisterHost {
+        host_id: String,
+        host_name: String,
+        host_pubkey_b64: String,
+    },
+    PairRequest {
+        host_id: String,
+        device_id: String,
+        device_name: String,
+        platform: DevicePlatform,
+        device_pubkey_b64: String,
+        code_6digit: String,
+    },
+    PairApprove {
+        host_id: String,
+        device_id: String,
+        approved: bool,
+        host_pubkey_b64: String,
+        reason: Option<String>,
+    },
+    ConnectHello {
+        host_id: String,
+        device_id: String,
+    },
+    ConnectChallenge {
+        host_id: String,
+        device_id: String,
+        nonce_b64: String,
+        host_pubkey_b64: String,
+        host_sig_b64: String,
+    },
+    ConnectResponse {
+        host_id: String,
+        device_id: String,
+        nonce_b64: String,
+        device_sig_b64: String,
+    },
+    Offer {
+        host_id: String,
+        device_id: String,
+        sdp: String,
+    },
+    Answer {
+        host_id: String,
+        device_id: String,
+        sdp: String,
+    },
+    IceCandidate {
+        host_id: String,
+        device_id: String,
+        candidate: String,
+        sdp_mid: Option<String>,
+        sdp_mline_index: Option<u16>,
+    },
+    TakeoverNotice {
+        host_id: String,
+        new_device_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        target_device_id: Option<String>,
+    },
+    Error {
+        code: String,
+        message: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        host_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        device_id: Option<String>,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum ControlMessage {
+    Handshake {
+        device_id: String,
+        platform: DevicePlatform,
+        viewport: ViewportSpec,
+    },
+    WindowList {
+        windows: Vec<WindowSummary>,
+    },
+    SwitchWindow {
+        window_id: u32,
+        font_delta: i8,
+    },
+    RestorePhysicalDisplay {
+        display_id: Option<u32>,
+    },
+    MouseButton {
+        x: f64,
+        y: f64,
+        button: MouseButtonKind,
+        action: KeyAction,
+    },
+    KeyEvent {
+        key_code: u16,
+        modifiers: u64,
+        action: KeyAction,
+    },
+    TextCommit {
+        text: String,
+    },
+    ClipboardText {
+        text: String,
+    },
+    AudioControl {
+        enabled: bool,
+    },
+    SessionLocked {
+        locked: bool,
+    },
+    PathReport {
+        relayed: bool,
+        rtt_ms: u32,
+        fps: f32,
+        bitrate_kbps: u32,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum PointerMessage {
+    MouseMove { x: f64, y: f64 },
+    Wheel { dx: f64, dy: f64, precise: bool },
+}
+
+#[derive(Debug, Error, PartialEq, Eq)]
+pub enum ProtocolError {
+    #[error("frame exceeds maximum size ({len} > {max} bytes)")]
+    FrameTooLarge { len: usize, max: usize },
+    #[error("invalid JSON payload: {0}")]
+    InvalidJson(String),
+    #[error("text_commit exceeds {max} UTF-8 bytes (got {len})")]
+    TextCommitTooLarge { len: usize, max: usize },
+    #[error("coordinate outside finite [0.0, 1.0] range")]
+    InvalidCoordinate,
+    #[error("wheel delta must be finite and within bounds")]
+    InvalidWheelDelta,
+    #[error("key code outside valid macOS virtual key range")]
+    InvalidKeyCode,
+}
+
+fn is_valid_unit_coord(v: f64) -> bool {
+    v.is_finite() && (0.0..=1.0).contains(&v)
+}
+
+impl ControlMessage {
+    pub fn decode_checked(bytes: &[u8]) -> Result<Self, ProtocolError> {
+        if bytes.len() > MAX_CONTROL_FRAME_BYTES {
+            return Err(ProtocolError::FrameTooLarge {
+                len: bytes.len(),
+                max: MAX_CONTROL_FRAME_BYTES,
+            });
+        }
+        let msg: Self =
+            serde_json::from_slice(bytes).map_err(|e| ProtocolError::InvalidJson(e.to_string()))?;
+        match &msg {
+            Self::TextCommit { text } if text.len() > MAX_TEXT_COMMIT_BYTES => {
+                return Err(ProtocolError::TextCommitTooLarge {
+                    len: text.len(),
+                    max: MAX_TEXT_COMMIT_BYTES,
+                });
+            }
+            Self::MouseButton { x, y, .. }
+                if !is_valid_unit_coord(*x) || !is_valid_unit_coord(*y) =>
+            {
+                return Err(ProtocolError::InvalidCoordinate);
+            }
+            Self::KeyEvent { key_code, .. } if *key_code > MAX_MAC_KEY_CODE => {
+                return Err(ProtocolError::InvalidKeyCode);
+            }
+            _ => {}
+        }
+        Ok(msg)
+    }
+}
+
+impl PointerMessage {
+    pub fn decode_checked(bytes: &[u8]) -> Result<Self, ProtocolError> {
+        if bytes.len() > MAX_POINTER_FRAME_BYTES {
+            return Err(ProtocolError::FrameTooLarge {
+                len: bytes.len(),
+                max: MAX_POINTER_FRAME_BYTES,
+            });
+        }
+        let msg: Self =
+            serde_json::from_slice(bytes).map_err(|e| ProtocolError::InvalidJson(e.to_string()))?;
+        match &msg {
+            Self::MouseMove { x, y } if !is_valid_unit_coord(*x) || !is_valid_unit_coord(*y) => {
+                return Err(ProtocolError::InvalidCoordinate);
+            }
+            Self::Wheel { dx, dy, .. }
+                if !dx.is_finite()
+                    || !dy.is_finite()
+                    || dx.abs() > MAX_WHEEL_DELTA
+                    || dy.abs() > MAX_WHEEL_DELTA =>
+            {
+                return Err(ProtocolError::InvalidWheelDelta);
+            }
+            _ => {}
+        }
+        Ok(msg)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn roundtrips_signal_and_control_messages() {
+        let sig = SignalMessage::Offer {
+            host_id: "mac-studio".into(),
+            device_id: "iphone-17".into(),
+            sdp: "v=0\r\n".into(),
+        };
+        let encoded_sig = serde_json::to_vec(&sig).unwrap();
+        let decoded_sig: SignalMessage = serde_json::from_slice(&encoded_sig).unwrap();
+        assert_eq!(sig, decoded_sig);
+
+        let ctrl = ControlMessage::Handshake {
+            device_id: "iphone-17".into(),
+            platform: DevicePlatform::Ios,
+            viewport: ViewportSpec {
+                width: 1320,
+                height: 2868,
+                scale: 3.0,
+                orientation: Orientation::Portrait,
+                virtual_display: true,
+            },
+        };
+        let encoded_ctrl = serde_json::to_vec(&ctrl).unwrap();
+        let decoded_ctrl = ControlMessage::decode_checked(&encoded_ctrl).unwrap();
+        assert_eq!(ctrl, decoded_ctrl);
+
+        let list = ControlMessage::WindowList {
+            windows: vec![WindowSummary {
+                window_id: 42,
+                pid: 1001,
+                app_name: "Safari".into(),
+                title: "Docs".into(),
+                is_on_virtual_display: true,
+            }],
+        };
+        let encoded_list = serde_json::to_vec(&list).unwrap();
+        assert_eq!(ControlMessage::decode_checked(&encoded_list).unwrap(), list);
+
+        let hello = SignalMessage::ConnectHello {
+            host_id: "mac-studio".into(),
+            device_id: "iphone-17".into(),
+        };
+        let encoded_hello = serde_json::to_vec(&hello).unwrap();
+        assert_eq!(serde_json::from_slice::<SignalMessage>(&encoded_hello).unwrap(), hello);
+
+        let challenge = SignalMessage::ConnectChallenge {
+            host_id: "mac-studio".into(),
+            device_id: "iphone-17".into(),
+            nonce_b64: "AAAA".into(),
+            host_pubkey_b64: "BBBB".into(),
+            host_sig_b64: "CCCC".into(),
+        };
+        let encoded_ch = serde_json::to_vec(&challenge).unwrap();
+        assert_eq!(serde_json::from_slice::<SignalMessage>(&encoded_ch).unwrap(), challenge);
+    }
+
+    #[test]
+    fn rejects_oversized_text_commit_and_non_finite_coords() {
+        let too_long = ControlMessage::TextCommit {
+            text: "字".repeat(171), // 513 UTF-8 bytes
+        };
+        let bytes = serde_json::to_vec(&too_long).unwrap();
+        assert_eq!(
+            ControlMessage::decode_checked(&bytes),
+            Err(ProtocolError::TextCommitTooLarge {
+                len: 513,
+                max: MAX_TEXT_COMMIT_BYTES
+            })
+        );
+
+        let exact_max = ControlMessage::TextCommit {
+            text: "a".repeat(MAX_TEXT_COMMIT_BYTES),
+        };
+        let ok_bytes = serde_json::to_vec(&exact_max).unwrap();
+        assert_eq!(ControlMessage::decode_checked(&ok_bytes).unwrap(), exact_max);
+
+        let neg_coord = serde_json::to_vec(&PointerMessage::MouseMove { x: -0.01, y: 0.5 }).unwrap();
+        assert_eq!(
+            PointerMessage::decode_checked(&neg_coord),
+            Err(ProtocolError::InvalidCoordinate)
+        );
+
+        let over_coord = serde_json::to_vec(&PointerMessage::MouseMove { x: 1.01, y: 0.5 }).unwrap();
+        assert_eq!(
+            PointerMessage::decode_checked(&over_coord),
+            Err(ProtocolError::InvalidCoordinate)
+        );
+
+        let raw_nan = br#"{"type":"mouse_move","x":1e999,"y":0.5}"#;
+        assert!(PointerMessage::decode_checked(raw_nan).is_err());
+
+        let oversized_ptr = vec![b' '; MAX_POINTER_FRAME_BYTES + 1];
+        assert_eq!(
+            PointerMessage::decode_checked(&oversized_ptr),
+            Err(ProtocolError::FrameTooLarge {
+                len: MAX_POINTER_FRAME_BYTES + 1,
+                max: MAX_POINTER_FRAME_BYTES
+            })
+        );
+
+        let extreme_wheel = serde_json::to_vec(&PointerMessage::Wheel {
+            dx: 0.0,
+            dy: 1e30,
+            precise: true,
+        })
+        .unwrap();
+        assert_eq!(
+            PointerMessage::decode_checked(&extreme_wheel),
+            Err(ProtocolError::InvalidWheelDelta)
+        );
+
+        let bad_key = serde_json::to_vec(&ControlMessage::KeyEvent {
+            key_code: 0x1FFF,
+            modifiers: 0,
+            action: KeyAction::Down,
+        })
+        .unwrap();
+        assert_eq!(
+            ControlMessage::decode_checked(&bad_key),
+            Err(ProtocolError::InvalidKeyCode)
+        );
+    }
+}

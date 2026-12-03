@@ -1,0 +1,203 @@
+import { Badge, Button, Card, CardHeader, CardPanel, CardTitle } from "../components/UiPrimitives";
+import { Scroll, signal, Text, View } from "nsh";
+import { rsdeskBridge } from "../state/bridge";
+import { type HostStatus, screen, type TrustedDevice } from "../state/sessionStore";
+
+export function HostMenuScreen() {
+  const status = signal<HostStatus | null>(null);
+  const daemonOffline = signal<boolean>(false);
+  const statusMessage = signal<string>("");
+  const pairingCode = signal<string>("");
+  const pairingUri = signal<string>("");
+  const devices = signal<TrustedDevice[]>([]);
+
+  const refresh = async () => {
+    try {
+      const raw = await rsdeskBridge.hostStatus();
+      status.set(JSON.parse(raw) as HostStatus);
+      daemonOffline.set(false);
+      statusMessage.set("");
+      const rawDevs = await rsdeskBridge.listTrustedDevices();
+      const parsed = JSON.parse(rawDevs);
+      if (Array.isArray(parsed)) {
+        devices.set(parsed as TrustedDevice[]);
+      }
+    } catch {
+      status.set(null);
+      daemonOffline.set(true);
+    }
+  };
+
+  void refresh();
+
+  const startHostDaemon = async () => {
+    try {
+      await rsdeskBridge.installAndStartHostd();
+      await refresh();
+    } catch (e) {
+      statusMessage.set(e instanceof Error ? e.message : "启动后台共享服务失败");
+    }
+  };
+
+  const startPair = async () => {
+    try {
+      const allowed = await rsdeskBridge.authorizeOwner("授权新设备连接此 Mac");
+      if (!allowed) {
+        statusMessage.set("未通过本机身份验证");
+        return;
+      }
+      const raw = await rsdeskBridge.startPairing();
+      const tok = JSON.parse(raw) as {
+        code_6digit?: string;
+        host_id?: string;
+        host_name?: string;
+        signal_url?: string;
+        expires_at_unix?: number;
+      };
+      if (tok.code_6digit) pairingCode.set(tok.code_6digit);
+      if (tok.host_id && tok.signal_url && tok.code_6digit) {
+        pairingUri.set(
+          `rsdesk://pair?hid=${encodeURIComponent(tok.host_id)}&name=${encodeURIComponent(tok.host_name ?? tok.host_id)}&sig=${encodeURIComponent(tok.signal_url)}&code=${tok.code_6digit}`,
+        );
+      }
+    } catch {
+      pairingCode.set("");
+      statusMessage.set("后台共享服务未运行，请先启动本机共享服务");
+    }
+  };
+
+  const revoke = async (id: string) => {
+    try {
+      const allowed = await rsdeskBridge.authorizeOwner("吊销已授权控制设备的访问权限");
+      if (!allowed) return;
+      await rsdeskBridge.revokeDevice(id);
+      await refresh();
+    } catch (e) {
+      statusMessage.set(e instanceof Error ? e.message : "吊销设备失败");
+    }
+  };
+
+  return (
+    <Scroll style={{ flex: 1 }}>
+      <View
+        style={{
+          padding: 20,
+          paddingTop: "calc(env(safe-area-inset-top) + 20px)",
+          paddingBottom: "calc(env(safe-area-inset-bottom) + 24px)",
+          gap: 16,
+        }}
+      >
+        <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between" }}>
+          <Text style={{ fontSize: 22, fontWeight: "700" }}>本机共享设置</Text>
+          <Button variant="outline" onPress={() => screen.set("devices")}>
+            返回
+          </Button>
+        </View>
+
+        <Card>
+          <CardHeader>
+            <CardTitle>系统权限与连接状态</CardTitle>
+          </CardHeader>
+          <CardPanel>
+            <View style={{ gap: 10 }}>
+              {() => {
+                if (daemonOffline()) {
+                  return (
+                    <View style={{ flexDirection: "row", gap: 8 }}>
+                      <Badge variant="warning">后台服务未启动</Badge>
+                    </View>
+                  );
+                }
+                const st = status();
+                return (
+                  <View style={{ flexDirection: "row", gap: 8 }}>
+                    <Badge variant={st?.screen_recording ? "success" : "warning"}>
+                      {st?.screen_recording ? "屏幕录制已开启" : "需要屏幕录制权限"}
+                    </Badge>
+                    <Badge variant={st?.accessibility ? "success" : "warning"}>
+                      {st?.accessibility ? "辅助功能已开启" : "需要辅助功能权限"}
+                    </Badge>
+                  </View>
+                );
+              }}
+              <View style={{ flexDirection: "row", gap: 10 }}>
+                {() =>
+                  daemonOffline() ? (
+                    <Button onPress={() => void startHostDaemon()}>启动共享服务</Button>
+                  ) : (
+                    <Button onPress={() => void startPair()}>生成配对码</Button>
+                  )
+                }
+                <Button variant="outline" onPress={() => void refresh()}>
+                  刷新状态
+                </Button>
+              </View>
+              {() =>
+                pairingCode() ? (
+                  <View style={{ gap: 4 }}>
+                    <Text style={{ fontSize: 18, fontWeight: "700" }}>
+                      {`一次性配对码：${pairingCode()}`}
+                    </Text>
+                    {pairingUri() ? (
+                      <Text class="text-muted-foreground" style={{ fontSize: 11 }}>
+                        {pairingUri()}
+                      </Text>
+                    ) : null}
+                  </View>
+                ) : null
+              }
+              {() =>
+                statusMessage() ? (
+                  <Text class="text-muted-foreground" style={{ fontSize: 12 }}>
+                    {statusMessage()}
+                  </Text>
+                ) : null
+              }
+            </View>
+          </CardPanel>
+        </Card>
+
+        <Card>
+          <CardHeader>
+            <CardTitle>已授权设备</CardTitle>
+          </CardHeader>
+          <CardPanel>
+            <View style={{ gap: 10 }}>
+              {() => {
+                const list = devices();
+                if (list.length === 0) {
+                  return (
+                    <Text class="text-muted-foreground" style={{ fontSize: 13 }}>
+                      暂无已授权的控制端设备
+                    </Text>
+                  );
+                }
+                return list.map((d) => (
+                  <View
+                    style={{
+                      flexDirection: "row",
+                      alignItems: "center",
+                      justifyContent: "space-between",
+                    }}
+                  >
+                    <View style={{ gap: 2 }}>
+                      <Text style={{ fontSize: 15, fontWeight: "600" }}>{d.name}</Text>
+                      <Text class="text-muted-foreground" style={{ fontSize: 12 }}>
+                        {d.revoked ? "已吊销" : "正常授权"}
+                      </Text>
+                    </View>
+                    {!d.revoked ? (
+                      <Button variant="outline" onPress={() => void revoke(d.device_id)}>
+                        移除权限
+                      </Button>
+                    ) : null}
+                  </View>
+                ));
+              }}
+            </View>
+          </CardPanel>
+        </Card>
+      </View>
+    </Scroll>
+  );
+}

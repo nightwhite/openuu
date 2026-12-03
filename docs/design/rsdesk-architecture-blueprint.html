@@ -1,0 +1,2142 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>RSDesk 正式版 — 架构、交互与多端逻辑蓝图</title>
+<style>
+  :root {
+    --bg: #fafafa;
+    --card: #ffffff;
+    --inset: #f4f4f5;
+    --hover: rgba(0, 0, 0, 0.04);
+    --fg: #1f2329;
+    --muted: #646a73;
+    --faint: #9aa0a6;
+    --border: rgba(0, 0, 0, 0.09);
+    --border-strong: rgba(0, 0, 0, 0.15);
+    --primary: #1f2329;
+    --primary-fg: #fafafa;
+    --info: #2563eb;
+    --info-fg: #1d4ed8;
+    --info-tint: rgba(37, 99, 235, 0.09);
+    --success: #16a34a;
+    --success-fg: #15803d;
+    --success-tint: rgba(22, 163, 74, 0.10);
+    --warn: #d97706;
+    --warn-fg: #b45309;
+    --warn-tint: rgba(217, 119, 6, 0.11);
+    --danger: #dc2626;
+    --danger-tint: rgba(220, 38, 38, 0.10);
+    --media: #12151f;
+    --media-surface: #1b2030;
+    --media-border: rgba(255, 255, 255, 0.12);
+    --on-media: #ffffff;
+    --radius: 10px;
+    --radius-lg: 14px;
+    --radius-sm: 7px;
+    --shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.04);
+    --shadow-md: 0 8px 24px rgba(0, 0, 0, 0.07);
+    --font-sans: -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", "Hiragino Sans GB", "Helvetica Neue", sans-serif;
+    --font-mono: "SF Mono", ui-monospace, Menlo, Monaco, Consolas, monospace;
+  }
+
+  * { box-sizing: border-box; }
+  html, body {
+    margin: 0;
+    padding: 0;
+    background: var(--bg);
+    color: var(--fg);
+    font-family: var(--font-sans);
+    font-size: 14px;
+    line-height: 1.55;
+    -webkit-font-smoothing: antialiased;
+  }
+
+  button {
+    font: inherit;
+    color: inherit;
+    cursor: pointer;
+    border: none;
+    background: transparent;
+  }
+
+  /* Top Navigation */
+  .topbar {
+    position: sticky;
+    top: 0;
+    z-index: 40;
+    background: rgba(250, 250, 250, 0.92);
+    backdrop-filter: blur(12px);
+    border-bottom: 1px solid var(--border);
+  }
+  .topbar-inner {
+    max-width: 1320px;
+    margin: 0 auto;
+    padding: 12px 20px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 16px;
+    flex-wrap: wrap;
+  }
+  .brand {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+  }
+  .brand-mark {
+    width: 30px;
+    height: 30px;
+    border-radius: 8px;
+    background: var(--primary);
+    color: var(--primary-fg);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    flex-shrink: 0;
+  }
+  .brand-title {
+    font-size: 15px;
+    font-weight: 650;
+    letter-spacing: -0.01em;
+  }
+  .brand-sub {
+    font-size: 12px;
+    color: var(--muted);
+  }
+
+  .tabs {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    background: var(--inset);
+    padding: 4px;
+    border-radius: 10px;
+    border: 1px solid var(--border);
+    flex-wrap: wrap;
+  }
+  .tab-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 6px 12px;
+    border-radius: 7px;
+    font-size: 13px;
+    font-weight: 500;
+    color: var(--muted);
+    transition: background 0.15s, color 0.15s, box-shadow 0.15s;
+    white-space: nowrap;
+  }
+  .tab-btn:hover { color: var(--fg); }
+  .tab-btn.active {
+    background: var(--card);
+    color: var(--fg);
+    box-shadow: var(--shadow-sm);
+  }
+
+  /* Container & Views */
+  .container {
+    max-width: 1320px;
+    margin: 0 auto;
+    padding: 20px;
+  }
+  .view { display: none; }
+  .view.active { display: block; }
+
+  .section-head {
+    display: flex;
+    align-items: flex-end;
+    justify-content: space-between;
+    gap: 16px;
+    margin-bottom: 16px;
+    flex-wrap: wrap;
+  }
+  .section-title {
+    margin: 0;
+    font-size: 18px;
+    font-weight: 650;
+    letter-spacing: -0.015em;
+  }
+  .section-desc {
+    margin: 4px 0 0;
+    font-size: 13px;
+    color: var(--muted);
+    text-wrap: pretty;
+  }
+
+  /* Cards & Badges */
+  .card {
+    background: var(--card);
+    border: 1px solid var(--border);
+    border-radius: var(--radius-lg);
+    box-shadow: var(--shadow-sm);
+  }
+  .card-pad { padding: 18px; }
+  .badge {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    padding: 2px 8px;
+    border-radius: 999px;
+    font-size: 11.5px;
+    font-weight: 550;
+    font-variant-numeric: tabular-nums;
+    white-space: nowrap;
+  }
+  .badge-neutral { background: var(--inset); color: var(--muted); }
+  .badge-info { background: var(--info-tint); color: var(--info-fg); }
+  .badge-success { background: var(--success-tint); color: var(--success-fg); }
+  .badge-warn { background: var(--warn-tint); color: var(--warn-fg); }
+  .badge-danger { background: var(--danger-tint); color: var(--danger); }
+
+  /* Grid Helpers */
+  .grid-2 {
+    display: grid;
+    grid-template-columns: minmax(0, 1.35fr) minmax(300px, 0.9fr);
+    gap: 16px;
+    align-items: start;
+  }
+  .grid-3 {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 14px;
+  }
+  @media (max-width: 980px) {
+    .grid-2 { grid-template-columns: 1fr; }
+    .grid-3 { grid-template-columns: 1fr; }
+  }
+
+  /* Architecture Diagram */
+  .arch-canvas {
+    display: grid;
+    grid-template-columns: 1fr 220px 1.2fr;
+    gap: 14px;
+    align-items: stretch;
+  }
+  @media (max-width: 900px) {
+    .arch-canvas { grid-template-columns: 1fr; }
+  }
+  .arch-col {
+    background: var(--inset);
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    padding: 12px;
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+  }
+  .arch-col-label {
+    font-size: 11.5px;
+    font-weight: 600;
+    color: var(--muted);
+    letter-spacing: 0.03em;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+  }
+  .arch-node {
+    background: var(--card);
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    padding: 11px 12px;
+    text-align: left;
+    transition: border-color 0.15s, box-shadow 0.15s, transform 0.12s;
+  }
+  .arch-node:hover {
+    border-color: var(--border-strong);
+    transform: translateY(-1px);
+  }
+  .arch-node.selected {
+    border-color: var(--info);
+    box-shadow: 0 0 0 3px var(--info-tint);
+  }
+  .arch-node-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    margin-bottom: 4px;
+    flex-wrap: wrap;
+  }
+  .arch-node-title {
+    font-size: 13px;
+    font-weight: 600;
+    display: flex;
+    align-items: center;
+    gap: 6px;
+  }
+  .arch-node-sub {
+    font-size: 12px;
+    color: var(--muted);
+    margin: 0;
+  }
+
+  .pipe-bar {
+    margin-top: 14px;
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 10px;
+  }
+  @media (max-width: 700px) { .pipe-bar { grid-template-columns: 1fr; } }
+  .pipe-pill {
+    border: 1px dashed var(--border-strong);
+    border-radius: var(--radius-sm);
+    padding: 9px 12px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    background: var(--card);
+    font-size: 12px;
+    flex-wrap: wrap;
+  }
+  .pipe-pill strong { font-weight: 600; }
+
+  .inspector-box h3 {
+    margin: 0 0 6px;
+    font-size: 15px;
+    font-weight: 650;
+  }
+  .inspector-list {
+    margin: 10px 0 0;
+    padding-left: 18px;
+    color: var(--fg);
+  }
+  .inspector-list li {
+    margin-bottom: 6px;
+    font-size: 13px;
+  }
+  .kv-row {
+    display: flex;
+    justify-content: space-between;
+    gap: 10px;
+    padding: 7px 0;
+    border-bottom: 1px solid var(--border);
+    font-size: 12.5px;
+  }
+  .kv-row:last-child { border-bottom: none; }
+  .kv-k { color: var(--muted); }
+  .kv-v { font-weight: 550; text-align: right; font-family: var(--font-mono); font-size: 12px; }
+
+  /* Approach Cards */
+  .approach-card {
+    padding: 16px;
+    border: 1px solid var(--border);
+    border-radius: var(--radius-lg);
+    background: var(--card);
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    transition: border-color 0.15s;
+  }
+  .approach-card.recommended {
+    border-color: var(--info);
+    box-shadow: 0 0 0 1px var(--info);
+  }
+  .approach-card h4 {
+    margin: 0;
+    font-size: 14.5px;
+    font-weight: 650;
+  }
+  .approach-meta {
+    font-size: 12.5px;
+    color: var(--muted);
+    margin: 0;
+  }
+  .pros-cons {
+    font-size: 12.5px;
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    margin-top: auto;
+    padding-top: 8px;
+    border-top: 1px solid var(--border);
+  }
+
+  /* Segmented Control */
+  .seg {
+    display: inline-flex;
+    background: var(--inset);
+    border: 1px solid var(--border);
+    border-radius: 9px;
+    padding: 3px;
+    gap: 2px;
+    flex-wrap: wrap;
+  }
+  .seg-btn {
+    padding: 5px 10px;
+    border-radius: 6px;
+    font-size: 12.5px;
+    font-weight: 500;
+    color: var(--muted);
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+  }
+  .seg-btn.active {
+    background: var(--card);
+    color: var(--fg);
+    box-shadow: var(--shadow-sm);
+  }
+
+  /* Mobile / iPad Interactive Simulator */
+  .sim-layout {
+    display: grid;
+    grid-template-columns: minmax(0, 1.15fr) minmax(300px, 0.85fr);
+    gap: 18px;
+    align-items: start;
+  }
+  @media (max-width: 980px) { .sim-layout { grid-template-columns: 1fr; } }
+
+  .device-stage {
+    background: var(--inset);
+    border: 1px solid var(--border);
+    border-radius: var(--radius-lg);
+    padding: 20px;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    min-height: 590px;
+    gap: 14px;
+  }
+
+  .device-frame {
+    background: #16181f;
+    border: 4px solid #2b2f3a;
+    border-radius: 34px;
+    padding: 12px;
+    box-shadow: 0 20px 44px rgba(0, 0, 0, 0.16);
+    transition: width 0.25s ease, height 0.25s ease, border-radius 0.25s ease;
+    position: relative;
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+    user-select: none;
+  }
+  .device-frame.phone-portrait { width: 320px; height: 610px; border-radius: 36px; }
+  .device-frame.phone-landscape { width: 590px; height: 300px; border-radius: 28px; max-width: 100%; }
+  .device-frame.ipad-landscape { width: 610px; height: 455px; border-radius: 24px; max-width: 100%; }
+
+  .device-screen {
+    flex: 1;
+    background: var(--media);
+    border-radius: 22px;
+    overflow: hidden;
+    display: flex;
+    flex-direction: column;
+    position: relative;
+    color: var(--on-media);
+  }
+  .device-frame.phone-landscape .device-screen,
+  .device-frame.ipad-landscape .device-screen { border-radius: 16px; }
+
+  /* End-user App UI inside device screen */
+  .sim-statusbar {
+    height: 36px;
+    padding: 0 12px;
+    background: rgba(18, 21, 31, 0.94);
+    border-bottom: 1px solid var(--media-border);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    font-size: 11.5px;
+    flex-shrink: 0;
+  }
+  .sim-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    padding: 2px 7px;
+    border-radius: 999px;
+    background: rgba(22, 163, 74, 0.18);
+    color: #4ade80;
+    font-weight: 600;
+    font-size: 11px;
+    font-variant-numeric: tabular-nums;
+  }
+  .sim-end-btn {
+    padding: 3px 9px;
+    border-radius: 6px;
+    background: rgba(255, 255, 255, 0.10);
+    color: #fff;
+    font-size: 11px;
+    font-weight: 500;
+  }
+  .sim-end-btn:hover { background: rgba(220, 38, 38, 0.55); }
+
+  .sim-viewport {
+    flex: 1;
+    position: relative;
+    overflow: hidden;
+    background: #0d1018;
+    cursor: crosshair;
+  }
+
+  /* Simulated Remote Mac Window Content (Virtual Display) */
+  .remote-app-surface {
+    position: absolute;
+    inset: 0;
+    padding: 10px;
+    display: flex;
+    flex-direction: column;
+    background: #141923;
+  }
+  .remote-win-bar {
+    height: 28px;
+    background: #1e2433;
+    border-radius: 8px 8px 0 0;
+    padding: 0 10px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    font-size: 11.5px;
+    color: #d1d5db;
+    border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+    flex-shrink: 0;
+  }
+  .traffic-dots {
+    display: inline-flex;
+    gap: 5px;
+  }
+  .traffic-dots span {
+    width: 8px;
+    height: 8px;
+    border-radius: 50%;
+    display: block;
+  }
+  .remote-scroll-area {
+    flex: 1;
+    overflow-y: auto;
+    background: #181d29;
+    border-radius: 0 0 8px 8px;
+    padding: 10px;
+    font-size: 12.5px;
+    line-height: 1.5;
+    scrollbar-width: none;
+  }
+  .remote-scroll-area::-webkit-scrollbar { display: none; }
+
+  .mock-item {
+    padding: 8px 10px;
+    border-radius: 7px;
+    background: rgba(255, 255, 255, 0.04);
+    border: 1px solid rgba(255, 255, 255, 0.06);
+    margin-bottom: 7px;
+    transition: background 0.12s, border-color 0.12s;
+  }
+  .mock-item.clicked {
+    background: rgba(37, 99, 235, 0.24);
+    border-color: rgba(96, 165, 250, 0.65);
+  }
+  .mock-item-title { font-weight: 600; color: #f3f4f6; font-size: 12.5px; }
+  .mock-item-sub { color: #9ca3af; font-size: 11px; margin-top: 2px; }
+
+  /* Virtual Cursor */
+  .virtual-cursor {
+    position: absolute;
+    width: 20px;
+    height: 20px;
+    left: 50%;
+    top: 42%;
+    pointer-events: none;
+    z-index: 20;
+    transform: translate(-2px, -2px);
+    transition: transform 0.06s linear;
+  }
+  .cursor-ring {
+    position: absolute;
+    width: 22px;
+    height: 22px;
+    border-radius: 50%;
+    border: 2px solid #60a5fa;
+    left: -9px;
+    top: -9px;
+    opacity: 0;
+    pointer-events: none;
+  }
+  .cursor-ring.pulse {
+    animation: ringPop 0.36s ease-out;
+  }
+  @keyframes ringPop {
+    0% { transform: scale(0.5); opacity: 0.95; }
+    100% { transform: scale(1.7); opacity: 0; }
+  }
+
+  /* Context Menu inside Remote Screen */
+  .remote-ctx-menu {
+    position: absolute;
+    z-index: 25;
+    min-width: 118px;
+    background: #232938;
+    border: 1px solid rgba(255, 255, 255, 0.16);
+    border-radius: 8px;
+    padding: 4px;
+    box-shadow: 0 10px 26px rgba(0, 0, 0, 0.45);
+    display: none;
+  }
+  .remote-ctx-menu.open { display: block; }
+  .remote-ctx-item {
+    width: 100%;
+    text-align: left;
+    padding: 5px 8px;
+    border-radius: 5px;
+    font-size: 11.5px;
+    color: #e5e7eb;
+    display: block;
+  }
+  .remote-ctx-item:hover { background: rgba(37, 99, 235, 0.45); }
+
+  /* Dedicated Virtual Scroll Wheel Track (Edge Control) */
+  .wheel-dock {
+    position: absolute;
+    right: 8px;
+    top: 50%;
+    transform: translateY(-50%);
+    z-index: 22;
+    width: 34px;
+    background: rgba(20, 24, 34, 0.88);
+    backdrop-filter: blur(8px);
+    border: 1px solid rgba(255, 255, 255, 0.16);
+    border-radius: 17px;
+    padding: 6px 4px;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 5px;
+  }
+  .wheel-step-btn {
+    width: 24px;
+    height: 22px;
+    border-radius: 11px;
+    color: #cbd5e1;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    font-size: 11px;
+  }
+  .wheel-step-btn:hover { background: rgba(255, 255, 255, 0.12); color: #fff; }
+  .wheel-track {
+    width: 24px;
+    height: 116px;
+    border-radius: 12px;
+    background: rgba(255, 255, 255, 0.08);
+    position: relative;
+    cursor: ns-resize;
+    overflow: hidden;
+    display: flex;
+    flex-direction: column;
+    justify-content: space-evenly;
+    align-items: center;
+  }
+  .wheel-notch {
+    width: 12px;
+    height: 2px;
+    border-radius: 1px;
+    background: rgba(255, 255, 255, 0.25);
+    pointer-events: none;
+  }
+  .wheel-thumb {
+    position: absolute;
+    left: 3px;
+    right: 3px;
+    height: 26px;
+    top: 45px;
+    border-radius: 9px;
+    background: #3b82f6;
+    box-shadow: 0 2px 6px rgba(0, 0, 0, 0.35);
+    pointer-events: none;
+    transition: top 0.08s ease-out;
+  }
+
+  /* Bottom Virtual Mouse & Key Toolbar inside Mobile Screen */
+  .sim-controls-dock {
+    background: rgba(18, 21, 31, 0.96);
+    border-top: 1px solid var(--media-border);
+    padding: 8px 10px 10px;
+    display: flex;
+    flex-direction: column;
+    gap: 7px;
+    flex-shrink: 0;
+  }
+  .mouse-btn-row {
+    display: grid;
+    grid-template-columns: 1fr 0.78fr 0.78fr 0.78fr;
+    gap: 6px;
+  }
+  .vbtn {
+    height: 34px;
+    border-radius: 8px;
+    background: rgba(255, 255, 255, 0.09);
+    border: 1px solid rgba(255, 255, 255, 0.10);
+    color: #f8fafc;
+    font-size: 11.5px;
+    font-weight: 550;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 4px;
+    transition: background 0.12s, border-color 0.12s;
+  }
+  .vbtn:hover { background: rgba(255, 255, 255, 0.16); }
+  .vbtn.primary-vbtn {
+    background: rgba(37, 99, 235, 0.36);
+    border-color: rgba(96, 165, 250, 0.55);
+  }
+  .vbtn.active-vbtn {
+    background: #2563eb;
+    border-color: #60a5fa;
+  }
+  .quick-keys-row {
+    display: flex;
+    align-items: center;
+    gap: 5px;
+    overflow-x: auto;
+    scrollbar-width: none;
+  }
+  .quick-keys-row::-webkit-scrollbar { display: none; }
+  .kbtn {
+    padding: 4px 6.5px;
+    border-radius: 6px;
+    background: rgba(255, 255, 255, 0.06);
+    border: 1px solid rgba(255, 255, 255, 0.08);
+    color: #cbd5e1;
+    font-size: 10.5px;
+    white-space: nowrap;
+    flex-shrink: 0;
+  }
+  .kbtn:hover { background: rgba(255, 255, 255, 0.14); color: #fff; }
+
+  /* Window Switcher Drawer inside Mobile Screen */
+  .win-drawer {
+    position: absolute;
+    left: 0;
+    right: 0;
+    bottom: 0;
+    top: 36px;
+    background: rgba(15, 18, 27, 0.96);
+    backdrop-filter: blur(12px);
+    z-index: 30;
+    padding: 12px;
+    display: none;
+    flex-direction: column;
+    gap: 8px;
+  }
+  .win-drawer.open { display: flex; }
+  .win-drawer-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    font-size: 13px;
+    font-weight: 600;
+  }
+  .win-card {
+    padding: 10px 11px;
+    border-radius: 10px;
+    background: rgba(255, 255, 255, 0.06);
+    border: 1px solid rgba(255, 255, 255, 0.09);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    text-align: left;
+    color: #fff;
+  }
+  .win-card.active {
+    background: rgba(37, 99, 235, 0.28);
+    border-color: rgba(96, 165, 250, 0.65);
+  }
+
+  /* Host-side Mirror Box (Shows Mac Virtual Display Status) */
+  .host-mirror-card {
+    background: var(--card);
+    border: 1px solid var(--border);
+    border-radius: var(--radius-lg);
+    padding: 16px;
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+  }
+  .display-topology {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    padding: 12px;
+    background: var(--inset);
+    border-radius: var(--radius);
+    border: 1px solid var(--border);
+    flex-wrap: wrap;
+  }
+  .phys-screen {
+    width: 124px;
+    height: 78px;
+    background: #1f2937;
+    border: 2px solid #4b5563;
+    border-radius: 7px;
+    color: #e5e7eb;
+    padding: 6px;
+    font-size: 10.5px;
+    display: flex;
+    flex-direction: column;
+    justify-content: space-between;
+  }
+  .virt-screen {
+    background: #0f172a;
+    border: 2px solid var(--info);
+    border-radius: 7px;
+    color: #fff;
+    padding: 6px;
+    font-size: 10.5px;
+    display: flex;
+    flex-direction: column;
+    justify-content: space-between;
+    transition: width 0.2s, height 0.2s;
+  }
+  .virt-screen.portrait { width: 82px; height: 116px; font-size: 9.5px; }
+  .virt-screen.landscape { width: 122px; height: 64px; font-size: 9.5px; }
+  .virt-screen.ipad { width: 106px; height: 80px; font-size: 9.5px; }
+
+  .log-box {
+    background: #11141c;
+    color: #d1d5db;
+    border-radius: var(--radius-sm);
+    padding: 10px 12px;
+    font-family: var(--font-mono);
+    font-size: 11.5px;
+    min-height: 86px;
+    max-height: 120px;
+    overflow-y: auto;
+  }
+  .log-line { margin-bottom: 3px; }
+  .log-line span.ts { color: #6b7280; margin-right: 6px; }
+  .log-line span.act { color: #60a5fa; }
+
+  /* Mac-to-Mac View */
+  .mac-window {
+    background: #141720;
+    border: 1px solid var(--border-strong);
+    border-radius: 12px;
+    overflow: hidden;
+    box-shadow: var(--shadow-md);
+    color: #fff;
+  }
+  .mac-toolbar {
+    background: #1c202c;
+    border-bottom: 1px solid rgba(255, 255, 255, 0.10);
+    padding: 9px 14px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    flex-wrap: wrap;
+  }
+  .mac-tool-group {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+  .mac-btn {
+    padding: 5px 10px;
+    border-radius: 7px;
+    background: rgba(255, 255, 255, 0.08);
+    color: #f1f5f9;
+    font-size: 12px;
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+  }
+  .mac-btn.active { background: #2563eb; color: #fff; }
+  .mac-stage {
+    padding: 16px;
+    min-height: 360px;
+    display: grid;
+    grid-template-columns: 240px 1fr;
+    gap: 12px;
+    background: radial-gradient(circle at top left, #1e2638, #11141c 70%);
+  }
+  @media (max-width: 760px) { .mac-stage { grid-template-columns: 1fr; } }
+  .mac-mock-panel {
+    background: rgba(255, 255, 255, 0.06);
+    border: 1px solid rgba(255, 255, 255, 0.10);
+    border-radius: 9px;
+    padding: 12px;
+    font-size: 12px;
+  }
+
+  /* Logic & Sequence Flow */
+  .flow-tabs {
+    display: flex;
+    gap: 8px;
+    flex-wrap: wrap;
+    margin-bottom: 14px;
+  }
+  .flow-pill {
+    padding: 7px 12px;
+    border-radius: 999px;
+    border: 1px solid var(--border);
+    background: var(--card);
+    font-size: 12.5px;
+    font-weight: 550;
+    color: var(--muted);
+  }
+  .flow-pill.active {
+    background: var(--primary);
+    color: var(--primary-fg);
+    border-color: var(--primary);
+  }
+  .seq-step {
+    display: grid;
+    grid-template-columns: 36px 1fr;
+    gap: 12px;
+    padding: 12px 14px;
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    background: var(--card);
+    margin-bottom: 9px;
+    cursor: pointer;
+    transition: border-color 0.12s, background 0.12s;
+  }
+  .seq-step:hover { border-color: var(--border-strong); }
+  .seq-step.active {
+    border-color: var(--info);
+    background: var(--info-tint);
+  }
+  .seq-num {
+    width: 28px;
+    height: 28px;
+    border-radius: 50%;
+    background: var(--inset);
+    border: 1px solid var(--border);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    font-size: 12px;
+    font-weight: 650;
+    font-variant-numeric: tabular-nums;
+  }
+  .seq-step.active .seq-num {
+    background: var(--info);
+    color: #fff;
+    border-color: var(--info);
+  }
+  .seq-actors {
+    font-size: 11.5px;
+    font-weight: 600;
+    color: var(--info-fg);
+    margin-bottom: 2px;
+  }
+  .seq-title {
+    font-size: 13.5px;
+    font-weight: 600;
+    margin: 0 0 3px;
+  }
+  .seq-body {
+    font-size: 12.5px;
+    color: var(--muted);
+    margin: 0;
+  }
+
+  .callout {
+    border-radius: var(--radius);
+    padding: 12px 14px;
+    font-size: 12.5px;
+    border: 1px solid var(--border);
+    background: var(--inset);
+  }
+  .callout.warn {
+    background: var(--warn-tint);
+    border-color: rgba(217, 119, 6, 0.28);
+    color: #78350f;
+  }
+  .callout.info {
+    background: var(--info-tint);
+    border-color: rgba(37, 99, 235, 0.24);
+    color: #1e3a8a;
+  }
+</style>
+</head>
+<body>
+
+<header class="topbar">
+  <div class="topbar-inner">
+    <div class="brand">
+      <div class="brand-mark" aria-hidden="true">
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="3" width="20" height="14" rx="2"/><path d="M8 21h8"/><path d="M12 17v4"/></svg>
+      </div>
+      <div>
+        <div class="brand-title">RSDesk 正式版架构与多端交互蓝图</div>
+        <div class="brand-sub">macOS 被控核心 · 手机 / iPad / Mac 多端控屏 · Snug 虚拟屏 · 模拟鼠标滚轮</div>
+      </div>
+    </div>
+
+    <nav class="tabs" aria-label="蓝图视图切换">
+      <button class="tab-btn active" data-tab="arch" type="button">1. 系统架构与路线</button>
+      <button class="tab-btn" data-tab="mobile" type="button">2. 手机 / iPad 交互实验室</button>
+      <button class="tab-btn" data-tab="mac" type="button">3. Mac 控 Mac 交互</button>
+      <button class="tab-btn" data-tab="logic" type="button">4. 多端协议与逻辑时序</button>
+    </nav>
+  </div>
+</header>
+
+<main class="container">
+
+  <!-- TAB 1: ARCHITECTURE & APPROACHES -->
+  <section id="tab-arch" class="view active">
+    <div class="section-head">
+      <div>
+        <h1 class="section-title">1. 系统架构与关键路线选择</h1>
+        <p class="section-desc">点击下方任意模块可查看边界职责、数据通道和复用策略。所有路线均坚持：P2P 直连优先，仅在失败后自动走 TURN 中继。</p>
+      </div>
+      <div style="display:flex;gap:8px;flex-wrap:wrap">
+        <span class="badge badge-success">闭源自研 · NSH + nsh-coss</span>
+        <span class="badge badge-info">直连优先 / 失败后 TURN</span>
+      </div>
+    </div>
+
+    <div class="grid-2">
+      <div class="card card-pad">
+        <div class="arch-canvas">
+          <!-- Column 1: Controllers -->
+          <div class="arch-col">
+            <div class="arch-col-label">
+              <span>主控端（Controllers）</span>
+              <span class="badge badge-neutral">多端复用 UI</span>
+            </div>
+
+            <button class="arch-node selected" data-node="ctrl-mobile" type="button">
+              <div class="arch-node-head">
+                <span class="arch-node-title">手机 / iPad 控屏端</span>
+                <span class="badge badge-info">iOS / 安卓 / iPadOS</span>
+              </div>
+              <p class="arch-node-sub">虚拟鼠标按键 + 模拟滚轮 + 应用窗口抽屉，连接时主动上报设备宽高与方向。</p>
+            </button>
+
+            <button class="arch-node" data-node="ctrl-mac" type="button">
+              <div class="arch-node-head">
+                <span class="arch-node-title">另一台 Mac 控屏端</span>
+                <span class="badge badge-neutral">macOS</span>
+              </div>
+              <p class="arch-node-sub">完整桌面/多屏切换、原生触控板与 Cmd 系统快捷键透传、剪贴板与声音。</p>
+            </button>
+
+            <button class="arch-node" data-node="ctrl-auth" type="button">
+              <div class="arch-node-head">
+                <span class="arch-node-title">跨端身份与安全密钥</span>
+                <span class="badge badge-success">Passkey + 硬件子钥</span>
+              </div>
+              <p class="arch-node-sub">1Password / Bitwarden / Apple 密码跨端同步主身份；本地 Keystore / Keychain 锁单机子密钥。</p>
+            </button>
+          </div>
+
+          <!-- Column 2: Signaling & Relay -->
+          <div class="arch-col">
+            <div class="arch-col-label">
+              <span>公网牵线层</span>
+              <span class="badge badge-neutral">轻节点</span>
+            </div>
+
+            <button class="arch-node" data-node="srv-signal" type="button">
+              <div class="arch-node-head">
+                <span class="arch-node-title">信令服务</span>
+                <span class="badge badge-neutral">Rust + Axum</span>
+              </div>
+              <p class="arch-node-sub">设备在线登记、Passkey/公钥验签、WSS 转发 SDP/ICE，不碰视频流。</p>
+            </button>
+
+            <button class="arch-node" data-node="srv-turn" type="button">
+              <div class="arch-node-head">
+                <span class="arch-node-title">STUN / TURN 中继</span>
+                <span class="badge badge-warn">仅失败后启用</span>
+              </div>
+              <p class="arch-node-sub">先走 STUN 协助打洞直连；只有直连确认失败才切 Coturn 转发。</p>
+            </button>
+          </div>
+
+          <!-- Column 3: Controlled Mac -->
+          <div class="arch-col">
+            <div class="arch-col-label">
+              <span>被控端 macOS</span>
+              <span class="badge badge-success">系统原生链路</span>
+            </div>
+
+            <button class="arch-node" data-node="host-rust" type="button">
+              <div class="arch-node-head">
+                <span class="arch-node-title">Rust 核心常驻引擎</span>
+                <span class="badge badge-info">Daemon + SQLite</span>
+              </div>
+              <p class="arch-node-sub">WebRTC 传输与拥塞控制、已授权设备公钥表、输入边界校验、菜单栏 NSH 界面。</p>
+            </button>
+
+            <button class="arch-node" data-node="host-vdisplay" type="button">
+              <div class="arch-node-head">
+                <span class="arch-node-title">虚拟屏与窗口编排</span>
+                <span class="badge badge-warn">CGVirtualDisplay + AX</span>
+              </div>
+              <p class="arch-node-sub">按手机/iPad 比例建 2x HiDPI 虚拟屏、铺满目标窗口、字号缩放与断开还原。</p>
+            </button>
+
+            <button class="arch-node" data-node="host-media" type="button">
+              <div class="arch-node-head">
+                <span class="arch-node-title">采集硬编与输入注入</span>
+                <span class="badge badge-success">SCK + VT + CGEvent</span>
+              </div>
+              <p class="arch-node-sub">ScreenCaptureKit 采屏与声音 → VideoToolbox H.264；CGEvent 注入鼠/轮/键。</p>
+            </button>
+          </div>
+        </div>
+
+        <div class="pipe-bar">
+          <div class="pipe-pill">
+            <span><strong>通道 1 · 实时媒体轨</strong>（Video + Opus Audio）</span>
+            <span class="badge badge-success">原生流水线 · 零 JS 拷贝</span>
+          </div>
+          <div class="pipe-pill">
+            <span><strong>通道 2 · 双 DataChannel</strong>（可靠控制 + 节流移动）</span>
+            <span class="badge badge-info">窗口列表 · 鼠/轮 · 剪贴板</span>
+          </div>
+        </div>
+      </div>
+
+      <!-- Node Inspector -->
+      <aside class="card card-pad inspector-box" id="arch-inspector">
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:8px">
+          <span class="badge badge-info" id="insp-tag">主控端</span>
+          <span style="font-size:12px;color:var(--muted)">点击左侧方块切换详情</span>
+        </div>
+        <h3 id="insp-title">手机 / iPad 控屏端</h3>
+        <p class="section-desc" id="insp-summary"></p>
+        <ul class="inspector-list" id="insp-bullets"></ul>
+        <div style="margin-top:12px;border-top:1px solid var(--border);padding-top:8px" id="insp-kvs"></div>
+      </aside>
+    </div>
+
+    <!-- Approaches Comparison -->
+    <div style="margin-top:22px">
+      <div class="section-head" style="margin-bottom:12px">
+        <div>
+          <h2 class="section-title" style="font-size:16px">待你拍板的客户端形态路线（3 选 1）</h2>
+          <p class="section-desc">被控端均固定为「macOS 原生引擎（Rust + Swift）」；主要分歧在于手机 / iPad / 另一台 Mac 主控端用什么形态承载。</p>
+        </div>
+      </div>
+
+      <div class="grid-3">
+        <div class="approach-card recommended">
+          <div style="display:flex;justify-content:space-between;align-items:center">
+            <span class="badge badge-info">方案 A · 推荐</span>
+            <span class="badge badge-success">体验最完整</span>
+          </div>
+          <h4>全端 NSH 原生客户端（iOS / 安卓 / iPad / Mac）</h4>
+          <p class="approach-meta">一套 NSH + nsh-coss 界面逻辑打包到 iOS、Android、macOS 原生，共享 Rust 媒体与安全核心。</p>
+          <div class="pros-cons">
+            <div><strong>优势：</strong>Mac 控 Mac 可完整穿透 Cmd+W/Tab/Space；手机全屏无地址栏与返回手势冲突，虚拟鼠标和滚轮不误触；直接调用 Keychain / Android Keystore + Passkey。</div>
+            <div><strong>代价：</strong>需要维护 iOS / Android / macOS 原生构建与签名分发，并在各端集成原生视频渲染层。</div>
+          </div>
+        </div>
+
+        <div class="approach-card">
+          <div style="display:flex;justify-content:space-between;align-items:center">
+            <span class="badge badge-neutral">方案 B · 折中</span>
+            <span class="badge badge-neutral">移动端免安装</span>
+          </div>
+          <h4>Mac 原生端（被控 + Mac 控 Mac）+ 手机/iPad 走 NSH Web</h4>
+          <p class="approach-meta">两台 Mac 用原生 App 保热键与权限；手机、iPad 直接打开 NSH Web 网页连接。</p>
+          <div class="pros-cons">
+            <div><strong>优势：</strong>手机/iPad 无需装包或处理签名，直接复用已跑通的浏览器 WebRTC 解码与 Passkey。</div>
+            <div><strong>代价：</strong>手机浏览器地址栏/左右滑返回会干扰虚拟鼠标和滚轮操作，无法调用安卓底层硬件密钥，浏览器插件可能屏蔽 UDP 打洞。</div>
+          </div>
+        </div>
+
+        <div class="approach-card">
+          <div style="display:flex;justify-content:space-between;align-items:center">
+            <span class="badge badge-neutral">方案 C · 最轻客户端</span>
+            <span class="badge badge-warn">控屏折损较大</span>
+          </div>
+          <h4>仅做 Mac 被控端 + 全平台统一 NSH Web 主控</h4>
+          <p class="approach-meta">Mac 只有后台与菜单栏；手机、iPad 和另一台 Mac 全部用浏览器访问网页控屏。</p>
+          <div class="pros-cons">
+            <div><strong>优势：</strong>控制端研发最省，一个 Web 构建包覆盖全部设备。</div>
+            <div><strong>代价：</strong>另一台 Mac 控 Mac 时浏览器会拦截 Cmd+W/R/T/Tab，手机触控滚轮与锁屏重连体验也最弱。</div>
+          </div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- TAB 2: MOBILE / IPAD INTERACTIVE LAB -->
+  <section id="tab-mobile" class="view">
+    <div class="section-head">
+      <div>
+        <h1 class="section-title">2. 手机 &amp; iPad 交互实验室（可实操体验）</h1>
+        <p class="section-desc">直接在左侧模拟屏幕里滑鼠、按「左键 / 右键 / 拖拽」、拖动右侧<strong>模拟滚轮</strong>、或点「窗口」切换 Mac 应用；右侧实时同步显示 Mac 虚拟屏状态与注入指令。</p>
+      </div>
+      <div class="seg" role="group" aria-label="选择模拟设备形态">
+        <button class="seg-btn active" data-device="phone-portrait" type="button">手机竖屏 (9:19.5)</button>
+        <button class="seg-btn" data-device="phone-landscape" type="button">手机横屏</button>
+        <button class="seg-btn" data-device="ipad-landscape" type="button">iPad 横屏 (4:3)</button>
+      </div>
+    </div>
+
+    <div class="sim-layout">
+      <!-- Simulated Device Frame (Pure End-User Copy Inside!) -->
+      <div class="device-stage">
+        <div id="sim-frame" class="device-frame phone-portrait">
+          <div class="device-screen">
+            <!-- End-user Status Bar -->
+            <div class="sim-statusbar">
+              <div style="display:flex;align-items:center;gap:7px">
+                <span style="font-weight:650">MacBook Pro</span>
+                <span class="sim-pill">直连 12 ms</span>
+              </div>
+              <div style="display:flex;align-items:center;gap:6px">
+                <button id="sim-toggle-drawer" class="sim-end-btn" type="button">窗口</button>
+                <button id="sim-disconnect" class="sim-end-btn" type="button">断开</button>
+              </div>
+            </div>
+
+            <!-- Remote Viewport -->
+            <div id="sim-viewport" class="sim-viewport">
+              <div class="remote-app-surface">
+                <div class="remote-win-bar">
+                  <div class="traffic-dots">
+                    <span style="background:#ef4444"></span>
+                    <span style="background:#f59e0b"></span>
+                    <span style="background:#22c55e"></span>
+                  </div>
+                  <span id="remote-win-title">飞书消息 · 产品群</span>
+                  <span id="remote-scale-tag" style="font-size:10px;color:#93c5fd">字号已放大 +2</span>
+                </div>
+                <div id="remote-scroll" class="remote-scroll-area"></div>
+              </div>
+
+              <!-- Virtual Cursor -->
+              <div id="sim-cursor" class="virtual-cursor">
+                <svg width="20" height="20" viewBox="0 0 24 24" fill="#ffffff" stroke="#0f172a" stroke-width="1.8">
+                  <path d="M4 3l7.2 17 2.6-6.2L20 11.2 4 3z"/>
+                </svg>
+                <div id="cursor-ring" class="cursor-ring"></div>
+              </div>
+
+              <!-- Right-Click Context Menu -->
+              <div id="sim-ctx-menu" class="remote-ctx-menu">
+                <button class="remote-ctx-item" data-ctx="复制" type="button">复制</button>
+                <button class="remote-ctx-item" data-ctx="回复" type="button">回复</button>
+                <button class="remote-ctx-item" data-ctx="打开详情" type="button">打开详情</button>
+              </div>
+
+              <!-- Dedicated Virtual Scroll Wheel -->
+              <div id="sim-wheel-dock" class="wheel-dock" title="模拟鼠标滚轮">
+                <button id="wheel-up-btn" class="wheel-step-btn" type="button" aria-label="向上滚动">▲</button>
+                <div id="wheel-track" class="wheel-track">
+                  <div class="wheel-notch"></div>
+                  <div class="wheel-notch"></div>
+                  <div class="wheel-notch"></div>
+                  <div class="wheel-notch"></div>
+                  <div class="wheel-notch"></div>
+                  <div id="wheel-thumb" class="wheel-thumb"></div>
+                </div>
+                <button id="wheel-down-btn" class="wheel-step-btn" type="button" aria-label="向下滚动">▼</button>
+              </div>
+
+              <!-- Snug-style App & Window Switcher Drawer -->
+              <div id="sim-win-drawer" class="win-drawer">
+                <div class="win-drawer-head">
+                  <span>切换桌面窗口</span>
+                  <button id="drawer-close" class="sim-end-btn" type="button">关闭</button>
+                </div>
+                <button class="win-card active" data-win="飞书消息 · 产品群" type="button">
+                  <div>
+                    <div style="font-weight:600;font-size:12.5px">飞书 · 产品讨论群</div>
+                    <div style="font-size:11px;color:#9ca3af">当前已铺满虚拟屏</div>
+                  </div>
+                  <span style="font-size:11px;color:#60a5fa">显示中</span>
+                </button>
+                <button class="win-card" data-win="Cursor · rsdesk" type="button">
+                  <div>
+                    <div style="font-weight:600;font-size:12.5px">Cursor · rsdesk</div>
+                    <div style="font-size:11px;color:#9ca3af">代码编辑窗口</div>
+                  </div>
+                  <span style="font-size:11px;color:#9ca3af">切换</span>
+                </button>
+                <button class="win-card" data-win="终端 · zsh" type="button">
+                  <div>
+                    <div style="font-weight:600;font-size:12.5px">终端 · zsh</div>
+                    <div style="font-size:11px;color:#9ca3af">本地编译与日志</div>
+                  </div>
+                  <span style="font-size:11px;color:#9ca3af">切换</span>
+                </button>
+                <button class="win-card" data-win="Mac 内置显示器" type="button">
+                  <div>
+                    <div style="font-weight:600;font-size:12.5px">Mac 内置显示器</div>
+                    <div style="font-size:11px;color:#9ca3af">查看完整桌面</div>
+                  </div>
+                  <span style="font-size:11px;color:#9ca3af">切屏</span>
+                </button>
+              </div>
+            </div>
+
+            <!-- Dedicated Mouse Buttons + Mode Toggle + Shortcut Bar -->
+            <div class="sim-controls-dock">
+              <div class="mouse-btn-row">
+                <button id="vbtn-left" class="vbtn primary-vbtn" type="button">左键点击</button>
+                <button id="vbtn-right" class="vbtn" type="button">右键</button>
+                <button id="vbtn-drag" class="vbtn" type="button">拖拽</button>
+                <button id="vbtn-mode" class="vbtn" type="button">触控板</button>
+              </div>
+              <div class="quick-keys-row">
+                <button class="kbtn" data-key="Escape" type="button">Esc</button>
+                <button class="kbtn" data-key="Tab" type="button">Tab</button>
+                <button class="kbtn" data-key="Meta+KeyC" type="button">⌘C</button>
+                <button class="kbtn" data-key="Meta+KeyV" type="button">⌘V</button>
+                <button class="kbtn" data-key="Meta+KeyW" type="button">⌘W</button>
+                <button class="kbtn" data-key="Enter" type="button">⏎</button>
+                <button class="kbtn" data-key="Keyboard" type="button">键盘</button>
+              </div>
+            </div>
+          </div>
+        </div>
+        <div style="font-size:12px;color:var(--muted);text-align:center">
+          提示：在屏幕里滑动移动光标后点「左键点击」或「右键」；拖动右侧蓝色滑块可直接体验模拟滚轮
+        </div>
+      </div>
+
+      <!-- Right Column: Host Virtual Display Mirror & Live Event Stream -->
+      <div style="display:flex;flex-direction:column;gap:14px">
+        <div class="host-mirror-card">
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:8px">
+            <h3 style="margin:0;font-size:15px">被控 Mac 端同步变化</h3>
+            <span class="badge badge-info" id="host-mode-badge">虚拟屏 · 手机竖屏</span>
+          </div>
+
+          <div class="display-topology">
+            <div class="phys-screen">
+              <span>Mac 主显示器</span>
+              <span style="color:#9ca3af">1800×1169</span>
+            </div>
+            <span style="color:var(--muted);font-weight:600">+</span>
+            <div id="host-virt-box" class="virt-screen portrait">
+              <span>RSDesk 屏</span>
+              <span id="host-virt-res" style="color:#93c5fd">540×1170@2x</span>
+            </div>
+            <div style="flex:1;min-width:130px;font-size:12px;color:var(--muted)">
+              <div id="host-virt-desc"><strong>自动匹配竖屏：</strong>创建 2× HiDPI 虚拟屏，只将选中的窗口铺满并执行 ⌘+ 放大，断开后自动归位回主显示器。</div>
+            </div>
+          </div>
+
+          <div>
+            <div style="font-size:12px;font-weight:600;color:var(--muted);margin-bottom:6px">实时控制指令回显（DataChannel → CGEvent）</div>
+            <div id="sim-log" class="log-box">
+              <div class="log-line"><span class="ts">00:00</span>已创建虚拟屏 540×1170@2x，推流窗口：飞书消息</div>
+            </div>
+          </div>
+        </div>
+
+        <div class="card card-pad">
+          <h3 style="margin:0 0 8px;font-size:14.5px">移动端鼠标 &amp; 滚轮设计要点</h3>
+          <div class="kv-row">
+            <span class="kv-k">双输入模式</span>
+            <span class="kv-v" style="font-family:var(--font-sans)">触控板相对移位 / 屏幕直点一键切换</span>
+          </div>
+          <div class="kv-row">
+            <span class="kv-k">专用鼠标按键</span>
+            <span class="kv-v" style="font-family:var(--font-sans)">左键 · 右键 · 拖拽锁定（按一次锁定左键按下，再点释放）</span>
+          </div>
+          <div class="kv-row">
+            <span class="kv-k">模拟滚轮滑块</span>
+            <span class="kv-v" style="font-family:var(--font-sans)">右侧垂直滑槽发 wheel delta，不触发点击</span>
+          </div>
+          <div class="kv-row">
+            <span class="kv-k">窗口铺满 + 字号</span>
+            <span class="kv-v" style="font-family:var(--font-sans)">手机默认 +2 级字号，iPad 默认 +0 可手动调</span>
+          </div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- TAB 3: MAC-TO-MAC INTERACTION -->
+  <section id="tab-mac" class="view">
+    <div class="section-head">
+      <div>
+        <h1 class="section-title">3. 另一台 Mac 控制主力 Mac 交互</h1>
+        <p class="section-desc">Mac 控 Mac 时重点是完整桌面视野、多显示器切换与系统级快捷键不冲突，不需要强行改成手机触控条。</p>
+      </div>
+      <span class="badge badge-info">完整桌面模式 · 快捷键直达</span>
+    </div>
+
+    <div class="mac-window">
+      <div class="mac-toolbar">
+        <div class="mac-tool-group">
+          <div class="traffic-dots" style="margin-right:6px">
+            <span style="background:#ef4444"></span>
+            <span style="background:#f59e0b"></span>
+            <span style="background:#22c55e"></span>
+          </div>
+          <strong style="font-size:13px">Studio Mac</strong>
+          <span class="badge badge-success">直连 · 4 ms · 60 fps</span>
+        </div>
+
+        <div class="mac-tool-group">
+          <button class="mac-btn active" data-mac-screen="内建显示器 (1800×1169)" type="button">内建显示器</button>
+          <button class="mac-btn" data-mac-screen="Mi Monitor (3840×2160)" type="button">外接 4K 屏</button>
+          <button class="mac-btn active" id="mac-hotkey-btn" type="button">快捷键直达：开启</button>
+          <button class="mac-btn" id="mac-audio-btn" type="button">声音：开启</button>
+          <button class="mac-btn" id="mac-clip-btn" type="button">剪贴板同步：开启</button>
+        </div>
+      </div>
+
+      <div class="mac-stage" style="display:flex;flex-direction:column;justify-content:space-between;min-height:360px">
+        <div style="display:flex;align-items:center;justify-content:space-between;padding:5px 10px;border-radius:7px;background:rgba(255,255,255,0.06);font-size:11.5px;color:#e2e8f0">
+          <div style="display:flex;gap:14px">
+            <strong>Studio Mac</strong>
+            <span style="color:#94a3b8">文件</span>
+            <span style="color:#94a3b8">编辑</span>
+            <span style="color:#94a3b8">视图</span>
+            <span style="color:#94a3b8">窗口</span>
+          </div>
+          <div style="display:flex;gap:10px;align-items:center">
+            <span id="mac-active-screen" style="color:#93c5fd">内建显示器 (1800×1169)</span>
+            <span class="badge badge-neutral" id="mac-hotkey-state">⌘Tab → Studio Mac</span>
+          </div>
+        </div>
+
+        <div style="display:grid;grid-template-columns:1.15fr 0.85fr;gap:12px;margin:12px 0;flex:1">
+          <div class="mac-mock-panel" style="display:flex;flex-direction:column;gap:8px">
+            <div style="display:flex;align-items:center;justify-content:space-between;border-bottom:1px solid rgba(255,255,255,0.08);padding-bottom:6px">
+              <div style="display:flex;align-items:center;gap:8px">
+                <div class="traffic-dots"><span style="background:#ef4444"></span><span style="background:#f59e0b"></span><span style="background:#22c55e"></span></div>
+                <span style="font-weight:600">Cursor — rsdesk</span>
+              </div>
+              <span style="font-size:11px;color:#94a3b8">main.swift</span>
+            </div>
+            <div style="font-family:var(--font-mono);font-size:11.5px;line-height:1.65;color:#cbd5e1">
+              <div><span style="color:#64748b">14</span>  <span style="color:#93c5fd">final class</span> VirtualDisplayService {</div>
+              <div><span style="color:#64748b">15</span>      <span style="color:#93c5fd">func</span> create(fit: ScreenFit) -> DisplayID</div>
+              <div><span style="color:#64748b">16</span>      <span style="color:#93c5fd">func</span> restoreLayout(for id: DisplayID)</div>
+              <div><span style="color:#64748b">17</span>  }</div>
+            </div>
+          </div>
+
+          <div class="mac-mock-panel" style="display:flex;flex-direction:column;gap:8px">
+            <div style="display:flex;align-items:center;justify-content:space-between;border-bottom:1px solid rgba(255,255,255,0.08);padding-bottom:6px">
+              <div style="display:flex;align-items:center;gap:8px">
+                <div class="traffic-dots"><span style="background:#ef4444"></span><span style="background:#f59e0b"></span><span style="background:#22c55e"></span></div>
+                <span style="font-weight:600">终端 — zsh</span>
+              </div>
+              <span style="font-size:11px;color:#4ade80">running</span>
+            </div>
+            <div style="font-family:var(--font-mono);font-size:11.5px;line-height:1.65;color:#94a3b8">
+              <div>$ git status</div>
+              <div style="color:#4ade80">On branch main</div>
+              <div>$ cargo build --release</div>
+              <div style="color:#cbd5e1">Compiling rsdesk-core ...</div>
+            </div>
+          </div>
+        </div>
+
+        <div style="display:flex;align-items:center;justify-content:space-between;font-size:12px;color:#93c5fd">
+          <span id="mac-action-feedback">当前显示：内建显示器 (1800×1169)</span>
+          <span style="color:#94a3b8">Dock：访达 · Cursor · 终端 · 飞书</span>
+        </div>
+      </div>
+    </div>
+
+    <div class="grid-2" style="margin-top:16px;grid-template-columns:1fr 1fr">
+      <div class="card card-pad">
+        <h3 style="margin:0 0 6px;font-size:14.5px">默认保持真实物理桌面视野</h3>
+        <p class="section-desc">电脑对电脑优先直接共享真实物理屏并支持快速切换多显示器；若主控 Mac 与被控 Mac 比例悬殊，也可按主控 Mac 尺寸自建桌面级虚拟屏。</p>
+      </div>
+      <div class="card card-pad">
+        <h3 style="margin:0 0 6px;font-size:14.5px">为什么 Mac 控 Mac 建议走原生客户端</h3>
+        <p class="section-desc">浏览器会强制拦截 ⌘W（关标签页）、⌘R（刷新）与 ⌘Tab（切应用）；只有原生 Mac 客户端才能把系统快捷键完整透传给被控 Mac，同时接管双指滚轮与三指拖移。</p>
+      </div>
+    </div>
+  </section>
+
+  <!-- TAB 4: MULTI-DEVICE PROTOCOLS & FLOWS -->
+  <section id="tab-logic" class="view">
+    <div class="section-head">
+      <div>
+        <h1 class="section-title">4. 多端全链路逻辑（安全 · 建连 · 虚拟屏 · 输入）</h1>
+        <p class="section-desc">切换下方四个核心流程，点击任意步骤查看各端如何协同以及异常时的明确边界（无未授权暗自降级）。</p>
+      </div>
+    </div>
+
+    <div class="flow-tabs" role="tablist">
+      <button class="flow-pill active" data-flow="auth" type="button">流程 1：跨端系统安全与密码钱包共用</button>
+      <button class="flow-pill" data-flow="network" type="button">流程 2：P2P 直连优先 &amp; 失败后中继</button>
+      <button class="flow-pill" data-flow="vdisplay" type="button">流程 3：手机连入建屏、切窗与断开还原</button>
+      <button class="flow-pill" data-flow="input" type="button">流程 4：鼠标 / 滚轮 / 键盘分流注入</button>
+    </div>
+
+    <div class="grid-2">
+      <div id="flow-steps"></div>
+
+      <aside class="card card-pad">
+        <div class="badge badge-info" style="margin-bottom:8px" id="flow-detail-tag">设计原则</div>
+        <h3 style="margin:0 0 6px;font-size:15px" id="flow-detail-title"></h3>
+        <p class="section-desc" id="flow-detail-desc"></p>
+        <div class="callout info" style="margin-top:12px" id="flow-step-note"></div>
+        <div class="callout warn" style="margin-top:10px" id="flow-detail-edge"></div>
+      </aside>
+    </div>
+  </section>
+
+</main>
+
+<script>
+  // ---- Top Tab Switching ----
+  const tabBtns = document.querySelectorAll(".tab-btn");
+  const views = document.querySelectorAll(".view");
+  tabBtns.forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const id = btn.dataset.tab;
+      tabBtns.forEach((b) => b.classList.toggle("active", b === btn));
+      views.forEach((v) => v.classList.toggle("active", v.id === "tab-" + id));
+    });
+  });
+
+  // ---- Tab 1: Architecture Node Inspector ----
+  const ARCH_DATA = {
+    "ctrl-mobile": {
+      tag: "主控端 · 移动与平板",
+      title: "手机 / iPad 控屏端（iOS · 安卓 · iPadOS）",
+      summary: "采用 NSH + nsh-coss 构建界面与窗口列表；媒体解码接入各端原生 WebRTC/硬件解码视图，避免经过 JS/WASM 逐帧拷贝。",
+      bullets: [
+        "连接握手时上报设备逻辑尺寸、像素倍率与横竖方向，Mac 据此建出匹配比例的 2× HiDPI 虚拟屏。",
+        "内置虚拟鼠标模式（相对触控板移动 + 左键/右键/拖拽锁定按钮）与专用模拟滚轮轨道。",
+        "应用/窗口切换面板在本地原生渲染，切换目标无需占用虚拟屏宝贵像素。"
+      ],
+      kvs: [
+        ["界面层", "NSH + nsh-coss (TSX)"],
+        ["视频解码", "硬件 H.264（后续对比 HEVC）"],
+        ["控制输出", "双 DataChannel（可靠指令 + 节流移动）"]
+      ]
+    },
+    "ctrl-mac": {
+      tag: "主控端 · 桌面",
+      title: "另一台 Mac 控屏端",
+      summary: "与被控端可复用同一个 macOS NSH 原生 App 壳，提供“被控”与“主控”双页签，适合双 Mac 日常切换工作。",
+      bullets: [
+        "默认直接拉取被控 Mac 的物理显示器（支持在内置屏与外接 4K 屏间快速切换）。",
+        "开启快捷键直达后，全局捕获 ⌘Tab、⌘W、⌘Space 等系统键直接发给被控端。",
+        "支持本地触控板双指滚动、三指拖移以及系统剪贴板文本双向同步。"
+      ],
+      kvs: [
+        ["推荐形态", "macOS 原生 App（免除浏览器热键拦截）"],
+        ["默认视口", "真实显示器 / 可选桌面级虚拟屏"],
+        ["音频同步", "Opus 低延迟音频回放"]
+      ]
+    },
+    "ctrl-auth": {
+      tag: "跨端安全模型",
+      title: "Passkey / 密码钱包 + 单机硬件子密钥",
+      summary: "结合“跨苹果与安卓共用的主人凭证”与“每台设备的硬件防盗绑定”，既不需要传统账密，也能单独吊销丢失设备。",
+      bullets: [
+        "1Password / Bitwarden / Apple 密码跨平台同步一把 Passkey（或私有部署主密钥），在苹果与无 GMS 国产安卓上都能呼出刷指纹。",
+        "每台设备首次授权后，各自在 iOS/macOS Secure Enclave 或 Android Keystore 生成不可导出的本地私钥。",
+        "每次连入需过“本机生物识别 + 设备子密钥签名 + Mac 公钥表校验”；Mac 锁屏界面则按系统规矩在画面里输开机密码。"
+      ],
+      kvs: [
+        ["跨端同步层", "Passkey / 密码钱包"],
+        ["单机硬件层", "Keychain / Android Keystore"],
+        ["丢机处理", "Mac 端单点移除对应设备公钥"]
+      ]
+    },
+    "srv-signal": {
+      tag: "公网发现层",
+      title: "轻量信令服务（Rust + Axum）",
+      summary: "只负责帮助外网设备找到在线的 Mac 并转发加密握手消息，不触碰画面像素与输入正文。",
+      bullets: [
+        "第一版按个人私有部署设计：设备连接维持 WSS 长连接，在线状态仅存进程内存。",
+        "校验客户端的 Passkey 断言或主密钥签名后，在控制端与被控 Mac 之间中转 Offer / Answer / ICE 候选。",
+        "架构上保留用户与设备归属表边界，未来若对外多用户开放可直接接入 PostgreSQL。"
+      ],
+      kvs: [
+        ["协议", "HTTPS + WSS (JSON 信令)"],
+        ["状态存储", "首版内存路由，低开销"],
+        ["媒体接触", "零接触（仅握手）"]
+      ]
+    },
+    "srv-turn": {
+      tag: "网络穿透层",
+      title: "STUN / TURN（严格直连优先策略）",
+      summary: "优先动用 Host、mDNS、STUN 公网反射与 IPv6 打洞直连；绝不因为配置了 TURN 就默认把流量送进服务器。",
+      bullets: [
+        "建连第一阶段强制仅使用直连候选，真实测出端到端 RTT 与可穿透性。",
+        "仅当直连 ICE 检查超时或明确失败且配置了 TURN 时，才自动切入 Coturn 中继并在界面标明「中继」状态。",
+        "若浏览器安全插件屏蔽 UDP 等本机错误，直接前置报中文提示，不盲目耗尽超时。"
+      ],
+      kvs: [
+        ["直连阶段", "iceTransportPolicy: all"],
+        ["失败后中继", "iceTransportPolicy: relay (Coturn)"],
+        ["其它降级", "无（未授权不静默画质/编码降级）"]
+      ]
+    },
+    "host-rust": {
+      tag: "被控核心",
+      title: "Rust 常驻核心进程 + SQLite",
+      summary: "独立于桌面 UI 窗口运行的后台核心，负责会话生命周期、授权设备列表、媒体流封装与输入安全边界。",
+      bullets: [
+        "SQLite 本地记录已信任设备公钥、窗口还原账本（placed/*.json）与屏幕偏好配置。",
+        "WebRTC 接收到的所有远程输入先在 Rust 校验：坐标范围 [0, 1]、按键白名单、滚轮限幅、单帧字节上限。",
+        "通过 NSH 扩展模块向桌面管理界面推送连接状态与码率统计，不把视频像素送进 UI 线程。"
+      ],
+      kvs: [
+        ["传输基线", "libwebrtc（或 webrtc-rs + 原生媒体）"],
+        ["本地持久化", "SQLite + macOS Keychain"],
+        ["生命周期", "后台独立常驻，UI 可随时关闭"]
+      ]
+    },
+    "host-vdisplay": {
+      tag: "Snug 经验内置化",
+      title: "CGVirtualDisplay 虚拟屏 + Accessibility 窗口管理",
+      summary: "将 Snug 已经实测验证的 macOS 虚拟屏和窗口布局逻辑直接集成进 RSDesk 引擎，消除外部观测延迟。",
+      bullets: [
+        "创建满足 ≥800×525 逻辑尺寸、避开 2w-1 异常档的多档 2× HiDPI 虚拟屏，并由短生命周期帮手进程切档。",
+        "移动窗口前写入 placed/<屏id>.json 原位置与字号级数（通过 ⌘+/⌘- 调字号，不用 ⌘0）。",
+        "断开连接或异常退出恢复时，先复原主屏显示模式与原窗口位置，再安全注销虚拟屏。"
+      ],
+      kvs: [
+        ["显示接口", "CGVirtualDisplay（私有 API，需随系统适配）"],
+        ["窗口控制", "macOS Accessibility + CGDisplayBounds"],
+        ["异常保护", "崩溃重启自动读取 placed/*.json 复原"]
+      ]
+    },
+    "host-media": {
+      tag: "采集与注入",
+      title: "ScreenCaptureKit + VideoToolbox + CGEvent",
+      summary: "沿用并在原型中已验证的苹果原生低延迟硬件管线，同时支持实时音频与高精度指针映射。",
+      bullets: [
+        "ScreenCaptureKit 直接捕获当前选定物理屏或虚拟屏，并可同步采集系统音频编码 Opus。",
+        "VideoToolbox 强制硬件实时编码 H.264（不重排序 B 帧），控制编码队列深度避免积压卡顿。",
+        "CGEvent 按当前正在被共享的屏幕 frame 严格限幅映射坐标，支持左/中/右键按下拖动与像素级滚轮。"
+      ],
+      kvs: [
+        ["系统权限", "屏幕录制 + 辅助功能（均前置检测）"],
+        ["硬编参数", "RealTime=true, AllowReordering=false"],
+        ["拖拽合成", "追踪按下状态发 MouseDragged 与 clickState"]
+      ]
+    }
+  };
+
+  const archNodes = document.querySelectorAll(".arch-node");
+  function renderInspector(key) {
+    const d = ARCH_DATA[key];
+    if (!d) return;
+    document.getElementById("insp-tag").textContent = d.tag;
+    document.getElementById("insp-title").textContent = d.title;
+    document.getElementById("insp-summary").textContent = d.summary;
+    const ul = document.getElementById("insp-bullets");
+    ul.innerHTML = d.bullets.map((b) => `<li>${b}</li>`).join("");
+    const kvs = document.getElementById("insp-kvs");
+    kvs.innerHTML = d.kvs
+      .map(([k, v]) => `<div class="kv-row"><span class="kv-k">${k}</span><span class="kv-v">${v}</span></div>`)
+      .join("");
+  }
+  archNodes.forEach((node) => {
+    node.addEventListener("click", () => {
+      archNodes.forEach((n) => n.classList.remove("selected"));
+      node.classList.add("selected");
+      renderInspector(node.dataset.node);
+    });
+  });
+  renderInspector("ctrl-mobile");
+
+  // ---- Tab 2: Interactive Mobile / iPad Simulator ----
+  const simFrame = document.getElementById("sim-frame");
+  const simViewport = document.getElementById("sim-viewport");
+  const simCursor = document.getElementById("sim-cursor");
+  const cursorRing = document.getElementById("cursor-ring");
+  const remoteScroll = document.getElementById("remote-scroll");
+  const remoteWinTitle = document.getElementById("remote-win-title");
+  const remoteScaleTag = document.getElementById("remote-scale-tag");
+  const ctxMenu = document.getElementById("sim-ctx-menu");
+  const winDrawer = document.getElementById("sim-win-drawer");
+  const wheelTrack = document.getElementById("wheel-track");
+  const wheelThumb = document.getElementById("wheel-thumb");
+  const simLog = document.getElementById("sim-log");
+  const hostVirtBox = document.getElementById("host-virt-box");
+  const hostVirtRes = document.getElementById("host-virt-res");
+  const hostVirtDesc = document.getElementById("host-virt-desc");
+  const hostModeBadge = document.getElementById("host-mode-badge");
+
+  let simMode = "trackpad";
+  let dragLocked = false;
+  let cursorX = 120;
+  let cursorY = 140;
+  let logSeq = 1;
+
+  function addSimLog(action, detail) {
+    const sec = String(logSeq++).padStart(2, "0");
+    const row = document.createElement("div");
+    row.className = "log-line";
+    row.innerHTML = `<span class="ts">00:${sec}</span><span class="act">${action}</span> ${detail}`;
+    simLog.appendChild(row);
+    simLog.scrollTop = simLog.scrollHeight;
+  }
+
+  const WINDOW_SAMPLES = {
+    "飞书消息 · 产品群": Array.from({ length: 14 }, (_, i) => ({
+      title: i === 0 ? "林哲：下午 4 点碰一下手机端排期" : i === 1 ? "陈雨：原型构建脚本已更新" : `产品讨论组 · 消息 #${i + 1}`,
+      sub: i === 0 ? "16:32 · 已附上最新版设计稿" : i === 1 ? "16:28 · 收到，我晚点验证" : `16:${String(25 - i).padStart(2, "0")} · 请确认今天需要发布的窗口清单`
+    })),
+    "Cursor · rsdesk": Array.from({ length: 14 }, (_, i) => ({
+      title: `func handleWheel(dx: ${i}, dy: Double)`,
+      sub: `capture/main.swift:${160 + i * 3} · CGEvent scrollWheel`
+    })),
+    "终端 · zsh": Array.from({ length: 14 }, (_, i) => ({
+      title: `[info] Captured 29.${4 + (i % 5)} FPS · 1.8 Mbps H.264`,
+      sub: `ice_pair=srflx<->prflx rtt=${11 + (i % 4)}ms virtual_display=online`
+    })),
+    "Mac 内置显示器": Array.from({ length: 10 }, (_, i) => ({
+      title: `Mac 桌面应用窗口 #${i + 1}`,
+      sub: "正在显示 Mac 物理显示器完整桌面内容"
+    }))
+  };
+
+  function populateRemoteRows(winName) {
+    const items = WINDOW_SAMPLES[winName] || WINDOW_SAMPLES["飞书消息 · 产品群"];
+    remoteScroll.innerHTML = items
+      .map(
+        (it, idx) =>
+          `<div class="mock-item" data-idx="${idx}"><div class="mock-item-title">${it.title}</div><div class="mock-item-sub">${it.sub}</div></div>`
+      )
+      .join("");
+    remoteScroll.scrollTop = 0;
+    syncWheelThumb();
+  }
+  populateRemoteRows("飞书消息 · 产品群");
+
+  function positionCursor(x, y) {
+    const rect = simViewport.getBoundingClientRect();
+    cursorX = Math.max(8, Math.min(rect.width - 44, x));
+    cursorY = Math.max(8, Math.min(rect.height - 16, y));
+    simCursor.style.left = cursorX + "px";
+    simCursor.style.top = cursorY + "px";
+  }
+
+  function triggerPulse() {
+    cursorRing.classList.remove("pulse");
+    void cursorRing.offsetWidth;
+    cursorRing.classList.add("pulse");
+  }
+
+  function performRemoteClick(buttonType) {
+    triggerPulse();
+    const vpRect = simViewport.getBoundingClientRect();
+    const clientX = vpRect.left + cursorX;
+    const clientY = vpRect.top + cursorY;
+    const nx = (cursorX / Math.max(1, vpRect.width)).toFixed(2);
+    const ny = (cursorY / Math.max(1, vpRect.height)).toFixed(2);
+
+    if (buttonType === "right") {
+      ctxMenu.style.left = Math.min(cursorX, vpRect.width - 135) + "px";
+      ctxMenu.style.top = Math.min(cursorY, vpRect.height - 100) + "px";
+      ctxMenu.classList.add("open");
+      addSimLog("mouse_button(right)", `x=${nx}, y=${ny} → 弹出右键菜单`);
+      return;
+    }
+
+    ctxMenu.classList.remove("open");
+    simCursor.style.display = "none";
+    const el = document.elementFromPoint(clientX, clientY);
+    simCursor.style.display = "block";
+    const item = el?.closest?.(".mock-item");
+    if (item) {
+      document.querySelectorAll(".mock-item").forEach((m) => m.classList.remove("clicked"));
+      item.classList.add("clicked");
+      addSimLog("mouse_button(left)", `x=${nx}, y=${ny} → 命中「${item.querySelector(".mock-item-title")?.textContent}」`);
+    } else {
+      addSimLog("mouse_button(left)", `x=${nx}, y=${ny}`);
+    }
+  }
+
+  let vpPointerDown = false;
+  let lastPointer = null;
+  let movedDist = 0;
+
+  simViewport.addEventListener("pointerdown", (e) => {
+    if (e.target.closest("#sim-wheel-dock") || e.target.closest("#sim-win-drawer") || e.target.closest("#sim-ctx-menu")) return;
+    vpPointerDown = true;
+    movedDist = 0;
+    lastPointer = { x: e.clientX, y: e.clientY };
+    if (simMode === "direct") {
+      const vpRect = simViewport.getBoundingClientRect();
+      positionCursor(e.clientX - vpRect.left, e.clientY - vpRect.top);
+    }
+  });
+
+  window.addEventListener("pointermove", (e) => {
+    if (!vpPointerDown || !lastPointer) return;
+    const dx = e.clientX - lastPointer.x;
+    const dy = e.clientY - lastPointer.y;
+    movedDist += Math.hypot(dx, dy);
+    lastPointer = { x: e.clientX, y: e.clientY };
+    if (simMode === "trackpad") {
+      positionCursor(cursorX + dx * 1.15, cursorY + dy * 1.15);
+    } else {
+      const vpRect = simViewport.getBoundingClientRect();
+      positionCursor(e.clientX - vpRect.left, e.clientY - vpRect.top);
+    }
+  });
+
+  window.addEventListener("pointerup", () => {
+    if (!vpPointerDown) return;
+    vpPointerDown = false;
+    if (movedDist < 6) {
+      performRemoteClick("left");
+    } else if (dragLocked) {
+      addSimLog("mouse_drag", `在锁定拖拽状态下移动 (${Math.round(cursorX)}, ${Math.round(cursorY)})`);
+    } else {
+      const vpRect = simViewport.getBoundingClientRect();
+      addSimLog("mouse_move", `x=${(cursorX / Math.max(1, vpRect.width)).toFixed(2)}, y=${(cursorY / Math.max(1, vpRect.height)).toFixed(2)}`);
+    }
+  });
+
+  document.getElementById("vbtn-left").addEventListener("click", () => performRemoteClick("left"));
+  document.getElementById("vbtn-right").addEventListener("click", () => performRemoteClick("right"));
+
+  const dragBtn = document.getElementById("vbtn-drag");
+  dragBtn.addEventListener("click", () => {
+    dragLocked = !dragLocked;
+    dragBtn.classList.toggle("active-vbtn", dragLocked);
+    dragBtn.textContent = dragLocked ? "松开拖拽" : "拖拽";
+    addSimLog(dragLocked ? "drag_lock(down)" : "drag_lock(up)", dragLocked ? "左键保持按下，滑动画面即可拖选" : "已释放左键");
+  });
+
+  const modeBtn = document.getElementById("vbtn-mode");
+  modeBtn.addEventListener("click", () => {
+    simMode = simMode === "trackpad" ? "direct" : "trackpad";
+    modeBtn.classList.toggle("active-vbtn", simMode === "direct");
+    modeBtn.textContent = simMode === "trackpad" ? "触控板" : "直点模式";
+    addSimLog("mode_switch", simMode === "trackpad" ? "切换为触控板相对移位（不遮挡按钮）" : "切换为手指直接点击");
+  });
+
+  document.querySelectorAll(".remote-ctx-item").forEach((item) => {
+    item.addEventListener("click", () => {
+      ctxMenu.classList.remove("open");
+      addSimLog("menu_action", `执行右键操作「${item.dataset.ctx}」`);
+    });
+  });
+
+  function syncWheelThumb() {
+    const maxScroll = Math.max(1, remoteScroll.scrollHeight - remoteScroll.clientHeight);
+    const ratio = remoteScroll.scrollTop / maxScroll;
+    const trackH = wheelTrack.clientHeight - 26 - 6;
+    wheelThumb.style.top = 3 + ratio * Math.max(0, trackH) + "px";
+  }
+
+  let wheelDragging = false;
+  let wheelLastY = 0;
+  wheelTrack.addEventListener("pointerdown", (e) => {
+    e.stopPropagation();
+    wheelDragging = true;
+    wheelLastY = e.clientY;
+    wheelTrack.setPointerCapture?.(e.pointerId);
+  });
+  wheelTrack.addEventListener("pointermove", (e) => {
+    if (!wheelDragging) return;
+    const dy = e.clientY - wheelLastY;
+    wheelLastY = e.clientY;
+    remoteScroll.scrollTop += dy * 3.2;
+    syncWheelThumb();
+  });
+  wheelTrack.addEventListener("pointerup", (e) => {
+    if (!wheelDragging) return;
+    wheelDragging = false;
+    try { wheelTrack.releasePointerCapture?.(e.pointerId); } catch {}
+    addSimLog("wheel(slider)", `滚轮拖动到偏移 ${Math.round(remoteScroll.scrollTop)}px`);
+  });
+
+  document.getElementById("wheel-up-btn").addEventListener("click", (e) => {
+    e.stopPropagation();
+    remoteScroll.scrollTop -= 90;
+    syncWheelThumb();
+    addSimLog("wheel(up)", "向上发送滚轮 delta=+90");
+  });
+  document.getElementById("wheel-down-btn").addEventListener("click", (e) => {
+    e.stopPropagation();
+    remoteScroll.scrollTop += 90;
+    syncWheelThumb();
+    addSimLog("wheel(down)", "向下发送滚轮 delta=-90");
+  });
+
+  document.querySelectorAll(".kbtn").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      addSimLog("key", `发送快捷键 ${btn.textContent} (${btn.dataset.key})`);
+    });
+  });
+
+  document.getElementById("sim-toggle-drawer").addEventListener("click", () => {
+    winDrawer.classList.toggle("open");
+  });
+  document.getElementById("drawer-close").addEventListener("click", () => {
+    winDrawer.classList.remove("open");
+  });
+  document.querySelectorAll(".win-card").forEach((card) => {
+    card.addEventListener("click", () => {
+      document.querySelectorAll(".win-card").forEach((c) => c.classList.remove("active"));
+      card.classList.add("active");
+      const name = card.dataset.win;
+      remoteWinTitle.textContent = name;
+      populateRemoteRows(name);
+      winDrawer.classList.remove("open");
+      addSimLog("switch_window", `Mac 将「${name}」铺满虚拟屏并调整阅读字号`);
+    });
+  });
+
+  document.getElementById("sim-disconnect").addEventListener("click", () => {
+    addSimLog("disconnect", "Mac 还原原窗口位置与字号 → 释放虚拟屏 → 结束推流");
+  });
+
+  const DEVICE_SPECS = {
+    "phone-portrait": {
+      cls: "phone-portrait",
+      virtCls: "portrait",
+      res: "540×1170@2x",
+      badge: "虚拟屏 · 手机竖屏",
+      scale: "字号已放大 +2",
+      desc: "<strong>自动匹配竖屏：</strong>创建 2× HiDPI 虚拟屏，只将选中的窗口铺满并执行 ⌘+ 放大，断开后自动归位回主显示器。"
+    },
+    "phone-landscape": {
+      cls: "phone-landscape",
+      virtCls: "landscape",
+      res: "1170×540@2x",
+      badge: "虚拟屏 · 手机横屏",
+      scale: "字号已放大 +1",
+      desc: "<strong>自动旋转横屏：</strong>检测到手机横持后重新切换虚拟屏比例，适合查看宽代码文件与横向终端。"
+    },
+    "ipad-landscape": {
+      cls: "ipad-landscape",
+      virtCls: "ipad",
+      res: "1100×825@2x",
+      badge: "虚拟屏 · iPad 4:3",
+      scale: "标准平板字号",
+      desc: "<strong>适配 iPad 比例：</strong>按 4:3 建立大视野高清虚拟屏，可选择单窗铺满触摸，或外接键鼠切为桌面级多窗模式。"
+    }
+  };
+  document.querySelectorAll("[data-device]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      document.querySelectorAll("[data-device]").forEach((b) => b.classList.remove("active"));
+      btn.classList.add("active");
+      const spec = DEVICE_SPECS[btn.dataset.device];
+      simFrame.className = "device-frame " + spec.cls;
+      hostVirtBox.className = "virt-screen " + spec.virtCls;
+      hostVirtRes.textContent = spec.res;
+      hostModeBadge.textContent = spec.badge;
+      remoteScaleTag.textContent = spec.scale;
+      hostVirtDesc.innerHTML = spec.desc;
+      setTimeout(() => {
+        positionCursor(110, 110);
+        syncWheelThumb();
+      }, 260);
+      addSimLog("report_viewport", `客户端上报尺寸 → Mac 切换为 ${spec.res}`);
+    });
+  });
+
+  // ---- Tab 3: Mac-to-Mac View Controls ----
+  document.querySelectorAll("[data-mac-screen]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      document.querySelectorAll("[data-mac-screen]").forEach((b) => b.classList.remove("active"));
+      btn.classList.add("active");
+      document.getElementById("mac-active-screen").textContent = btn.dataset.macScreen;
+      document.getElementById("mac-action-feedback").textContent = `已切换推流目标为：${btn.dataset.macScreen}`;
+    });
+  });
+  let macHotkey = true, macAudio = true, macClip = true;
+  document.getElementById("mac-hotkey-btn").addEventListener("click", (e) => {
+    macHotkey = !macHotkey;
+    e.target.textContent = `快捷键直达：${macHotkey ? "开启" : "关闭"}`;
+    e.target.classList.toggle("active", macHotkey);
+    document.getElementById("mac-hotkey-state").textContent = macHotkey
+      ? "⌘Tab → 发送到 Studio Mac"
+      : "⌘Tab → 保留在当前本机";
+  });
+  document.getElementById("mac-audio-btn").addEventListener("click", (e) => {
+    macAudio = !macAudio;
+    e.target.textContent = `声音：${macAudio ? "开启" : "静音"}`;
+  });
+  document.getElementById("mac-clip-btn").addEventListener("click", (e) => {
+    macClip = !macClip;
+    e.target.textContent = `剪贴板同步：${macClip ? "开启" : "关闭"}`;
+  });
+
+  // ---- Tab 4: Multi-device Protocol Flows ----
+  const FLOWS = {
+    auth: {
+      tag: "安全与跨端共享",
+      title: "Passkey / 密码钱包 + 单机硬件密钥联动原则",
+      desc: "不把全部信任压死在单一厂商的云同步上：用密码钱包解决苹果和安卓共同认可的问题，再用本地不可导出密钥保障每台设备的独立吊销权。",
+      edge: "特别边界：macOS 系统级开机锁屏密码出于苹果沙盒隔离，不能由第三方 Touch ID 隔空跳过；锁屏状态下连入需在远控画面里输入一次系统登录密码。",
+      steps: [
+        {
+          actors: "密码钱包（1Password / Bitwarden / Apple 密码）",
+          title: "1. 跨端生成并同步主人 Passkey",
+          body: "你在任意一台手机或 Mac 上注册 RSDesk 主身份 Passkey 并存进密码钱包，苹果与安卓端均可直接读取刷生物识别。",
+          detail: "本步骤核心：Passkey 由你的密码钱包负责同步；无论用 iPhone、国产安卓机还是另一台 Mac，只要密码库在手就能一刷验证主人身份。"
+        },
+        {
+          actors: "主控端（iPhone / 安卓 / iPad / Mac）",
+          title: "2. 首次连入签发单机硬件子密钥",
+          body: "主控端在各自安全芯片（Secure Enclave / Android Keystore）生成不可导出的设备私钥，用 Passkey 授权将其公钥登记到目标 Mac。",
+          detail: "本步骤核心：私钥永远不离开当前手机或电脑的安全芯片；即使密码钱包将来更换，单机身份凭证也独立可查。"
+        },
+        {
+          actors: "被控 Mac（Keychain + SQLite）",
+          title: "3. 被控端记录可信设备清单",
+          body: "Mac 菜单栏确认后记录「设备名 + 公钥指纹 + 最后连接时间」，以后只认已签发的设备签名才允许发起媒体握手。",
+          detail: "本步骤核心：每次建连都是先核验控制端签名，未在清单内的设备连 Offer 都无法送到 WebRTC 引擎。"
+        },
+        {
+          actors: "任意已丢失设备",
+          title: "4. 单机吊销与换机恢复",
+          body: "手机丢失时在 Mac 上一键删掉这台设备的公钥即可断权；新手机只需调出密码钱包里的 Passkey 重新过一次验证即可接入。",
+          detail: "本步骤核心：既享受了密码钱包“跨生态方便共用”的红利，又保留了“丢一台踢一台”的精细粒度。"
+        }
+      ]
+    },
+    network: {
+      tag: "连接优先级红线",
+      title: "P2P 直连优先，仅在失败后自动走 TURN 中继",
+      desc: "信令节点仅做握手媒介。默认收集并测速所有直连通道，绝不因为配置了 TURN 就默认把视频流绕道服务器。",
+      edge: "禁止隐形降级：如果出现浏览器防泄漏插件封锁 UDP、或直连失败且未部署 TURN，必须明确在界面告诉用户真实原因，不做静默模糊处理。",
+      steps: [
+        {
+          actors: "主控端 ↔ 信令服务 ↔ 被控 Mac",
+          title: "1. WSS 鉴权并拉取 ICE 配置",
+          body: "携带设备签名发起会话，拿回 direct(STUN) 与可选 relay(TURN) 列表。",
+          detail: "本步骤核心：信令只传递小体积 JSON，整个视频流与鼠标流从不经过信令服务器。"
+        },
+        {
+          actors: "主控端 ↔ 被控 Mac（ICE All）",
+          title: "2. 纯直连并发探测与打洞",
+          body: "双方并行交换局域网 Host、IPv6 与 STUN 映射地址，仅检查直连候选对，成功即直接建立 DTLS/SRTP 媒体通道并显示「直连」。",
+          detail: "本步骤核心：同一 Wi-Fi 下毫秒级直连；跨网先走 STUN 穿透与 IPv6 直连，只有在这一步真正失败后才考虑中继。"
+        },
+        {
+          actors: "主控端（判定超时或 ICE Failed）",
+          title: "3. 仅在直连确认失败后自动切 TURN",
+          body: "先关闭失败的直连会话释放资源，再向信令发起 relay=true 重建，双方改走 Coturn 中继并向用户标明「中继」。",
+          detail: "本步骤核心：先清理上一次会话避免冲突占位，再显式用 iceTransportPolicy=relay 建连并把状态展示给用户。"
+        },
+        {
+          actors: "连接建立后（网络切换监测）",
+          title: "4. Wi-Fi / 5G 切换触发 ICE Restart",
+          body: "手机走出门切到移动网络时自动按同策略重协商（先尝试新路径直连，不通再中继）。",
+          detail: "本步骤核心：网络切换时保持已有虚拟屏和窗口不乱跳，短暂重连后无缝续传画面。"
+        }
+      ]
+    },
+    vdisplay: {
+      tag: "Snug 虚拟屏闭环",
+      title: "手机/iPad 专属分辨率虚拟屏与安全还原",
+      desc: "由 RSDesk 自研引擎主动闭环控制建屏、推流、摆窗、调字号和断开还原，彻底告别观察第三方远控日志带来的延迟和重选问题。",
+      edge: "系统约束：CGVirtualDisplay 属于 macOS 非公开接口，且 macOS 会按当前显示器组合记住分辨率档位；释放虚拟屏前必须先将光标移出、还原主屏显示模式与窗口位置。",
+      steps: [
+        {
+          actors: "手机 / iPad → 被控 Mac",
+          title: "1. 连入同时上报视口规格",
+          body: "携带客户端逻辑宽高、DPR 与横竖方向；若为另一台 Mac 连入则默认列出物理屏，不强制建竖屏。",
+          detail: "本步骤核心：手机与 iPad 自动触发匹配自己屏幕比例的虚拟屏，而 Mac 控 Mac 则保留真实多屏视野。"
+        },
+        {
+          actors: "被控 Mac（VirtualDisplay + Helper）",
+          title: "2. 建出 HiDPI 虚拟屏并避开系统坑位",
+          body: "满足长边≥800/短边≥525逻辑点（触发2×清晰度）且避开 2w-1 异常档，由短命帮手切好档位后立刻启动 ScreenCaptureKit 推流。",
+          detail: "本步骤核心：吸收 Snug 实测结论——用短生命周期辅助进程切模式，避免主进程释放屏幕耗时 40 秒以上。"
+        },
+        {
+          actors: "被控 Mac（AX + placed/*.json）",
+          title: "3. 先记账、再铺满窗口与调字号",
+          body: "移动窗口前先将原始坐标、大小、全屏态写入 SQLite / placed 账本；放上虚拟屏后铺满可用区，按 ⌘+/⌘- 放大字号。",
+          detail: "本步骤核心：所有窗口搬家前必须落盘原位置记录；若账本写不进去，则拒绝搬动该窗口，确保绝对可还原。"
+        },
+        {
+          actors: "断开 / 异常崩溃重启",
+          title: "4. 核验窗口号并完整还原",
+          body: "确认屏上光标撤回主屏，按原账本缩回字号并归位窗口、设回其他物理屏原模式，最后再下线虚拟屏。",
+          detail: "本步骤核心：哪怕应用或电脑中途意外退出，下次启动时也能根据账本核对窗口编号并复原现场。"
+        }
+      ]
+    },
+    input: {
+      tag: "跨端输入映射",
+      title: "虚拟鼠标、模拟滚轮与 Mac 快捷键统一管道",
+      desc: "鼠标移动和滚轮高频事件与按下/按键事件分开流控，确保弱网下即使移动丢帧，点击和按键也 100% 可靠送达。",
+      edge: "坐标边界：客户端扣掉黑边按真实视频区归一化到 [0, 1]，Rust 与 Swift 两层同时钳位在当前共享屏的 CGDisplayBounds 内，彻底杜绝越界误点其他显示器。",
+      steps: [
+        {
+          actors: "手机端（触控板 / 直点 / 滚轮轨）",
+          title: "1. 分离高频移位与离散点击",
+          body: "触控板滑移与右侧模拟滚轮按 ~60Hz 节流发送；专用的左键、右键、拖拽锁定与快捷键按钮走有序可靠通道。",
+          detail: "本步骤核心：专用的「左键」「右键」「拖拽」「模拟滚轮」让手机操作不再靠盲猜长按时间。"
+        },
+        {
+          actors: "iPad / 另一台 Mac",
+          title: "2. 桌面级快捷键直达透传",
+          body: "原生客户端捕获按键事件（含 Shift / Ctrl / Alt / Cmd 状态），绕过本机系统切换拦截直接打包发送。",
+          detail: "本步骤核心：外接键盘的 iPad 或另一台 Mac 在启用直达开关后，⌘C/V/W/Tab 与实际坐在本机前一致。"
+        },
+        {
+          actors: "被控 Mac（Rust 校验层）",
+          title: "3. 结构化白名单与限幅校验",
+          body: "校验载荷 ≤256 字节、坐标有限且在 [0, 1]、滚轮增量在限幅内、键码为合法字母数字，超载移动包丢弃不堵 RTCP 关键帧。",
+          detail: "本步骤核心：只允许白名单定义好的输入结构进入系统，不接受任何未定义指令。"
+        },
+        {
+          actors: "被控 Mac（Swift CGEvent）",
+          title: "4. 精确合成拖拽与双击状态",
+          body: "维护 pressedButtons 与连续点击 clickState，在按下移动时准确发射 MouseDragged，确保拖窗口、框选文字和双击都一次生效。",
+          detail: "本步骤核心：所有注入坐标严格限制在当前正被共享的显示器框内，切窗或断开瞬间自动释放所有按下键。"
+        }
+      ]
+    }
+  };
+
+  let currentFlowKey = "auth";
+  let currentStepIdx = 0;
+
+  function renderFlow() {
+    const flow = FLOWS[currentFlowKey];
+    const container = document.getElementById("flow-steps");
+    container.innerHTML = flow.steps
+      .map(
+        (s, idx) => `
+      <div class="seq-step ${idx === currentStepIdx ? "active" : ""}" data-step="${idx}">
+        <div class="seq-num">${idx + 1}</div>
+        <div>
+          <div class="seq-actors">${s.actors}</div>
+          <h4 class="seq-title">${s.title}</h4>
+          <p class="seq-body">${s.body}</p>
+        </div>
+      </div>`
+      )
+      .join("");
+    document.getElementById("flow-detail-tag").textContent = flow.tag;
+    document.getElementById("flow-detail-title").textContent = flow.title;
+    document.getElementById("flow-detail-desc").textContent = flow.desc;
+    document.getElementById("flow-step-note").textContent = flow.steps[currentStepIdx]?.detail ?? "";
+    document.getElementById("flow-detail-edge").textContent = flow.edge;
+
+    container.querySelectorAll(".seq-step").forEach((el) => {
+      el.addEventListener("click", () => {
+        currentStepIdx = Number(el.dataset.step);
+        renderFlow();
+      });
+    });
+  }
+
+  document.querySelectorAll(".flow-pill").forEach((pill) => {
+    pill.addEventListener("click", () => {
+      document.querySelectorAll(".flow-pill").forEach((p) => p.classList.remove("active"));
+      pill.classList.add("active");
+      currentFlowKey = pill.dataset.flow;
+      currentStepIdx = 0;
+      renderFlow();
+    });
+  });
+  renderFlow();
+</script>
+</body>
+</html>
