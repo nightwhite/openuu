@@ -44,5 +44,9 @@ apps/android/local.properties
 # Local drafts & third-party reference checkouts
 prototype/
 reference/rustdesk/
+reference/rustdesk-server/
 reference/crossdesk/
+reference/crossdesk-server/
+reference/Sunshine/
+reference/moonlight-qt/
 reference/snug/
