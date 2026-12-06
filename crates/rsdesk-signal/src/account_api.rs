@@ -270,7 +270,7 @@ pub async fn authenticate_bearer(
         ));
     }
     if let Some(ref dev_id) = session.device_id
-        && let Ok(Some(dev)) = state.storage.get_device(dev_id)
+        && let Ok(Some(dev)) = state.storage.get_device(dev_id).await
         && dev.revoked
     {
         state.sessions.write().await.remove(&token);
@@ -528,7 +528,7 @@ pub async fn recovery_verify(
     }
 
     let owner_id = OwnerId::from_owner_pubkey(&owner_pubkey);
-    let account = match state.storage.get_account(&owner_id) {
+    let account = match state.storage.get_account(&owner_id).await {
         Ok(Some(acc)) => acc,
         Ok(None) if req.create_if_missing => {
             let name = req
@@ -540,6 +540,7 @@ pub async fn recovery_verify(
             match state
                 .storage
                 .upsert_account(&owner_id, &owner_pubkey, name, now)
+                .await
             {
                 Ok(acc) => acc,
                 Err(e) => {
@@ -627,7 +628,7 @@ pub async fn passkey_register_start(
             }
         }
     } else if let Some(ref s) = session_opt {
-        match state.storage.get_account(&s.owner_id) {
+        match state.storage.get_account(&s.owner_id).await {
             Ok(Some(acc)) => match acc.owner_pubkey_bytes() {
                 Ok(arr) => Some(arr),
                 Err(e) => {
@@ -877,7 +878,7 @@ pub async fn passkey_register_finish(
         );
     }
 
-    let existing_account = match state.storage.get_account(&owner_id) {
+    let existing_account = match state.storage.get_account(&owner_id).await {
         Ok(acc) => acc,
         Err(e) => {
             return json_err(
@@ -900,6 +901,7 @@ pub async fn passkey_register_finish(
             match state
                 .storage
                 .upsert_account(&owner_id, &owner_pubkey, name, now)
+                .await
             {
                 Ok(acc) => acc,
                 Err(e) => {
@@ -930,13 +932,14 @@ pub async fn passkey_register_finish(
         created_at: now,
         last_used_at: now,
     };
-    if let Err(e) = state.storage.insert_passkey(&rec) {
+    if let Err(e) = state.storage.insert_passkey(&rec).await {
         return json_err(StatusCode::CONFLICT, "passkey_insert_failed", e.to_string());
     }
     let has_vault_wrap = if let Some(ref vault) = req.vault_wrap {
         if let Err(e) = state
             .storage
             .upsert_vault_wrap(&owner_id, &cred_id_b64, vault, now)
+            .await
         {
             return json_err(
                 StatusCode::INTERNAL_SERVER_ERROR,
@@ -991,7 +994,7 @@ pub async fn passkey_vault_upsert(
         Ok(bytes) => URL_SAFE_NO_PAD.encode(bytes),
         Err(_) => req.cred_id_b64.clone(),
     };
-    let passkey = match state.storage.get_passkey(&canonical_cred) {
+    let passkey = match state.storage.get_passkey(&canonical_cred).await {
         Ok(Some(pk)) if pk.owner_id == session.owner_id.as_str() => pk,
         Ok(_) => {
             return json_err(
@@ -1009,12 +1012,16 @@ pub async fn passkey_vault_upsert(
         }
     };
     let now = now_unix();
-    if let Err(e) = state.storage.upsert_vault_wrap(
-        &session.owner_id,
-        &passkey.cred_id_b64,
-        &req.vault_wrap,
-        now,
-    ) {
+    if let Err(e) = state
+        .storage
+        .upsert_vault_wrap(
+            &session.owner_id,
+            &passkey.cred_id_b64,
+            &req.vault_wrap,
+            now,
+        )
+        .await
+    {
         return json_err(
             StatusCode::INTERNAL_SERVER_ERROR,
             "vault_store_failed",
@@ -1135,7 +1142,7 @@ pub async fn passkey_login_finish(
         }
     };
     let cred_id_b64 = URL_SAFE_NO_PAD.encode(&cred_id_bytes);
-    let passkey = match state.storage.get_passkey(&cred_id_b64) {
+    let passkey = match state.storage.get_passkey(&cred_id_b64).await {
         Ok(Some(pk)) => pk,
         Ok(None) => {
             return json_err(
@@ -1205,10 +1212,11 @@ pub async fn passkey_login_finish(
 
     let _ = state
         .storage
-        .update_passkey_usage(&cred_id_b64, verified.sign_count, now, None);
+        .update_passkey_usage(&cred_id_b64, verified.sign_count, now, None)
+        .await;
 
     let owner_id = OwnerId::from_trusted_hex(passkey.owner_id.clone());
-    let account = match state.storage.get_account(&owner_id) {
+    let account = match state.storage.get_account(&owner_id).await {
         Ok(Some(acc)) => acc,
         Ok(None) => {
             return json_err(
@@ -1228,6 +1236,7 @@ pub async fn passkey_login_finish(
     let vault_wrap = state
         .storage
         .get_vault_wrap(&owner_id, &cred_id_b64)
+        .await
         .unwrap_or(None);
 
     let (session_token, session_exp) =
@@ -1367,7 +1376,7 @@ pub async fn device_verify(
         );
     }
 
-    let device = match state.storage.get_device(&req.device_id) {
+    let device = match state.storage.get_device(&req.device_id).await {
         Ok(Some(d)) => d,
         Ok(None) => {
             return json_err(
@@ -1451,7 +1460,10 @@ pub async fn device_verify(
         );
     }
 
-    let _ = state.storage.touch_device_seen(&device.device_id, now);
+    let _ = state
+        .storage
+        .touch_device_seen(&device.device_id, now)
+        .await;
     let owner_id = OwnerId::from_trusted_hex(device.owner_id.clone());
     let (session_token, session_exp) = issue_session(
         &state,
@@ -1473,7 +1485,7 @@ pub async fn device_verify(
     .into_response()
 }
 
-fn authorize_passkey_admin(
+async fn authorize_passkey_admin(
     state: &AppState,
     session: &SessionInfo,
     headers: &HeaderMap,
@@ -1528,6 +1540,7 @@ fn authorize_passkey_admin(
     let acc = state
         .storage
         .get_account(&session.owner_id)
+        .await
         .map_err(|e| {
             json_err(
                 StatusCode::INTERNAL_SERVER_ERROR,
@@ -1563,10 +1576,10 @@ pub async fn list_passkeys(State(state): State<AppState>, headers: HeaderMap) ->
         Ok(s) => s,
         Err(resp) => return resp,
     };
-    if let Err(resp) = authorize_passkey_admin(&state, &session, &headers, "list", "") {
+    if let Err(resp) = authorize_passkey_admin(&state, &session, &headers, "list", "").await {
         return resp;
     }
-    let list = match state.storage.list_passkeys(&session.owner_id) {
+    let list = match state.storage.list_passkeys(&session.owner_id).await {
         Ok(l) => l,
         Err(e) => {
             return json_err(
@@ -1581,6 +1594,7 @@ pub async fn list_passkeys(State(state): State<AppState>, headers: HeaderMap) ->
         let has_vault = state
             .storage
             .get_vault_wrap(&session.owner_id, &pk.cred_id_b64)
+            .await
             .ok()
             .flatten()
             .is_some();
@@ -1605,10 +1619,15 @@ pub async fn delete_passkey(
         Ok(s) => s,
         Err(resp) => return resp,
     };
-    if let Err(resp) = authorize_passkey_admin(&state, &session, &headers, "delete", &cred_id) {
+    if let Err(resp) = authorize_passkey_admin(&state, &session, &headers, "delete", &cred_id).await
+    {
         return resp;
     }
-    match state.storage.delete_passkey(&session.owner_id, &cred_id) {
+    match state
+        .storage
+        .delete_passkey(&session.owner_id, &cred_id)
+        .await
+    {
         Ok(true) => Json(json!({ "deleted": true })).into_response(),
         Ok(false) => json_err(
             StatusCode::NOT_FOUND,
@@ -1641,6 +1660,7 @@ pub async fn list_revocations(
     let revocations = match state
         .storage
         .list_revocations_since(&session.owner_id, query.since_seq)
+        .await
     {
         Ok(list) => list,
         Err(e) => {
@@ -1654,6 +1674,7 @@ pub async fn list_revocations(
     let max_revocation_seq = state
         .storage
         .max_revocation_seq(&session.owner_id)
+        .await
         .unwrap_or(0);
     Json(json!({
         "owner_id": session.owner_id.as_str(),
@@ -1681,10 +1702,12 @@ pub async fn list_devices(State(state): State<AppState>, headers: HeaderMap) -> 
     let revocations = state
         .storage
         .list_revocations_since(&session.owner_id, 0)
+        .await
         .unwrap_or_default();
     let max_revocation_seq = state
         .storage
         .max_revocation_seq(&session.owner_id)
+        .await
         .unwrap_or(0);
     Json(json!({
         "owner_id": session.owner_id.as_str(),
@@ -1711,12 +1734,11 @@ pub async fn enroll_device(
         Err(resp) => return resp,
     };
     let now = now_unix();
-    let rec = match state.storage.enroll_device(
-        &session.owner_id,
-        &req.display_name,
-        &req.device_cert,
-        now,
-    ) {
+    let rec = match state
+        .storage
+        .enroll_device(&session.owner_id, &req.display_name, &req.device_cert, now)
+        .await
+    {
         Ok(r) => r,
         Err(e) => {
             let msg = e.to_string();
@@ -1758,12 +1780,16 @@ pub async fn patch_device(
             "only the device itself may update sharing_enabled",
         );
     }
-    let updated = match state.storage.update_device_meta(
-        &session.owner_id,
-        &device_id,
-        req.display_name.as_deref(),
-        req.sharing_enabled,
-    ) {
+    let updated = match state
+        .storage
+        .update_device_meta(
+            &session.owner_id,
+            &device_id,
+            req.display_name.as_deref(),
+            req.sharing_enabled,
+        )
+        .await
+    {
         Ok(Some(rec)) => rec,
         Ok(None) => {
             return json_err(
@@ -1833,7 +1859,11 @@ pub async fn revoke_start(
         Err(resp) => return resp,
     };
     let known_seq = body.map(|b| b.0.known_seq).unwrap_or(0);
-    match state.storage.start_revocation(&session.owner_id, known_seq) {
+    match state
+        .storage
+        .start_revocation(&session.owner_id, known_seq)
+        .await
+    {
         Ok(info) => Json(info).into_response(),
         Err(e) => json_err(
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -1869,6 +1899,7 @@ pub async fn revoke_finish(
     match state
         .storage
         .finish_revocation(&session.owner_id, &req.event)
+        .await
     {
         Ok(()) => {
             // Invalidate active bearer tokens for the revoked device.

@@ -26,6 +26,7 @@ use rsdesk_hostd::webrtc_peer::run_signaling_loop;
 use rsdesk_hostd::{
     BridgePermissions, DaemonError, HostDaemon, HostDaemonConfig, SystemBridge, WindowSnapshot,
 };
+use rsdesk_signal::testsupport::TestDatabase;
 use rsdesk_signal::webauthn::WebAuthnConfig;
 use rsdesk_signal::{AppState, SignalConfig, build_router};
 use serde_json::{Value, json};
@@ -186,26 +187,32 @@ impl SystemBridge for MockBridge {
     }
 }
 
-async fn spawn_signal() -> (SocketAddr, AppState, tokio::task::JoinHandle<()>) {
+async fn spawn_signal() -> (
+    SocketAddr,
+    AppState,
+    tokio::task::JoinHandle<()>,
+    TestDatabase,
+) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
+    let test_db = TestDatabase::new().await;
     let cfg = SignalConfig {
         bind_addr: addr,
         stun_urls: Vec::new(),
         turn_urls: Vec::new(),
         turn_shared_secret: None,
         turn_ttl_secs: 600,
-        data_dir: None,
+        database_url: test_db.database_url().to_string(),
         webauthn: WebAuthnConfig::default(),
         allow_legacy_mode: false,
         trust_proxy_headers: false,
     };
-    let state = AppState::new(cfg).unwrap();
+    let state = AppState::new(cfg).await.unwrap();
     let app = build_router(state.clone());
     let task = tokio::spawn(async move {
         axum::serve(listener, app).await.unwrap();
     });
-    (addr, state, task)
+    (addr, state, task, test_db)
 }
 
 async fn recovery_login(http: &reqwest::Client, base: &str, owner: &MasterIdentity) -> String {
@@ -297,10 +304,12 @@ struct TestRig {
     host_cfg: HostDaemonConfig,
     signal_state: AppState,
     signal_task: tokio::task::JoinHandle<()>,
+    #[allow(dead_code)]
+    test_db: TestDatabase,
 }
 
 async fn setup_rig(sharing_enabled: bool) -> TestRig {
-    let (addr, signal_state, signal_task) = spawn_signal().await;
+    let (addr, signal_state, signal_task, test_db) = spawn_signal().await;
     let base = format!("http://{addr}");
     let ws_url = format!("ws://{addr}/ws");
     let http = reqwest::Client::new();
@@ -379,6 +388,7 @@ async fn setup_rig(sharing_enabled: bool) -> TestRig {
         host_cfg,
         signal_state,
         signal_task,
+        test_db,
     }
 }
 
@@ -1194,6 +1204,7 @@ async fn host_catches_up_via_v2_revocations_even_after_host_token_expires() {
             &OwnerId::from_owner_pubkey(&rig.owner.public_key_bytes()),
             &rev_ev,
         )
+        .await
         .unwrap();
     rig.signal_state.sessions.write().await.clear();
 

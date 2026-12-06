@@ -13,6 +13,7 @@ use rsdesk_core::account::{
 };
 use rsdesk_core::auth::{DeviceSubkeyVerifyingKey, HostIdentity, MasterIdentity};
 use rsdesk_core::protocol::{DeviceActor, DevicePlatform, SignalMessage};
+use rsdesk_signal::testsupport::TestDatabase;
 use rsdesk_signal::webauthn::WebAuthnConfig;
 use rsdesk_signal::{AppState, SignalConfig, build_router};
 use serde_json::{Value, json};
@@ -20,21 +21,25 @@ use sha2::{Digest as _, Sha256};
 use tokio::net::TcpListener;
 use tokio_tungstenite::tungstenite::Message;
 
-async fn spawn_account_server(webauthn: WebAuthnConfig, allow_legacy_mode: bool) -> SocketAddr {
+async fn spawn_account_server(
+    webauthn: WebAuthnConfig,
+    allow_legacy_mode: bool,
+) -> (SocketAddr, TestDatabase) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
+    let test_db = TestDatabase::new().await;
     let cfg = SignalConfig {
         bind_addr: addr,
         stun_urls: vec!["stun:stun.rsdesk.test:3478".into()],
         turn_urls: vec!["turns:turn.rsdesk.test:5349?transport=tcp".into()],
         turn_shared_secret: Some("test-turn-secret".into()),
         turn_ttl_secs: 3600,
-        data_dir: None,
+        database_url: test_db.database_url().to_string(),
         webauthn,
         allow_legacy_mode,
         trust_proxy_headers: false,
     };
-    let router = build_router(AppState::new(cfg).unwrap());
+    let router = build_router(AppState::new(cfg).await.unwrap());
     tokio::spawn(async move {
         axum::serve(
             listener,
@@ -43,7 +48,7 @@ async fn spawn_account_server(webauthn: WebAuthnConfig, allow_legacy_mode: bool)
         .await
         .unwrap();
     });
-    addr
+    (addr, test_db)
 }
 
 async fn recovery_login(
@@ -170,7 +175,7 @@ fn build_attestation(rp_id: &str, cred_id: &[u8], cose_key: &[u8]) -> Vec<u8> {
 
 #[tokio::test]
 async fn recovery_key_creates_account_enrolls_mac_and_phone_and_streams_presence_and_rename() {
-    let addr = spawn_account_server(WebAuthnConfig::default(), false).await;
+    let (addr, _db) = spawn_account_server(WebAuthnConfig::default(), false).await;
     let base = format!("http://{addr}");
     let ws_url = format!("ws://{addr}/ws");
     let http = reqwest::Client::new();
@@ -310,7 +315,7 @@ async fn passkey_register_vault_wrap_and_login_returns_ciphertext_and_isolates_a
         android_package_name: "dev.rsdesk.app".into(),
         android_cert_sha256: vec!["11:22".into()],
     };
-    let addr = spawn_account_server(cfg, false).await;
+    let (addr, _db) = spawn_account_server(cfg, false).await;
     let base = format!("http://{addr}");
     let http = reqwest::Client::new();
 
@@ -575,7 +580,7 @@ async fn passkey_register_vault_wrap_and_login_returns_ciphertext_and_isolates_a
 
 #[tokio::test]
 async fn host_reconnect_withholds_connect_hello_until_revocation_ack_matches_max_seq() {
-    let addr = spawn_account_server(WebAuthnConfig::default(), false).await;
+    let (addr, _db) = spawn_account_server(WebAuthnConfig::default(), false).await;
     let base = format!("http://{addr}");
     let ws_url = format!("ws://{addr}/ws");
     let http = reqwest::Client::new();
@@ -770,7 +775,7 @@ async fn host_reconnect_withholds_connect_hello_until_revocation_ack_matches_max
 
 #[tokio::test]
 async fn concurrent_revoke_returns_409_delta_and_revoked_device_ws_is_kicked_with_device_revoked() {
-    let addr = spawn_account_server(WebAuthnConfig::default(), false).await;
+    let (addr, _db) = spawn_account_server(WebAuthnConfig::default(), false).await;
     let base = format!("http://{addr}");
     let ws_url = format!("ws://{addr}/ws");
     let http = reqwest::Client::new();
@@ -886,7 +891,7 @@ async fn concurrent_revoke_returns_409_delta_and_revoked_device_ws_is_kicked_wit
 
 #[tokio::test]
 async fn legacy_hosts_endpoint_is_disabled_by_default_and_isolated_when_enabled() {
-    let addr = spawn_account_server(WebAuthnConfig::default(), false).await;
+    let (addr, _db) = spawn_account_server(WebAuthnConfig::default(), false).await;
     let http = reqwest::Client::new();
     let resp = http
         .get(format!("http://{addr}/v1/hosts"))
@@ -923,7 +928,8 @@ async fn legacy_hosts_endpoint_is_disabled_by_default_and_isolated_when_enabled(
 
 #[tokio::test]
 async fn well_known_aasa_assetlinks_and_server_info_reflect_env_config() {
-    let addr_disabled = spawn_account_server(WebAuthnConfig::default(), false).await;
+    let (addr_disabled, _db_disabled) =
+        spawn_account_server(WebAuthnConfig::default(), false).await;
     let http = reqwest::Client::new();
     let info: Value = http
         .get(format!("http://{addr_disabled}/v2/server-info"))
@@ -951,7 +957,7 @@ async fn well_known_aasa_assetlinks_and_server_info_reflect_env_config() {
         android_package_name: "dev.rsdesk.app".into(),
         android_cert_sha256: vec!["AA:BB".into()],
     };
-    let addr = spawn_account_server(cfg, false).await;
+    let (addr, _db) = spawn_account_server(cfg, false).await;
     let aasa: Value = http
         .get(format!(
             "http://{addr}/.well-known/apple-app-site-association"
@@ -987,7 +993,7 @@ async fn passkey_register_start_allows_unauthenticated_new_account_and_enforces_
         android_package_name: "dev.rsdesk.app".into(),
         android_cert_sha256: vec!["11:22".into()],
     };
-    let addr = spawn_account_server(cfg, false).await;
+    let (addr, _db) = spawn_account_server(cfg, false).await;
     let base = format!("http://{addr}");
     let http = reqwest::Client::new();
 
@@ -1126,7 +1132,7 @@ async fn passkey_list_and_delete_reject_ordinary_device_and_host_tokens_and_requ
         android_package_name: "dev.rsdesk.app".into(),
         android_cert_sha256: vec![],
     };
-    let addr = spawn_account_server(cfg, false).await;
+    let (addr, _db) = spawn_account_server(cfg, false).await;
     let base = format!("http://{addr}");
     let http = reqwest::Client::new();
 
@@ -1293,7 +1299,7 @@ async fn passkey_list_and_delete_reject_ordinary_device_and_host_tokens_and_requ
 
 #[tokio::test]
 async fn ws_auth_session_rejects_master_token_without_device_binding() {
-    let addr = spawn_account_server(WebAuthnConfig::default(), false).await;
+    let (addr, _db) = spawn_account_server(WebAuthnConfig::default(), false).await;
     let base = format!("http://{addr}");
     let ws_url = format!("ws://{addr}/ws");
     let http = reqwest::Client::new();
@@ -1359,7 +1365,7 @@ async fn ws_auth_session_rejects_master_token_without_device_binding() {
 
 #[tokio::test]
 async fn device_challenge_caps_size_revocations_route_works_and_enroll_broadcasts_snapshot() {
-    let addr = spawn_account_server(WebAuthnConfig::default(), false).await;
+    let (addr, _db) = spawn_account_server(WebAuthnConfig::default(), false).await;
     let base = format!("http://{addr}");
     let ws_url = format!("ws://{addr}/ws");
     let http = reqwest::Client::new();
@@ -1525,18 +1531,19 @@ async fn device_challenge_caps_size_revocations_route_works_and_enroll_broadcast
 async fn dual_controller_sockets_sharing_default_qr_isolation_session_bounds_and_auth_close() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
+    let test_db = TestDatabase::new().await;
     let cfg = SignalConfig {
         bind_addr: addr,
         stun_urls: vec!["stun:stun.rsdesk.test:3478".into()],
         turn_urls: vec![],
         turn_shared_secret: None,
         turn_ttl_secs: 3600,
-        data_dir: None,
+        database_url: test_db.database_url().to_string(),
         webauthn: WebAuthnConfig::default(),
         allow_legacy_mode: false,
         trust_proxy_headers: false,
     };
-    let state = AppState::new(cfg).unwrap();
+    let state = AppState::new(cfg).await.unwrap();
     let router = build_router(state.clone());
     let server_task = tokio::spawn(async move {
         axum::serve(
@@ -1975,13 +1982,14 @@ async fn dual_controller_sockets_sharing_default_qr_isolation_session_bounds_and
 async fn passkey_challenge_isolation_proxy_ip_sharing_authz_and_slow_peer_eviction() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
+    let test_db = TestDatabase::new().await;
     let cfg = SignalConfig {
         bind_addr: addr,
         stun_urls: vec!["stun:stun.rsdesk.test:3478".into()],
         turn_urls: vec![],
         turn_shared_secret: None,
         turn_ttl_secs: 3600,
-        data_dir: None,
+        database_url: test_db.database_url().to_string(),
         webauthn: WebAuthnConfig {
             rp_id: Some("rsdesk.example.com".into()),
             rp_origins: vec!["https://rsdesk.example.com".into()],
@@ -1994,7 +2002,7 @@ async fn passkey_challenge_isolation_proxy_ip_sharing_authz_and_slow_peer_evicti
         allow_legacy_mode: false,
         trust_proxy_headers: true,
     };
-    let state = AppState::new(cfg).unwrap();
+    let state = AppState::new(cfg).await.unwrap();
     let router = build_router(state.clone());
     let server_task = tokio::spawn(async move {
         axum::serve(

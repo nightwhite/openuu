@@ -82,6 +82,8 @@ SIG_PID=""
 HOSTD_PID=""
 WS_PID=""
 SIGNAL_PORT=""
+SMOKE_PG_DB=""
+SMOKE_PG_URL=""
 BRIDGE_BIN_DIR=""
 VERIFY_STARTED=0
 VERIFY_COMPLETE=0
@@ -103,6 +105,10 @@ cleanup() {
   for p in "${ACTIVE_BG_PIDS[@]+"${ACTIVE_BG_PIDS[@]}"}"; do
     stop_bg_clean "$p"
   done
+  if [[ -n "${SMOKE_PG_DB:-}" ]]; then
+    verify_pg_drop_scratch_db "$SMOKE_PG_DB"
+    SMOKE_PG_DB=""
+  fi
   for c in "${ACTIVE_DOCKER_NAMES[@]+"${ACTIVE_DOCKER_NAMES[@]}"}"; do
     docker rm -f "$c" >/dev/null 2>&1 || true
   done
@@ -270,7 +276,7 @@ _check_hostd_recovered() {
 
 step_signal_live_smoke() {
   cargo build --manifest-path "$ROOT_DIR/Cargo.toml" --locked -p rsdesk-signal
-  local tmp_dir port sig_log ws_log ready_file sig_pid ws_pid
+  local tmp_dir port sig_log ws_log ready_file sig_pid ws_pid pg_db pg_url
   tmp_dir="$(mktemp -d)"
   ACTIVE_TMP_DIRS+=("$tmp_dir")
   sig_log="$tmp_dir/signal.log"
@@ -278,10 +284,14 @@ step_signal_live_smoke() {
   ready_file="$tmp_dir/ws.ready"
   ACTIVE_LOG_FILES+=("$sig_log" "$ws_log")
 
+  pg_db="rsdesk_smoke_live_$$"
+  pg_url="$(verify_pg_create_scratch_db "$pg_db")"
+  echo "signal-live-smoke using PostgreSQL scratch database $pg_db"
+
   port="$(_ephemeral_port)"
   start_supervised_bg sig_pid "$sig_log" \
     env \
-      RSDESK_DATA_DIR="$tmp_dir/account-data" \
+      RSDESK_DATABASE_URL="$pg_url" \
       RSDESK_SIGNAL_BIND="127.0.0.1:$port" \
       RSDESK_STUN_URLS="stun:127.0.0.1:3478" \
       RSDESK_TURN_SECRET="smoke-turn-secret" \
@@ -303,7 +313,7 @@ step_signal_live_smoke() {
   port="$(_ephemeral_port)"
   start_supervised_bg sig_pid "$sig_log" \
     env \
-      RSDESK_DATA_DIR="$tmp_dir/legacy-data" \
+      RSDESK_DATABASE_URL="$pg_url" \
       RSDESK_ALLOW_LEGACY_MODE="1" \
       RSDESK_SIGNAL_BIND="127.0.0.1:$port" \
       RSDESK_STUN_URLS="stun:127.0.0.1:3478" \
@@ -335,6 +345,7 @@ step_signal_live_smoke() {
 
   stop_bg_clean "$ws_pid"
   stop_bg_clean "$sig_pid"
+  verify_pg_drop_scratch_db "$pg_db"
 }
 
 step_bridge_ipc_contract() {
@@ -349,12 +360,37 @@ step_signal_docker_smoke() {
     return 1
   }
   local cname="rsdesk-signal-smoke-$$"
+  local pgname="rsdesk-signal-pg-$$"
+  local netname="rsdesk-signal-net-$$"
   local port
   port="$(_ephemeral_port)"
   docker build -f "$ROOT_DIR/deploy/coturn/Dockerfile.signal" -t rsdesk-signal:verify "$ROOT_DIR"
-  ACTIVE_DOCKER_NAMES+=("$cname")
-  docker run -d --name "$cname" -p "127.0.0.1:$port:8443" \
+  ACTIVE_DOCKER_NAMES+=("$cname" "$pgname")
+  docker network create "$netname" >/dev/null
+  # Scratch PostgreSQL sidecar: the signal server requires RSDESK_DATABASE_URL and
+  # migrates its own schema on boot. POSTGRES_HOST_AUTH_METHOD=trust is confined to
+  # this throwaway private network.
+  docker run -d --name "$pgname" --network "$netname" \
+    -e POSTGRES_HOST_AUTH_METHOD=trust \
+    postgres:16-alpine >/dev/null
+  local pg_ready=0 i
+  for i in $(seq 1 50); do
+    if docker exec "$pgname" pg_isready -U postgres -q >/dev/null 2>&1; then
+      pg_ready=1
+      break
+    fi
+    sleep 0.2
+  done
+  if [[ "$pg_ready" -ne 1 ]]; then
+    echo "PostgreSQL sidecar failed to become ready" >&2
+    docker logs "$pgname" >&2 || true
+    docker rm -f "$pgname" >/dev/null 2>&1 || true
+    docker network rm "$netname" >/dev/null 2>&1 || true
+    return 1
+  fi
+  docker run -d --name "$cname" --network "$netname" -p "127.0.0.1:$port:8443" \
     -e RSDESK_SIGNAL_BIND="0.0.0.0:8443" \
+    -e RSDESK_DATABASE_URL="postgres://postgres@$pgname:5432/postgres" \
     -e RSDESK_TURN_SECRET="smoke-turn-secret" \
     -e RSDESK_STUN_URLS="stun:127.0.0.1:3478" \
     rsdesk-signal:verify >/dev/null
@@ -369,10 +405,12 @@ step_signal_docker_smoke() {
   done
   if [[ "$ok" -ne 1 ]]; then
     docker logs "$cname" >&2 || true
-    docker rm -f "$cname" >/dev/null 2>&1 || true
+    docker rm -f "$cname" "$pgname" >/dev/null 2>&1 || true
+    docker network rm "$netname" >/dev/null 2>&1 || true
     return 1
   fi
-  docker rm -f "$cname" >/dev/null 2>&1 || true
+  docker rm -f "$cname" "$pgname" >/dev/null 2>&1 || true
+  docker network rm "$netname" >/dev/null 2>&1 || true
 }
 
 step_package_macos() {
@@ -441,10 +479,12 @@ _start_local_smoke_stack() {
   ACTIVE_TMP_DIRS+=("$SMOKE_DIR")
   ACTIVE_LOG_FILES+=("$SMOKE_DIR/signal.log" "$SMOKE_DIR/hostd.log" "$SMOKE_DIR/hostd-restart.log")
   SIGNAL_PORT="$(_ephemeral_port)"
+  SMOKE_PG_DB="rsdesk_smoke_stack_$$"
+  SMOKE_PG_URL="$(verify_pg_create_scratch_db "$SMOKE_PG_DB")"
 
   start_supervised_bg SIG_PID "$SMOKE_DIR/signal.log" \
     env \
-      RSDESK_DATA_DIR="$SMOKE_DIR/signal-data" \
+      RSDESK_DATABASE_URL="$SMOKE_PG_URL" \
       RSDESK_ALLOW_LEGACY_MODE="1" \
       RSDESK_SIGNAL_BIND="127.0.0.1:$SIGNAL_PORT" \
       RSDESK_STUN_URLS="stun:127.0.0.1:3478" \

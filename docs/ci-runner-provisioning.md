@@ -1,0 +1,61 @@
+# CI runner provisioning (self-hosted openuu runners)
+
+The Linux phase-A jobs in `.github/workflows/ci.yml` run on the self-hosted
+`[self-hosted, linux, x64, openuu]` runners (PVE VMs runner-1 / runner-2,
+reachable at 192.168.10.24 / 192.168.10.25 as the runner user, passwordless sudo).
+
+## What the runners must provide
+
+| Requirement | Needed by | How provisioned |
+| --- | --- | --- |
+| Rust toolchain (`$HOME/.cargo/bin`) | all Rust jobs | rustup, per runner |
+| Docker daemon | `signal-container` healthz probe, verify `--with-docker` | docker.io apt package |
+| Android SDK at `/opt/android-sdk` | `android-app` job | manual one-time provisioning |
+| JDK 17 | Android gradle build | `openjdk-17` apt package |
+| **PostgreSQL with loopback TCP trust** | `rust-core` job: rsdesk-signal tests + verify smoke | see below |
+| bindgen deps (`clang libclang-dev pkg-config`) | webrtc build in UI jobs | apt, re-verified per job |
+
+## PostgreSQL provisioning (added 2026-12, PostgreSQL storage migration)
+
+`rsdesk-signal` stores all server state in PostgreSQL since the SQLite removal.
+Tests create one scratch database per test process
+(`rsdesk_test_<pid>_<n>_<rand>`) and drop it on teardown; the verify script
+creates `rsdesk_smoke_*` scratch databases for live smoke servers. The default
+connection URL everywhere is:
+
+    postgres://postgres@127.0.0.1/postgres
+
+(overridable via `RSDESK_TEST_DATABASE_URL`). For this to work the runner needs
+PostgreSQL listening on loopback with `trust` auth for `127.0.0.1/32` and
+`::1/128`. This is CI-only infrastructure on an isolated VM — trust on loopback
+is acceptable there and must never be copied to a shared/production host.
+
+Provisioned once per runner with (idempotent, safe to re-run):
+
+```bash
+sudo apt-get update -qq
+sudo DEBIAN_FRONTEND=noninteractive apt-get install -y postgresql
+sudo systemctl enable --now postgresql
+HBA=/etc/postgresql/16/main/pg_hba.conf   # version dir may differ
+sudo sed -i -E 's/^(host\s+all\s+all\s+127\.0\.0\.1\/32\s+).*/\1trust/' "$HBA"
+sudo sed -i -E 's/^(host\s+all\s+all\s+::1\/128\s+).*/\1trust/' "$HBA"
+sudo sed -i -E "s/^#?listen_addresses\s*=.*/listen_addresses = 'localhost'/" /etc/postgresql/16/main/postgresql.conf
+sudo systemctl restart postgresql
+# verify:
+pg_isready -h 127.0.0.1
+psql "postgres://postgres@127.0.0.1/postgres" -tAc 'select 1'
+```
+
+The canonical copy of this script is also what CI asserts before running tests:
+the `rust-core` job runs `pg_isready` + a `psql` select as its first step, so a
+broken runner fails fast with a clear error instead of 21 flaky test failures.
+
+## Scratch database hygiene
+
+Databases are dropped on clean test teardown. Panic/abort paths can leak them;
+they are all named `rsdesk_test_%` / `rsdesk_smoke_%` and safe to bulk-drop:
+
+```sql
+SELECT datname FROM pg_database WHERE datname LIKE 'rsdesk\_test\_%' OR datname LIKE 'rsdesk\_smoke\_%';
+-- then DROP DATABASE "<name>" WITH (FORCE); for each
+```
