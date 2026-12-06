@@ -125,10 +125,33 @@ jobs:
         run: |
           set -euo pipefail
           cname="rsdesk-signal-ci-${GITHUB_RUN_ID}"
-          trap 'docker rm -f "$cname" >/dev/null 2>&1 || true' EXIT
-          docker run -d --name "$cname" -p 127.0.0.1:8443:8443 \
+          pgname="rsdesk-signal-pg-${GITHUB_RUN_ID}"
+          netname="rsdesk-signal-net-${GITHUB_RUN_ID}"
+          trap 'docker rm -f "$cname" "$pgname" >/dev/null 2>&1 || true; docker network rm "$netname" >/dev/null 2>&1 || true' EXIT
+          docker network create "$netname" >/dev/null
+          # PostgreSQL sidecar (trust auth, private throwaway network only):
+          # the signal server requires RSDESK_DATABASE_URL since the SQLite removal
+          # and migrates its own schema at boot.
+          docker run -d --name "$pgname" --network "$netname" \
+            -e POSTGRES_HOST_AUTH_METHOD=trust \
+            postgres:16-alpine >/dev/null
+          pg_ready=0
+          for _ in $(seq 1 50); do
+            if docker exec "$pgname" pg_isready -U postgres -q >/dev/null 2>&1; then
+              pg_ready=1
+              break
+            fi
+            sleep 0.2
+          done
+          if [[ "$pg_ready" -ne 1 ]]; then
+            echo "PostgreSQL sidecar failed to become ready" >&2
+            docker logs "$pgname" || true
+            exit 1
+          fi
+          docker run -d --name "$cname" --network "$netname" -p 127.0.0.1:8443:8443 \
             -e RSDESK_SIGNAL_BIND=0.0.0.0:8443 \
-            -e RSDESK_TURN_SECRET=ci-smoke-secret \
+            -e RSDESK_DATABASE_URL="postgres://postgres@${pgname}:5432/postgres" \
+            -e RSDESK_TURN_SECRET=smoke-turn-secret \
             -e RSDESK_STUN_URLS=stun:127.0.0.1:3478 \
             rsdesk-signal:ci
           ok=0
