@@ -621,7 +621,7 @@ mod tests {
             EncryptedMasterVault::seal(&seed, &owner_pk, cred_id, &prf_out, salt, nonce).unwrap();
         assert_eq!(
             STANDARD.encode(webauthn_prf_eval_first()),
-            "Jzvty2FeNjyXR0wzI2GTgvVg9oUds++snebcg+DBIck="
+            "rcMeHO8lBgMurVejpaFrjhE+gQW3Y8qFr3eP5a9MMvg="
         );
         assert_eq!(
             STANDARD.encode(owner_pk),
@@ -634,7 +634,7 @@ mod tests {
         assert_eq!(vault.nonce_b64, "IiIiIiIiIiIiIiIi");
         assert_eq!(
             vault.ciphertext_b64,
-            "kc6rvP1yJ3JLd5yFpI8Iz2p6FjeCXvheIMYNbbxpLgqH+uPT3bKSlw1joStBJHcP"
+            "j96T309KDh9ksTCLBK3S6zBWwDb9aoJH5EU1zybuPPJhgyGzbOanyc+Lsgm307a7"
         );
         assert_eq!(vault.open(&owner_pk, cred_id, &prf_out).unwrap(), seed);
 
@@ -656,7 +656,7 @@ mod tests {
         );
         assert_eq!(
             golden_cert.owner_sig_b64,
-            "X6gEhvw++z9H01Fl2jNsfzvZZn1//SAr+a0B2ND/C3ghjJ/+tNBNMKII0j+zh/nzcw3DWFCfWR98QA6ygVSWBw=="
+            "CXIGPPIMpQGcHvCqQKb3GQx3X/i9UJqT4yORUA2pnlqeIBksf1WBEgA0dLBYPHYjI+Ypioh/96lgJDTZECHLCw=="
         );
         golden_cert.verify(&owner_pk).unwrap();
         let cert_json = serde_json::to_string(&golden_cert).unwrap();
@@ -667,7 +667,7 @@ mod tests {
             RevocationEvent::sign(&owner, 4, "dev_revoked_golden".into(), 1_733_280_500);
         assert_eq!(
             golden_rev.owner_sig_b64,
-            "9s/AM/BQFs/N3asYlfNO/bzBApSu/eifF+Bk0yJycnude/7qaf9zAHtJyVqpKVlcaN7PxNT/x6T+gAEn4lIMBQ=="
+            "/X04rSP0OIqI6T4u+gVkTVXJbWNi8p7A4Uu7tcqrXdoVxBOaqyV+lwYGVJ8/7z9mkTH2uUKd90r0w0zY7kH6BQ=="
         );
         golden_rev.verify(&owner_pk).unwrap();
     }

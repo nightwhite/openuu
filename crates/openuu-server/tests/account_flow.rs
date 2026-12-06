@@ -6,7 +6,6 @@ use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
 use ciborium::Value as CborValue;
 use ed25519_dalek::{Signer as _, SigningKey};
 use futures_util::{SinkExt as _, StreamExt as _};
-use p256::ecdsa::SigningKey as P256SigningKey;
 use openuu_core::account::{
     DeviceCapabilities, DeviceCertParams, DeviceCertificate, EncryptedMasterVault, OwnerId,
     RevocationEvent, sign_passkey_admin, sign_passkey_bind, webauthn_prf_eval_first,
@@ -15,6 +14,7 @@ use openuu_core::auth::{DeviceSubkeyVerifyingKey, HostIdentity, MasterIdentity};
 use openuu_core::protocol::{DeviceActor, DevicePlatform, SignalMessage};
 use openuu_server::webauthn::WebAuthnConfig;
 use openuu_server::{AppState, SignalConfig, build_router};
+use p256::ecdsa::SigningKey as P256SigningKey;
 use serde_json::{Value, json};
 use sha2::{Digest as _, Sha256};
 use tokio::net::TcpListener;

@@ -6,7 +6,6 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use base64::Engine as _;
 use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
 use futures_util::{SinkExt as _, StreamExt as _};
-use rand::RngCore as _;
 use openuu_core::account::{
     DeviceCapabilities, DeviceCertParams, DeviceCertificate, EncryptedMasterVault, OwnerId,
     QrEnrollmentEnvelope, RevocationEvent, sign_passkey_admin, sign_passkey_bind,
@@ -14,6 +13,7 @@ use openuu_core::account::{
 };
 use openuu_core::auth::{DeviceSubkeyVerifyingKey, MasterIdentity};
 use openuu_core::protocol::{DeviceActor, DevicePlatform, DirectoryDeviceSummary, SignalMessage};
+use rand::RngCore as _;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::sync::{Mutex as AsyncMutex, mpsc, watch};

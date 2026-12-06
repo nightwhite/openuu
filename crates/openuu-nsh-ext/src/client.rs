@@ -6,11 +6,11 @@ use anyhow::bail;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use futures_util::{SinkExt as _, StreamExt as _};
-use rand::RngCore as _;
 use openuu_core::auth::{MasterIdentity, PinnedHost, device_auth_transcript};
 use openuu_core::protocol::{
     ControlMessage, DevicePlatform, PointerMessage, SignalMessage, ViewportSpec,
 };
+use rand::RngCore as _;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use tokio::runtime::Runtime;
