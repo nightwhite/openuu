@@ -1,6 +1,8 @@
 @preconcurrency import AVFoundation
 import NativeShell
+#if canImport(RSDeskIOSCore)
 import RSDeskIOSCore
+#endif
 import UIKit
 
 @MainActor

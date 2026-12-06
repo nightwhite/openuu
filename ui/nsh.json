@@ -3,7 +3,7 @@
   "id": "dev.rsdesk.app",
   "version": "0.1.0",
   "appearance": "system",
-  "theme": "../reference/nsh-coss/packages/theme/theme.json",
+  "theme": "./theme.json",
   "rust": "../crates/rsdesk-nsh-ext",
   "capabilities": {
     "application": true,
@@ -12,8 +12,6 @@
   },
   "resolve": {
     "alias": {
-      "@nsh-coss/theme": "../reference/nsh-coss/packages/theme/index.ts",
-      "@nsh-coss/ui": "../reference/nsh-coss/packages/ui/index.ts",
       "lucide": "./node_modules/lucide/dist/esm/lucide.mjs"
     }
   }

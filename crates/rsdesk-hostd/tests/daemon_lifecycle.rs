@@ -3,7 +3,9 @@ use std::sync::{Arc, Mutex};
 use rsdesk_core::auth::HostIdentity;
 use rsdesk_core::input::DisplayRect;
 use rsdesk_core::ledger::{LedgerStore, PlacedWindowRecord, SavedDisplayModeRecord};
-use rsdesk_core::protocol::{ControlMessage, DevicePlatform, KeyAction, MouseButtonKind, Orientation, ViewportSpec};
+use rsdesk_core::protocol::{
+    ControlMessage, DevicePlatform, KeyAction, MouseButtonKind, Orientation, ViewportSpec,
+};
 use rsdesk_core::session::SessionDirective;
 use rsdesk_core::virtual_display::DisplayModePlan;
 use rsdesk_hostd::{BridgePermissions, DaemonError, HostDaemon, SystemBridge, WindowSnapshot};
@@ -57,25 +59,49 @@ impl SystemBridge for MockBridge {
         Ok(self.modes.clone())
     }
 
-    fn list_windows(&self, _virtual_display_id: Option<u32>) -> Result<Vec<WindowSnapshot>, DaemonError> {
+    fn list_windows(
+        &self,
+        _virtual_display_id: Option<u32>,
+    ) -> Result<Vec<WindowSnapshot>, DaemonError> {
         Ok(self.windows.clone())
     }
 
     fn display_bounds(&self, display_id: u32) -> Result<DisplayRect, DaemonError> {
         Ok(if display_id == 99 {
-            DisplayRect { x: 2560.0, y: 0.0, width: 540.0, height: 1173.0 }
+            DisplayRect {
+                x: 2560.0,
+                y: 0.0,
+                width: 540.0,
+                height: 1173.0,
+            }
         } else {
-            DisplayRect { x: 0.0, y: 0.0, width: 2560.0, height: 1440.0 }
+            DisplayRect {
+                x: 0.0,
+                y: 0.0,
+                width: 2560.0,
+                height: 1440.0,
+            }
         })
     }
 
-    fn create_virtual_display(&self, plan: &DisplayModePlan, _name: &str) -> Result<u32, DaemonError> {
+    fn create_virtual_display(
+        &self,
+        plan: &DisplayModePlan,
+        _name: &str,
+    ) -> Result<u32, DaemonError> {
         self.log(format!("create_virtual_display:{}", plan.base_width));
         Ok(99)
     }
 
-    fn reshape_virtual_display(&self, display_id: u32, plan: &DisplayModePlan) -> Result<(), DaemonError> {
-        self.log(format!("reshape_virtual_display:{display_id}:{}", plan.base_width));
+    fn reshape_virtual_display(
+        &self,
+        display_id: u32,
+        plan: &DisplayModePlan,
+    ) -> Result<(), DaemonError> {
+        self.log(format!(
+            "reshape_virtual_display:{display_id}:{}",
+            plan.base_width
+        ));
         Ok(())
     }
 
@@ -87,7 +113,9 @@ impl SystemBridge for MockBridge {
         _bottom_inset: f64,
         font_steps: i32,
     ) -> Result<bool, DaemonError> {
-        self.log(format!("move_window:{pid}:{window_id}:{display_id}:{font_steps}"));
+        self.log(format!(
+            "move_window:{pid}:{window_id}:{display_id}:{font_steps}"
+        ));
         Ok(true)
     }
 
@@ -111,7 +139,10 @@ impl SystemBridge for MockBridge {
         Ok(true)
     }
 
-    fn inject_action(&self, action: &rsdesk_core::input::InjectedAction) -> Result<(), DaemonError> {
+    fn inject_action(
+        &self,
+        action: &rsdesk_core::input::InjectedAction,
+    ) -> Result<(), DaemonError> {
         self.log(format!("inject:{action:?}"));
         Ok(())
     }
@@ -121,7 +152,12 @@ impl SystemBridge for MockBridge {
         Ok(())
     }
 
-    fn reconfigure_media(&self, display_id: u32, width: u32, height: u32) -> Result<(), DaemonError> {
+    fn reconfigure_media(
+        &self,
+        display_id: u32,
+        width: u32,
+        height: u32,
+    ) -> Result<(), DaemonError> {
         self.log(format!("reconfigure_media:{display_id}:{width}x{height}"));
         Ok(())
     }
@@ -164,7 +200,9 @@ fn startup_recovery_executes_unsettled_ledger_after_crash() {
         font_delta: 2,
         updated_at: 2001,
     };
-    store.record_window_placement_atomic(99, &win, &modes).unwrap();
+    store
+        .record_window_placement_atomic(99, &win, &modes)
+        .unwrap();
 
     let bridge = MockBridge::new(BridgePermissions {
         screen_recording: true,
@@ -224,11 +262,23 @@ fn authenticated_takeover_keeps_virtual_display_and_clears_old_input() {
         virtual_display: true,
     };
     assert!(matches!(
-        daemon.handle_handshake("iphone-1".into(), DevicePlatform::Ios, vp.clone(), 1_000, false),
+        daemon.handle_handshake(
+            "iphone-1".into(),
+            DevicePlatform::Ios,
+            vp.clone(),
+            1_000,
+            false
+        ),
         Err(DaemonError::Auth(_))
     ));
     daemon
-        .handle_handshake("iphone-1".into(), DevicePlatform::Ios, vp.clone(), 1_000, true)
+        .handle_handshake(
+            "iphone-1".into(),
+            DevicePlatform::Ios,
+            vp.clone(),
+            1_000,
+            true,
+        )
         .unwrap();
     daemon.session.on_ice_state(false, 1_100, true, false, true);
 
@@ -313,8 +363,8 @@ fn lock_screen_and_grace_expiry_release_input_and_restore_layout() {
 
     // Grace period expiry stops media and runs recovery cleanup.
     daemon.on_peer_disconnected(5_000).unwrap();
-    assert_eq!(daemon.tick_grace(10_000).unwrap(), false);
-    assert_eq!(daemon.tick_grace(25_000).unwrap(), true);
+    assert!(!daemon.tick_grace(10_000).unwrap());
+    assert!(daemon.tick_grace(25_000).unwrap());
     assert!(daemon.active_virtual_display.is_none());
     let calls = bridge.calls.lock().unwrap().clone();
     assert!(calls.iter().any(|c| c == "stop_media"));
@@ -459,12 +509,8 @@ async fn signaling_loop_enforces_challenge_auth_ice_and_revocation() {
     let daemon_loop = Arc::clone(&daemon);
     let media_tx_feed = media_tx.clone();
     let loop_task = tokio::spawn(async move {
-        if let Err(err) = rsdesk_hostd::webrtc_peer::run_signaling_loop(
-            daemon_loop,
-            host_cfg,
-            media_tx,
-        )
-        .await
+        if let Err(err) =
+            rsdesk_hostd::webrtc_peer::run_signaling_loop(daemon_loop, host_cfg, media_tx).await
         {
             eprintln!("TEST loop_task exited with err: {err:?}");
         }
@@ -534,7 +580,11 @@ async fn signaling_loop_enforces_challenge_auth_ice_and_revocation() {
     };
     let nonce: [u8; 32] = STANDARD.decode(&nonce_b64).unwrap().try_into().unwrap();
     let host_sig = STANDARD.decode(&host_sig_b64).unwrap();
-    let recv_pk: [u8; 32] = STANDARD.decode(&host_pubkey_b64).unwrap().try_into().unwrap();
+    let recv_pk: [u8; 32] = STANDARD
+        .decode(&host_pubkey_b64)
+        .unwrap()
+        .try_into()
+        .unwrap();
     assert_eq!(recv_pk, host_pinned.pubkey);
     host_pinned
         .verify_host_handshake(&recv_pk, &nonce, "iphone-1", &host_sig)
@@ -616,18 +666,18 @@ async fn signaling_loop_enforces_challenge_auth_ice_and_revocation() {
     pc.on_ice_candidate(Box::new(move |c| {
         let tx = ice_tx.clone();
         Box::pin(async move {
-            if let Some(c) = c {
-                if let Ok(jc) = c.to_json() {
-                    let _ = tx
-                        .send(SignalMessage::IceCandidate {
-                            host_id: "mac-local".into(),
-                            device_id: "iphone-1".into(),
-                            candidate: jc.candidate,
-                            sdp_mid: jc.sdp_mid,
-                            sdp_mline_index: jc.sdp_mline_index,
-                        })
-                        .await;
-                }
+            if let Some(c) = c
+                && let Ok(jc) = c.to_json()
+            {
+                let _ = tx
+                    .send(SignalMessage::IceCandidate {
+                        host_id: "mac-local".into(),
+                        device_id: "iphone-1".into(),
+                        candidate: jc.candidate,
+                        sdp_mid: jc.sdp_mid,
+                        sdp_mline_index: jc.sdp_mline_index,
+                    })
+                    .await;
             }
         })
     }));
@@ -707,7 +757,9 @@ async fn signaling_loop_enforces_challenge_auth_ice_and_revocation() {
     // Verify both H.264 video and Opus audio RTP packets arrive over the peer connection.
     let _ = media_tx_feed.send(MediaEvent::VideoH264 {
         pts_us: 1000,
-        annex_b: vec![0, 0, 0, 1, 0x67, 0x42, 0xe0, 0x1f, 0, 0, 0, 1, 0x65, 0x88, 0x84],
+        annex_b: vec![
+            0, 0, 0, 1, 0x67, 0x42, 0xe0, 0x1f, 0, 0, 0, 1, 0x65, 0x88, 0x84,
+        ],
     });
     let _ = media_tx_feed.send(MediaEvent::AudioOpus {
         pts_us: 1000,
@@ -715,12 +767,20 @@ async fn signaling_loop_enforces_challenge_auth_ice_and_revocation() {
     });
     let mut got_kinds = Vec::new();
     for _ in 0..2 {
-        if let Ok(Some(kind)) = tokio::time::timeout(std::time::Duration::from_secs(3), track_rx.recv()).await {
+        if let Ok(Some(kind)) =
+            tokio::time::timeout(std::time::Duration::from_secs(3), track_rx.recv()).await
+        {
             got_kinds.push(kind);
         }
     }
-    assert!(got_kinds.iter().any(|k| k == "video"), "expected video RTP packet, got {got_kinds:?}");
-    assert!(got_kinds.iter().any(|k| k == "audio"), "expected audio RTP packet, got {got_kinds:?}");
+    assert!(
+        got_kinds.iter().any(|k| k == "video"),
+        "expected video RTP packet, got {got_kinds:?}"
+    );
+    assert!(
+        got_kinds.iter().any(|k| k == "audio"),
+        "expected audio RTP packet, got {got_kinds:?}"
+    );
 
     ctrl_dc
         .send(

@@ -188,7 +188,10 @@ impl LedgerStore {
         Ok(Self { conn })
     }
 
-    pub fn upsert_trusted_device(&mut self, device: &TrustedDeviceRecord) -> Result<(), LedgerError> {
+    pub fn upsert_trusted_device(
+        &mut self,
+        device: &TrustedDeviceRecord,
+    ) -> Result<(), LedgerError> {
         self.conn.execute(
             "INSERT INTO trusted_devices (device_id, name, platform, pubkey_pem, created_at, last_seen_at, revoked)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
@@ -324,18 +327,25 @@ impl LedgerStore {
 
         match row {
             None => Ok(None),
-            Some((profile_id, device_key, orient_s, base_width, aspect_w, aspect_h, font_step, behavior)) => {
-                Ok(Some(VirtualScreenProfileRecord {
-                    profile_id,
-                    device_key,
-                    orientation: orientation_from_str(&orient_s)?,
-                    base_width,
-                    aspect_w,
-                    aspect_h,
-                    font_step,
-                    behavior,
-                }))
-            }
+            Some((
+                profile_id,
+                device_key,
+                orient_s,
+                base_width,
+                aspect_w,
+                aspect_h,
+                font_step,
+                behavior,
+            )) => Ok(Some(VirtualScreenProfileRecord {
+                profile_id,
+                device_key,
+                orientation: orientation_from_str(&orient_s)?,
+                base_width,
+                aspect_w,
+                aspect_h,
+                font_step,
+                behavior,
+            })),
         }
     }
 
@@ -487,7 +497,10 @@ impl LedgerStore {
                 deferred_at,
             ],
         )?;
-        tx.execute("DELETE FROM placed_windows WHERE id = ?1", params![record.id])?;
+        tx.execute(
+            "DELETE FROM placed_windows WHERE id = ?1",
+            params![record.id],
+        )?;
         tx.commit()?;
         Ok(())
     }
@@ -526,8 +539,10 @@ impl LedgerStore {
             )
             .optional()?;
         if let Some(rec) = &found {
-            self.conn
-                .execute("DELETE FROM deferred_windows WHERE id = ?1", params![rec.id])?;
+            self.conn.execute(
+                "DELETE FROM deferred_windows WHERE id = ?1",
+                params![rec.id],
+            )?;
         }
         Ok(found)
     }
@@ -626,8 +641,12 @@ mod tests {
             updated_at: 2002,
         };
 
-        store.record_window_placement_atomic(99, &win_a, &modes).unwrap();
-        store.record_window_placement_atomic(99, &win_b, &[]).unwrap();
+        store
+            .record_window_placement_atomic(99, &win_a, &modes)
+            .unwrap();
+        store
+            .record_window_placement_atomic(99, &win_b, &[])
+            .unwrap();
 
         let plan = store.build_recovery_plan().unwrap();
         assert_eq!(
@@ -699,7 +718,12 @@ mod tests {
         } else {
             panic!("expected RestoreWindowFrame");
         }
-        assert!(store.take_matching_deferred_window(700, 540.0, 1140.0).unwrap().is_none());
+        assert!(
+            store
+                .take_matching_deferred_window(700, 540.0, 1140.0)
+                .unwrap()
+                .is_none()
+        );
         let restored = store
             .take_matching_deferred_window(700, 1000.0, 700.0)
             .unwrap()

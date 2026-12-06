@@ -96,7 +96,8 @@ impl RsdeskAuth {
             let res = client::block_on_future(client::list_online_hosts(&signal_url));
             let _ = tx.send(res);
         });
-        rx.await.map_err(|_| "host list task cancelled".to_string())?
+        rx.await
+            .map_err(|_| "host list task cancelled".to_string())?
     }
 
     /// Submits a 6-digit pairing request to the target Mac over the signaling relay.
@@ -450,7 +451,11 @@ impl RsdeskSession {
         unsafe {
             mac_ffi::rsdesk_mac_shortcut_configure(
                 enabled,
-                if enabled { Some(on_mac_shortcut_forwarded) } else { None },
+                if enabled {
+                    Some(on_mac_shortcut_forwarded)
+                } else {
+                    None
+                },
                 std::ptr::null_mut(),
             );
         }

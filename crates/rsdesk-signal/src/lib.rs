@@ -135,7 +135,10 @@ async fn ice_config(
         .unwrap_or_default()
         .as_secs();
 
-    let turn = match (&state.config.turn_shared_secret, state.config.turn_urls.is_empty()) {
+    let turn = match (
+        &state.config.turn_shared_secret,
+        state.config.turn_urls.is_empty(),
+    ) {
         (Some(secret), false) => {
             let creds = mint_turn_credentials(secret, &user, now, state.config.turn_ttl_secs);
             vec![TurnServerEntry {
@@ -154,10 +157,7 @@ async fn ice_config(
     }))
 }
 
-async fn ws_handler(
-    State(state): State<AppState>,
-    ws: WebSocketUpgrade,
-) -> impl IntoResponse {
+async fn ws_handler(State(state): State<AppState>, ws: WebSocketUpgrade) -> impl IntoResponse {
     ws.on_upgrade(move |socket| handle_ws_socket(state, socket))
 }
 
@@ -214,7 +214,12 @@ async fn forward_to_controller(
             }
         }
         None => {
-            send_error(tx, "controller_offline", "target controller is not connected").await;
+            send_error(
+                tx,
+                "controller_offline",
+                "target controller is not connected",
+            )
+            .await;
         }
     }
 }
@@ -252,11 +257,12 @@ async fn handle_ws_socket(state: AppState, mut socket: WebSocket) {
                             continue;
                         }
                         let mut hosts = state.hosts.write().await;
-                        if let Some(existing) = hosts.get(host_id) {
-                            if !existing.tx.same_channel(&tx) && !existing.tx.is_closed() {
-                                send_error(&tx, "host_conflict", "host_id already registered").await;
-                                continue;
-                            }
+                        if let Some(existing) = hosts.get(host_id)
+                            && !existing.tx.same_channel(&tx)
+                            && !existing.tx.is_closed()
+                        {
+                            send_error(&tx, "host_conflict", "host_id already registered").await;
+                            continue;
                         }
                         role = PeerRole::Host(host_id.clone());
                         hosts.insert(

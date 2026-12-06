@@ -4,6 +4,30 @@ set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)"
 IOS_DIR="$ROOT_DIR/apps/ios"
 
+RUN_XCODEBUILD="${RSDESK_IOS_XCODEBUILD:-0}"
+CODESIGNING="${RSDESK_IOS_CODESIGNING:-NO}"
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --xcode)
+      RUN_XCODEBUILD=1
+      shift
+      ;;
+    *)
+      echo "Unknown option: $1 (expected --xcode)" >&2
+      exit 2
+      ;;
+  esac
+done
+
+case "$CODESIGNING" in
+  NO|YES) ;;
+  *)
+    echo "Invalid RSDESK_IOS_CODESIGNING=$CODESIGNING (expected NO or YES)" >&2
+    exit 2
+    ;;
+esac
+
 swift test --package-path "$IOS_DIR"
 
 SDK="$(xcrun --sdk iphoneos --show-sdk-path)"
@@ -14,23 +38,39 @@ xcrun --sdk iphoneos swiftc \
   -target arm64-apple-ios15.0 \
   -sdk "$SDK" \
   -parse-as-library \
-  -module-name RSDeskIOSCore \
-  -emit-module -emit-module-path "$OUT/RSDeskIOSCore.swiftmodule" \
-  -emit-library -static -o "$OUT/libRSDeskIOSCore.a" \
-  "$IOS_DIR/Sources/RSDeskIOSCore/IOSCore.swift"
-
-xcrun --sdk iphoneos swiftc \
-  -target arm64-apple-ios15.0 \
-  -sdk "$SDK" \
-  -parse-as-library \
   -module-name RSDesk \
-  -I "$OUT" \
-  -L "$OUT" -lRSDeskIOSCore \
   -F "$IOS_DIR/Frameworks/NativeShell.xcframework/ios-arm64" \
   -F "$IOS_DIR/Frameworks/WebRTC.xcframework/ios-arm64" \
   -Xlinker -rpath -Xlinker @executable_path/Frameworks \
+  -framework Network \
+  -framework CoreTelephony \
   -lc++ \
+  "$IOS_DIR/Sources/RSDeskIOSCore/IOSCore.swift" \
   "$IOS_DIR"/Sources/RSDeskIOS/*.swift \
   -emit-executable -o "$OUT/RSDesk"
 
 file "$OUT/RSDesk"
+
+if [[ "$RUN_XCODEBUILD" -eq 1 ]]; then
+  if [[ "$CODESIGNING" == "NO" ]]; then
+    xcodebuild \
+      -project "$IOS_DIR/RSDesk.xcodeproj" \
+      -scheme RSDesk \
+      -sdk iphoneos \
+      -destination 'generic/platform=iOS' \
+      -configuration Debug \
+      CODE_SIGNING_ALLOWED=NO \
+      CODE_SIGNING_REQUIRED=NO \
+      CODE_SIGN_IDENTITY="" \
+      build
+  else
+    xcodebuild \
+      -project "$IOS_DIR/RSDesk.xcodeproj" \
+      -scheme RSDesk \
+      -sdk iphoneos \
+      -destination 'generic/platform=iOS' \
+      -configuration Debug \
+      CODE_SIGNING_ALLOWED=YES \
+      build
+  fi
+fi

@@ -74,7 +74,11 @@ pub trait SystemBridge: Send + Sync {
         virtual_display_id: Option<u32>,
     ) -> Result<Vec<WindowSnapshot>, DaemonError>;
     fn display_bounds(&self, display_id: u32) -> Result<DisplayRect, DaemonError>;
-    fn create_virtual_display(&self, plan: &DisplayModePlan, name: &str) -> Result<u32, DaemonError>;
+    fn create_virtual_display(
+        &self,
+        plan: &DisplayModePlan,
+        name: &str,
+    ) -> Result<u32, DaemonError>;
     fn reshape_virtual_display(
         &self,
         display_id: u32,
@@ -94,8 +98,12 @@ pub trait SystemBridge: Send + Sync {
     fn retire_virtual_display(&self, screen_id: u32) -> Result<bool, DaemonError>;
     fn inject_action(&self, action: &InjectedAction) -> Result<(), DaemonError>;
     fn start_media(&self, display_id: u32, width: u32, height: u32) -> Result<(), DaemonError>;
-    fn reconfigure_media(&self, display_id: u32, width: u32, height: u32)
-    -> Result<(), DaemonError>;
+    fn reconfigure_media(
+        &self,
+        display_id: u32,
+        width: u32,
+        height: u32,
+    ) -> Result<(), DaemonError>;
     fn stop_media(&self) -> Result<(), DaemonError>;
     fn set_clipboard(&self, text: &str) -> Result<(), DaemonError>;
     fn release_stuck_inputs_on_recovery(&self) -> Result<(), DaemonError>;
@@ -133,11 +141,7 @@ pub struct HostDaemon {
 }
 
 impl HostDaemon {
-    pub fn new(
-        ledger: LedgerStore,
-        identity: HostIdentity,
-        bridge: Arc<dyn SystemBridge>,
-    ) -> Self {
+    pub fn new(ledger: LedgerStore, identity: HostIdentity, bridge: Arc<dyn SystemBridge>) -> Self {
         Self {
             ledger: Arc::new(Mutex::new(ledger)),
             identity,
@@ -220,7 +224,9 @@ impl HostDaemon {
         authenticated: bool,
     ) -> Result<SessionDirective, DaemonError> {
         if !authenticated {
-            return Err(DaemonError::Auth("unauthenticated controller handshake".into()));
+            return Err(DaemonError::Auth(
+                "unauthenticated controller handshake".into(),
+            ));
         }
         self.require_permissions()?;
 
@@ -251,7 +257,9 @@ impl HostDaemon {
                 self.active_rect = Some(self.bridge.display_bounds(did)?);
                 self.bridge.reconfigure_media(did, ew, eh)?;
             } else {
-                let did = self.bridge.create_virtual_display(&plan, "RSDesk Display")?;
+                let did = self
+                    .bridge
+                    .create_virtual_display(&plan, "RSDesk Display")?;
                 self.active_virtual_display = Some(did);
                 self.active_rect = Some(self.bridge.display_bounds(did)?);
                 self.bridge.start_media(did, ew, eh)?;
@@ -286,7 +294,11 @@ impl HostDaemon {
             .find(|w| w.window_id == window_id)
             .ok_or(DaemonError::WindowNotFound(window_id))?;
         let modes = self.bridge.list_display_modes()?;
-        let ts = if now_unix > 0 { now_unix } else { current_unix_secs() };
+        let ts = if now_unix > 0 {
+            now_unix
+        } else {
+            current_unix_secs()
+        };
         let record = PlacedWindowRecord {
             id: format!("win-{window_id}"),
             screen_id,
@@ -305,11 +317,13 @@ impl HostDaemon {
             let mut ledger = self.ledger.lock().unwrap();
             ledger.record_window_placement_atomic(screen_id, &record, &modes)?;
         }
-        let moved = self
-            .bridge
-            .move_window(win.pid, window_id, screen_id, 28.0, font_delta as i32)?;
+        let moved =
+            self.bridge
+                .move_window(win.pid, window_id, screen_id, 28.0, font_delta as i32)?;
         if !moved {
-            return Err(DaemonError::Bridge("failed to move window to virtual display".into()));
+            return Err(DaemonError::Bridge(
+                "failed to move window to virtual display".into(),
+            ));
         }
         Ok(())
     }
@@ -370,7 +384,10 @@ impl HostDaemon {
     pub fn poll_lock_state(&mut self) -> Result<Option<ControlMessage>, DaemonError> {
         let perms = self.bridge.check_permissions()?;
         let changed = self.session.on_host_lock_changed(perms.screen_locked);
-        if matches!(changed, Some(ControlMessage::SessionLocked { locked: true })) {
+        if matches!(
+            changed,
+            Some(ControlMessage::SessionLocked { locked: true })
+        ) {
             for act in self.input.release_all() {
                 let _ = self.bridge.inject_action(&act);
             }

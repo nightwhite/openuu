@@ -1,5 +1,7 @@
 import Foundation
+#if canImport(RSDeskIOSCore)
 import RSDeskIOSCore
+#endif
 @preconcurrency import WebRTC
 
 @MainActor

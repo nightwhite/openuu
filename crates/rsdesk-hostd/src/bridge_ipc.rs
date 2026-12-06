@@ -134,22 +134,20 @@ impl SubprocessSystemBridge {
                 } else if let Ok(ev) = serde_json::from_str::<RawBridgeEvent>(&line) {
                     match ev.event.as_str() {
                         "video_frame" => {
-                            if let (Some(pts), Some(b64)) = (ev.pts_us, ev.h264_b64) {
-                                if let (Ok(pts_us), Ok(annex_b)) =
+                            if let (Some(pts), Some(b64)) = (ev.pts_us, ev.h264_b64)
+                                && let (Ok(pts_us), Ok(annex_b)) =
                                     (pts.parse::<i64>(), STANDARD.decode(b64))
-                                {
-                                    let _ = media_reader
-                                        .send(MediaEvent::VideoH264 { pts_us, annex_b });
-                                }
+                            {
+                                let _ =
+                                    media_reader.send(MediaEvent::VideoH264 { pts_us, annex_b });
                             }
                         }
                         "audio_opus" => {
-                            if let (Some(pts), Some(b64)) = (ev.pts_us, ev.opus_b64) {
-                                if let (Ok(pts_us), Ok(opus)) =
+                            if let (Some(pts), Some(b64)) = (ev.pts_us, ev.opus_b64)
+                                && let (Ok(pts_us), Ok(opus)) =
                                     (pts.parse::<i64>(), STANDARD.decode(b64))
-                                {
-                                    let _ = media_reader.send(MediaEvent::AudioOpus { pts_us, opus });
-                                }
+                            {
+                                let _ = media_reader.send(MediaEvent::AudioOpus { pts_us, opus });
                             }
                         }
                         "media_error" => {
@@ -199,8 +197,8 @@ impl SubprocessSystemBridge {
     fn send_fire_and_forget(&self, mut payload: Value) -> Result<(), DaemonError> {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         payload["id"] = json!(id);
-        let mut line = serde_json::to_string(&payload)
-            .map_err(|e| DaemonError::Bridge(e.to_string()))?;
+        let mut line =
+            serde_json::to_string(&payload).map_err(|e| DaemonError::Bridge(e.to_string()))?;
         line.push('\n');
         self.write_line_supervised(&line)
     }
@@ -211,8 +209,8 @@ impl SubprocessSystemBridge {
         let (tx, rx) = mpsc::channel();
         self.pending.lock().unwrap().insert(id, tx);
 
-        let mut line = serde_json::to_string(&payload)
-            .map_err(|e| DaemonError::Bridge(e.to_string()))?;
+        let mut line =
+            serde_json::to_string(&payload).map_err(|e| DaemonError::Bridge(e.to_string()))?;
         line.push('\n');
         if let Err(e) = self.write_line_supervised(&line) {
             self.pending.lock().unwrap().remove(&id);
@@ -302,7 +300,11 @@ impl SystemBridge for SubprocessSystemBridge {
         serde_json::from_value(val).map_err(|e| DaemonError::Bridge(e.to_string()))
     }
 
-    fn create_virtual_display(&self, plan: &DisplayModePlan, name: &str) -> Result<u32, DaemonError> {
+    fn create_virtual_display(
+        &self,
+        plan: &DisplayModePlan,
+        name: &str,
+    ) -> Result<u32, DaemonError> {
         let (modes, target_h, max_w, max_h) = modes_from_plan(plan);
         let val = self
             .call(json!({
@@ -334,7 +336,7 @@ impl SystemBridge for SubprocessSystemBridge {
                 "targetWidth": plan.base_width,
                 "targetHeight": target_h,
             }))?
-            .unwrap_or_else(|| json!(false));
+            .unwrap_or(Value::Bool(false));
         if val.as_bool() == Some(true) {
             Ok(())
         } else {
@@ -359,7 +361,7 @@ impl SystemBridge for SubprocessSystemBridge {
                 "bottomSafeInset": bottom_inset,
                 "fontSteps": font_steps,
             }))?
-            .unwrap_or_else(|| json!(false));
+            .unwrap_or(Value::Bool(false));
         Ok(val.as_bool().unwrap_or(false))
     }
 
@@ -388,7 +390,7 @@ impl SystemBridge for SubprocessSystemBridge {
                     "wasMinimized": record.was_minimized,
                 }
             }))?
-            .unwrap_or_else(|| json!(false));
+            .unwrap_or(Value::Bool(false));
         Ok(val.as_bool().unwrap_or(false))
     }
 
@@ -400,7 +402,7 @@ impl SystemBridge for SubprocessSystemBridge {
                 "op": "restore_display_mode",
                 "savedMode": parsed,
             }))?
-            .unwrap_or_else(|| json!(false));
+            .unwrap_or(Value::Bool(false));
         Ok(val.as_bool().unwrap_or(false))
     }
 
@@ -410,7 +412,7 @@ impl SystemBridge for SubprocessSystemBridge {
                 "op": "retire_virtual_display",
                 "displayID": screen_id,
             }))?
-            .unwrap_or_else(|| json!(false));
+            .unwrap_or(Value::Bool(false));
         Ok(val.as_bool().unwrap_or(false))
     }
 

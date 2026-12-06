@@ -7,9 +7,7 @@ use std::sync::{Mutex, OnceLock};
 
 use nsh_core::JsonValue;
 use nsh_platform_macos::{
-    ComponentContext, NativeComponent,
-    objc2::rc::Retained,
-    objc2_app_kit::NSView,
+    ComponentContext, NativeComponent, objc2::rc::Retained, objc2_app_kit::NSView,
 };
 
 use crate::mac_ffi;
@@ -66,9 +64,14 @@ impl NativeComponent for RsdeskVideoView {
 
     fn set_prop(&mut self, name: &str, value: Option<&JsonValue>) {
         if name == "streamId" {
-            let next_id = value.and_then(JsonValue::as_str).unwrap_or_default().to_owned();
+            let next_id = value
+                .and_then(JsonValue::as_str)
+                .unwrap_or_default()
+                .to_owned();
             let mut map = handles_map().lock().unwrap();
-            if !self.stream_id.is_empty() && map.get(&self.stream_id).copied() == Some(self.native_handle as usize) {
+            if !self.stream_id.is_empty()
+                && map.get(&self.stream_id).copied() == Some(self.native_handle as usize)
+            {
                 map.remove(&self.stream_id);
             }
             self.stream_id = next_id;
@@ -84,7 +87,10 @@ pub(crate) fn register(components: &nsh_platform_macos::Components) {
         NAME,
         Rc::new(|_ctx: ComponentContext| -> Box<dyn NativeComponent> {
             let native_handle = unsafe { mac_ffi::rsdesk_mac_video_view_create() };
-            assert!(!native_handle.is_null(), "rsdesk_mac_video_view_create returned null");
+            assert!(
+                !native_handle.is_null(),
+                "rsdesk_mac_video_view_create returned null"
+            );
             let raw_view = unsafe { mac_ffi::rsdesk_mac_video_view_get_nsview(native_handle) };
             let view = unsafe { Retained::retain(raw_view as *mut NSView) }
                 .expect("valid NativeH264DisplayView NSView");

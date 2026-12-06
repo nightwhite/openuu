@@ -1,0 +1,142 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+TMP_DIR="$(mktemp -d)"
+trap 'rm -rf "$TMP_DIR"' EXIT
+
+fail() {
+  echo "FAIL: $*" >&2
+  exit 1
+}
+
+assert_contains() {
+  local haystack="$1" needle="$2" label="$3"
+  if [[ "$haystack" != *"$needle"* ]]; then
+    fail "$label: expected '$needle' in output, got: $haystack"
+  fi
+}
+
+echo "[1/5] Syntax check all build scripts..."
+for s in \
+  "$ROOT_DIR/apps/macos/scripts/package-macos.sh" \
+  "$ROOT_DIR/apps/android/scripts/build-android-deps.sh" \
+  "$ROOT_DIR/apps/ios/scripts/build-ios-deps.sh" \
+  "$ROOT_DIR/apps/ios/scripts/verify-ios-build.sh"; do
+  bash -n "$s"
+done
+
+echo "[2/5] Verify --locked on every cargo invocation and zero silent SKIPPED..."
+for s in \
+  "$ROOT_DIR/apps/macos/scripts/package-macos.sh" \
+  "$ROOT_DIR/apps/android/scripts/build-android-deps.sh" \
+  "$ROOT_DIR/apps/ios/scripts/build-ios-deps.sh"; do
+  while IFS= read -r line; do
+    if [[ "$line" != *"--locked"* ]]; then
+      fail "$s has unlocked cargo command: $line"
+    fi
+  done < <(grep -E 'cargo (build|run)' "$s")
+  if ! grep -q "ui/node_modules/lucide/dist/esm/lucide.mjs" "$s"; then
+    fail "$s missing ui/node_modules/lucide preflight check"
+  fi
+done
+
+if grep -q "Skipping nsh.aar build" "$ROOT_DIR/apps/android/scripts/build-android-deps.sh"; then
+  fail "build-android-deps.sh still contains silent Skipping nsh.aar fallback"
+fi
+if ! grep -q -- "--no-dev" "$ROOT_DIR/apps/android/scripts/build-android-deps.sh"; then
+  fail "build-android-deps.sh missing --no-dev support"
+fi
+
+echo "[3/5] Verify build-android-deps.sh fails fast when ANDROID_HOME is unset (even on clean checkout without node_modules)..."
+mkdir -p "$TMP_DIR/clean-checkout/apps/android/scripts" "$TMP_DIR/clean-checkout/ui"
+cp "$ROOT_DIR/apps/android/scripts/build-android-deps.sh" "$TMP_DIR/clean-checkout/apps/android/scripts/"
+set +e
+ERR_ANDROID="$(env -u ANDROID_HOME -u ANDROID_SDK_ROOT bash "$TMP_DIR/clean-checkout/apps/android/scripts/build-android-deps.sh" 2>&1)"
+RC_ANDROID=$?
+set -e
+[[ "$RC_ANDROID" -ne 0 ]] || fail "build-android-deps.sh succeeded with ANDROID_HOME unset"
+assert_contains "$ERR_ANDROID" "ANDROID_HOME" "missing ANDROID_HOME message on clean checkout"
+
+set +e
+ERR_ANDROID_NODEV="$(env -u ANDROID_HOME -u ANDROID_SDK_ROOT bash "$ROOT_DIR/apps/android/scripts/build-android-deps.sh" --no-dev 2>&1)"
+RC_ANDROID_NODEV=$?
+set -e
+[[ "$RC_ANDROID_NODEV" -ne 0 ]] || fail "build-android-deps.sh --no-dev succeeded with ANDROID_HOME unset"
+assert_contains "$ERR_ANDROID_NODEV" "ANDROID_HOME" "missing ANDROID_HOME with --no-dev"
+
+set +e
+bash "$ROOT_DIR/apps/android/scripts/build-android-deps.sh" --unknown-flag >/dev/null 2>&1
+RC_ANDROID_FLAG=$?
+set -e
+[[ "$RC_ANDROID_FLAG" -ne 0 ]] || fail "build-android-deps.sh accepted unknown flag"
+
+echo "[4/5] Verify verify-ios-build.sh flag & codesigning contracts..."
+if ! grep -q -- "--xcode" "$ROOT_DIR/apps/ios/scripts/verify-ios-build.sh"; then
+  fail "verify-ios-build.sh missing --xcode support"
+fi
+if ! grep -q "CODE_SIGNING_ALLOWED=NO" "$ROOT_DIR/apps/ios/scripts/verify-ios-build.sh"; then
+  fail "verify-ios-build.sh missing unsigned CODE_SIGNING_ALLOWED=NO configuration"
+fi
+if ! grep -q -- "-framework Network" "$ROOT_DIR/apps/ios/scripts/verify-ios-build.sh"; then
+  fail "verify-ios-build.sh missing -framework Network link flag for NativeShell.xcframework"
+fi
+if ! grep -q -- "-framework CoreTelephony" "$ROOT_DIR/apps/ios/scripts/verify-ios-build.sh"; then
+  fail "verify-ios-build.sh missing -framework CoreTelephony link flag for NativeShell.xcframework"
+fi
+python3 - "$ROOT_DIR/apps/ios/RSDesk.xcodeproj/project.pbxproj" <<'PY'
+import re, sys
+text = open(sys.argv[1], encoding="utf-8").read()
+blocks = re.findall(r"OTHER_LDFLAGS\s*=\s*\((.*?)\);", text, flags=re.S)
+assert len(blocks) >= 2, f"Expected Debug and Release OTHER_LDFLAGS blocks, found {len(blocks)}"
+for idx, block in enumerate(blocks):
+    for fw in ("Network", "CoreTelephony"):
+        assert re.search(rf'"-framework",\s*"{fw}"', block), (
+            f"project.pbxproj OTHER_LDFLAGS block #{idx} missing -framework {fw}"
+        )
+PY
+python3 - "$ROOT_DIR/apps/ios/Sources/RSDeskIOS" <<'PY'
+import glob, os, sys
+for path in sorted(glob.glob(os.path.join(sys.argv[1], "*.swift"))):
+    lines = open(path, encoding="utf-8").read().splitlines()
+    for i, line in enumerate(lines):
+        if line.strip() == "import RSDeskIOSCore":
+            prev = lines[i - 1].strip() if i > 0 else ""
+            assert prev == "#if canImport(RSDeskIOSCore)", (
+                f"{path}:{i + 1} has unguarded 'import RSDeskIOSCore' (breaks single-target Xcode project)"
+            )
+PY
+if grep -q "SKIPPED" "$ROOT_DIR/apps/ios/scripts/verify-ios-build.sh"; then
+  fail "verify-ios-build.sh must not silently print SKIPPED"
+fi
+set +e
+bash "$ROOT_DIR/apps/ios/scripts/verify-ios-build.sh" --unknown-flag >/dev/null 2>&1
+RC_IOS_FLAG=$?
+set -e
+[[ "$RC_IOS_FLAG" -ne 0 ]] || fail "verify-ios-build.sh accepted unknown flag"
+
+set +e
+ERR_IOS_SIGN="$(RSDESK_IOS_CODESIGNING=INVALID bash "$ROOT_DIR/apps/ios/scripts/verify-ios-build.sh" --xcode 2>&1)"
+RC_IOS_SIGN=$?
+set -e
+[[ "$RC_IOS_SIGN" -ne 0 ]] || fail "verify-ios-build.sh accepted invalid RSDESK_IOS_CODESIGNING"
+
+echo "[5/5] Verify scripts fail fast on missing ui/node_modules/lucide..."
+mkdir -p "$TMP_DIR/apps/macos/scripts" "$TMP_DIR/apps/android/scripts" "$TMP_DIR/apps/ios/scripts" "$TMP_DIR/ui"
+cp "$ROOT_DIR/apps/macos/scripts/package-macos.sh" "$TMP_DIR/apps/macos/scripts/"
+cp "$ROOT_DIR/apps/android/scripts/build-android-deps.sh" "$TMP_DIR/apps/android/scripts/"
+cp "$ROOT_DIR/apps/ios/scripts/build-ios-deps.sh" "$TMP_DIR/apps/ios/scripts/"
+
+for s in \
+  "$TMP_DIR/apps/macos/scripts/package-macos.sh" \
+  "$TMP_DIR/apps/android/scripts/build-android-deps.sh" \
+  "$TMP_DIR/apps/ios/scripts/build-ios-deps.sh"; do
+  set +e
+  ERR_LUCIDE="$(ANDROID_HOME="$TMP_DIR" bash "$s" 2>&1)"
+  RC_LUCIDE=$?
+  set -e
+  [[ "$RC_LUCIDE" -ne 0 ]] || fail "$s succeeded despite missing ui/node_modules/lucide"
+  assert_contains "$ERR_LUCIDE" "npm ci --prefix ui" "$s missing lucide remediation"
+done
+
+echo "build_scripts_test.sh: ALL PASSED"

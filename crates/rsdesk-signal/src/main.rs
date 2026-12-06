@@ -19,7 +19,9 @@ async fn main() -> anyhow::Result<()> {
         .filter(|s| !s.trim().is_empty())
         .map(|s| s.trim().to_string())
         .collect();
-    let turn_shared_secret = std::env::var("RSDESK_TURN_SECRET").ok().filter(|s| !s.is_empty());
+    let turn_shared_secret = std::env::var("RSDESK_TURN_SECRET")
+        .ok()
+        .filter(|s| !s.is_empty());
     let turn_ttl_secs = std::env::var("RSDESK_TURN_TTL")
         .ok()
         .and_then(|s| s.parse().ok())

@@ -1,0 +1,382 @@
+name: CI
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_INCREMENTAL: "0"
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_TERM_COLOR: always
+
+jobs:
+  rust-core:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Verify test orchestrator, build scripts, and workflow contracts
+        run: |
+          bash scripts/tests/verify_runner_test.sh
+          bash scripts/tests/build_scripts_test.sh
+          python3 scripts/tests/check_workflows.py
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository) }}
+
+      - name: Run Rust core lint, unit tests, and signal live smoke
+        run: bash scripts/verify-e2e.sh --profile ci-linux-core
+
+  ui-and-nsh-ext:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      RUSTFLAGS: "-C debuginfo=0"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: true
+
+      - name: Free disk space on runner
+        run: |
+          set -euo pipefail
+          df -h /
+          sudo rm -rf \
+            /usr/share/dotnet \
+            /usr/local/lib/android \
+            /opt/ghc \
+            /usr/local/.ghcup \
+            /usr/local/share/boost \
+            /opt/hostedtoolcache/CodeQL
+          df -h /
+
+      - name: Install bindgen clang dependencies
+        run: sudo apt-get update && sudo apt-get install -y clang libclang-dev pkg-config
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: ui/package-lock.json
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository) }}
+          workspaces: |
+            crates/rsdesk-nsh-ext -> target
+            reference/nsh -> target
+
+      - name: Cache NSH UI Rust workspace target
+        uses: actions/cache@v4
+        with:
+          path: ui/target
+          key: ${{ runner.os }}-${{ github.job }}-nsh-ui-target-${{ hashFiles('crates/rsdesk-nsh-ext/Cargo.lock', 'reference/nsh/Cargo.lock', 'ui/nsh.json') }}
+          restore-keys: |
+            ${{ runner.os }}-${{ github.job }}-nsh-ui-target-
+
+      - name: Install UI dependencies
+        run: npm ci --prefix ui
+
+      - name: Run NSH extension lint, unit tests, and UI verification
+        run: bash scripts/verify-e2e.sh --profile ci-ui
+
+  signal-container:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: docker/setup-buildx-action@v3
+
+      - name: Build rsdesk-signal container image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: deploy/coturn/Dockerfile.signal
+          load: true
+          tags: rsdesk-signal:ci
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Verify rsdesk-signal container /healthz
+        run: |
+          set -euo pipefail
+          cname="rsdesk-signal-ci-${GITHUB_RUN_ID}"
+          trap 'docker rm -f "$cname" >/dev/null 2>&1 || true' EXIT
+          docker run -d --name "$cname" -p 127.0.0.1:8443:8443 \
+            -e RSDESK_SIGNAL_BIND=0.0.0.0:8443 \
+            -e RSDESK_TURN_SECRET=ci-smoke-secret \
+            -e RSDESK_STUN_URLS=stun:127.0.0.1:3478 \
+            rsdesk-signal:ci
+          ok=0
+          for _ in $(seq 1 40); do
+            if curl -sf --connect-timeout 1 --max-time 2 http://127.0.0.1:8443/healthz | grep -q "ok"; then
+              ok=1
+              break
+            fi
+            sleep 0.2
+          done
+          if [[ "$ok" -ne 1 ]]; then
+            docker logs "$cname" || true
+            exit 1
+          fi
+
+  macos-app:
+    needs: [rust-core, ui-and-nsh-ext]
+    runs-on: macos-15
+    timeout-minutes: 75
+    env:
+      RUSTFLAGS: "-C debuginfo=0"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: true
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: ui/package-lock.json
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository) }}
+          workspaces: |
+            . -> target
+            crates/rsdesk-nsh-ext -> target
+            reference/nsh -> target
+
+      - name: Cache NSH UI Rust workspace target
+        uses: actions/cache@v4
+        with:
+          path: ui/target
+          key: ${{ runner.os }}-${{ github.job }}-nsh-ui-target-${{ hashFiles('crates/rsdesk-nsh-ext/Cargo.lock', 'reference/nsh/Cargo.lock', 'ui/nsh.json') }}
+          restore-keys: |
+            ${{ runner.os }}-${{ github.job }}-nsh-ui-target-
+
+      - name: Cache SwiftPM build directories
+        uses: actions/cache@v4
+        with:
+          path: |
+            bridges/macos-host/.build
+            apps/macos/.build
+          key: ${{ runner.os }}-swiftpm-${{ hashFiles('bridges/macos-host/Package.swift', 'apps/macos/Package.swift') }}
+
+      - name: Install UI dependencies
+        run: npm ci --prefix ui
+
+      - name: Run macOS CI profile
+        run: bash scripts/verify-e2e.sh --profile ci-macos
+
+      - name: Archive RSDesk.app
+        run: tar -czf build/macos/RSDesk-macos-arm64.tar.gz -C build/macos RSDesk.app
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: rsdesk-macos-app
+          path: build/macos/RSDesk-macos-arm64.tar.gz
+          retention-days: 7
+
+  ios-app:
+    needs: [rust-core, ui-and-nsh-ext]
+    runs-on: macos-15
+    timeout-minutes: 75
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: true
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: ui/package-lock.json
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-ios, aarch64-apple-ios-sim
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository) }}
+          workspaces: reference/nsh -> target
+
+      - name: Cache NSH UI Rust workspace target
+        uses: actions/cache@v4
+        with:
+          path: ui/target
+          key: ${{ runner.os }}-${{ github.job }}-nsh-ui-target-${{ hashFiles('crates/rsdesk-nsh-ext/Cargo.lock', 'reference/nsh/Cargo.lock', 'ui/nsh.json') }}
+          restore-keys: |
+            ${{ runner.os }}-${{ github.job }}-nsh-ui-target-
+
+      - name: Cache iOS WebRTC.xcframework
+        uses: actions/cache@v4
+        with:
+          path: apps/ios/Frameworks/WebRTC.xcframework
+          key: ios-webrtc-dd26ba28fb9c8dbc82f4be3085e8d112a4e2a4e654e1786a9977a748c24c4912
+
+      - name: Install UI dependencies
+        run: npm ci --prefix ui
+
+      - name: Run iOS CI profile (unsigned xcodebuild)
+        run: bash scripts/verify-e2e.sh --profile ci-ios
+
+      - name: Package unsigned iOS .app artifact
+        run: |
+          set -euo pipefail
+          mkdir -p build/ios
+          APP_PATH="$(find "$HOME/Library/Developer/Xcode/DerivedData" -maxdepth 5 -path '*/Build/Products/Debug-iphoneos/RSDesk.app' -print -quit)"
+          test -d "$APP_PATH"
+          tar -czf build/ios/RSDesk-ios-unsigned.tar.gz -C "$(dirname "$APP_PATH")" RSDesk.app
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: rsdesk-ios-unsigned
+          path: build/ios/RSDesk-ios-unsigned.tar.gz
+          retention-days: 7
+
+  android-app:
+    needs: [rust-core, ui-and-nsh-ext]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 75
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: true
+
+      - name: Free disk space on runner
+        run: |
+          set -euo pipefail
+          df -h /
+          sudo rm -rf \
+            /usr/share/dotnet \
+            /opt/ghc \
+            /usr/local/.ghcup \
+            /usr/local/share/boost \
+            /opt/hostedtoolcache/CodeQL
+          df -h /
+
+      - name: Install bindgen clang dependencies
+        run: sudo apt-get update && sudo apt-get install -y clang libclang-dev
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Ensure Android SDK platform, build-tools, and NDK
+        run: |
+          set -euo pipefail
+          SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          sdkmanager="$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager"
+          if [[ ! -x "$sdkmanager" ]]; then
+            for cand in "$SDK_ROOT"/cmdline-tools/latest/bin/sdkmanager*; do
+              if [[ -x "$cand" ]]; then
+                sdkmanager="$cand"
+                break
+              fi
+            done
+          fi
+          test -x "$sdkmanager"
+          if [[ ! -f "$SDK_ROOT/platforms/android-35/android.jar" || ! -d "$SDK_ROOT/build-tools/35.0.0" || ! -d "$SDK_ROOT/ndk/27.2.12479018" ]]; then
+            { yes || true; } | "$sdkmanager" "platforms;android-35" "build-tools;35.0.0" "ndk;27.2.12479018" >/dev/null
+          fi
+          test -f "$SDK_ROOT/platforms/android-35/android.jar"
+          test -d "$SDK_ROOT/build-tools/35.0.0"
+          test -d "$SDK_ROOT/ndk/27.2.12479018"
+          echo "ANDROID_HOME=$SDK_ROOT" >> "$GITHUB_ENV"
+          echo "ANDROID_NDK_HOME=$SDK_ROOT/ndk/27.2.12479018" >> "$GITHUB_ENV"
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: ui/package-lock.json
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android, armv7-linux-androideabi, x86_64-linux-android
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository) }}
+          workspaces: reference/nsh -> target
+
+      - name: Cache NSH UI Rust workspace target
+        uses: actions/cache@v4
+        with:
+          path: ui/target
+          key: ${{ runner.os }}-${{ github.job }}-nsh-ui-target-${{ hashFiles('crates/rsdesk-nsh-ext/Cargo.lock', 'reference/nsh/Cargo.lock', 'ui/nsh.json') }}
+          restore-keys: |
+            ${{ runner.os }}-${{ github.job }}-nsh-ui-target-
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.10.2"
+
+      - name: Install UI dependencies
+        run: npm ci --prefix ui
+
+      - name: Run Android CI profile
+        run: bash scripts/verify-e2e.sh --profile ci-android
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: rsdesk-android-debug
+          path: |
+            apps/android/app/build/outputs/apk/debug/app-debug.apk
+            apps/android/app/build/test-results/
+          retention-days: 7
+
+  ci-gate:
+    needs: [rust-core, ui-and-nsh-ext, signal-container, macos-app, ios-app, android-app]
+    if: always()
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Validate all CI jobs passed
+        run: |
+          set -euo pipefail
+          {
+            echo "### CI Gate Results"
+            echo "| Job | Result |"
+            echo "| --- | --- |"
+            echo "| rust-core | ${{ needs.rust-core.result }} |"
+            echo "| ui-and-nsh-ext | ${{ needs.ui-and-nsh-ext.result }} |"
+            echo "| signal-container | ${{ needs.signal-container.result }} |"
+            echo "| macos-app | ${{ needs.macos-app.result }} |"
+            echo "| ios-app | ${{ needs.ios-app.result }} |"
+            echo "| android-app | ${{ needs.android-app.result }} |"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          for r in \
+            "${{ needs.rust-core.result }}" \
+            "${{ needs.ui-and-nsh-ext.result }}" \
+            "${{ needs.signal-container.result }}" \
+            "${{ needs.macos-app.result }}" \
+            "${{ needs.ios-app.result }}" \
+            "${{ needs.android-app.result }}"; do
+            if [[ "$r" != "success" ]]; then
+              echo "Upstream CI job did not succeed (result=$r)" >&2
+              exit 1
+            fi
+          done

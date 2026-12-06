@@ -1,6 +1,8 @@
 use base64::Engine as _;
 use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
-use ed25519_dalek::{Signature as EdSignature, Signer as _, SigningKey, Verifier as _, VerifyingKey};
+use ed25519_dalek::{
+    Signature as EdSignature, Signer as _, SigningKey, Verifier as _, VerifyingKey,
+};
 use p256::ecdsa::{Signature as P256Signature, VerifyingKey as P256VerifyingKey};
 use p256::pkcs8::DecodePublicKey as _;
 use rand::Rng as _;
@@ -88,7 +90,10 @@ impl MasterIdentity {
     }
 
     pub fn to_wallet_secret(&self) -> String {
-        format!("{WALLET_PREFIX}{}", URL_SAFE_NO_PAD.encode(self.signing.to_bytes()))
+        format!(
+            "{WALLET_PREFIX}{}",
+            URL_SAFE_NO_PAD.encode(self.signing.to_bytes())
+        )
     }
 
     pub fn from_wallet_secret(secret: &str) -> Result<Self, AuthError> {
@@ -99,9 +104,7 @@ impl MasterIdentity {
         let raw = URL_SAFE_NO_PAD
             .decode(encoded)
             .map_err(|_| AuthError::InvalidWalletSecret)?;
-        let bytes: [u8; 32] = raw
-            .try_into()
-            .map_err(|_| AuthError::InvalidWalletSecret)?;
+        let bytes: [u8; 32] = raw.try_into().map_err(|_| AuthError::InvalidWalletSecret)?;
         Ok(Self {
             signing: SigningKey::from_bytes(&bytes),
         })
@@ -115,11 +118,13 @@ impl MasterIdentity {
         self.signing.sign(message).to_bytes().to_vec()
     }
 
-    pub fn verify_with_pubkey(pubkey: &[u8; 32], message: &[u8], sig: &[u8]) -> Result<(), AuthError> {
+    pub fn verify_with_pubkey(
+        pubkey: &[u8; 32],
+        message: &[u8],
+        sig: &[u8],
+    ) -> Result<(), AuthError> {
         let vk = VerifyingKey::from_bytes(pubkey).map_err(|_| AuthError::InvalidPublicKey)?;
-        let sig_bytes: [u8; 64] = sig
-            .try_into()
-            .map_err(|_| AuthError::InvalidSignature)?;
+        let sig_bytes: [u8; 64] = sig.try_into().map_err(|_| AuthError::InvalidSignature)?;
         let signature = EdSignature::from_bytes(&sig_bytes);
         vk.verify(message, &signature)
             .map_err(|_| AuthError::InvalidSignature)
@@ -174,7 +179,10 @@ impl PinnedHost {
     pub fn from_pubkey(pubkey: [u8; 32]) -> Self {
         let digest = Sha256::digest(pubkey);
         let fingerprint = STANDARD.encode(&digest[..16]);
-        Self { pubkey, fingerprint }
+        Self {
+            pubkey,
+            fingerprint,
+        }
     }
 
     pub fn verify_host_handshake(
@@ -188,9 +196,7 @@ impl PinnedHost {
             return Err(AuthError::HostKeyMismatch);
         }
         let vk = VerifyingKey::from_bytes(&self.pubkey).map_err(|_| AuthError::InvalidPublicKey)?;
-        let sig_bytes: [u8; 64] = sig
-            .try_into()
-            .map_err(|_| AuthError::InvalidSignature)?;
+        let sig_bytes: [u8; 64] = sig.try_into().map_err(|_| AuthError::InvalidSignature)?;
         let signature = EdSignature::from_bytes(&sig_bytes);
         let msg = host_handshake_transcript(nonce, controller_id);
         vk.verify(&msg, &signature)
@@ -205,8 +211,16 @@ fn percent_encode(input: &str) -> String {
             out.push(byte as char);
         } else {
             out.push('%');
-            out.push(char::from_digit((byte >> 4) as u32, 16).unwrap().to_ascii_uppercase());
-            out.push(char::from_digit((byte & 0x0f) as u32, 16).unwrap().to_ascii_uppercase());
+            out.push(
+                char::from_digit((byte >> 4) as u32, 16)
+                    .unwrap()
+                    .to_ascii_uppercase(),
+            );
+            out.push(
+                char::from_digit((byte & 0x0f) as u32, 16)
+                    .unwrap()
+                    .to_ascii_uppercase(),
+            );
         }
     }
     out
@@ -221,8 +235,12 @@ fn percent_decode(input: &str) -> Result<String, AuthError> {
             if i + 2 >= bytes.len() {
                 return Err(AuthError::InvalidPairingUri);
             }
-            let hi = (bytes[i + 1] as char).to_digit(16).ok_or(AuthError::InvalidPairingUri)?;
-            let lo = (bytes[i + 2] as char).to_digit(16).ok_or(AuthError::InvalidPairingUri)?;
+            let hi = (bytes[i + 1] as char)
+                .to_digit(16)
+                .ok_or(AuthError::InvalidPairingUri)?;
+            let lo = (bytes[i + 2] as char)
+                .to_digit(16)
+                .ok_or(AuthError::InvalidPairingUri)?;
             out.push(((hi << 4) | lo) as u8);
             i += 3;
         } else {
@@ -292,7 +310,8 @@ impl PairingToken {
                     host_pubkey = Some(arr);
                 }
                 "exp" => {
-                    expires_at_unix = Some(v.parse::<i64>().map_err(|_| AuthError::InvalidPairingUri)?);
+                    expires_at_unix =
+                        Some(v.parse::<i64>().map_err(|_| AuthError::InvalidPairingUri)?);
                 }
                 _ => {}
             }

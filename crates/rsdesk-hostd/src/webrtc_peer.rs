@@ -33,7 +33,9 @@ use webrtc::rtp::header::Header;
 use webrtc::rtp::packet::Packet;
 use webrtc::rtp::packetizer::Payloader as _;
 use webrtc::rtp_transceiver::RTCPFeedback;
-use webrtc::rtp_transceiver::rtp_codec::{RTCRtpCodecCapability, RTCRtpCodecParameters, RTPCodecType};
+use webrtc::rtp_transceiver::rtp_codec::{
+    RTCRtpCodecCapability, RTCRtpCodecParameters, RTPCodecType,
+};
 use webrtc::stats::StatsReportType;
 use webrtc::track::track_local::TrackLocalWriter as _;
 use webrtc::track::track_local::track_local_static_rtp::TrackLocalStaticRTP;
@@ -167,7 +169,8 @@ pub async fn run_signaling_loop(
     let mut active_pc: Option<Arc<RTCPeerConnection>> = None;
     let mut active_peer_alive: Option<Arc<AtomicBool>> = None;
     let mut active_telemetry: Option<Arc<MediaTelemetry>> = None;
-    let mut active_ctrl_dc: Option<Arc<Mutex<Option<Arc<webrtc::data_channel::RTCDataChannel>>>>> = None;
+    let mut active_ctrl_dc: Option<Arc<Mutex<Option<Arc<webrtc::data_channel::RTCDataChannel>>>>> =
+        None;
     let mut active_device: Option<String> = None;
     let mut pending_nonces: HashMap<String, ([u8; 32], i64)> = HashMap::new();
     let mut authenticated_devices: HashMap<String, i64> = HashMap::new();
@@ -231,10 +234,10 @@ pub async fn run_signaling_loop(
                 }
                 if let (Some(msg), Some(dc_slot)) = (lock_msg, &active_ctrl_dc) {
                     let dc = dc_slot.lock().unwrap().clone();
-                    if let Some(dc) = dc {
-                        if let Ok(json) = serde_json::to_vec(&msg) {
-                            let _ = dc.send(&json.into()).await;
-                        }
+                    if let Some(dc) = dc
+                        && let Ok(json) = serde_json::to_vec(&msg)
+                    {
+                        let _ = dc.send(&json.into()).await;
                     }
                 }
                 let elapsed_secs = last_tick_at.elapsed().as_secs_f64().max(0.1);
@@ -253,23 +256,29 @@ pub async fn run_signaling_loop(
                     let mut relayed = false;
                     let mut rtt_ms = 0u32;
                     let mut found_pair = false;
-                    for (_id, report) in &stats.reports {
-                        if let StatsReportType::CandidatePair(cp) = report {
-                            if cp.nominated {
-                                found_pair = true;
-                                rtt_ms = (cp.current_round_trip_time * 1000.0).round() as u32;
-                                if let Some(StatsReportType::LocalCandidate(lc)) = stats.reports.get(&cp.local_candidate_id) {
-                                    if format!("{:?}", lc.candidate_type).to_lowercase().contains("relay") {
-                                        relayed = true;
-                                    }
-                                }
-                                if let Some(StatsReportType::RemoteCandidate(rc)) = stats.reports.get(&cp.remote_candidate_id) {
-                                    if format!("{:?}", rc.candidate_type).to_lowercase().contains("relay") {
-                                        relayed = true;
-                                    }
-                                }
-                                break;
+                    for report in stats.reports.values() {
+                        if let StatsReportType::CandidatePair(cp) = report
+                            && cp.nominated
+                        {
+                            found_pair = true;
+                            rtt_ms = (cp.current_round_trip_time * 1000.0).round() as u32;
+                            if let Some(StatsReportType::LocalCandidate(lc)) =
+                                stats.reports.get(&cp.local_candidate_id)
+                                && format!("{:?}", lc.candidate_type)
+                                    .to_lowercase()
+                                    .contains("relay")
+                            {
+                                relayed = true;
                             }
+                            if let Some(StatsReportType::RemoteCandidate(rc)) =
+                                stats.reports.get(&cp.remote_candidate_id)
+                                && format!("{:?}", rc.candidate_type)
+                                    .to_lowercase()
+                                    .contains("relay")
+                            {
+                                relayed = true;
+                            }
+                            break;
                         }
                     }
                     if found_pair {
@@ -479,15 +488,15 @@ pub async fn run_signaling_loop(
                             alive.store(false, Ordering::SeqCst);
                         }
                         if let Some(prev) = active_pc.take() {
-                            if let Some(prev_dev) = active_device.take() {
-                                if prev_dev != device_id {
-                                    let notice = SignalMessage::TakeoverNotice {
-                                        host_id: host_id.clone(),
-                                        new_device_id: device_id.clone(),
-                                        target_device_id: Some(prev_dev),
-                                    };
-                                    let _ = out_tx.send(serde_json::to_string(&notice)?).await;
-                                }
+                            if let Some(prev_dev) = active_device.take()
+                                && prev_dev != device_id
+                            {
+                                let notice = SignalMessage::TakeoverNotice {
+                                    host_id: host_id.clone(),
+                                    new_device_id: device_id.clone(),
+                                    target_device_id: Some(prev_dev),
+                                };
+                                let _ = out_tx.send(serde_json::to_string(&notice)?).await;
                             }
                             let _ = prev.close().await;
                         }
@@ -497,14 +506,16 @@ pub async fn run_signaling_loop(
                         let (pc, ctrl_dc, answer_sdp) = accept_webrtc_offer(
                             sdp,
                             ice_servers,
-                            Arc::clone(&daemon),
-                            media_tx.subscribe(),
-                            host_id.clone(),
-                            device_id.clone(),
-                            out_tx.clone(),
-                            Arc::clone(&peer_alive),
-                            Arc::clone(&audio_enabled),
-                            Arc::clone(&telemetry),
+                            OfferContext {
+                                daemon: Arc::clone(&daemon),
+                                media_rx: media_tx.subscribe(),
+                                host_id: host_id.clone(),
+                                device_id: device_id.clone(),
+                                out_tx: out_tx.clone(),
+                                peer_alive: Arc::clone(&peer_alive),
+                                audio_enabled: Arc::clone(&audio_enabled),
+                                telemetry: Arc::clone(&telemetry),
+                            },
                         )
                         .await?;
                         active_pc = Some(pc);
@@ -525,15 +536,17 @@ pub async fn run_signaling_loop(
                     }
                     SignalMessage::IceCandidate { host_id, device_id, candidate, sdp_mid, sdp_mline_index } => {
                         if host_id != config.host_id { continue; }
-                        if active_device.as_deref() == Some(device_id.as_str()) {
-                            if let Some(pc) = &active_pc {
-                                let _ = pc.add_ice_candidate(RTCIceCandidateInit {
+                        if active_device.as_deref() == Some(device_id.as_str())
+                            && let Some(pc) = &active_pc
+                        {
+                            let _ = pc
+                                .add_ice_candidate(RTCIceCandidateInit {
                                     candidate,
                                     sdp_mid,
                                     sdp_mline_index,
                                     username_fragment: None,
-                                }).await;
-                            }
+                                })
+                                .await;
                         }
                     }
                     _ => {}
@@ -544,30 +557,51 @@ pub async fn run_signaling_loop(
     Ok(())
 }
 
-async fn accept_webrtc_offer(
-    offer_sdp: String,
-    ice_servers: Vec<RTCIceServer>,
+struct OfferContext {
     daemon: Arc<Mutex<HostDaemon>>,
-    mut media_rx: broadcast::Receiver<MediaEvent>,
+    media_rx: broadcast::Receiver<MediaEvent>,
     host_id: String,
     device_id: String,
     out_tx: mpsc::Sender<String>,
     peer_alive: Arc<AtomicBool>,
     audio_enabled: Arc<AtomicBool>,
     telemetry: Arc<MediaTelemetry>,
+}
+
+async fn accept_webrtc_offer(
+    offer_sdp: String,
+    ice_servers: Vec<RTCIceServer>,
+    ctx: OfferContext,
 ) -> anyhow::Result<(
     Arc<RTCPeerConnection>,
     Arc<Mutex<Option<Arc<webrtc::data_channel::RTCDataChannel>>>>,
     String,
 )> {
+    let OfferContext {
+        daemon,
+        mut media_rx,
+        host_id,
+        device_id,
+        out_tx,
+        peer_alive,
+        audio_enabled,
+        telemetry,
+    } = ctx;
     let mut engine = MediaEngine::default();
     let h264_codec = RTCRtpCodecCapability {
         mime_type: "video/H264".into(),
         clock_rate: 90_000,
-        sdp_fmtp_line: "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e01f".into(),
+        sdp_fmtp_line: "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e01f"
+            .into(),
         rtcp_feedback: vec![
-            RTCPFeedback { typ: "nack".into(), parameter: String::new() },
-            RTCPFeedback { typ: "nack".into(), parameter: "pli".into() },
+            RTCPFeedback {
+                typ: "nack".into(),
+                parameter: String::new(),
+            },
+            RTCPFeedback {
+                typ: "nack".into(),
+                parameter: "pli".into(),
+            },
         ],
         ..Default::default()
     };
@@ -632,18 +666,18 @@ async fn accept_webrtc_offer(
         let h = ice_host.clone();
         let d = ice_dev.clone();
         Box::pin(async move {
-            if let Some(c) = cand {
-                if let Ok(json_cand) = c.to_json() {
-                    let msg = SignalMessage::IceCandidate {
-                        host_id: h,
-                        device_id: d,
-                        candidate: json_cand.candidate,
-                        sdp_mid: json_cand.sdp_mid,
-                        sdp_mline_index: json_cand.sdp_mline_index,
-                    };
-                    if let Ok(s) = serde_json::to_string(&msg) {
-                        let _ = tx.send(s).await;
-                    }
+            if let Some(c) = cand
+                && let Ok(json_cand) = c.to_json()
+            {
+                let msg = SignalMessage::IceCandidate {
+                    host_id: h,
+                    device_id: d,
+                    candidate: json_cand.candidate,
+                    sdp_mid: json_cand.sdp_mid,
+                    sdp_mline_index: json_cand.sdp_mline_index,
+                };
+                if let Ok(s) = serde_json::to_string(&msg) {
+                    let _ = tx.send(s).await;
                 }
             }
         })
@@ -706,22 +740,23 @@ async fn accept_webrtc_offer(
                                     }
                                 }
                             };
-                            if let Some(locked_msg) = reply_locked {
-                                if let Ok(json) = serde_json::to_vec(&locked_msg) {
-                                    let _ = dc_reply.send(&json.into()).await;
-                                }
+                            if let Some(locked_msg) = reply_locked
+                                && let Ok(json) = serde_json::to_vec(&locked_msg)
+                            {
+                                let _ = dc_reply.send(&json.into()).await;
                             }
-                            if let Some(windows) = reply_windows {
-                                if let Ok(json) = serde_json::to_vec(&ControlMessage::WindowList { windows }) {
-                                    let _ = dc_reply.send(&json.into()).await;
-                                }
+                            if let Some(windows) = reply_windows
+                                && let Ok(json) =
+                                    serde_json::to_vec(&ControlMessage::WindowList { windows })
+                            {
+                                let _ = dc_reply.send(&json.into()).await;
                             }
                         }
-                    } else if label == "pointer" {
-                        if let Ok(ptr_msg) = PointerMessage::decode_checked(&msg.data) {
-                            let mut d = daemon.lock().unwrap();
-                            let _ = d.handle_pointer_message(&ptr_msg);
-                        }
+                    } else if label == "pointer"
+                        && let Ok(ptr_msg) = PointerMessage::decode_checked(&msg.data)
+                    {
+                        let mut d = daemon.lock().unwrap();
+                        let _ = d.handle_pointer_message(&ptr_msg);
                     }
                 })
             }));
@@ -775,7 +810,9 @@ async fn accept_webrtc_offer(
             match ev {
                 MediaEvent::VideoH264 { pts_us, annex_b } => {
                     let step = match last_v_pts {
-                        Some(prev) => (((pts_us - prev).max(0) as u128 * 90_000) / 1_000_000) as u32,
+                        Some(prev) => {
+                            (((pts_us - prev).max(0) as u128 * 90_000) / 1_000_000) as u32
+                        }
                         None => 0,
                     };
                     last_v_pts = Some(pts_us);
@@ -803,12 +840,17 @@ async fn accept_webrtc_offer(
                         telemetry.video_bytes.fetch_add(byte_len, Ordering::Relaxed);
                     }
                 }
-                MediaEvent::AudioOpus { pts_us, opus: opus_pkt } => {
+                MediaEvent::AudioOpus {
+                    pts_us,
+                    opus: opus_pkt,
+                } => {
                     if !audio_enabled.load(Ordering::Relaxed) {
                         continue;
                     }
                     let step = match last_a_pts {
-                        Some(prev) => (((pts_us - prev).max(0) as u128 * 48_000) / 1_000_000) as u32,
+                        Some(prev) => {
+                            (((pts_us - prev).max(0) as u128 * 48_000) / 1_000_000) as u32
+                        }
                         None => 960,
                     };
                     last_a_pts = Some(pts_us);
@@ -837,11 +879,16 @@ async fn accept_webrtc_offer(
         }
     });
 
-    pc.set_remote_description(RTCSessionDescription::offer(offer_sdp)?).await?;
+    pc.set_remote_description(RTCSessionDescription::offer(offer_sdp)?)
+        .await?;
     let answer = pc.create_answer(None).await?;
     let mut gathered = pc.gathering_complete_promise().await;
     pc.set_local_description(answer).await?;
     let _ = timeout(Duration::from_secs(8), gathered.recv()).await;
-    let sdp = pc.local_description().await.map(|d| d.sdp).unwrap_or_default();
+    let sdp = pc
+        .local_description()
+        .await
+        .map(|d| d.sdp)
+        .unwrap_or_default();
     Ok((pc, ctrl_dc_slot, sdp))
 }

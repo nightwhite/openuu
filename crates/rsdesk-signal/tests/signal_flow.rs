@@ -5,7 +5,9 @@ use base64::engine::general_purpose::STANDARD;
 use futures_util::{SinkExt as _, StreamExt as _};
 use hmac::{Hmac, Mac as _};
 use rsdesk_core::protocol::SignalMessage;
-use rsdesk_signal::{AppState, IceConfigResponse, SignalConfig, build_router, mint_turn_credentials};
+use rsdesk_signal::{
+    AppState, IceConfigResponse, SignalConfig, build_router, mint_turn_credentials,
+};
 use sha1::Sha1;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::{TcpListener, TcpStream};
@@ -70,7 +72,10 @@ async fn ice_config_separates_stun_and_turn_without_leaking_secret() {
         .unwrap();
     let mut denied_raw = String::new();
     denied_stream.read_to_string(&mut denied_raw).await.unwrap();
-    assert!(denied_raw.starts_with("HTTP/1.1 403 Forbidden"), "expected 403: {denied_raw}");
+    assert!(
+        denied_raw.starts_with("HTTP/1.1 403 Forbidden"),
+        "expected 403: {denied_raw}"
+    );
 
     let mut stream = TcpStream::connect(addr).await.unwrap();
     stream
@@ -82,7 +87,10 @@ async fn ice_config_separates_stun_and_turn_without_leaking_secret() {
         .unwrap();
     let mut raw = String::new();
     stream.read_to_string(&mut raw).await.unwrap();
-    assert!(raw.starts_with("HTTP/1.1 200 OK"), "unexpected response: {raw}");
+    assert!(
+        raw.starts_with("HTTP/1.1 200 OK"),
+        "unexpected response: {raw}"
+    );
     assert!(!raw.contains("super-secret-coturn-key"));
 
     let (_, body) = raw.split_once("\r\n\r\n").unwrap();
@@ -137,7 +145,9 @@ async fn routes_offer_answer_ice_between_host_and_controller_preserving_pubkey()
         sdp: "v=0\r\na=setup:active\r\n".into(),
     };
     host_ws
-        .send(Message::Text(serde_json::to_string(&answer).unwrap().into()))
+        .send(Message::Text(
+            serde_json::to_string(&answer).unwrap().into(),
+        ))
         .await
         .unwrap();
 
@@ -151,7 +161,9 @@ async fn routes_offer_answer_ice_between_host_and_controller_preserving_pubkey()
         sdp: "v=0\r\n".into(),
     };
     ctrl_ws
-        .send(Message::Text(serde_json::to_string(&unknown_offer).unwrap().into()))
+        .send(Message::Text(
+            serde_json::to_string(&unknown_offer).unwrap().into(),
+        ))
         .await
         .unwrap();
     let err_msg = ctrl_ws.next().await.unwrap().unwrap();

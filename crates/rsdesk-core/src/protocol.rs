@@ -311,7 +311,10 @@ mod tests {
             device_id: "iphone-17".into(),
         };
         let encoded_hello = serde_json::to_vec(&hello).unwrap();
-        assert_eq!(serde_json::from_slice::<SignalMessage>(&encoded_hello).unwrap(), hello);
+        assert_eq!(
+            serde_json::from_slice::<SignalMessage>(&encoded_hello).unwrap(),
+            hello
+        );
 
         let challenge = SignalMessage::ConnectChallenge {
             host_id: "mac-studio".into(),
@@ -321,7 +324,10 @@ mod tests {
             host_sig_b64: "CCCC".into(),
         };
         let encoded_ch = serde_json::to_vec(&challenge).unwrap();
-        assert_eq!(serde_json::from_slice::<SignalMessage>(&encoded_ch).unwrap(), challenge);
+        assert_eq!(
+            serde_json::from_slice::<SignalMessage>(&encoded_ch).unwrap(),
+            challenge
+        );
     }
 
     #[test]
@@ -342,15 +348,20 @@ mod tests {
             text: "a".repeat(MAX_TEXT_COMMIT_BYTES),
         };
         let ok_bytes = serde_json::to_vec(&exact_max).unwrap();
-        assert_eq!(ControlMessage::decode_checked(&ok_bytes).unwrap(), exact_max);
+        assert_eq!(
+            ControlMessage::decode_checked(&ok_bytes).unwrap(),
+            exact_max
+        );
 
-        let neg_coord = serde_json::to_vec(&PointerMessage::MouseMove { x: -0.01, y: 0.5 }).unwrap();
+        let neg_coord =
+            serde_json::to_vec(&PointerMessage::MouseMove { x: -0.01, y: 0.5 }).unwrap();
         assert_eq!(
             PointerMessage::decode_checked(&neg_coord),
             Err(ProtocolError::InvalidCoordinate)
         );
 
-        let over_coord = serde_json::to_vec(&PointerMessage::MouseMove { x: 1.01, y: 0.5 }).unwrap();
+        let over_coord =
+            serde_json::to_vec(&PointerMessage::MouseMove { x: 1.01, y: 0.5 }).unwrap();
         assert_eq!(
             PointerMessage::decode_checked(&over_coord),
             Err(ProtocolError::InvalidCoordinate)

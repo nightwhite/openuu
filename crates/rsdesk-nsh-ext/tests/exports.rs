@@ -6,7 +6,9 @@ use rsdesk_core::auth::HostIdentity;
 use rsdesk_core::input::DisplayRect;
 use rsdesk_core::ledger::{LedgerStore, PlacedWindowRecord, SavedDisplayModeRecord};
 use rsdesk_core::virtual_display::DisplayModePlan;
-use rsdesk_hostd::{BridgePermissions, DaemonError, HostDaemon, HostDaemonConfig, SystemBridge, WindowSnapshot};
+use rsdesk_hostd::{
+    BridgePermissions, DaemonError, HostDaemon, HostDaemonConfig, SystemBridge, WindowSnapshot,
+};
 use rsdesk_nsh_ext::{HostControl, RsdeskAuth, RsdeskSession};
 use rsdesk_signal::{AppState, SignalConfig, build_router};
 use tokio::sync::broadcast;
@@ -15,17 +17,29 @@ use tokio::sync::broadcast;
 fn declarations_include_rsdesk_exports_and_exclude_video_buffers() {
     let ts = nsh_core::element::declarations(&rsdesk_nsh_ext::registry(), &[]);
     assert!(ts.contains("export interface RsdeskAuthModule"), "{ts}");
-    assert!(ts.contains("export interface VirtualScreenPresetsModule"), "{ts}");
+    assert!(
+        ts.contains("export interface VirtualScreenPresetsModule"),
+        "{ts}"
+    );
     assert!(ts.contains("export interface HostControlModule"), "{ts}");
     assert!(ts.contains("export declare class RsdeskSession"), "{ts}");
     assert!(ts.contains("sendTextCommit(text: string): void;"), "{ts}");
     assert!(ts.contains("sendClipboard(text: string): void;"), "{ts}");
-    assert!(ts.contains("setAudioEnabled(enabled: boolean): void;"), "{ts}");
+    assert!(
+        ts.contains("setAudioEnabled(enabled: boolean): void;"),
+        "{ts}"
+    );
     assert!(ts.contains("configure(configJson: string): void;"), "{ts}");
     assert!(ts.contains("pairHost("), "{ts}");
     assert!(ts.contains("installAndStartHostd("), "{ts}");
-    assert!(!ts.contains("Uint8Array"), "video frames must never cross to JS:\n{ts}");
-    assert_eq!(rsdesk_nsh_ext::registry().undocumented(), Vec::<String>::new());
+    assert!(
+        !ts.contains("Uint8Array"),
+        "video frames must never cross to JS:\n{ts}"
+    );
+    assert_eq!(
+        rsdesk_nsh_ext::registry().undocumented(),
+        Vec::<String>::new()
+    );
 }
 
 #[test]
@@ -43,13 +57,17 @@ fn auth_and_session_validation_enforce_wallet_and_text_limits() {
 
 #[tokio::test]
 async fn host_control_status_reports_error_when_daemon_socket_missing() {
-    let missing_dir = std::env::temp_dir().join(format!("rsdesk-missing-sock-{}", std::process::id()));
+    let missing_dir =
+        std::env::temp_dir().join(format!("rsdesk-missing-sock-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&missing_dir);
     unsafe {
         std::env::set_var("RSDESK_DATA_DIR", &missing_dir);
     }
     let res = HostControl::status().await;
-    assert!(res.is_err(), "offline daemon must return Err instead of fake status: {res:?}");
+    assert!(
+        res.is_err(),
+        "offline daemon must return Err instead of fake status: {res:?}"
+    );
 }
 
 #[test]
@@ -68,9 +86,15 @@ fn persistent_mac_controller_key_roundtrips_and_fails_on_corrupt_seed() {
 struct LoopbackBridge;
 impl SystemBridge for LoopbackBridge {
     fn check_permissions(&self) -> Result<BridgePermissions, DaemonError> {
-        Ok(BridgePermissions { screen_recording: true, accessibility: true, screen_locked: false })
+        Ok(BridgePermissions {
+            screen_recording: true,
+            accessibility: true,
+            screen_locked: false,
+        })
     }
-    fn list_display_modes(&self) -> Result<Vec<SavedDisplayModeRecord>, DaemonError> { Ok(vec![]) }
+    fn list_display_modes(&self) -> Result<Vec<SavedDisplayModeRecord>, DaemonError> {
+        Ok(vec![])
+    }
     fn list_windows(&self, _v: Option<u32>) -> Result<Vec<WindowSnapshot>, DaemonError> {
         Ok(vec![WindowSnapshot {
             window_id: 77,
@@ -87,21 +111,59 @@ impl SystemBridge for LoopbackBridge {
         }])
     }
     fn display_bounds(&self, _d: u32) -> Result<DisplayRect, DaemonError> {
-        Ok(DisplayRect { x: 0.0, y: 0.0, width: 1920.0, height: 1080.0 })
+        Ok(DisplayRect {
+            x: 0.0,
+            y: 0.0,
+            width: 1920.0,
+            height: 1080.0,
+        })
     }
-    fn create_virtual_display(&self, _p: &DisplayModePlan, _n: &str) -> Result<u32, DaemonError> { Ok(55) }
-    fn reshape_virtual_display(&self, _d: u32, _p: &DisplayModePlan) -> Result<(), DaemonError> { Ok(()) }
-    fn move_window(&self, _p: i32, _w: u32, _d: u32, _b: f64, _f: i32) -> Result<bool, DaemonError> { Ok(true) }
-    fn undo_font(&self, _p: i32, _w: u32, _s: i32) -> Result<(), DaemonError> { Ok(()) }
-    fn restore_window(&self, _r: &PlacedWindowRecord) -> Result<bool, DaemonError> { Ok(true) }
-    fn restore_display_mode(&self, _m: &SavedDisplayModeRecord) -> Result<bool, DaemonError> { Ok(true) }
-    fn retire_virtual_display(&self, _s: u32) -> Result<bool, DaemonError> { Ok(true) }
-    fn inject_action(&self, _a: &rsdesk_core::input::InjectedAction) -> Result<(), DaemonError> { Ok(()) }
-    fn start_media(&self, _d: u32, _w: u32, _h: u32) -> Result<(), DaemonError> { Ok(()) }
-    fn reconfigure_media(&self, _d: u32, _w: u32, _h: u32) -> Result<(), DaemonError> { Ok(()) }
-    fn stop_media(&self) -> Result<(), DaemonError> { Ok(()) }
-    fn set_clipboard(&self, _t: &str) -> Result<(), DaemonError> { Ok(()) }
-    fn release_stuck_inputs_on_recovery(&self) -> Result<(), DaemonError> { Ok(()) }
+    fn create_virtual_display(&self, _p: &DisplayModePlan, _n: &str) -> Result<u32, DaemonError> {
+        Ok(55)
+    }
+    fn reshape_virtual_display(&self, _d: u32, _p: &DisplayModePlan) -> Result<(), DaemonError> {
+        Ok(())
+    }
+    fn move_window(
+        &self,
+        _p: i32,
+        _w: u32,
+        _d: u32,
+        _b: f64,
+        _f: i32,
+    ) -> Result<bool, DaemonError> {
+        Ok(true)
+    }
+    fn undo_font(&self, _p: i32, _w: u32, _s: i32) -> Result<(), DaemonError> {
+        Ok(())
+    }
+    fn restore_window(&self, _r: &PlacedWindowRecord) -> Result<bool, DaemonError> {
+        Ok(true)
+    }
+    fn restore_display_mode(&self, _m: &SavedDisplayModeRecord) -> Result<bool, DaemonError> {
+        Ok(true)
+    }
+    fn retire_virtual_display(&self, _s: u32) -> Result<bool, DaemonError> {
+        Ok(true)
+    }
+    fn inject_action(&self, _a: &rsdesk_core::input::InjectedAction) -> Result<(), DaemonError> {
+        Ok(())
+    }
+    fn start_media(&self, _d: u32, _w: u32, _h: u32) -> Result<(), DaemonError> {
+        Ok(())
+    }
+    fn reconfigure_media(&self, _d: u32, _w: u32, _h: u32) -> Result<(), DaemonError> {
+        Ok(())
+    }
+    fn stop_media(&self) -> Result<(), DaemonError> {
+        Ok(())
+    }
+    fn set_clipboard(&self, _t: &str) -> Result<(), DaemonError> {
+        Ok(())
+    }
+    fn release_stuck_inputs_on_recovery(&self) -> Result<(), DaemonError> {
+        Ok(())
+    }
 }
 
 #[tokio::test]
@@ -155,7 +217,8 @@ async fn mac_controller_pairs_authenticates_and_connects_over_webrtc() {
     };
     let daemon_loop = Arc::clone(&daemon);
     let loop_task = tokio::spawn(async move {
-        let _ = rsdesk_hostd::webrtc_peer::run_signaling_loop(daemon_loop, host_cfg, media_tx).await;
+        let _ =
+            rsdesk_hostd::webrtc_peer::run_signaling_loop(daemon_loop, host_cfg, media_tx).await;
     });
     tokio::time::sleep(std::time::Duration::from_millis(120)).await;
 

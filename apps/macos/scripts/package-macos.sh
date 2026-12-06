@@ -7,17 +7,22 @@ NSH_BIN="${NSH_BIN:-$ROOT_DIR/reference/nsh/target/debug/nsh}"
 SIGN_ID="${RSDESK_SIGN_IDENTITY:--}"
 PROFILE="${RSDESK_CARGO_PROFILE:-debug}"
 
+if [[ ! -f "$ROOT_DIR/ui/node_modules/lucide/dist/esm/lucide.mjs" ]]; then
+  echo "Missing ui/node_modules/lucide/dist/esm/lucide.mjs. Run 'npm ci --prefix ui' first." >&2
+  exit 1
+fi
+
 if [[ ! -x "$NSH_BIN" ]]; then
   echo "Building nsh-cli..."
-  cargo build --manifest-path "$ROOT_DIR/reference/nsh/Cargo.toml" -p nsh-cli
+  cargo build --manifest-path "$ROOT_DIR/reference/nsh/Cargo.toml" --locked -p nsh-cli
 fi
 
 echo "[1/4] Building Rust host daemon (rsdesk-hostd) [$PROFILE]..."
 if [[ "$PROFILE" == "release" ]]; then
-  cargo build --manifest-path "$ROOT_DIR/Cargo.toml" -p rsdesk-hostd --release
+  cargo build --manifest-path "$ROOT_DIR/Cargo.toml" --locked -p rsdesk-hostd --release
   HOSTD_BIN="$ROOT_DIR/target/release/rsdesk-hostd"
 else
-  cargo build --manifest-path "$ROOT_DIR/Cargo.toml" -p rsdesk-hostd
+  cargo build --manifest-path "$ROOT_DIR/Cargo.toml" --locked -p rsdesk-hostd
   HOSTD_BIN="$ROOT_DIR/target/debug/rsdesk-hostd"
 fi
 
@@ -68,6 +73,17 @@ cat > "$APP_DIR/Contents/Resources/dev.rsdesk.hostd.plist.template" <<'PLIST'
 </dict>
 </plist>
 PLIST
+
+for bin in RSDesk rsdesk-hostd rsdesk-bridge-host rsdesk-helper; do
+  if [[ ! -x "$APP_DIR/Contents/MacOS/$bin" ]]; then
+    echo "Expected executable $APP_DIR/Contents/MacOS/$bin to exist before signing" >&2
+    exit 1
+  fi
+done
+if [[ ! -f "$APP_DIR/Contents/Resources/dev.rsdesk.hostd.plist.template" ]]; then
+  echo "Expected dev.rsdesk.hostd.plist.template in app Resources" >&2
+  exit 1
+fi
 
 codesign --force --deep --sign "$SIGN_ID" "$APP_DIR"
 codesign --verify --deep --strict --verbose=2 "$APP_DIR"

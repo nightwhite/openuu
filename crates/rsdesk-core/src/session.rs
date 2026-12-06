@@ -236,11 +236,11 @@ impl SessionMachine {
     }
 
     pub fn on_grace_tick(&mut self, now_ms: u64) -> bool {
-        if let SessionState::GracePeriod { expires_at_ms, .. } = self.state {
-            if now_ms >= expires_at_ms {
-                self.state = SessionState::Ended;
-                return true;
-            }
+        if let SessionState::GracePeriod { expires_at_ms, .. } = self.state
+            && now_ms >= expires_at_ms
+        {
+            self.state = SessionState::Ended;
+            return true;
         }
         false
     }

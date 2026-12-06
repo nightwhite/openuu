@@ -41,7 +41,7 @@ pub fn filter_ladder_widths(from: u32, through: u32) -> Vec<u32> {
     let set: HashSet<u32> = widths.iter().copied().collect();
     widths
         .into_iter()
-        .filter(|&w| w % 2 == 0 || !set.contains(&((w + 1) / 2)))
+        .filter(|&w| w % 2 == 0 || !set.contains(&w.div_ceil(2)))
         .collect()
 }
 
@@ -86,14 +86,12 @@ pub fn compute_mode_plan(
                 Orientation::Portrait => PORTRAIT_MAX_PIXELS,
                 Orientation::Landscape => LANDSCAPE_MAX_PIXELS,
             };
-            let limit = (pixels.0 / 2)
-                .min(((pixels.1 as f64 / 2.0) / raw_ratio).floor() as u32);
+            let limit = (pixels.0 / 2).min(((pixels.1 as f64 / 2.0) / raw_ratio).floor() as u32);
             let (min_w, min_h) = match viewport.orientation {
                 Orientation::Portrait => (MIN_SHORT_SIDE, MIN_LONG_SIDE),
                 Orientation::Landscape => (MIN_LONG_SIDE, MIN_SHORT_SIDE),
             };
-            let threshold =
-                min_w.max((((min_h as f64) - 0.5) / raw_ratio).ceil() as u32);
+            let threshold = min_w.max((((min_h as f64) - 0.5) / raw_ratio).ceil() as u32);
 
             let wanted = match (platform, viewport.orientation) {
                 (DevicePlatform::IpadOs, Orientation::Portrait) => {
@@ -190,14 +188,8 @@ mod tests {
                 && m.height * 2 <= PORTRAIT_MAX_PIXELS.1
         }));
         assert!(plan.registration_order.first().unwrap().width >= plan.base_width);
-        assert_eq!(
-            plan.registration_order.len(),
-            plan.modes_ascending.len()
-        );
-        assert_eq!(
-            plan.registration_order.first(),
-            plan.modes_ascending.last()
-        );
+        assert_eq!(plan.registration_order.len(), plan.modes_ascending.len());
+        assert_eq!(plan.registration_order.first(), plan.modes_ascending.last());
     }
 
     #[test]

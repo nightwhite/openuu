@@ -1,91 +1,444 @@
 #!/usr/bin/env bash
-set -euo pipefail
+set -Eeuo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-NSH_BIN="${NSH_BIN:-$ROOT_DIR/reference/nsh/target/debug/nsh}"
+# shellcheck source=scripts/lib/verify_common.sh
+source "$ROOT_DIR/scripts/lib/verify_common.sh"
 
-echo "=== [1/6] Rust workspace & NSH native extension tests ==="
-cargo test --manifest-path "$ROOT_DIR/Cargo.toml" --locked --workspace
-cargo test --manifest-path "$ROOT_DIR/crates/rsdesk-nsh-ext/Cargo.toml" --locked
+PROFILE=""
+STAGE="all"
+WITH_IOS=0
+WITH_ANDROID=0
+WITH_COTURN=0
+WITH_DOCKER=0
+PLAN_ONLY=0
 
-echo "=== [2/6] macOS Swift bridge tests & VideoToolbox hardware check ==="
-swift test --package-path "$ROOT_DIR/bridges/macos-host"
-swift build --package-path "$ROOT_DIR/bridges/macos-host" --product rsdesk-bridge-host
-swift build --package-path "$ROOT_DIR/bridges/macos-host" --product rsdesk-helper
-BRIDGE_BIN_DIR="$(swift build --package-path "$ROOT_DIR/bridges/macos-host" --show-bin-path)"
-"$BRIDGE_BIN_DIR/rsdesk-bridge-host" --encode-selftest
-"$BRIDGE_BIN_DIR/rsdesk-bridge-host" --check-permissions
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --profile)
+      [[ $# -ge 2 ]] || { echo "--profile requires a value" >&2; exit 2; }
+      PROFILE="$2"
+      shift 2
+      ;;
+    --stage)
+      [[ $# -ge 2 ]] || { echo "--stage requires a value" >&2; exit 2; }
+      STAGE="$2"
+      shift 2
+      ;;
+    --with-ios)
+      WITH_IOS=1
+      shift
+      ;;
+    --with-android)
+      WITH_ANDROID=1
+      shift
+      ;;
+    --with-coturn)
+      WITH_COTURN=1
+      shift
+      ;;
+    --with-docker)
+      WITH_DOCKER=1
+      shift
+      ;;
+    --plan)
+      PLAN_ONLY=1
+      shift
+      ;;
+    -h|--help)
+      cat <<'USAGE'
+Usage: scripts/verify-e2e.sh [--profile <name>] [--stage <L0|L1|L2|L3|all>]
+                             [--with-ios] [--with-android] [--with-coturn] [--with-docker]
+                             [--plan]
+Profiles: ci-linux, ci-linux-core, ci-ui, ci-macos, ci-ios, ci-android, local-mac
+USAGE
+      exit 0
+      ;;
+    *)
+      echo "Unknown argument: $1" >&2
+      exit 2
+      ;;
+  esac
+done
 
-echo "=== [3/6] macOS shell tests & standalone .app bundle ==="
-swift test --package-path "$ROOT_DIR/apps/macos"
-bash "$ROOT_DIR/apps/macos/scripts/package-macos.sh"
-
-echo "=== [4/6] iOS unit tests & arm64-apple-ios15.0 compile/link check ==="
-bash "$ROOT_DIR/apps/ios/scripts/verify-ios-build.sh"
-
-echo "=== [5/6] NSH shared UI type check & headless tests ==="
-if [[ ! -x "$NSH_BIN" ]]; then
-  cargo build --manifest-path "$ROOT_DIR/reference/nsh/Cargo.toml" -p nsh-cli
+if [[ -z "$PROFILE" ]]; then
+  case "$(uname -s)" in
+    Darwin) PROFILE="local-mac" ;;
+    Linux) PROFILE="ci-linux" ;;
+    *)
+      echo "Unsupported OS '$(uname -s)'; pass --profile explicitly" >&2
+      exit 2
+      ;;
+  esac
 fi
-(
-  cd "$ROOT_DIR"
-  "$NSH_BIN" check ui
-  "$NSH_BIN" test ui
-)
 
-echo "=== [6/6] Local loopback smoke test (rsdesk-signal + rsdesk-hostd + live WebRTC + SIGKILL recovery) ==="
-cargo build --manifest-path "$ROOT_DIR/Cargo.toml" --locked -p rsdesk-signal -p rsdesk-hostd
-cargo build --manifest-path "$ROOT_DIR/crates/rsdesk-nsh-ext/Cargo.toml" --locked --example loopback_smoke
-SMOKE_DIR="$(mktemp -d)"
+NSH_BIN="${NSH_BIN:-$ROOT_DIR/reference/nsh/target/debug/nsh}"
+ACTIVE_BG_PIDS=()
+ACTIVE_LOG_FILES=()
+ACTIVE_TMP_DIRS=()
+ACTIVE_DOCKER_NAMES=()
+SMOKE_DIR=""
 SIG_PID=""
 HOSTD_PID=""
-cleanup() {
-  [[ -n "$HOSTD_PID" ]] && kill -9 "$HOSTD_PID" 2>/dev/null || true
-  [[ -n "$SIG_PID" ]] && kill -9 "$SIG_PID" 2>/dev/null || true
-  rm -rf "$SMOKE_DIR"
+WS_PID=""
+SIGNAL_PORT=""
+BRIDGE_BIN_DIR=""
+VERIFY_STARTED=0
+VERIFY_COMPLETE=0
+CURRENT_GATE=""
+CURRENT_STEP=""
+CURRENT_START_S=""
+
+dump_active_logs() {
+  local f
+  for f in "${ACTIVE_LOG_FILES[@]+"${ACTIVE_LOG_FILES[@]}"}"; do
+    if [[ -f "$f" ]]; then
+      dump_log_file "$(basename "$f")" "$f"
+    fi
+  done
 }
-trap cleanup EXIT
 
-SIGNAL_PORT="$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1]); s.close()')"
+cleanup() {
+  local p d c
+  for p in "${ACTIVE_BG_PIDS[@]+"${ACTIVE_BG_PIDS[@]}"}"; do
+    stop_bg_clean "$p"
+  done
+  for c in "${ACTIVE_DOCKER_NAMES[@]+"${ACTIVE_DOCKER_NAMES[@]}"}"; do
+    docker rm -f "$c" >/dev/null 2>&1 || true
+  done
+  for d in "${ACTIVE_TMP_DIRS[@]+"${ACTIVE_TMP_DIRS[@]}"}"; do
+    rm -rf "$d"
+  done
+}
 
-RSDESK_SIGNAL_BIND="127.0.0.1:$SIGNAL_PORT" \
-RSDESK_STUN_URLS="stun:127.0.0.1:3478" \
-RSDESK_TURN_SECRET="smoke-turn-secret" \
-RSDESK_TURN_URLS="turns:turn.example.com:5349?transport=tcp" \
-  "$ROOT_DIR/target/debug/rsdesk-signal" >"$SMOKE_DIR/signal.log" 2>&1 &
-SIG_PID=$!
-
-for _ in $(seq 1 40); do
-  if curl -sf "http://127.0.0.1:$SIGNAL_PORT/healthz" >/dev/null; then
-    break
+on_exit() {
+  local rc=$?
+  set +eu
+  if [[ "$rc" -ne 0 && "$PLAN_ONLY" -eq 0 && "$VERIFY_STARTED" -eq 1 && "$VERIFY_COMPLETE" -eq 0 ]]; then
+    if [[ -n "${CURRENT_STEP:-}" ]]; then
+      local end_s dur_s
+      end_s="$(python3 -c 'import time; print(int(time.monotonic()))' 2>/dev/null || echo 0)"
+      dur_s=$((end_s - ${CURRENT_START_S:-$end_s}))
+      if [[ "$dur_s" -lt 0 ]]; then
+        dur_s=0
+      fi
+      record_stage_result "$CURRENT_GATE" "$CURRENT_STEP" "FAIL" "$dur_s"
+      CURRENT_GATE=""
+      CURRENT_STEP=""
+      CURRENT_START_S=""
+    fi
+    echo "Verification failed (exit $rc). Dumping active diagnostics..." >&2
+    dump_active_logs
+    emit_summary_markdown "${GITHUB_STEP_SUMMARY:-}"
   fi
-  sleep 0.1
-done
-curl -sf "http://127.0.0.1:$SIGNAL_PORT/healthz" | grep -q "ok"
-HTTP_NO_HOST="$(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:$SIGNAL_PORT/v1/ice-config?user=smoke")"
-test "$HTTP_NO_HOST" = "403"
+  cleanup
+  exit "$rc"
+}
 
-RSDESK_DATA_DIR="$SMOKE_DIR/data" \
-RSDESK_SIGNAL_URL="ws://127.0.0.1:$SIGNAL_PORT/ws" \
-RSDESK_HOST_ID="smoke-mac" \
-RSDESK_HOST_NAME="Smoke Mac" \
-RSDESK_BRIDGE_BIN="$BRIDGE_BIN_DIR/rsdesk-bridge-host" \
-RSDESK_HELPER_BIN="$BRIDGE_BIN_DIR/rsdesk-helper" \
-  "$ROOT_DIR/target/debug/rsdesk-hostd" >"$SMOKE_DIR/hostd.log" 2>&1 &
-HOSTD_PID=$!
+trap on_exit EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
-for _ in $(seq 1 40); do
-  if [[ -S "$SMOKE_DIR/data/hostd.sock" ]] && curl -sf "http://127.0.0.1:$SIGNAL_PORT/v1/hosts" | grep -q "smoke-mac"; then
-    break
+PLANNED_RAW="$(resolve_profile_steps "$PROFILE" "$STAGE" "$WITH_IOS" "$WITH_ANDROID" "$WITH_COTURN" "$WITH_DOCKER")"
+PLANNED_STEPS=()
+while IFS= read -r line; do
+  [[ -n "$line" ]] && PLANNED_STEPS+=("$line")
+done <<< "$PLANNED_RAW"
+
+if [[ "$PLAN_ONLY" -eq 1 ]]; then
+  for item in "${PLANNED_STEPS[@]+"${PLANNED_STEPS[@]}"}"; do
+    printf '%s\n' "$item"
+  done
+  case "$PROFILE" in
+    ci-*)
+      printf '# NOT IN PROFILE (%s): L3:hardware-encode-selftest, L3:permissions-strict-true, L3:real-loopback-smoke, L3:sigkill-ledger-recovery\n' "$PROFILE"
+      ;;
+  esac
+  exit 0
+fi
+
+ensure_nsh_cli() {
+  if [[ ! -x "$NSH_BIN" ]]; then
+    cargo build --manifest-path "$ROOT_DIR/reference/nsh/Cargo.toml" --locked -p nsh-cli
   fi
-  sleep 0.1
-done
-curl -sf "http://127.0.0.1:$SIGNAL_PORT/v1/ice-config?user=smoke&host_id=smoke-mac" | python3 -c "import sys,json; d=json.load(sys.stdin); assert d['stun'] and d['turn'][0]['credential']"
+}
 
-PAIR_CODE="$(python3 - "$SMOKE_DIR/data/hostd.sock" "$SIGNAL_PORT" <<'PY'
+ensure_bridge_bins() {
+  if [[ -z "$BRIDGE_BIN_DIR" ]]; then
+    swift build --package-path "$ROOT_DIR/bridges/macos-host" --product rsdesk-bridge-host
+    swift build --package-path "$ROOT_DIR/bridges/macos-host" --product rsdesk-helper
+    BRIDGE_BIN_DIR="$(swift build --package-path "$ROOT_DIR/bridges/macos-host" --show-bin-path)"
+  fi
+}
+
+resolve_gradle_bin() {
+  if [[ -x "$ROOT_DIR/apps/android/gradlew" ]]; then
+    printf '%s\n' "$ROOT_DIR/apps/android/gradlew"
+  elif command -v gradle >/dev/null 2>&1; then
+    command -v gradle
+  else
+    echo "Missing executable apps/android/gradlew and 'gradle' on PATH" >&2
+    return 1
+  fi
+}
+
+step_preflight_ui() {
+  require_ui_deps "$ROOT_DIR"
+  command -v cargo >/dev/null 2>&1 || { echo "Missing cargo on PATH" >&2; return 1; }
+  command -v python3 >/dev/null 2>&1 || { echo "Missing python3 on PATH" >&2; return 1; }
+}
+
+step_preflight_android() {
+  require_ui_deps "$ROOT_DIR"
+  [[ -n "${ANDROID_HOME:-${ANDROID_SDK_ROOT:-}}" ]] || {
+    echo "Missing ANDROID_HOME / ANDROID_SDK_ROOT" >&2
+    return 1
+  }
+  resolve_gradle_bin >/dev/null
+  java -version >/dev/null 2>&1 || {
+    echo "Missing working Java runtime (JDK 17 required)" >&2
+    return 1
+  }
+}
+
+step_rust_lint() {
+  cargo fmt --manifest-path "$ROOT_DIR/Cargo.toml" --all -- --check
+  cargo clippy --manifest-path "$ROOT_DIR/Cargo.toml" --locked --workspace --all-targets -- -D warnings
+}
+
+step_ext_lint() {
+  rustfmt --edition 2024 --check \
+    "$ROOT_DIR"/crates/rsdesk-nsh-ext/build.rs \
+    "$ROOT_DIR"/crates/rsdesk-nsh-ext/src/*.rs \
+    "$ROOT_DIR"/crates/rsdesk-nsh-ext/tests/*.rs \
+    "$ROOT_DIR"/crates/rsdesk-nsh-ext/examples/*.rs
+  cargo clippy --manifest-path "$ROOT_DIR/crates/rsdesk-nsh-ext/Cargo.toml" --locked --all-targets -- -D warnings
+}
+
+step_rust_unit() {
+  cargo test --manifest-path "$ROOT_DIR/Cargo.toml" --locked --workspace
+}
+
+step_ext_unit() {
+  cargo test --manifest-path "$ROOT_DIR/crates/rsdesk-nsh-ext/Cargo.toml" --locked
+}
+
+step_ui_verify() {
+  require_ui_deps "$ROOT_DIR"
+  ensure_nsh_cli
+  (
+    cd "$ROOT_DIR"
+    "$NSH_BIN" check ui
+    "$NSH_BIN" test ui
+  )
+}
+
+step_swift_macos_unit() {
+  swift test --package-path "$ROOT_DIR/bridges/macos-host"
+  swift test --package-path "$ROOT_DIR/apps/macos"
+}
+
+step_swift_ios_unit() {
+  swift test --package-path "$ROOT_DIR/apps/ios"
+}
+
+_ephemeral_port() {
+  python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1]); s.close()'
+}
+
+_check_hostd_ready() {
+  local sock="$1" port="$2" host_id="$3"
+  [[ -S "$sock" ]] && curl -sf --connect-timeout 1 --max-time 2 "http://127.0.0.1:$port/v1/hosts" | grep -q "$host_id"
+}
+
+_check_hostd_recovered() {
+  local sock="$1" log="$2"
+  [[ -S "$sock" ]] && grep -q "recovered" "$log"
+}
+
+step_signal_live_smoke() {
+  cargo build --manifest-path "$ROOT_DIR/Cargo.toml" --locked -p rsdesk-signal
+  local tmp_dir port sig_log ws_log ready_file sig_pid ws_pid
+  tmp_dir="$(mktemp -d)"
+  ACTIVE_TMP_DIRS+=("$tmp_dir")
+  sig_log="$tmp_dir/signal.log"
+  ws_log="$tmp_dir/ws-probe.log"
+  ready_file="$tmp_dir/ws.ready"
+  ACTIVE_LOG_FILES+=("$sig_log" "$ws_log")
+
+  port="$(_ephemeral_port)"
+  start_supervised_bg sig_pid "$sig_log" \
+    env \
+      RSDESK_SIGNAL_BIND="127.0.0.1:$port" \
+      RSDESK_STUN_URLS="stun:127.0.0.1:3478" \
+      RSDESK_TURN_SECRET="smoke-turn-secret" \
+      RSDESK_TURN_URLS="turns:turn.example.com:5349?transport=tcp" \
+      "$ROOT_DIR/target/debug/rsdesk-signal"
+  ACTIVE_BG_PIDS+=("$sig_pid")
+
+  wait_for_condition_or_die "$sig_pid" "rsdesk-signal" "$sig_log" 50 0.1 check_http_ok "http://127.0.0.1:$port/healthz"
+
+  local http_no_host
+  http_no_host="$(curl -s --connect-timeout 1 --max-time 5 -o /dev/null -w '%{http_code}' "http://127.0.0.1:$port/v1/ice-config?user=smoke")"
+  test "$http_no_host" = "403"
+
+  start_supervised_bg ws_pid "$ws_log" \
+    python3 "$ROOT_DIR/scripts/lib/ws_register_probe.py" \
+      --url "ws://127.0.0.1:$port/ws" \
+      --host-id "smoke-mac" \
+      --host-name "Smoke Mac" \
+      --pubkey-b64 "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=" \
+      --ready-file "$ready_file"
+  ACTIVE_BG_PIDS+=("$ws_pid")
+
+  wait_for_condition_or_die "$ws_pid" "ws-register-probe" "$ws_log" 50 0.1 test -f "$ready_file"
+
+  curl -sf --connect-timeout 1 --max-time 5 "http://127.0.0.1:$port/v1/hosts" | grep -q "smoke-mac"
+  curl -sf --connect-timeout 1 --max-time 5 "http://127.0.0.1:$port/v1/ice-config?user=smoke&host_id=smoke-mac" \
+    | python3 -c "import sys,json; d=json.load(sys.stdin); assert d['stun'] and d['turn'][0]['credential'], d"
+
+  stop_bg_clean "$ws_pid"
+  stop_bg_clean "$sig_pid"
+}
+
+step_bridge_ipc_contract() {
+  ensure_bridge_bins
+  "$BRIDGE_BIN_DIR/rsdesk-bridge-host" --check-permissions \
+    | python3 -c "import sys,json; d=json.load(sys.stdin); assert all(isinstance(d.get(k), bool) for k in ('screenRecording','accessibility','screenLocked')), d"
+}
+
+step_signal_docker_smoke() {
+  docker info >/dev/null 2>&1 || {
+    echo "Docker daemon is not running (required for signal-docker-smoke)" >&2
+    return 1
+  }
+  local cname="rsdesk-signal-smoke-$$"
+  local port
+  port="$(_ephemeral_port)"
+  docker build -f "$ROOT_DIR/deploy/coturn/Dockerfile.signal" -t rsdesk-signal:verify "$ROOT_DIR"
+  ACTIVE_DOCKER_NAMES+=("$cname")
+  docker run -d --name "$cname" -p "127.0.0.1:$port:8443" \
+    -e RSDESK_SIGNAL_BIND="0.0.0.0:8443" \
+    -e RSDESK_TURN_SECRET="smoke-turn-secret" \
+    -e RSDESK_STUN_URLS="stun:127.0.0.1:3478" \
+    rsdesk-signal:verify >/dev/null
+
+  local ok=0 i
+  for i in $(seq 1 40); do
+    if check_http_ok "http://127.0.0.1:$port/healthz"; then
+      ok=1
+      break
+    fi
+    sleep 0.1
+  done
+  if [[ "$ok" -ne 1 ]]; then
+    docker logs "$cname" >&2 || true
+    docker rm -f "$cname" >/dev/null 2>&1 || true
+    return 1
+  fi
+  docker rm -f "$cname" >/dev/null 2>&1 || true
+}
+
+step_package_macos() {
+  bash "$ROOT_DIR/apps/macos/scripts/package-macos.sh"
+}
+
+step_ios_build() {
+  bash "$ROOT_DIR/apps/ios/scripts/build-ios-deps.sh"
+  RSDESK_IOS_CODESIGNING="${RSDESK_IOS_CODESIGNING:-NO}" bash "$ROOT_DIR/apps/ios/scripts/verify-ios-build.sh" --xcode
+}
+
+step_android_build() {
+  local gradle_bin
+  gradle_bin="$(resolve_gradle_bin)"
+  bash "$ROOT_DIR/apps/android/scripts/build-android-deps.sh" --no-dev
+  [[ -f "$ROOT_DIR/apps/android/app/libs/nsh.aar" ]] || {
+    echo "Missing apps/android/app/libs/nsh.aar after build-android-deps.sh" >&2
+    return 1
+  }
+  [[ -d "$ROOT_DIR/apps/android/app/src/main/assets/nsh" ]] || {
+    echo "Missing apps/android/app/src/main/assets/nsh after build-android-deps.sh" >&2
+    return 1
+  }
+  (
+    cd "$ROOT_DIR/apps/android"
+    "$gradle_bin" --no-daemon testDebugUnitTest assembleDebug
+  )
+  [[ -f "$ROOT_DIR/apps/android/app/build/outputs/apk/debug/app-debug.apk" ]] || {
+    echo "Missing app-debug.apk after assembleDebug" >&2
+    return 1
+  }
+}
+
+step_hardware_encode_selftest() {
+  ensure_bridge_bins
+  local out
+  out="$("$BRIDGE_BIN_DIR/rsdesk-bridge-host" --encode-selftest)"
+  echo "$out"
+  grep -q "hardware=true" <<< "$out"
+}
+
+step_permissions_strict_true() {
+  ensure_bridge_bins
+  local status_json
+  status_json="$("$BRIDGE_BIN_DIR/rsdesk-bridge-host" --check-permissions)"
+  if ! python3 - "$status_json" <<'PY'
+import json, sys
+d = json.loads(sys.argv[1])
+assert d.get("screenRecording") is True, d
+assert d.get("accessibility") is True, d
+assert d.get("screenLocked") is False, d
+PY
+  then
+    echo "macOS TCC permissions or screen state failed strict check for: $BRIDGE_BIN_DIR/rsdesk-bridge-host" >&2
+    echo "Grant Screen Recording & Accessibility in System Settings -> Privacy & Security (got: $status_json)" >&2
+    return 1
+  fi
+}
+
+_start_local_smoke_stack() {
+  ensure_bridge_bins
+  cargo build --manifest-path "$ROOT_DIR/Cargo.toml" --locked -p rsdesk-signal -p rsdesk-hostd
+  cargo build --manifest-path "$ROOT_DIR/crates/rsdesk-nsh-ext/Cargo.toml" --locked --example loopback_smoke
+
+  SMOKE_DIR="$(mktemp -d)"
+  ACTIVE_TMP_DIRS+=("$SMOKE_DIR")
+  ACTIVE_LOG_FILES+=("$SMOKE_DIR/signal.log" "$SMOKE_DIR/hostd.log" "$SMOKE_DIR/hostd-restart.log")
+  SIGNAL_PORT="$(_ephemeral_port)"
+
+  start_supervised_bg SIG_PID "$SMOKE_DIR/signal.log" \
+    env \
+      RSDESK_SIGNAL_BIND="127.0.0.1:$SIGNAL_PORT" \
+      RSDESK_STUN_URLS="stun:127.0.0.1:3478" \
+      RSDESK_TURN_SECRET="smoke-turn-secret" \
+      RSDESK_TURN_URLS="turns:turn.example.com:5349?transport=tcp" \
+      "$ROOT_DIR/target/debug/rsdesk-signal"
+  ACTIVE_BG_PIDS+=("$SIG_PID")
+  wait_for_condition_or_die "$SIG_PID" "rsdesk-signal" "$SMOKE_DIR/signal.log" 50 0.1 check_http_ok "http://127.0.0.1:$SIGNAL_PORT/healthz"
+
+  start_supervised_bg HOSTD_PID "$SMOKE_DIR/hostd.log" \
+    env \
+      RSDESK_DATA_DIR="$SMOKE_DIR/data" \
+      RSDESK_SIGNAL_URL="ws://127.0.0.1:$SIGNAL_PORT/ws" \
+      RSDESK_HOST_ID="smoke-mac" \
+      RSDESK_HOST_NAME="Smoke Mac" \
+      RSDESK_BRIDGE_BIN="$BRIDGE_BIN_DIR/rsdesk-bridge-host" \
+      RSDESK_HELPER_BIN="$BRIDGE_BIN_DIR/rsdesk-helper" \
+      "$ROOT_DIR/target/debug/rsdesk-hostd"
+  ACTIVE_BG_PIDS+=("$HOSTD_PID")
+  wait_for_condition_or_die "$HOSTD_PID" "rsdesk-hostd" "$SMOKE_DIR/hostd.log" 60 0.1 _check_hostd_ready "$SMOKE_DIR/data/hostd.sock" "$SIGNAL_PORT" "smoke-mac"
+}
+
+step_real_loopback_smoke() {
+  _start_local_smoke_stack
+  curl -sf --connect-timeout 1 --max-time 5 "http://127.0.0.1:$SIGNAL_PORT/v1/ice-config?user=smoke&host_id=smoke-mac" \
+    | python3 -c "import sys,json; d=json.load(sys.stdin); assert d['stun'] and d['turn'][0]['credential']"
+
+  local pair_code
+  pair_code="$(python3 - "$SMOKE_DIR/data/hostd.sock" "$SIGNAL_PORT" <<'PY'
 import json, socket, sys, urllib.request
 sock_path, port = sys.argv[1], sys.argv[2]
-with urllib.request.urlopen(f"http://127.0.0.1:{port}/v1/hosts") as resp:
+with urllib.request.urlopen(f"http://127.0.0.1:{port}/v1/hosts", timeout=5) as resp:
     hosts = json.loads(resp.read().decode())
 assert any(h["host_id"] == "smoke-mac" for h in hosts), hosts
 
@@ -104,15 +457,20 @@ print(pair["code_6digit"])
 PY
 )"
 
-mkdir -p "$SMOKE_DIR/ctrl"
-"$ROOT_DIR/crates/rsdesk-nsh-ext/target/debug/examples/loopback_smoke" \
-  "ws://127.0.0.1:$SIGNAL_PORT/ws" \
-  "smoke-mac" \
-  "$PAIR_CODE" \
-  "$SMOKE_DIR/ctrl"
+  mkdir -p "$SMOKE_DIR/ctrl"
+  "$ROOT_DIR/crates/rsdesk-nsh-ext/target/debug/examples/loopback_smoke" \
+    "ws://127.0.0.1:$SIGNAL_PORT/ws" \
+    "smoke-mac" \
+    "$pair_code" \
+    "$SMOKE_DIR/ctrl"
+}
 
-# Simulate abrupt SIGKILL crash with an unsettled display mode row in SQLite, then verify restart cleanup
-python3 - "$SMOKE_DIR/data/rsdesk.sqlite" "$BRIDGE_BIN_DIR/rsdesk-bridge-host" <<'PY'
+step_sigkill_ledger_recovery() {
+  if [[ -z "$HOSTD_PID" ]] || ! _is_pid_alive "$HOSTD_PID"; then
+    _start_local_smoke_stack
+  fi
+
+  python3 - "$SMOKE_DIR/data/rsdesk.sqlite" "$BRIDGE_BIN_DIR/rsdesk-bridge-host" <<'PY'
 import json, sqlite3, subprocess, sys
 db_path, bridge_bin = sys.argv[1], sys.argv[2]
 proc = subprocess.Popen([bridge_bin], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
@@ -133,43 +491,101 @@ conn.commit()
 conn.close()
 PY
 
-kill -9 "$HOSTD_PID"
-wait "$HOSTD_PID" 2>/dev/null || true
-HOSTD_PID=""
+  # Intentional SIGKILL fault injection to test unsettled ledger crash recovery.
+  kill -9 "$HOSTD_PID"
+  while _is_pid_alive "$HOSTD_PID"; do
+    sleep 0.05
+  done
+  HOSTD_PID=""
 
-RSDESK_DATA_DIR="$SMOKE_DIR/data" \
-RSDESK_SIGNAL_URL="ws://127.0.0.1:$SIGNAL_PORT/ws" \
-RSDESK_HOST_ID="smoke-mac" \
-RSDESK_HOST_NAME="Smoke Mac" \
-RSDESK_BRIDGE_BIN="$BRIDGE_BIN_DIR/rsdesk-bridge-host" \
-RSDESK_HELPER_BIN="$BRIDGE_BIN_DIR/rsdesk-helper" \
-  "$ROOT_DIR/target/debug/rsdesk-hostd" >"$SMOKE_DIR/hostd-restart.log" 2>&1 &
-HOSTD_PID=$!
+  start_supervised_bg HOSTD_PID "$SMOKE_DIR/hostd-restart.log" \
+    env \
+      RSDESK_DATA_DIR="$SMOKE_DIR/data" \
+      RSDESK_SIGNAL_URL="ws://127.0.0.1:$SIGNAL_PORT/ws" \
+      RSDESK_HOST_ID="smoke-mac" \
+      RSDESK_HOST_NAME="Smoke Mac" \
+      RSDESK_BRIDGE_BIN="$BRIDGE_BIN_DIR/rsdesk-bridge-host" \
+      RSDESK_HELPER_BIN="$BRIDGE_BIN_DIR/rsdesk-helper" \
+      "$ROOT_DIR/target/debug/rsdesk-hostd"
+  ACTIVE_BG_PIDS+=("$HOSTD_PID")
+  wait_for_condition_or_die "$HOSTD_PID" "rsdesk-hostd-restart" "$SMOKE_DIR/hostd-restart.log" 60 0.1 _check_hostd_recovered "$SMOKE_DIR/data/hostd.sock" "$SMOKE_DIR/hostd-restart.log"
 
-for _ in $(seq 1 40); do
-  if [[ -S "$SMOKE_DIR/data/hostd.sock" ]] && grep -q "recovered" "$SMOKE_DIR/hostd-restart.log"; then
-    break
+  stop_bg_clean "$HOSTD_PID"
+  stop_bg_clean "$SIG_PID"
+  HOSTD_PID=""
+  SIG_PID=""
+}
+
+step_coturn_live_probe() {
+  if command -v turnserver >/dev/null 2>&1; then
+    turnserver --version >/dev/null 2>&1 || true
+  elif docker info >/dev/null 2>&1; then
+    local cname="rsdesk-coturn-probe-$$"
+    ACTIVE_DOCKER_NAMES+=("$cname")
+    docker run -d --name "$cname" coturn/coturn:4.6-alpine --version >/dev/null
+    docker rm -f "$cname" >/dev/null 2>&1 || true
+  else
+    echo "Neither turnserver nor a running Docker daemon is available for coturn-live-probe" >&2
+    return 1
   fi
-  sleep 0.1
+}
+
+run_step() {
+  local item="$1"
+  local gate="${item%%:*}"
+  local step="${item#*:}"
+  local start_s end_s dur_s
+  echo "=== [$gate] $step ==="
+  start_s="$(python3 -c 'import time; print(int(time.monotonic()))')"
+  CURRENT_GATE="$gate"
+  CURRENT_STEP="$step"
+  CURRENT_START_S="$start_s"
+
+  case "$step" in
+    preflight-ui) step_preflight_ui ;;
+    preflight-android) step_preflight_android ;;
+    rust-lint) step_rust_lint ;;
+    ext-lint) step_ext_lint ;;
+    rust-unit) step_rust_unit ;;
+    ext-unit) step_ext_unit ;;
+    ui-verify) step_ui_verify ;;
+    swift-macos-unit) step_swift_macos_unit ;;
+    swift-ios-unit) step_swift_ios_unit ;;
+    signal-live-smoke) step_signal_live_smoke ;;
+    bridge-ipc-contract) step_bridge_ipc_contract ;;
+    signal-docker-smoke) step_signal_docker_smoke ;;
+    package-macos) step_package_macos ;;
+    ios-build) step_ios_build ;;
+    android-build) step_android_build ;;
+    hardware-encode-selftest) step_hardware_encode_selftest ;;
+    permissions-strict-true) step_permissions_strict_true ;;
+    real-loopback-smoke) step_real_loopback_smoke ;;
+    sigkill-ledger-recovery) step_sigkill_ledger_recovery ;;
+    coturn-live-probe) step_coturn_live_probe ;;
+    *)
+      echo "Unhandled verification step: $step" >&2
+      return 1
+      ;;
+  esac
+
+  end_s="$(python3 -c 'import time; print(int(time.monotonic()))')"
+  dur_s=$((end_s - start_s))
+  record_stage_result "$gate" "$step" "PASS" "$dur_s"
+  CURRENT_GATE=""
+  CURRENT_STEP=""
+  CURRENT_START_S=""
+}
+
+VERIFY_STARTED=1
+for item in "${PLANNED_STEPS[@]+"${PLANNED_STEPS[@]}"}"; do
+  run_step "$item"
 done
-grep -q "recovered" "$SMOKE_DIR/hostd-restart.log"
-echo "Loopback signal + hostd + hostd.sock + SIGKILL startup recovery PASSED"
 
-echo "=== Environment-gated targets status ==="
-if xcodebuild -project "$ROOT_DIR/apps/ios/RSDesk.xcodeproj" -scheme RSDesk -showdestinations 2>&1 | grep -q "iOS 26.5 is not installed"; then
-  echo "SKIPPED [iOS xcodebuild scheme]: Xcode iOS 26.5 platform support not installed (run: xcodebuild -downloadPlatform iOS)"
-else
-  xcodebuild -project "$ROOT_DIR/apps/ios/RSDesk.xcodeproj" -scheme RSDesk -sdk iphoneos -destination 'generic/platform=iOS' -configuration Debug CODE_SIGNING_ALLOWED=YES build
-fi
+case "$PROFILE" in
+  ci-*)
+    record_stage_result "L3" "hardware-capture-and-tcc" "NOT IN PROFILE ($PROFILE)" "0"
+    ;;
+esac
 
-if [[ -n "${ANDROID_HOME:-${ANDROID_SDK_ROOT:-}}" ]] && command -v gradle >/dev/null 2>&1; then
-  (cd "$ROOT_DIR/apps/android" && gradle testDebugUnitTest assembleDebug)
-else
-  echo "SKIPPED [Android Gradle build/test]: Android SDK (ANDROID_HOME) and gradle are not installed on this machine"
-fi
-
-if command -v turnserver >/dev/null 2>&1 || docker info >/dev/null 2>&1; then
-  echo "AVAILABLE [Coturn relay]: ready for live TURN probe via deploy/coturn/docker-compose.yml"
-else
-  echo "SKIPPED [Coturn relay live probe]: turnserver missing and Docker daemon is not running"
-fi
+emit_summary_markdown "${GITHUB_STEP_SUMMARY:-}"
+VERIFY_COMPLETE=1

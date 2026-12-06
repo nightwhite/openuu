@@ -22,12 +22,8 @@ pub fn default_socket_path() -> PathBuf {
 #[cfg(unix)]
 pub fn call_hostd(op: Value) -> Result<String, String> {
     let sock_path = default_socket_path();
-    let mut stream = UnixStream::connect(&sock_path).map_err(|e| {
-        format!(
-            "host daemon unavailable at {}: {e}",
-            sock_path.display()
-        )
-    })?;
+    let mut stream = UnixStream::connect(&sock_path)
+        .map_err(|e| format!("host daemon unavailable at {}: {e}", sock_path.display()))?;
     stream
         .set_read_timeout(Some(std::time::Duration::from_secs(3)))
         .map_err(|e| e.to_string())?;

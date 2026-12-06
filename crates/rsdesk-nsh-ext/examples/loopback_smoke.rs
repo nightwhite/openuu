@@ -6,9 +6,9 @@ use serde_json::Value;
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     let mut args = std::env::args().skip(1);
-    let signal_url = args
-        .next()
-        .ok_or_else(|| anyhow::anyhow!("usage: loopback_smoke <signal_url> <host_id> <pair_code> <data_dir>"))?;
+    let signal_url = args.next().ok_or_else(|| {
+        anyhow::anyhow!("usage: loopback_smoke <signal_url> <host_id> <pair_code> <data_dir>")
+    })?;
     let host_id = args
         .next()
         .ok_or_else(|| anyhow::anyhow!("missing host_id"))?;
@@ -19,8 +19,8 @@ async fn main() -> anyhow::Result<()> {
         .next()
         .ok_or_else(|| anyhow::anyhow!("missing data_dir"))?;
 
-    let ctrl_pub = RsdeskAuth::ensure_controller_pubkey(data_dir.clone())
-        .map_err(|e| anyhow::anyhow!(e))?;
+    let ctrl_pub =
+        RsdeskAuth::ensure_controller_pubkey(data_dir.clone()).map_err(|e| anyhow::anyhow!(e))?;
     let hosts_json = RsdeskAuth::list_online_hosts(signal_url.clone())
         .await
         .map_err(|e| anyhow::anyhow!(e))?;
@@ -81,7 +81,8 @@ async fn main() -> anyhow::Result<()> {
     let mut window_count = 0usize;
 
     let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
-    while tokio::time::Instant::now() < deadline && !(saw_connected && saw_windows && saw_telemetry) {
+    while tokio::time::Instant::now() < deadline && !(saw_connected && saw_windows && saw_telemetry)
+    {
         let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
         match tokio::time::timeout(remaining, session.recv_event()).await {
             Ok(Some(raw)) => {
@@ -105,7 +106,8 @@ async fn main() -> anyhow::Result<()> {
                                 saw_connected = true;
                                 last_rtt = st.get("rttMs").and_then(Value::as_u64).unwrap_or(0);
                                 last_fps = st.get("fps").and_then(Value::as_u64).unwrap_or(0);
-                                last_kbps = st.get("bitrateKbps").and_then(Value::as_u64).unwrap_or(0);
+                                last_kbps =
+                                    st.get("bitrateKbps").and_then(Value::as_u64).unwrap_or(0);
                                 if last_fps > 0 || last_kbps > 0 {
                                     saw_telemetry = true;
                                 }
@@ -121,7 +123,10 @@ async fn main() -> anyhow::Result<()> {
     }
 
     if !saw_connected {
-        anyhow::bail!("timed out waiting for connected state; last={}", session.state_json());
+        anyhow::bail!(
+            "timed out waiting for connected state; last={}",
+            session.state_json()
+        );
     }
     if !saw_windows {
         anyhow::bail!("timed out waiting for window_list over DataChannel");

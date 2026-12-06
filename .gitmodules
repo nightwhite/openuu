@@ -1,6 +1,3 @@
 [submodule "reference/nsh"]
 	path = reference/nsh
 	url = https://github.com/longbridge/nsh.git
-[submodule "reference/nsh-coss"]
-	path = reference/nsh-coss
-	url = https://github.com/nightwhite/nsh-coss.git

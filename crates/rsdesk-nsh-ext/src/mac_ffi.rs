@@ -2,7 +2,8 @@
 
 use std::ffi::{CStr, CString, c_char, c_void};
 
-pub type ShortcutForwardFn = extern "C" fn(key_code: u16, modifiers: u64, down: bool, user_data: *mut c_void);
+pub type ShortcutForwardFn =
+    extern "C" fn(key_code: u16, modifiers: u64, down: bool, user_data: *mut c_void);
 
 unsafe extern "C" {
     pub fn rsdesk_mac_video_view_create() -> *mut c_void;

@@ -10,7 +10,11 @@ fn main() {
     let manifest_dir = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap());
     let macos_pkg = manifest_dir.join("../../apps/macos");
     let profile = std::env::var("PROFILE").unwrap_or_else(|_| "debug".into());
-    let swift_cfg = if profile == "release" { "release" } else { "debug" };
+    let swift_cfg = if profile == "release" {
+        "release"
+    } else {
+        "debug"
+    };
 
     println!(
         "cargo:rerun-if-changed={}",

@@ -8,7 +8,9 @@ use base64::engine::general_purpose::STANDARD;
 use futures_util::{SinkExt as _, StreamExt as _};
 use rand::RngCore as _;
 use rsdesk_core::auth::{MasterIdentity, PinnedHost, device_auth_transcript};
-use rsdesk_core::protocol::{ControlMessage, DevicePlatform, PointerMessage, SignalMessage, ViewportSpec};
+use rsdesk_core::protocol::{
+    ControlMessage, DevicePlatform, PointerMessage, SignalMessage, ViewportSpec,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use tokio::runtime::Runtime;
@@ -31,7 +33,9 @@ use webrtc::rtp::codecs::opus::OpusPacket;
 use webrtc::rtp::packetizer::Depacketizer as _;
 use webrtc::rtp_transceiver::RTCPFeedback;
 use webrtc::rtp_transceiver::RTCRtpTransceiverInit;
-use webrtc::rtp_transceiver::rtp_codec::{RTCRtpCodecCapability, RTCRtpCodecParameters, RTPCodecType};
+use webrtc::rtp_transceiver::rtp_codec::{
+    RTCRtpCodecCapability, RTCRtpCodecParameters, RTPCodecType,
+};
 use webrtc::rtp_transceiver::rtp_transceiver_direction::RTCRtpTransceiverDirection;
 use webrtc::stats::StatsReportType;
 
@@ -81,7 +85,11 @@ pub fn load_or_create_controller_identity(data_dir: &Path) -> Result<MasterIdent
     Ok(MasterIdentity::from_seed(seed))
 }
 
-fn ws_to_http_url(signal_url: &str, path: &str, query: &[(&str, &str)]) -> Result<url::Url, String> {
+fn ws_to_http_url(
+    signal_url: &str,
+    path: &str,
+    query: &[(&str, &str)],
+) -> Result<url::Url, String> {
     let mut u = url::Url::parse(signal_url).map_err(|e| e.to_string())?;
     let scheme = match u.scheme() {
         "ws" => "http",
@@ -141,45 +149,47 @@ pub async fn pair_host(
         code_6digit: code_6digit.to_string(),
     };
     sink.send(Message::Text(
-        serde_json::to_string(&req).map_err(|e| e.to_string())?.into(),
+        serde_json::to_string(&req)
+            .map_err(|e| e.to_string())?
+            .into(),
     ))
     .await
     .map_err(|e| e.to_string())?;
 
     let reply = timeout(Duration::from_secs(15), async {
         while let Some(Ok(msg)) = stream.next().await {
-            if let Message::Text(txt) = msg {
-                if let Ok(sig) = serde_json::from_str::<SignalMessage>(&txt) {
-                    match sig {
-                        SignalMessage::PairApprove {
-                            approved,
-                            host_pubkey_b64,
-                            reason,
-                            host_id: approved_hid,
-                            ..
-                        } => {
-                            if !approved {
-                                return Err(reason.unwrap_or_else(|| "配对被拒绝".into()));
-                            }
-                            let pk_bytes = STANDARD
-                                .decode(&host_pubkey_b64)
-                                .map_err(|e| e.to_string())?;
-                            let arr: [u8; 32] = pk_bytes
-                                .try_into()
-                                .map_err(|_| "invalid host public key length".to_string())?;
-                            let pinned = PinnedHost::from_pubkey(arr);
-                            return Ok(json!({
-                                "host_id": approved_hid,
-                                "host_pubkey_b64": host_pubkey_b64,
-                                "fingerprint": pinned.fingerprint,
-                            })
-                            .to_string());
+            if let Message::Text(txt) = msg
+                && let Ok(sig) = serde_json::from_str::<SignalMessage>(&txt)
+            {
+                match sig {
+                    SignalMessage::PairApprove {
+                        approved,
+                        host_pubkey_b64,
+                        reason,
+                        host_id: approved_hid,
+                        ..
+                    } => {
+                        if !approved {
+                            return Err(reason.unwrap_or_else(|| "配对被拒绝".into()));
                         }
-                        SignalMessage::Error { message, .. } => {
-                            return Err(message);
-                        }
-                        _ => {}
+                        let pk_bytes = STANDARD
+                            .decode(&host_pubkey_b64)
+                            .map_err(|e| e.to_string())?;
+                        let arr: [u8; 32] = pk_bytes
+                            .try_into()
+                            .map_err(|_| "invalid host public key length".to_string())?;
+                        let pinned = PinnedHost::from_pubkey(arr);
+                        return Ok(json!({
+                            "host_id": approved_hid,
+                            "host_pubkey_b64": host_pubkey_b64,
+                            "fingerprint": pinned.fingerprint,
+                        })
+                        .to_string());
                     }
+                    SignalMessage::Error { message, .. } => {
+                        return Err(message);
+                    }
+                    _ => {}
                 }
             }
         }
@@ -210,7 +220,11 @@ struct IceBundle {
     relay_servers: Vec<RTCIceServer>,
 }
 
-async fn fetch_ice_bundle(signal_url: &str, host_id: &str, device_id: &str) -> anyhow::Result<IceBundle> {
+async fn fetch_ice_bundle(
+    signal_url: &str,
+    host_id: &str,
+    device_id: &str,
+) -> anyhow::Result<IceBundle> {
     let url = ws_to_http_url(
         signal_url,
         "/v1/ice-config",
@@ -315,7 +329,11 @@ pub fn spawn_controller_session(
     }
 }
 
-fn emit_state(state_slot: &Arc<Mutex<String>>, event_tx: &mpsc::UnboundedSender<String>, payload: serde_json::Value) {
+fn emit_state(
+    state_slot: &Arc<Mutex<String>>,
+    event_tx: &mpsc::UnboundedSender<String>,
+    payload: serde_json::Value,
+) {
     let raw = payload.to_string();
     *state_slot.lock().unwrap() = raw.clone();
     let _ = event_tx.send(json!({ "event": "state", "data": raw }).to_string());
@@ -457,6 +475,69 @@ enum AttemptOutcome {
     DirectFailed,
 }
 
+#[cfg(target_os = "macos")]
+fn push_video_frame(stream_id: &str, annex_b: &[u8], pts_us: i64) {
+    crate::video_view::push_annex_b_frame(stream_id, annex_b, pts_us);
+}
+
+#[cfg(not(target_os = "macos"))]
+fn push_video_frame(_stream_id: &str, _annex_b: &[u8], _pts_us: i64) {}
+
+#[cfg(target_os = "macos")]
+struct AudioPlayerGuard(usize);
+
+#[cfg(target_os = "macos")]
+impl AudioPlayerGuard {
+    fn create() -> Self {
+        Self(unsafe { crate::mac_ffi::rsdesk_mac_audio_player_create() as usize })
+    }
+
+    #[cfg(test)]
+    fn null() -> Self {
+        Self(0)
+    }
+
+    fn feed_opus(&self, raw_opus: &[u8]) {
+        if self.0 != 0 && !raw_opus.is_empty() {
+            unsafe {
+                crate::mac_ffi::rsdesk_mac_audio_player_feed_opus(
+                    self.0 as *mut std::ffi::c_void,
+                    raw_opus.as_ptr(),
+                    raw_opus.len(),
+                );
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl Drop for AudioPlayerGuard {
+    fn drop(&mut self) {
+        if self.0 != 0 {
+            unsafe {
+                crate::mac_ffi::rsdesk_mac_audio_player_destroy(self.0 as *mut std::ffi::c_void);
+            }
+        }
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+struct AudioPlayerGuard;
+
+#[cfg(not(target_os = "macos"))]
+impl AudioPlayerGuard {
+    fn create() -> Self {
+        Self
+    }
+
+    #[cfg(test)]
+    fn null() -> Self {
+        Self
+    }
+
+    fn feed_opus(&self, _raw_opus: &[u8]) {}
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn run_peer_attempt<S, R>(
     host_id: &str,
@@ -480,10 +561,17 @@ where
     let h264_codec = RTCRtpCodecCapability {
         mime_type: "video/H264".into(),
         clock_rate: 90_000,
-        sdp_fmtp_line: "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e01f".into(),
+        sdp_fmtp_line: "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e01f"
+            .into(),
         rtcp_feedback: vec![
-            RTCPFeedback { typ: "nack".into(), parameter: String::new() },
-            RTCPFeedback { typ: "nack".into(), parameter: "pli".into() },
+            RTCPFeedback {
+                typ: "nack".into(),
+                parameter: String::new(),
+            },
+            RTCPFeedback {
+                typ: "nack".into(),
+                parameter: "pli".into(),
+            },
         ],
         ..Default::default()
     };
@@ -562,18 +650,17 @@ where
         let h = ice_host.clone();
         let d = ice_dev.clone();
         Box::pin(async move {
-            if let Some(c) = cand {
-                if let Ok(jc) = c.to_json() {
-                    if let Ok(s) = serde_json::to_string(&SignalMessage::IceCandidate {
-                        host_id: h,
-                        device_id: d,
-                        candidate: jc.candidate,
-                        sdp_mid: jc.sdp_mid,
-                        sdp_mline_index: jc.sdp_mline_index,
-                    }) {
-                        let _ = tx.send(s);
-                    }
-                }
+            if let Some(c) = cand
+                && let Ok(jc) = c.to_json()
+                && let Ok(s) = serde_json::to_string(&SignalMessage::IceCandidate {
+                    host_id: h,
+                    device_id: d,
+                    candidate: jc.candidate,
+                    sdp_mid: jc.sdp_mid,
+                    sdp_mline_index: jc.sdp_mline_index,
+                })
+            {
+                let _ = tx.send(s);
             }
         })
     }));
@@ -604,54 +691,26 @@ where
                 let mut frame_buf = Vec::<u8>::with_capacity(64 * 1024);
                 let start = Instant::now();
                 while let Ok((pkt, _)) = track.read_rtp().await {
-                    if pkt.payload.len() >= 2 && (pkt.payload[0] & 0x1f) == 28 && (pkt.payload[1] & 0x80) != 0 {
+                    if pkt.payload.len() >= 2
+                        && (pkt.payload[0] & 0x1f) == 28
+                        && (pkt.payload[1] & 0x80) != 0
+                    {
                         depkt = H264Packet::default();
                     }
                     if let Ok(chunk) = depkt.depacketize(&pkt.payload) {
                         frame_buf.extend_from_slice(&chunk);
                     }
                     if pkt.header.marker && !frame_buf.is_empty() {
-                        #[cfg(target_os = "macos")]
-                        crate::video_view::push_annex_b_frame(
-                            &sid,
-                            &frame_buf,
-                            start.elapsed().as_micros() as i64,
-                        );
+                        push_video_frame(&sid, &frame_buf, start.elapsed().as_micros() as i64);
                         frame_buf.clear();
                     }
                 }
             } else if track.kind() == RTPCodecType::Audio {
                 let mut opus = OpusPacket;
-                #[cfg(target_os = "macos")]
-                struct AudioPlayerGuard(usize);
-                #[cfg(target_os = "macos")]
-                impl Drop for AudioPlayerGuard {
-                    fn drop(&mut self) {
-                        if self.0 != 0 {
-                            unsafe {
-                                crate::mac_ffi::rsdesk_mac_audio_player_destroy(
-                                    self.0 as *mut std::ffi::c_void,
-                                );
-                            }
-                        }
-                    }
-                }
-                #[cfg(target_os = "macos")]
-                let player = AudioPlayerGuard(unsafe {
-                    crate::mac_ffi::rsdesk_mac_audio_player_create() as usize
-                });
+                let player = AudioPlayerGuard::create();
                 while let Ok((pkt, _)) = track.read_rtp().await {
                     if let Ok(raw_opus) = opus.depacketize(&pkt.payload) {
-                        #[cfg(target_os = "macos")]
-                        if player.0 != 0 {
-                            unsafe {
-                                crate::mac_ffi::rsdesk_mac_audio_player_feed_opus(
-                                    player.0 as *mut std::ffi::c_void,
-                                    raw_opus.as_ptr(),
-                                    raw_opus.len(),
-                                );
-                            }
-                        }
+                        player.feed_opus(&raw_opus);
                     }
                 }
             }
@@ -783,25 +842,32 @@ where
             }
             _ = stats_tick.tick(), if connected_once => {
                 let stats = pc.get_stats().await;
-                for (_id, report) in &stats.reports {
-                    if let StatsReportType::CandidatePair(cp) = report {
-                        if cp.nominated {
-                            let rtt_ms = (cp.current_round_trip_time * 1000.0).round() as u32;
-                            let mut relayed = ice_policy == RTCIceTransportPolicy::Relay;
-                            if let Some(StatsReportType::LocalCandidate(lc)) = stats.reports.get(&cp.local_candidate_id) {
-                                if format!("{:?}", lc.candidate_type).to_lowercase().contains("relay") {
-                                    relayed = true;
-                                }
-                            }
-                            emit_state(state_slot, event_tx, json!({
+                for report in stats.reports.values() {
+                    if let StatsReportType::CandidatePair(cp) = report
+                        && cp.nominated
+                    {
+                        let rtt_ms = (cp.current_round_trip_time * 1000.0).round() as u32;
+                        let mut relayed = ice_policy == RTCIceTransportPolicy::Relay;
+                        if let Some(StatsReportType::LocalCandidate(lc)) =
+                            stats.reports.get(&cp.local_candidate_id)
+                            && format!("{:?}", lc.candidate_type)
+                                .to_lowercase()
+                                .contains("relay")
+                        {
+                            relayed = true;
+                        }
+                        emit_state(
+                            state_slot,
+                            event_tx,
+                            json!({
                                 "phase": "connected",
                                 "path": if relayed { "relay" } else { "direct" },
                                 "rttMs": rtt_ms,
                                 "fps": 0,
                                 "bitrateKbps": 0,
-                            }));
-                            break;
-                        }
+                            }),
+                        );
+                        break;
                     }
                 }
             }
@@ -841,4 +907,22 @@ where
 
 pub fn block_on_future<F: std::future::Future>(fut: F) -> F::Output {
     runtime().block_on(fut)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn media_sink_adapters_ignore_empty_or_null_targets() {
+        push_video_frame("", &[], 0);
+        push_video_frame(
+            "unregistered-stream",
+            &[0x00, 0x00, 0x00, 0x01, 0x67],
+            1_000,
+        );
+        let guard = AudioPlayerGuard::null();
+        guard.feed_opus(&[]);
+        guard.feed_opus(&[0xf8, 0xff, 0xfe]);
+    }
 }

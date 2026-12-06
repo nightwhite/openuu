@@ -254,6 +254,10 @@
 				OTHER_LDFLAGS = (
 					"$(inherited)",
 					"-lc++",
+					"-framework",
+					"Network",
+					"-framework",
+					"CoreTelephony",
 				);
 				PRODUCT_BUNDLE_IDENTIFIER = dev.rsdesk.app;
 				PRODUCT_NAME = RSDesk;
@@ -279,6 +283,10 @@
 				OTHER_LDFLAGS = (
 					"$(inherited)",
 					"-lc++",
+					"-framework",
+					"Network",
+					"-framework",
+					"CoreTelephony",
 				);
 				PRODUCT_BUNDLE_IDENTIFIER = dev.rsdesk.app;
 				PRODUCT_NAME = RSDesk;

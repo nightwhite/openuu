@@ -1,7 +1,9 @@
 import CryptoKit
 import Foundation
 import LocalAuthentication
+#if canImport(RSDeskIOSCore)
 import RSDeskIOSCore
+#endif
 import Security
 
 public enum DeviceKeyStoreError: Error, LocalizedError {
