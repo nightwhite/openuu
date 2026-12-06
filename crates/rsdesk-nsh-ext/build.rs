@@ -59,10 +59,12 @@ fn main() {
 
     for fw in [
         "AppKit",
+        "AuthenticationServices",
         "AVFoundation",
         "CoreMedia",
         "CoreVideo",
         "LocalAuthentication",
+        "Security",
     ] {
         println!("cargo:rustc-link-lib=framework={fw}");
     }

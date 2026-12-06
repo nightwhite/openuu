@@ -1,13 +1,15 @@
-import { Badge, Button, Card, CardHeader, CardPanel, CardTitle } from "../components/UiPrimitives";
 import { Scroll, Text, View } from "nsh";
+import { Badge, Button, Card, CardHeader, CardPanel, CardTitle } from "../components/UiPrimitives";
+import { accountState, ensureAccountInitialized } from "../state/accountStore";
 import {
   formFactor,
   savedHosts,
   screen,
   startControlSession,
 } from "../state/sessionStore";
+import { WorkspaceShell } from "./WorkspaceShell";
 
-export function DevicesScreen() {
+function StandaloneDevicesView() {
   return (
     <Scroll style={{ flex: 1 }}>
       <View
@@ -29,7 +31,10 @@ export function DevicesScreen() {
               }
             </Text>
           </View>
-          <View style={{ flexDirection: "row", gap: 8 }}>
+          <View style={{ flexDirection: "row", gap: 8, flexWrap: "wrap" }}>
+            <Button variant="outline" onPress={() => screen.set("auth")}>
+              登录账户
+            </Button>
             {() =>
               formFactor() === "desktop" ? (
                 <Button variant="outline" onPress={() => screen.set("host")}>
@@ -52,10 +57,13 @@ export function DevicesScreen() {
                 <CardPanel>
                   <View style={{ gap: 12 }}>
                     <Text class="text-muted-foreground" style={{ fontSize: 14 }}>
-                      点击右上角“配对新 Mac”，扫码或输入 6 位配对码即可完成首次信任绑定。
+                      可登录统一账户自动同步名下全部设备，或点击“配对新 Mac”通过 6 位配对码单机配对。
                     </Text>
                     <View style={{ flexDirection: "row", gap: 10 }}>
-                      <Button onPress={() => screen.set("pairing")}>立即配对</Button>
+                      <Button onPress={() => screen.set("auth")}>登录或创建账户</Button>
+                      <Button variant="outline" onPress={() => screen.set("pairing")}>
+                        立即配对
+                      </Button>
                     </View>
                   </View>
                 </CardPanel>
@@ -91,5 +99,15 @@ export function DevicesScreen() {
         }}
       </View>
     </Scroll>
+  );
+}
+
+export function DevicesScreen() {
+  ensureAccountInitialized();
+
+  return (
+    <View style={{ flex: 1 }}>
+      {() => (accountState() ? <WorkspaceShell /> : <StandaloneDevicesView />)}
+    </View>
   );
 }

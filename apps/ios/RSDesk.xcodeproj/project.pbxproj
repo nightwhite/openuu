@@ -14,6 +14,8 @@
 		A10000010000000000000005 /* DeviceKeyStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10000010000000000000005 /* DeviceKeyStore.swift */; };
 		A10000010000000000000006 /* WebRtcClient.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10000010000000000000006 /* WebRtcClient.swift */; };
 		A10000010000000000000007 /* IOSCore.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10000010000000000000007 /* IOSCore.swift */; };
+		A1000001000000000000000C /* IOSAccountCore.swift in Sources */ = {isa = PBXBuildFile; fileRef = B1000001000000000000000C /* IOSAccountCore.swift */; };
+		A1000001000000000000000D /* PasskeyAuthManager.swift in Sources */ = {isa = PBXBuildFile; fileRef = B1000001000000000000000D /* PasskeyAuthManager.swift */; };
 		A10000010000000000000008 /* nsh in Resources */ = {isa = PBXBuildFile; fileRef = B10000010000000000000008 /* nsh */; };
 		A10000010000000000000009 /* NativeShell.xcframework in Frameworks */ = {isa = PBXBuildFile; fileRef = B10000010000000000000009 /* NativeShell.xcframework */; };
 		A1000001000000000000000A /* WebRTC.xcframework in Frameworks */ = {isa = PBXBuildFile; fileRef = B1000001000000000000000A /* WebRTC.xcframework */; };
@@ -47,6 +49,9 @@
 		B10000010000000000000009 /* NativeShell.xcframework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.xcframework; path = NativeShell.xcframework; sourceTree = "<group>"; };
 		B1000001000000000000000A /* WebRTC.xcframework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.xcframework; path = WebRTC.xcframework; sourceTree = "<group>"; };
 		B1000001000000000000000B /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = Info.plist; sourceTree = "<group>"; };
+		B1000001000000000000000C /* IOSAccountCore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = IOSAccountCore.swift; sourceTree = "<group>"; };
+		B1000001000000000000000D /* PasskeyAuthManager.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PasskeyAuthManager.swift; sourceTree = "<group>"; };
+		B1000001000000000000000E /* RSDesk.entitlements */ = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; path = RSDesk.entitlements; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -90,6 +95,7 @@
 				B10000010000000000000004 /* RSDeskVideoView.swift */,
 				B10000010000000000000005 /* DeviceKeyStore.swift */,
 				B10000010000000000000006 /* WebRtcClient.swift */,
+				B1000001000000000000000D /* PasskeyAuthManager.swift */,
 			);
 			path = RSDeskIOS;
 			sourceTree = "<group>";
@@ -98,6 +104,7 @@
 			isa = PBXGroup;
 			children = (
 				B10000010000000000000007 /* IOSCore.swift */,
+				B1000001000000000000000C /* IOSAccountCore.swift */,
 			);
 			path = RSDeskIOSCore;
 			sourceTree = "<group>";
@@ -107,6 +114,7 @@
 			children = (
 				B10000010000000000000008 /* nsh */,
 				B1000001000000000000000B /* Info.plist */,
+				B1000001000000000000000E /* RSDesk.entitlements */,
 			);
 			path = Resources;
 			sourceTree = "<group>";
@@ -201,6 +209,8 @@
 				A10000010000000000000005 /* DeviceKeyStore.swift in Sources */,
 				A10000010000000000000006 /* WebRtcClient.swift in Sources */,
 				A10000010000000000000007 /* IOSCore.swift in Sources */,
+				A1000001000000000000000C /* IOSAccountCore.swift in Sources */,
+				A1000001000000000000000D /* PasskeyAuthManager.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -239,6 +249,7 @@
 			isa = XCBuildConfiguration;
 			buildSettings = {
 				ASSETCATALOG_COMPILER_GENERATE_SWIFT_ASSET_SYMBOL_EXTENSIONS = YES;
+				CODE_SIGN_ENTITLEMENTS = Resources/RSDesk.entitlements;
 				CODE_SIGN_IDENTITY = "Apple Development";
 				CODE_SIGN_STYLE = Automatic;
 				DEVELOPMENT_TEAM = SJYU2X9Z6P;
@@ -261,6 +272,7 @@
 				);
 				PRODUCT_BUNDLE_IDENTIFIER = dev.rsdesk.app;
 				PRODUCT_NAME = RSDesk;
+				RSDESK_PASSKEY_DOMAIN = rsdesk.example.com;
 				SWIFT_ACTIVE_COMPILATION_CONDITIONS = "DEBUG";
 			};
 			name = Debug;
@@ -268,6 +280,7 @@
 		D10000010000000000000004 /* Release */ = {
 			isa = XCBuildConfiguration;
 			buildSettings = {
+				CODE_SIGN_ENTITLEMENTS = Resources/RSDesk.entitlements;
 				CODE_SIGN_IDENTITY = "Apple Development";
 				CODE_SIGN_STYLE = Automatic;
 				DEVELOPMENT_TEAM = SJYU2X9Z6P;
@@ -290,6 +303,7 @@
 				);
 				PRODUCT_BUNDLE_IDENTIFIER = dev.rsdesk.app;
 				PRODUCT_NAME = RSDesk;
+				RSDESK_PASSKEY_DOMAIN = rsdesk.example.com;
 			};
 			name = Release;
 		};

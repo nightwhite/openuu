@@ -56,9 +56,60 @@ pub struct WindowSummary {
     pub is_on_virtual_display: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DeviceActor {
+    Controller,
+    Host,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DirectoryDeviceSummary {
+    pub device_id: String,
+    pub display_name: String,
+    pub platform: DevicePlatform,
+    pub can_be_controlled: bool,
+    pub can_control: bool,
+    pub sharing_enabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_pubkey_b64: Option<String>,
+    pub cert_version: u32,
+    pub device_cert_json: String,
+    pub online: bool,
+    pub last_seen_at: i64,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum SignalMessage {
+    AuthSession {
+        session_token: String,
+        device_id: String,
+        actor: DeviceActor,
+        #[serde(default)]
+        last_revocation_seq: u64,
+    },
+    DeviceDirectorySnapshot {
+        devices: Vec<DirectoryDeviceSummary>,
+        revocations: Vec<crate::account::RevocationEvent>,
+        max_revocation_seq: u64,
+    },
+    RevocationAck {
+        applied_seq: u64,
+    },
+    DevicePresenceChanged {
+        device_id: String,
+        online: bool,
+        last_seen_at: i64,
+        sharing_enabled: bool,
+    },
+    DeviceRenamed {
+        device_id: String,
+        display_name: String,
+    },
+    RevocationSync {
+        events: Vec<crate::account::RevocationEvent>,
+    },
     RegisterHost {
         host_id: String,
         host_name: String,
@@ -82,6 +133,10 @@ pub enum SignalMessage {
     ConnectHello {
         host_id: String,
         device_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        device_cert_json: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        known_revocation_seq: Option<u64>,
     },
     ConnectChallenge {
         host_id: String,
@@ -309,6 +364,8 @@ mod tests {
         let hello = SignalMessage::ConnectHello {
             host_id: "mac-studio".into(),
             device_id: "iphone-17".into(),
+            device_cert_json: None,
+            known_revocation_seq: None,
         };
         let encoded_hello = serde_json::to_vec(&hello).unwrap();
         assert_eq!(
@@ -400,5 +457,45 @@ mod tests {
             ControlMessage::decode_checked(&bad_key),
             Err(ProtocolError::InvalidKeyCode)
         );
+    }
+
+    #[test]
+    fn signal_v2_messages_and_legacy_connect_hello_roundtrip() {
+        let legacy_json = br#"{"type":"connect_hello","host_id":"mac-1","device_id":"dev-1"}"#;
+        let decoded: SignalMessage = serde_json::from_slice(legacy_json).unwrap();
+        assert_eq!(
+            decoded,
+            SignalMessage::ConnectHello {
+                host_id: "mac-1".into(),
+                device_id: "dev-1".into(),
+                device_cert_json: None,
+                known_revocation_seq: None,
+            }
+        );
+
+        let v2_msgs = vec![
+            SignalMessage::AuthSession {
+                session_token: "tok-1".into(),
+                device_id: "dev-1".into(),
+                actor: DeviceActor::Host,
+                last_revocation_seq: 3,
+            },
+            SignalMessage::RevocationAck { applied_seq: 5 },
+            SignalMessage::DevicePresenceChanged {
+                device_id: "dev-1".into(),
+                online: true,
+                last_seen_at: 1_733_280_000,
+                sharing_enabled: true,
+            },
+            SignalMessage::DeviceRenamed {
+                device_id: "dev-1".into(),
+                display_name: "Studio Mac".into(),
+            },
+        ];
+        for msg in v2_msgs {
+            let encoded = serde_json::to_vec(&msg).unwrap();
+            let roundtrip: SignalMessage = serde_json::from_slice(&encoded).unwrap();
+            assert_eq!(msg, roundtrip);
+        }
     }
 }

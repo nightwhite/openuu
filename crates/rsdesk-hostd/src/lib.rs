@@ -19,7 +19,34 @@ use rsdesk_core::session::{SessionDirective, SessionMachine, SessionState};
 use rsdesk_core::virtual_display::{DisplayModePlan, compute_mode_plan};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
-use tokio::sync::Notify;
+use tokio::sync::watch;
+
+/// Monotonic generation-backed wakeup signal that never loses wakeups across
+/// `tokio::select!` iterations or awaited branch bodies.
+pub struct EventSignal {
+    tx: watch::Sender<u64>,
+}
+
+impl EventSignal {
+    pub fn new() -> Self {
+        let (tx, _rx) = watch::channel(0u64);
+        Self { tx }
+    }
+
+    pub fn notify_waiters(&self) {
+        self.tx.send_modify(|v| *v = v.wrapping_add(1));
+    }
+
+    pub fn subscribe(&self) -> watch::Receiver<u64> {
+        self.tx.subscribe()
+    }
+}
+
+impl Default for EventSignal {
+    fn default() -> Self {
+        Self::new()
+    }
+}
 
 #[derive(Debug, Error)]
 pub enum DaemonError {
@@ -136,7 +163,8 @@ pub struct HostDaemon {
     pub active_rect: Option<DisplayRect>,
     pub active_controller_id: Option<String>,
     pub current_pairing: Option<PairingToken>,
-    pub session_abort_notify: Arc<Notify>,
+    pub session_abort_notify: Arc<EventSignal>,
+    pub account_reload_notify: Arc<EventSignal>,
     pub audio_enabled: Arc<AtomicBool>,
 }
 
@@ -152,7 +180,8 @@ impl HostDaemon {
             active_rect: None,
             active_controller_id: None,
             current_pairing: None,
-            session_abort_notify: Arc::new(Notify::new()),
+            session_abort_notify: Arc::new(EventSignal::new()),
+            account_reload_notify: Arc::new(EventSignal::new()),
             audio_enabled: Arc::new(AtomicBool::new(true)),
         }
     }

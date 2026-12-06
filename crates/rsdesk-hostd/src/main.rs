@@ -28,7 +28,18 @@ async fn main() -> anyhow::Result<()> {
         .map(PathBuf::from)
         .unwrap_or_else(|| exe_dir.join("rsdesk-helper"));
 
-    let config = HostDaemonConfig {
+    let mut ledger = open_daemon_ledger(&data_dir)?;
+    let identity = load_or_create_host_identity(&data_dir)?;
+
+    let force_legacy_env = matches!(
+        std::env::var("RSDESK_FORCE_LEGACY_ENV")
+            .unwrap_or_default()
+            .trim()
+            .to_ascii_lowercase()
+            .as_str(),
+        "1" | "true" | "yes"
+    );
+    let mut config = HostDaemonConfig {
         data_dir: data_dir.clone(),
         signal_url: std::env::var("RSDESK_SIGNAL_URL")
             .unwrap_or_else(|_| "ws://127.0.0.1:8443/ws".into()),
@@ -37,9 +48,12 @@ async fn main() -> anyhow::Result<()> {
         bridge_bin: bridge_bin.clone(),
         helper_bin: helper_bin.clone(),
     };
+    if !force_legacy_env && let Ok(Some(binding)) = ledger.get_host_account_binding() {
+        config.signal_url = binding.signal_url;
+        config.host_id = binding.device_id;
+        config.host_name = binding.display_name;
+    }
 
-    let mut ledger = open_daemon_ledger(&data_dir)?;
-    let identity = load_or_create_host_identity(&data_dir)?;
     let bridge = Arc::new(SubprocessSystemBridge::spawn(&bridge_bin, &helper_bin)?);
     let media_tx = bridge.media_tx.clone();
 
@@ -54,7 +68,24 @@ async fn main() -> anyhow::Result<()> {
     let daemon_sig = Arc::clone(&daemon);
     let config_sig = config.clone();
     tokio::spawn(async move {
+        let mut reload_rx = daemon_sig.lock().unwrap().account_reload_notify.subscribe();
+        let mut was_account_bound = false;
         loop {
+            let _ = reload_rx.borrow_and_update();
+            let currently_bound = {
+                let d = daemon_sig.lock().unwrap();
+                let ledger = d.ledger.lock().unwrap();
+                ledger.get_host_account_binding().ok().flatten().is_some()
+            };
+            if currently_bound {
+                was_account_bound = true;
+            } else if was_account_bound && !force_legacy_env {
+                // Account was unbound or self-revoked: pause signaling until user re-binds.
+                if reload_rx.changed().await.is_err() {
+                    break;
+                }
+                continue;
+            }
             if let Err(err) = run_signaling_loop(
                 Arc::clone(&daemon_sig),
                 config_sig.clone(),

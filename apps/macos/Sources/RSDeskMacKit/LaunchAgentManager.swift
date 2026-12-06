@@ -59,6 +59,13 @@ public struct LaunchAgentManager: Sendable {
         if FileManager.default.fileExists(atPath: plistURL.path) {
             try FileManager.default.removeItem(at: plistURL)
         }
+        let appSupport = FileManager.default
+            .urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("RSDesk", isDirectory: true)
+        let sockURL = appSupport.appendingPathComponent("hostd.sock")
+        if FileManager.default.fileExists(atPath: sockURL.path) {
+            try? FileManager.default.removeItem(at: sockURL)
+        }
     }
 
     private func runLaunchctl(_ args: [String]) -> (status: Int32, stderr: String) {

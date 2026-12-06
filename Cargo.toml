@@ -14,10 +14,14 @@ license = "LicenseRef-Proprietary"
 publish = false
 
 [workspace.dependencies]
+aes-gcm = "0.10"
 anyhow = "1"
 axum = { version = "0.8", features = ["ws"] }
 base64 = "0.22"
+ciborium = "0.2"
 ed25519-dalek = { version = "2.2", features = ["rand_core"] }
+hex = "0.4"
+hkdf = "0.12"
 hmac = "0.12"
 p256 = { version = "0.13", features = ["ecdsa"] }
 rand = "0.8"
@@ -32,4 +36,6 @@ thiserror = "2"
 tokio = { version = "1", features = ["full"] }
 tokio-tungstenite = { version = "0.28", features = ["rustls-tls-native-roots"] }
 url = "2"
+uuid = { version = "1", features = ["v4"] }
 webrtc = "=0.14.0"
+x25519-dalek = { version = "2", features = ["static_secrets"] }

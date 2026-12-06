@@ -153,7 +153,7 @@ resolve_profile_steps() {
   local steps=()
   case "$profile" in
     ci-linux-core)
-      steps=("L0:rust-lint" "L0:rust-unit" "L1:signal-live-smoke")
+      steps=("L0:rust-lint" "L0:rust-unit" "L0:account-signal-e2e" "L1:signal-live-smoke")
       if [[ "$with_docker" -eq 1 ]]; then
         steps+=("L1:signal-docker-smoke")
       fi
@@ -162,7 +162,7 @@ resolve_profile_steps() {
       steps=("L0:preflight-ui" "L0:ext-lint" "L0:ext-unit" "L0:ui-verify")
       ;;
     ci-linux)
-      steps=("L0:preflight-ui" "L0:rust-lint" "L0:ext-lint" "L0:rust-unit" "L0:ext-unit" "L0:ui-verify" "L1:signal-live-smoke")
+      steps=("L0:preflight-ui" "L0:rust-lint" "L0:ext-lint" "L0:rust-unit" "L0:account-signal-e2e" "L0:ext-unit" "L0:ui-verify" "L1:signal-live-smoke")
       if [[ "$with_docker" -eq 1 ]]; then
         steps+=("L1:signal-docker-smoke")
       fi
@@ -177,7 +177,7 @@ resolve_profile_steps() {
       steps=("L0:preflight-android" "L2:android-build")
       ;;
     local-mac)
-      steps=("L0:preflight-ui" "L0:rust-lint" "L0:ext-lint" "L0:rust-unit" "L0:ext-unit" "L0:ui-verify" "L0:swift-macos-unit")
+      steps=("L0:preflight-ui" "L0:rust-lint" "L0:ext-lint" "L0:rust-unit" "L0:account-signal-e2e" "L0:ext-unit" "L0:ui-verify" "L0:swift-macos-unit")
       if [[ "$with_ios" -eq 1 ]]; then
         steps+=("L0:swift-ios-unit")
       fi

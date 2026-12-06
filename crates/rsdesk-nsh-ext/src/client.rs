@@ -50,6 +50,13 @@ fn runtime() -> &'static Runtime {
     })
 }
 
+pub fn spawn_background<F>(fut: F)
+where
+    F: std::future::Future<Output = ()> + Send + 'static,
+{
+    runtime().spawn(fut);
+}
+
 pub fn load_or_create_controller_identity(data_dir: &Path) -> Result<MasterIdentity, String> {
     std::fs::create_dir_all(data_dir).map_err(|e| e.to_string())?;
     #[cfg(unix)]
@@ -224,23 +231,23 @@ async fn fetch_ice_bundle(
     signal_url: &str,
     host_id: &str,
     device_id: &str,
+    bearer_token: Option<&str>,
 ) -> anyhow::Result<IceBundle> {
-    let url = ws_to_http_url(
-        signal_url,
-        "/v1/ice-config",
-        &[("user", device_id), ("host_id", host_id)],
-    )
-    .map_err(|e| anyhow::anyhow!(e))?;
+    let query: Vec<(&str, &str)> = if bearer_token.is_some() {
+        vec![("user", device_id)]
+    } else {
+        vec![("user", device_id), ("host_id", host_id)]
+    };
+    let url =
+        ws_to_http_url(signal_url, "/v1/ice-config", &query).map_err(|e| anyhow::anyhow!(e))?;
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(5))
         .build()?;
-    let payload: IceConfigPayload = client
-        .get(url)
-        .send()
-        .await?
-        .error_for_status()?
-        .json()
-        .await?;
+    let mut req = client.get(url);
+    if let Some(tok) = bearer_token {
+        req = req.bearer_auth(tok);
+    }
+    let payload: IceConfigPayload = req.send().await?.error_for_status()?.json().await?;
 
     let mut all_servers = Vec::new();
     let mut relay_servers = Vec::new();
@@ -271,6 +278,10 @@ pub struct ClientConnectConfig {
     pub host_pubkey_b64: String,
     pub device_id: String,
     pub data_dir: Option<String>,
+    #[serde(default)]
+    pub device_cert_json: Option<String>,
+    #[serde(default)]
+    pub known_revocation_seq: Option<u64>,
 }
 
 #[derive(Debug)]
@@ -364,14 +375,45 @@ async fn run_controller_task(
         .unwrap_or_else(crate::host_ipc::default_data_dir);
     let identity = load_or_create_controller_identity(&data_dir).map_err(|e| anyhow::anyhow!(e))?;
 
-    let ice_bundle = fetch_ice_bundle(&config.signal_url, &host_id, &config.device_id).await?;
+    let bearer_token = if config.device_cert_json.is_some() {
+        let acct = crate::account_client::AccountClient::new(data_dir.clone());
+        let tok = acct
+            .device_session_token(&config.signal_url, &config.device_id)
+            .await
+            .map_err(|e| anyhow::anyhow!(e))?;
+        Some(tok)
+    } else {
+        None
+    };
+
+    let ice_bundle = fetch_ice_bundle(
+        &config.signal_url,
+        &host_id,
+        &config.device_id,
+        bearer_token.as_deref(),
+    )
+    .await?;
 
     let (ws, _) = tokio_tungstenite::connect_async(&config.signal_url).await?;
     let (mut ws_sink, mut ws_stream) = ws.split();
 
+    if let Some(ref tok) = bearer_token {
+        let auth = SignalMessage::AuthSession {
+            session_token: tok.clone(),
+            device_id: config.device_id.clone(),
+            actor: rsdesk_core::protocol::DeviceActor::Controller,
+            last_revocation_seq: config.known_revocation_seq.unwrap_or(0),
+        };
+        ws_sink
+            .send(Message::Text(serde_json::to_string(&auth)?.into()))
+            .await?;
+    }
+
     let hello = SignalMessage::ConnectHello {
         host_id: host_id.clone(),
         device_id: config.device_id.clone(),
+        device_cert_json: config.device_cert_json.clone(),
+        known_revocation_seq: config.known_revocation_seq,
     };
     ws_sink
         .send(Message::Text(serde_json::to_string(&hello)?.into()))

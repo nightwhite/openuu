@@ -6,6 +6,7 @@ OUT_DIR="${RSDESK_MACOS_OUT:-$ROOT_DIR/build/macos}"
 NSH_BIN="${NSH_BIN:-$ROOT_DIR/reference/nsh/target/debug/nsh}"
 SIGN_ID="${RSDESK_SIGN_IDENTITY:--}"
 PROFILE="${RSDESK_CARGO_PROFILE:-debug}"
+PASSKEY_DOMAIN="${RSDESK_PASSKEY_DOMAIN:-}"
 
 if [[ ! -f "$ROOT_DIR/ui/node_modules/lucide/dist/esm/lucide.mjs" ]]; then
   echo "Missing ui/node_modules/lucide/dist/esm/lucide.mjs. Run 'npm ci --prefix ui' first." >&2
@@ -85,6 +86,29 @@ if [[ ! -f "$APP_DIR/Contents/Resources/dev.rsdesk.hostd.plist.template" ]]; the
   exit 1
 fi
 
-codesign --force --deep --sign "$SIGN_ID" "$APP_DIR"
+ENTITLEMENTS_FILE=""
+if [[ -n "$PASSKEY_DOMAIN" ]]; then
+  /usr/libexec/PlistBuddy -c "Delete :RSDESKPasskeyDomain" "$APP_DIR/Contents/Info.plist" 2>/dev/null || true
+  /usr/libexec/PlistBuddy -c "Add :RSDESKPasskeyDomain string $PASSKEY_DOMAIN" "$APP_DIR/Contents/Info.plist"
+  ENTITLEMENTS_FILE="$OUT_DIR/RSDesk.entitlements"
+  cat > "$ENTITLEMENTS_FILE" <<ENT
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>com.apple.developer.associated-domains</key>
+  <array>
+    <string>webcredentials:${PASSKEY_DOMAIN}</string>
+  </array>
+</dict>
+</plist>
+ENT
+fi
+
+if [[ -n "$ENTITLEMENTS_FILE" ]]; then
+  codesign --force --deep --entitlements "$ENTITLEMENTS_FILE" --sign "$SIGN_ID" "$APP_DIR"
+else
+  codesign --force --deep --sign "$SIGN_ID" "$APP_DIR"
+fi
 codesign --verify --deep --strict --verbose=2 "$APP_DIR"
 echo "Packaged and verified: $APP_DIR"

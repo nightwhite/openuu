@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::bail;
@@ -8,11 +8,15 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use futures_util::{SinkExt as _, StreamExt as _};
 use rand::RngCore as _;
-use rsdesk_core::auth::{DeviceSubkeyVerifyingKey, SignedChallenge, verify_device_challenge};
+use rsdesk_core::account::{DeviceCertificate, RevocationEvent};
+use rsdesk_core::auth::{
+    DeviceSubkeyVerifyingKey, HostIdentity, SignedChallenge, verify_device_challenge,
+};
 use rsdesk_core::ledger::TrustedDeviceRecord;
-use rsdesk_core::protocol::{ControlMessage, PointerMessage, SignalMessage};
+use rsdesk_core::protocol::{ControlMessage, DeviceActor, PointerMessage, SignalMessage};
 use rsdesk_core::session::SessionDirective;
 use serde::Deserialize;
+use serde_json::{Value, json};
 use tokio::sync::{broadcast, mpsc};
 use tokio::time::{interval, timeout};
 use tokio_tungstenite::tungstenite::Message;
@@ -62,10 +66,7 @@ struct MediaTelemetry {
     video_bytes: AtomicU64,
 }
 
-pub async fn fetch_ice_servers(
-    signal_url: &str,
-    host_id: &str,
-) -> anyhow::Result<Vec<RTCIceServer>> {
+fn signal_url_to_http(signal_url: &str, path: &str) -> anyhow::Result<url::Url> {
     let mut url = url::Url::parse(signal_url)?;
     let http_scheme = match url.scheme() {
         "ws" => "http",
@@ -76,22 +77,147 @@ pub async fn fetch_ice_servers(
     };
     url.set_scheme(http_scheme)
         .map_err(|_| anyhow::anyhow!("failed to convert signaling scheme to HTTP"))?;
-    url.set_path("/v1/ice-config");
-    url.query_pairs_mut()
-        .clear()
-        .append_pair("user", &format!("host-{host_id}"))
-        .append_pair("host_id", host_id);
+    url.set_path(path);
+    url.set_query(None);
+    Ok(url)
+}
 
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(5))
-        .build()?;
-    let payload: IceConfigPayload = client
-        .get(url)
+#[derive(Debug)]
+enum HostAuthError {
+    DeviceRevoked,
+    Other(anyhow::Error),
+}
+
+async fn authenticate_host_session_checked(
+    client: &reqwest::Client,
+    signal_url: &str,
+    device_id: &str,
+    identity: &HostIdentity,
+) -> Result<String, HostAuthError> {
+    let ch_url = signal_url_to_http(signal_url, "/v2/auth/device/challenge")
+        .map_err(HostAuthError::Other)?;
+    let ch_resp = client
+        .post(ch_url)
+        .json(&json!({ "device_id": device_id, "actor": "host" }))
         .send()
-        .await?
-        .error_for_status()?
+        .await
+        .map_err(|e| HostAuthError::Other(e.into()))?;
+    let ch_status = ch_resp.status();
+    if !ch_status.is_success() {
+        let body = ch_resp.text().await.unwrap_or_default();
+        if ch_status == reqwest::StatusCode::FORBIDDEN && body.contains("device_revoked") {
+            return Err(HostAuthError::DeviceRevoked);
+        }
+        return Err(HostAuthError::Other(anyhow::anyhow!(
+            "host device challenge failed ({ch_status}): {body}"
+        )));
+    }
+    let ch: Value = ch_resp
         .json()
-        .await?;
+        .await
+        .map_err(|e| HostAuthError::Other(e.into()))?;
+    let challenge_id = ch["challenge_id"]
+        .as_str()
+        .ok_or_else(|| HostAuthError::Other(anyhow::anyhow!("missing challenge_id from signal")))?;
+    let nonce_b64 = ch["nonce_b64"]
+        .as_str()
+        .ok_or_else(|| HostAuthError::Other(anyhow::anyhow!("missing nonce_b64 from signal")))?;
+    let nonce_bytes = STANDARD
+        .decode(nonce_b64)
+        .map_err(|e| HostAuthError::Other(e.into()))?;
+    let sig = identity.sign_raw(&nonce_bytes);
+
+    let verify_url =
+        signal_url_to_http(signal_url, "/v2/auth/device/verify").map_err(HostAuthError::Other)?;
+    let v_resp = client
+        .post(verify_url)
+        .json(&json!({
+            "challenge_id": challenge_id,
+            "device_id": device_id,
+            "actor": "host",
+            "signature_b64": STANDARD.encode(sig),
+        }))
+        .send()
+        .await
+        .map_err(|e| HostAuthError::Other(e.into()))?;
+    let v_status = v_resp.status();
+    if !v_status.is_success() {
+        let body = v_resp.text().await.unwrap_or_default();
+        if v_status == reqwest::StatusCode::FORBIDDEN && body.contains("device_revoked") {
+            return Err(HostAuthError::DeviceRevoked);
+        }
+        return Err(HostAuthError::Other(anyhow::anyhow!(
+            "host device verify failed ({v_status}): {body}"
+        )));
+    }
+    let resp: Value = v_resp
+        .json()
+        .await
+        .map_err(|e| HostAuthError::Other(e.into()))?;
+    let token = resp["session_token"].as_str().ok_or_else(|| {
+        HostAuthError::Other(anyhow::anyhow!("missing session_token from signal"))
+    })?;
+    Ok(token.to_string())
+}
+
+pub async fn authenticate_host_session(
+    signal_url: &str,
+    device_id: &str,
+    identity: &HostIdentity,
+) -> anyhow::Result<String> {
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(8))
+        .build()?;
+    match authenticate_host_session_checked(&client, signal_url, device_id, identity).await {
+        Ok(tok) => Ok(tok),
+        Err(HostAuthError::DeviceRevoked) => bail!("device_revoked"),
+        Err(HostAuthError::Other(e)) => Err(e),
+    }
+}
+
+pub async fn fetch_ice_servers(
+    signal_url: &str,
+    host_id: &str,
+) -> anyhow::Result<Vec<RTCIceServer>> {
+    fetch_ice_servers_with_bearer(signal_url, host_id, None).await
+}
+
+enum IceFetchError {
+    Unauthorized,
+    Other(anyhow::Error),
+}
+
+async fn fetch_ice_servers_with_client(
+    client: &reqwest::Client,
+    signal_url: &str,
+    host_id: &str,
+    bearer_token: Option<&str>,
+) -> Result<Vec<RTCIceServer>, IceFetchError> {
+    let mut url = signal_url_to_http(signal_url, "/v1/ice-config").map_err(IceFetchError::Other)?;
+    {
+        let mut pairs = url.query_pairs_mut();
+        pairs.append_pair("user", &format!("host-{host_id}"));
+        if bearer_token.is_none() {
+            pairs.append_pair("host_id", host_id);
+        }
+    }
+    let mut req = client.get(url);
+    if let Some(tok) = bearer_token {
+        req = req.bearer_auth(tok);
+    }
+    let resp = req
+        .send()
+        .await
+        .map_err(|e| IceFetchError::Other(e.into()))?;
+    if resp.status() == reqwest::StatusCode::UNAUTHORIZED {
+        return Err(IceFetchError::Unauthorized);
+    }
+    let payload: IceConfigPayload = resp
+        .error_for_status()
+        .map_err(|e| IceFetchError::Other(e.into()))?
+        .json()
+        .await
+        .map_err(|e| IceFetchError::Other(e.into()))?;
 
     let mut out = Vec::new();
     if !payload.stun.is_empty() {
@@ -108,6 +234,21 @@ pub async fn fetch_ice_servers(
         });
     }
     Ok(out)
+}
+
+pub async fn fetch_ice_servers_with_bearer(
+    signal_url: &str,
+    host_id: &str,
+    bearer_token: Option<&str>,
+) -> anyhow::Result<Vec<RTCIceServer>> {
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(5))
+        .build()?;
+    match fetch_ice_servers_with_client(&client, signal_url, host_id, bearer_token).await {
+        Ok(servers) => Ok(servers),
+        Err(IceFetchError::Unauthorized) => bail!("ice-config returned 401 unauthorized"),
+        Err(IceFetchError::Other(e)) => Err(e),
+    }
 }
 
 fn now_unix_secs() -> i64 {
@@ -140,31 +281,170 @@ fn device_verifying_key_from_bytes(bytes: &[u8]) -> Result<DeviceSubkeyVerifying
     Ok(DeviceSubkeyVerifyingKey::P256SpkiDer(bytes.to_vec()))
 }
 
+const HOST_TOKEN_REFRESH_AFTER: Duration = Duration::from_secs(20 * 3600);
+
+struct AccountSessionCtx {
+    owner_id: String,
+    owner_pubkey: [u8; 32],
+    device_id: String,
+    signal_url: String,
+    session_token: String,
+    token_issued_at: Instant,
+    snapshot_synced: bool,
+    last_synced_display_name: String,
+    last_synced_sharing_enabled: bool,
+}
+
+async fn refresh_host_token_if_needed(
+    client: &reqwest::Client,
+    ctx: &mut AccountSessionCtx,
+    host_identity: &HostIdentity,
+    force: bool,
+) -> Result<(), HostAuthError> {
+    if !force && ctx.token_issued_at.elapsed() < HOST_TOKEN_REFRESH_AFTER {
+        return Ok(());
+    }
+    let fresh =
+        authenticate_host_session_checked(client, &ctx.signal_url, &ctx.device_id, host_identity)
+            .await?;
+    ctx.session_token = fresh;
+    ctx.token_issued_at = Instant::now();
+    Ok(())
+}
+
+fn unbind_local_host_account(daemon: &Arc<Mutex<HostDaemon>>) {
+    let d = daemon.lock().unwrap();
+    let mut ledger = d.ledger.lock().unwrap();
+    let _ = ledger.unbind_host_account();
+}
+
+async fn teardown_active_session(
+    daemon: &Arc<Mutex<HostDaemon>>,
+    active_peer_alive: &mut Option<Arc<AtomicBool>>,
+    active_pc: &mut Option<Arc<RTCPeerConnection>>,
+    active_ctrl_dc: &mut Option<Arc<Mutex<Option<Arc<webrtc::data_channel::RTCDataChannel>>>>>,
+    active_device: &mut Option<String>,
+    active_telemetry: &mut Option<Arc<MediaTelemetry>>,
+) {
+    if let Some(alive) = active_peer_alive.take() {
+        alive.store(false, Ordering::SeqCst);
+    }
+    *active_device = None;
+    *active_ctrl_dc = None;
+    *active_telemetry = None;
+    if let Some(pc) = active_pc.take() {
+        let _ = pc.close().await;
+    }
+    let mut d = daemon.lock().unwrap();
+    let _ = d.end_session_and_restore();
+}
+
 pub async fn run_signaling_loop(
     daemon: Arc<Mutex<HostDaemon>>,
     config: HostDaemonConfig,
     media_tx: broadcast::Sender<MediaEvent>,
 ) -> anyhow::Result<()> {
-    let (ws, _) = tokio_tungstenite::connect_async(&config.signal_url).await?;
+    let (
+        host_identity,
+        host_pubkey_b64,
+        mut abort_rx,
+        mut reload_rx,
+        audio_enabled,
+        initial_binding,
+        initial_rev_seq,
+    ) = {
+        let d = daemon.lock().unwrap();
+        let abort_rx = d.session_abort_notify.subscribe();
+        let reload_rx = d.account_reload_notify.subscribe();
+        let ledger = d.ledger.lock().unwrap();
+        let binding = ledger.get_host_account_binding().ok().flatten();
+        let rev_seq = ledger.max_revocation_seq().unwrap_or(0);
+        (
+            d.identity.clone(),
+            STANDARD.encode(d.identity.public_key_bytes()),
+            abort_rx,
+            reload_rx,
+            Arc::clone(&d.audio_enabled),
+            binding,
+            rev_seq,
+        )
+    };
+
+    fn shared_http_client() -> &'static reqwest::Client {
+        static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+        CLIENT.get_or_init(|| {
+            reqwest::Client::builder()
+                .timeout(Duration::from_secs(8))
+                .build()
+                .expect("reqwest HTTP client")
+        })
+    }
+
+    let (effective_signal_url, effective_host_id, mut account_ctx) =
+        if let Some(binding) = initial_binding {
+            let owner_pubkey = binding.owner_pubkey_bytes()?;
+            let session_token = match authenticate_host_session_checked(
+                shared_http_client(),
+                &binding.signal_url,
+                &binding.device_id,
+                &host_identity,
+            )
+            .await
+            {
+                Ok(tok) => tok,
+                Err(HostAuthError::DeviceRevoked) => {
+                    unbind_local_host_account(&daemon);
+                    return Ok(());
+                }
+                Err(HostAuthError::Other(err)) => return Err(err),
+            };
+            let sig_url = binding.signal_url.clone();
+            let dev_id = binding.device_id.clone();
+            let initial_display_name = binding.display_name.clone();
+            let initial_sharing_enabled = binding.sharing_enabled;
+            (
+                sig_url.clone(),
+                dev_id.clone(),
+                Some(AccountSessionCtx {
+                    owner_id: binding.owner_id,
+                    owner_pubkey,
+                    device_id: dev_id,
+                    signal_url: sig_url,
+                    session_token,
+                    token_issued_at: Instant::now(),
+                    snapshot_synced: false,
+                    last_synced_display_name: initial_display_name,
+                    last_synced_sharing_enabled: initial_sharing_enabled,
+                }),
+            )
+        } else {
+            (config.signal_url.clone(), config.host_id.clone(), None)
+        };
+
+    let (ws, _) = tokio_tungstenite::connect_async(&effective_signal_url).await?;
     let (mut ws_sink, mut ws_stream) = ws.split();
     let (out_tx, mut out_rx) = mpsc::channel::<String>(128);
 
-    let (host_pubkey_b64, abort_notify, audio_enabled) = {
-        let d = daemon.lock().unwrap();
-        (
-            STANDARD.encode(d.identity.public_key_bytes()),
-            Arc::clone(&d.session_abort_notify),
-            Arc::clone(&d.audio_enabled),
-        )
-    };
-    let register = SignalMessage::RegisterHost {
-        host_id: config.host_id.clone(),
-        host_name: config.host_name.clone(),
-        host_pubkey_b64: host_pubkey_b64.clone(),
-    };
-    ws_sink
-        .send(Message::Text(serde_json::to_string(&register)?.into()))
-        .await?;
+    if let Some(ref ctx) = account_ctx {
+        let auth_msg = SignalMessage::AuthSession {
+            session_token: ctx.session_token.clone(),
+            device_id: ctx.device_id.clone(),
+            actor: DeviceActor::Host,
+            last_revocation_seq: initial_rev_seq,
+        };
+        ws_sink
+            .send(Message::Text(serde_json::to_string(&auth_msg)?.into()))
+            .await?;
+    } else {
+        let register = SignalMessage::RegisterHost {
+            host_id: config.host_id.clone(),
+            host_name: config.host_name.clone(),
+            host_pubkey_b64: host_pubkey_b64.clone(),
+        };
+        ws_sink
+            .send(Message::Text(serde_json::to_string(&register)?.into()))
+            .await?;
+    }
 
     let mut active_pc: Option<Arc<RTCPeerConnection>> = None;
     let mut active_peer_alive: Option<Arc<AtomicBool>> = None;
@@ -173,6 +453,7 @@ pub async fn run_signaling_loop(
         None;
     let mut active_device: Option<String> = None;
     let mut pending_nonces: HashMap<String, ([u8; 32], i64)> = HashMap::new();
+    let mut pending_account_keys: HashMap<String, DeviceSubkeyVerifyingKey> = HashMap::new();
     let mut authenticated_devices: HashMap<String, i64> = HashMap::new();
     let mut last_tick_at = Instant::now();
     let mut prev_frames = 0u64;
@@ -182,36 +463,178 @@ pub async fn run_signaling_loop(
 
     loop {
         tokio::select! {
-            _ = abort_notify.notified() => {
-                let (revoked_devs, active_revoked) = {
+            Ok(()) = reload_rx.changed() => {
+                let latest = {
                     let d = daemon.lock().unwrap();
                     let ledger = d.ledger.lock().unwrap();
-                    let revs: Vec<String> = authenticated_devices
-                        .keys()
-                        .filter(|dev| ledger.is_device_revoked(dev).ok().flatten().unwrap_or(true))
-                        .cloned()
-                        .collect();
-                    let active_is_revoked = active_device
-                        .as_deref()
-                        .is_some_and(|dev| ledger.is_device_revoked(dev).ok().flatten().unwrap_or(true));
-                    (revs, active_is_revoked)
+                    ledger.get_host_account_binding().ok().flatten()
+                };
+                let needs_reconnect = match (&account_ctx, &latest) {
+                    (None, Some(_)) | (Some(_), None) => true,
+                    (Some(ctx), Some(b)) => {
+                        ctx.owner_id != b.owner_id
+                            || ctx.device_id != b.device_id
+                            || ctx.signal_url != b.signal_url
+                    }
+                    (None, None) => false,
+                };
+                if needs_reconnect {
+                    teardown_active_session(
+                        &daemon,
+                        &mut active_peer_alive,
+                        &mut active_pc,
+                        &mut active_ctrl_dc,
+                        &mut active_device,
+                        &mut active_telemetry,
+                    )
+                    .await;
+                    return Ok(());
+                }
+                if let (Some(ctx), Some(b)) = (&mut account_ctx, &latest) {
+                    if !b.sharing_enabled && active_device.is_some() {
+                        teardown_active_session(
+                            &daemon,
+                            &mut active_peer_alive,
+                            &mut active_pc,
+                            &mut active_ctrl_dc,
+                            &mut active_device,
+                            &mut active_telemetry,
+                        )
+                        .await;
+                    }
+                    let http_client = shared_http_client();
+                    if let Err(HostAuthError::DeviceRevoked) =
+                        refresh_host_token_if_needed(http_client, ctx, &host_identity, false).await
+                    {
+                        teardown_active_session(
+                            &daemon,
+                            &mut active_peer_alive,
+                            &mut active_pc,
+                            &mut active_ctrl_dc,
+                            &mut active_device,
+                            &mut active_telemetry,
+                        )
+                        .await;
+                        unbind_local_host_account(&daemon);
+                        return Ok(());
+                    }
+                    let mut patch_map = serde_json::Map::new();
+                    if b.display_name != ctx.last_synced_display_name {
+                        patch_map.insert(
+                            "display_name".into(),
+                            serde_json::Value::String(b.display_name.clone()),
+                        );
+                    }
+                    if b.sharing_enabled != ctx.last_synced_sharing_enabled {
+                        patch_map.insert(
+                            "sharing_enabled".into(),
+                            serde_json::Value::Bool(b.sharing_enabled),
+                        );
+                    }
+                    if !patch_map.is_empty()
+                        && let Ok(patch_url) = signal_url_to_http(
+                            &ctx.signal_url,
+                            &format!("/v2/devices/{}", ctx.device_id),
+                        )
+                    {
+                        let patch_body = serde_json::Value::Object(patch_map);
+                        let resp = http_client
+                            .patch(patch_url.clone())
+                            .bearer_auth(&ctx.session_token)
+                            .json(&patch_body)
+                            .send()
+                            .await;
+                        let mut synced_ok = resp.as_ref().is_ok_and(|r| r.status().is_success());
+                        if let Ok(r) = resp
+                            && r.status() == reqwest::StatusCode::UNAUTHORIZED
+                        {
+                            match refresh_host_token_if_needed(
+                                http_client,
+                                ctx,
+                                &host_identity,
+                                true,
+                            )
+                            .await
+                            {
+                                Ok(()) => {
+                                    synced_ok = http_client
+                                        .patch(patch_url)
+                                        .bearer_auth(&ctx.session_token)
+                                        .json(&patch_body)
+                                        .send()
+                                        .await
+                                        .is_ok_and(|r2| r2.status().is_success());
+                                }
+                                Err(HostAuthError::DeviceRevoked) => {
+                                    teardown_active_session(
+                                        &daemon,
+                                        &mut active_peer_alive,
+                                        &mut active_pc,
+                                        &mut active_ctrl_dc,
+                                        &mut active_device,
+                                        &mut active_telemetry,
+                                    )
+                                    .await;
+                                    unbind_local_host_account(&daemon);
+                                    return Ok(());
+                                }
+                                Err(HostAuthError::Other(_)) => {}
+                            }
+                        }
+                        if synced_ok {
+                            ctx.last_synced_display_name = b.display_name.clone();
+                            ctx.last_synced_sharing_enabled = b.sharing_enabled;
+                        }
+                    }
+                }
+            }
+            Ok(()) = abort_rx.changed() => {
+                let (revoked_devs, must_abort_active) = {
+                    let d = daemon.lock().unwrap();
+                    let ledger = d.ledger.lock().unwrap();
+                    if account_ctx.is_some() {
+                        let binding = ledger.get_host_account_binding().ok().flatten();
+                        let sharing_ok = binding.as_ref().is_some_and(|b| b.sharing_enabled);
+                        let revs: Vec<String> = authenticated_devices
+                            .keys()
+                            .filter(|dev| {
+                                !sharing_ok
+                                    || ledger.is_account_device_revoked(dev).unwrap_or(true)
+                            })
+                            .cloned()
+                            .collect();
+                        let active_bad = active_device.as_deref().is_some_and(|dev| {
+                            !sharing_ok
+                                || ledger.is_account_device_revoked(dev).unwrap_or(true)
+                        });
+                        (revs, active_bad)
+                    } else {
+                        let revs: Vec<String> = authenticated_devices
+                            .keys()
+                            .filter(|dev| ledger.is_device_revoked(dev).ok().flatten().unwrap_or(true))
+                            .cloned()
+                            .collect();
+                        let active_is_revoked = active_device
+                            .as_deref()
+                            .is_some_and(|dev| ledger.is_device_revoked(dev).ok().flatten().unwrap_or(true));
+                        (revs, active_is_revoked)
+                    }
                 };
                 for dev in revoked_devs {
                     authenticated_devices.remove(&dev);
                     pending_nonces.remove(&dev);
+                    pending_account_keys.remove(&dev);
                 }
-                if active_revoked {
-                    if let Some(alive) = active_peer_alive.take() {
-                        alive.store(false, Ordering::SeqCst);
-                    }
-                    active_device = None;
-                    active_ctrl_dc = None;
-                    active_telemetry = None;
-                    if let Some(pc) = active_pc.take() {
-                        let _ = pc.close().await;
-                    }
-                    let mut d = daemon.lock().unwrap();
-                    let _ = d.end_session_and_restore();
+                if must_abort_active {
+                    teardown_active_session(
+                        &daemon,
+                        &mut active_peer_alive,
+                        &mut active_pc,
+                        &mut active_ctrl_dc,
+                        &mut active_device,
+                        &mut active_telemetry,
+                    )
+                    .await;
                 }
             }
             _ = tick.tick() => {
@@ -310,8 +733,131 @@ pub async fn run_signaling_loop(
                 let Some(Ok(Message::Text(txt))) = inbound else { break };
                 let Ok(signal) = serde_json::from_str::<SignalMessage>(&txt) else { continue };
                 match signal {
+                    SignalMessage::DeviceDirectorySnapshot {
+                        devices,
+                        revocations,
+                        ..
+                    } => {
+                        if let Some(ref mut ctx) = account_ctx {
+                            let server_self_name = devices
+                                .iter()
+                                .find(|d| d.device_id == ctx.device_id)
+                                .map(|d| d.display_name.clone());
+                            let (applied_seq, active_revoked, self_revoked) = {
+                                let d = daemon.lock().unwrap();
+                                let mut ledger = d.ledger.lock().unwrap();
+                                if let Some(ref name) = server_self_name
+                                    && name != &ctx.last_synced_display_name
+                                {
+                                    let _ = ledger.update_host_display_name(name);
+                                }
+                                let seq = ledger
+                                    .apply_revocation_events(&ctx.owner_pubkey, &revocations)?;
+                                let self_rev = ledger
+                                    .is_account_device_revoked(&ctx.device_id)
+                                    .unwrap_or(false);
+                                if self_rev {
+                                    let _ = ledger.unbind_host_account();
+                                }
+                                let act_rev = active_device
+                                    .as_deref()
+                                    .is_some_and(|dev| {
+                                        ledger.is_account_device_revoked(dev).unwrap_or(true)
+                                    });
+                                (seq, act_rev, self_rev)
+                            };
+                            if let Some(name) = server_self_name {
+                                ctx.last_synced_display_name = name;
+                            }
+                            ctx.snapshot_synced = true;
+                            let ack = SignalMessage::RevocationAck { applied_seq };
+                            let _ = out_tx.send(serde_json::to_string(&ack)?).await;
+                            if self_revoked || active_revoked {
+                                teardown_active_session(
+                                    &daemon,
+                                    &mut active_peer_alive,
+                                    &mut active_pc,
+                                    &mut active_ctrl_dc,
+                                    &mut active_device,
+                                    &mut active_telemetry,
+                                )
+                                .await;
+                            }
+                            if self_revoked {
+                                return Ok(());
+                            }
+                        }
+                    }
+                    SignalMessage::RevocationSync { events } => {
+                        if let Some(ref ctx) = account_ctx {
+                            let (applied_seq, revoked_ids, active_revoked, self_revoked) = {
+                                let d = daemon.lock().unwrap();
+                                let mut ledger = d.ledger.lock().unwrap();
+                                let seq =
+                                    ledger.apply_revocation_events(&ctx.owner_pubkey, &events)?;
+                                let self_rev = ledger
+                                    .is_account_device_revoked(&ctx.device_id)
+                                    .unwrap_or(false);
+                                if self_rev {
+                                    let _ = ledger.unbind_host_account();
+                                }
+                                let ids: Vec<String> = events
+                                    .iter()
+                                    .map(|e| e.revoked_device_id.clone())
+                                    .collect();
+                                let act_rev = active_device.as_deref().is_some_and(|dev| {
+                                    ledger.is_account_device_revoked(dev).unwrap_or(true)
+                                });
+                                (seq, ids, act_rev, self_rev)
+                            };
+                            for id in revoked_ids {
+                                authenticated_devices.remove(&id);
+                                pending_nonces.remove(&id);
+                                pending_account_keys.remove(&id);
+                            }
+                            let ack = SignalMessage::RevocationAck { applied_seq };
+                            let _ = out_tx.send(serde_json::to_string(&ack)?).await;
+                            if self_revoked || active_revoked {
+                                teardown_active_session(
+                                    &daemon,
+                                    &mut active_peer_alive,
+                                    &mut active_pc,
+                                    &mut active_ctrl_dc,
+                                    &mut active_device,
+                                    &mut active_telemetry,
+                                )
+                                .await;
+                            }
+                            if self_revoked {
+                                return Ok(());
+                            }
+                        }
+                    }
+                    SignalMessage::Error { code, .. } if code == "device_revoked" && account_ctx.is_some() => {
+                        teardown_active_session(
+                            &daemon,
+                            &mut active_peer_alive,
+                            &mut active_pc,
+                            &mut active_ctrl_dc,
+                            &mut active_device,
+                            &mut active_telemetry,
+                        )
+                        .await;
+                        unbind_local_host_account(&daemon);
+                        return Ok(());
+                    }
                     SignalMessage::PairRequest { host_id, device_id, device_name, platform, device_pubkey_b64, code_6digit } => {
-                        if host_id != config.host_id { continue; }
+                        if account_ctx.is_some() {
+                            let err = SignalMessage::Error {
+                                code: "account_mode_active".into(),
+                                message: "legacy pairing is disabled in account mode".into(),
+                                host_id: Some(host_id),
+                                device_id: Some(device_id),
+                            };
+                            let _ = out_tx.send(serde_json::to_string(&err)?).await;
+                            continue;
+                        }
+                        if host_id != effective_host_id { continue; }
                         let now = now_unix_secs();
                         let resp = {
                             let mut d = daemon.lock().unwrap();
@@ -354,9 +900,238 @@ pub async fn run_signaling_loop(
                         };
                         let _ = out_tx.send(serde_json::to_string(&resp)?).await;
                     }
-                    SignalMessage::ConnectHello { host_id, device_id } => {
-                        if host_id != config.host_id { continue; }
-                        let msg = {
+                    SignalMessage::ConnectHello {
+                        host_id,
+                        device_id,
+                        device_cert_json,
+                        known_revocation_seq,
+                    } => {
+                        if host_id != effective_host_id { continue; }
+                        let msg = if let Some(ref mut ctx) = account_ctx {
+                            if !ctx.snapshot_synced {
+                                SignalMessage::Error {
+                                    code: "host_syncing".into(),
+                                    message: "host is still synchronizing revocations".into(),
+                                    host_id: Some(host_id),
+                                    device_id: Some(device_id),
+                                }
+                            } else {
+                                let mut catchup_incomplete = false;
+                                if let Some(req_seq) = known_revocation_seq {
+                                    let local_seq = {
+                                        let d = daemon.lock().unwrap();
+                                        let ledger = d.ledger.lock().unwrap();
+                                        ledger.max_revocation_seq().unwrap_or(0)
+                                    };
+                                    if req_seq > local_seq {
+                                        let http_client = shared_http_client();
+                                        let mut new_seq = local_seq;
+                                        let mut self_revoked = false;
+                                        let mut active_revoked = false;
+                                        let mut pulled_ids = Vec::new();
+                                        if let Err(HostAuthError::DeviceRevoked) =
+                                            refresh_host_token_if_needed(
+                                                http_client,
+                                                ctx,
+                                                &host_identity,
+                                                false,
+                                            )
+                                            .await
+                                        {
+                                            teardown_active_session(
+                                                &daemon,
+                                                &mut active_peer_alive,
+                                                &mut active_pc,
+                                                &mut active_ctrl_dc,
+                                                &mut active_device,
+                                                &mut active_telemetry,
+                                            )
+                                            .await;
+                                            unbind_local_host_account(&daemon);
+                                            return Ok(());
+                                        }
+                                        if let Ok(mut rev_url) =
+                                            signal_url_to_http(&ctx.signal_url, "/v2/revocations")
+                                        {
+                                            rev_url.set_query(Some(&format!("since_seq={local_seq}")));
+                                            let mut resp_opt = http_client
+                                                .get(rev_url.clone())
+                                                .bearer_auth(&ctx.session_token)
+                                                .send()
+                                                .await
+                                                .ok();
+                                            if let Some(ref r) = resp_opt
+                                                && r.status() == reqwest::StatusCode::UNAUTHORIZED
+                                            {
+                                                match refresh_host_token_if_needed(
+                                                    http_client,
+                                                    ctx,
+                                                    &host_identity,
+                                                    true,
+                                                )
+                                                .await
+                                                {
+                                                    Ok(()) => {
+                                                        resp_opt = http_client
+                                                            .get(rev_url)
+                                                            .bearer_auth(&ctx.session_token)
+                                                            .send()
+                                                            .await
+                                                            .ok();
+                                                    }
+                                                    Err(HostAuthError::DeviceRevoked) => {
+                                                        teardown_active_session(
+                                                            &daemon,
+                                                            &mut active_peer_alive,
+                                                            &mut active_pc,
+                                                            &mut active_ctrl_dc,
+                                                            &mut active_device,
+                                                            &mut active_telemetry,
+                                                        )
+                                                        .await;
+                                                        unbind_local_host_account(&daemon);
+                                                        return Ok(());
+                                                    }
+                                                    Err(HostAuthError::Other(_)) => {}
+                                                }
+                                            }
+                                            if let Some(resp) = resp_opt
+                                                && resp.status().is_success()
+                                                && let Ok(body) = resp.json::<Value>().await
+                                                && let Ok(events) = serde_json::from_value::<
+                                                    Vec<RevocationEvent>,
+                                                >(
+                                                    body["revocations"].clone()
+                                                )
+                                            {
+                                                let d = daemon.lock().unwrap();
+                                                let mut ledger = d.ledger.lock().unwrap();
+                                                if let Ok(seq) = ledger
+                                                    .apply_revocation_events(&ctx.owner_pubkey, &events)
+                                                {
+                                                    new_seq = seq;
+                                                    pulled_ids = events
+                                                        .iter()
+                                                        .map(|e| e.revoked_device_id.clone())
+                                                        .collect();
+                                                    self_revoked = ledger
+                                                        .is_account_device_revoked(&ctx.device_id)
+                                                        .unwrap_or(false);
+                                                    if self_revoked {
+                                                        let _ = ledger.unbind_host_account();
+                                                    }
+                                                    active_revoked =
+                                                        active_device.as_deref().is_some_and(|dev| {
+                                                            ledger
+                                                                .is_account_device_revoked(dev)
+                                                                .unwrap_or(true)
+                                                        });
+                                                }
+                                            }
+                                        }
+                                        for id in pulled_ids {
+                                            authenticated_devices.remove(&id);
+                                            pending_nonces.remove(&id);
+                                            pending_account_keys.remove(&id);
+                                        }
+                                        if new_seq > local_seq {
+                                            let ack = SignalMessage::RevocationAck {
+                                                applied_seq: new_seq,
+                                            };
+                                            let _ = out_tx.send(serde_json::to_string(&ack)?).await;
+                                        }
+                                        if self_revoked || active_revoked {
+                                            teardown_active_session(
+                                                &daemon,
+                                                &mut active_peer_alive,
+                                                &mut active_pc,
+                                                &mut active_ctrl_dc,
+                                                &mut active_device,
+                                                &mut active_telemetry,
+                                            )
+                                            .await;
+                                        }
+                                        if self_revoked {
+                                            return Ok(());
+                                        }
+                                        if new_seq < req_seq {
+                                            catchup_incomplete = true;
+                                        }
+                                    }
+                                }
+                                if catchup_incomplete {
+                                    SignalMessage::Error {
+                                        code: "host_syncing".into(),
+                                        message: "host revocation catch-up incomplete".into(),
+                                        host_id: Some(host_id),
+                                        device_id: Some(device_id),
+                                    }
+                                } else {
+                                let d = daemon.lock().unwrap();
+                                let ledger = d.ledger.lock().unwrap();
+                                let sharing_ok = ledger
+                                    .get_host_account_binding()
+                                    .ok()
+                                    .flatten()
+                                    .is_some_and(|b| b.sharing_enabled);
+                                let revoked = ledger
+                                    .is_account_device_revoked(&device_id)
+                                    .unwrap_or(true);
+                                if !sharing_ok {
+                                    SignalMessage::Error {
+                                        code: "sharing_disabled".into(),
+                                        message: "remote sharing is currently paused on this Mac".into(),
+                                        host_id: Some(host_id),
+                                        device_id: Some(device_id),
+                                    }
+                                } else if revoked {
+                                    SignalMessage::Error {
+                                        code: "device_revoked".into(),
+                                        message: "device has been revoked".into(),
+                                        host_id: Some(host_id),
+                                        device_id: Some(device_id),
+                                    }
+                                } else {
+                                    match device_cert_json {
+                                        None => SignalMessage::Error {
+                                            code: "account_cert_required".into(),
+                                            message: "account-bound host requires a signed DeviceCertificate".into(),
+                                            host_id: Some(host_id),
+                                            device_id: Some(device_id),
+                                        },
+                                        Some(ref cert_str) => {
+                                            match serde_json::from_str::<DeviceCertificate>(cert_str) {
+                                                Ok(cert)
+                                                    if cert.device_id == device_id
+                                                        && cert.capabilities.can_control
+                                                        && cert.verify(&ctx.owner_pubkey).is_ok() =>
+                                                {
+                                                    let mut nonce = [0u8; 32];
+                                                    rand::rngs::OsRng.fill_bytes(&mut nonce);
+                                                    let host_sig = d.identity.sign_handshake_nonce(&nonce, &device_id);
+                                                    pending_nonces.insert(device_id.clone(), (nonce, now_unix_secs() + 120));
+                                                    pending_account_keys.insert(device_id.clone(), cert.device_pubkey);
+                                                    SignalMessage::ConnectChallenge {
+                                                        host_id,
+                                                        device_id,
+                                                        nonce_b64: STANDARD.encode(nonce),
+                                                        host_pubkey_b64: host_pubkey_b64.clone(),
+                                                        host_sig_b64: STANDARD.encode(host_sig),
+                                                    }
+                                                }
+                                                _ => SignalMessage::Error {
+                                                    code: "invalid_device_cert".into(),
+                                                    message: "controller DeviceCertificate verification failed".into(),
+                                                    host_id: Some(host_id),
+                                                    device_id: Some(device_id),
+                                                },
+                                            }
+                                        }
+                                    }
+                                }
+                                }
+                            }
+                        } else {
                             let d = daemon.lock().unwrap();
                             let ledger = d.ledger.lock().unwrap();
                             let dev = ledger
@@ -395,43 +1170,89 @@ pub async fn run_signaling_loop(
                         let _ = out_tx.send(serde_json::to_string(&msg)?).await;
                     }
                     SignalMessage::ConnectResponse { host_id, device_id, nonce_b64, device_sig_b64 } => {
-                        if host_id != config.host_id { continue; }
+                        if host_id != effective_host_id { continue; }
                         let now = now_unix_secs();
                         let auth_err = match pending_nonces.remove(&device_id) {
                             None => Some("missing challenge nonce".to_string()),
-                            Some((_, exp)) if now > exp => Some("challenge expired".to_string()),
+                            Some((_, exp)) if now > exp => {
+                                pending_account_keys.remove(&device_id);
+                                Some("challenge expired".to_string())
+                            }
                             Some((expected_nonce, _)) => {
-                                let d = daemon.lock().unwrap();
-                                let ledger = d.ledger.lock().unwrap();
-                                let dev = ledger
-                                    .list_trusted_devices()
-                                    .unwrap_or_default()
-                                    .into_iter()
-                                    .find(|x| x.device_id == device_id);
-                                match dev {
-                                    None => Some("unknown device".into()),
-                                    Some(rec) => match device_verifying_key_from_bytes(&rec.pubkey_pem) {
-                                        Err(e) => Some(e),
-                                        Ok(key) => {
-                                            let nonce_bytes = STANDARD.decode(&nonce_b64).unwrap_or_default();
-                                            let sig_bytes = STANDARD.decode(&device_sig_b64).unwrap_or_default();
-                                            match <[u8; 32]>::try_from(nonce_bytes) {
-                                                Ok(nonce_arr) => {
-                                                    let challenge = SignedChallenge {
-                                                        device_id: device_id.clone(),
-                                                        nonce: nonce_arr,
-                                                        signature: sig_bytes,
-                                                        issued_at_unix: now,
-                                                    };
-                                                    match verify_device_challenge(&key, &challenge, &expected_nonce, rec.revoked) {
-                                                        Ok(()) => {
-                                                            authenticated_devices.insert(device_id.clone(), now + 300);
-                                                            None
-                                                        }
-                                                        Err(e) => Some(e.to_string()),
+                                if account_ctx.is_some() {
+                                    let key_opt = pending_account_keys.remove(&device_id);
+                                    let (sharing_ok, revoked) = {
+                                        let d = daemon.lock().unwrap();
+                                        let ledger = d.ledger.lock().unwrap();
+                                        let sh = ledger
+                                            .get_host_account_binding()
+                                            .ok()
+                                            .flatten()
+                                            .is_some_and(|b| b.sharing_enabled);
+                                        let rv = ledger
+                                            .is_account_device_revoked(&device_id)
+                                            .unwrap_or(true);
+                                        (sh, rv)
+                                    };
+                                    if !sharing_ok {
+                                        Some("sharing disabled".into())
+                                    } else if let Some(key) = key_opt {
+                                        let nonce_bytes = STANDARD.decode(&nonce_b64).unwrap_or_default();
+                                        let sig_bytes = STANDARD.decode(&device_sig_b64).unwrap_or_default();
+                                        match <[u8; 32]>::try_from(nonce_bytes) {
+                                            Ok(nonce_arr) => {
+                                                let challenge = SignedChallenge {
+                                                    device_id: device_id.clone(),
+                                                    nonce: nonce_arr,
+                                                    signature: sig_bytes,
+                                                    issued_at_unix: now,
+                                                };
+                                                match verify_device_challenge(&key, &challenge, &expected_nonce, revoked) {
+                                                    Ok(()) => {
+                                                        authenticated_devices.insert(device_id.clone(), now + 300);
+                                                        None
                                                     }
+                                                    Err(e) => Some(e.to_string()),
                                                 }
-                                                Err(_) => Some("invalid nonce bytes".into()),
+                                            }
+                                            Err(_) => Some("invalid nonce bytes".into()),
+                                        }
+                                    } else {
+                                        Some("missing verified device certificate".into())
+                                    }
+                                } else {
+                                    let d = daemon.lock().unwrap();
+                                    let ledger = d.ledger.lock().unwrap();
+                                    let dev = ledger
+                                        .list_trusted_devices()
+                                        .unwrap_or_default()
+                                        .into_iter()
+                                        .find(|x| x.device_id == device_id);
+                                    match dev {
+                                        None => Some("unknown device".into()),
+                                        Some(rec) => match device_verifying_key_from_bytes(&rec.pubkey_pem) {
+                                            Err(e) => Some(e),
+                                            Ok(key) => {
+                                                let nonce_bytes = STANDARD.decode(&nonce_b64).unwrap_or_default();
+                                                let sig_bytes = STANDARD.decode(&device_sig_b64).unwrap_or_default();
+                                                match <[u8; 32]>::try_from(nonce_bytes) {
+                                                    Ok(nonce_arr) => {
+                                                        let challenge = SignedChallenge {
+                                                            device_id: device_id.clone(),
+                                                            nonce: nonce_arr,
+                                                            signature: sig_bytes,
+                                                            issued_at_unix: now,
+                                                        };
+                                                        match verify_device_challenge(&key, &challenge, &expected_nonce, rec.revoked) {
+                                                            Ok(()) => {
+                                                                authenticated_devices.insert(device_id.clone(), now + 300);
+                                                                None
+                                                            }
+                                                            Err(e) => Some(e.to_string()),
+                                                        }
+                                                    }
+                                                    Err(_) => Some("invalid nonce bytes".into()),
+                                                }
                                             }
                                         }
                                     }
@@ -449,17 +1270,27 @@ pub async fn run_signaling_loop(
                         }
                     }
                     SignalMessage::Offer { host_id, device_id, sdp } => {
-                        if host_id != config.host_id { continue; }
+                        if host_id != effective_host_id { continue; }
                         let now = now_unix_secs();
                         let is_auth = authenticated_devices
                             .get(&device_id)
                             .is_some_and(|&exp| now <= exp);
-                        let is_revoked = {
+                        let blocked = {
                             let d = daemon.lock().unwrap();
                             let ledger = d.ledger.lock().unwrap();
-                            ledger.is_device_revoked(&device_id).ok().flatten().unwrap_or(true)
+                            if account_ctx.is_some() {
+                                let sharing_ok = ledger
+                                    .get_host_account_binding()
+                                    .ok()
+                                    .flatten()
+                                    .is_some_and(|b| b.sharing_enabled);
+                                !sharing_ok
+                                    || ledger.is_account_device_revoked(&device_id).unwrap_or(true)
+                            } else {
+                                ledger.is_device_revoked(&device_id).ok().flatten().unwrap_or(true)
+                            }
                         };
-                        if !is_auth || is_revoked {
+                        if !is_auth || blocked {
                             authenticated_devices.remove(&device_id);
                             let err = SignalMessage::Error {
                                 code: "unauthorized".into(),
@@ -470,7 +1301,99 @@ pub async fn run_signaling_loop(
                             let _ = out_tx.send(serde_json::to_string(&err)?).await;
                             continue;
                         }
-                        let ice_servers = match fetch_ice_servers(&config.signal_url, &config.host_id).await {
+                        let http_client = shared_http_client();
+                        let ice_res: anyhow::Result<Vec<RTCIceServer>> =
+                            if let Some(ref mut ctx) = account_ctx {
+                                if let Err(HostAuthError::DeviceRevoked) =
+                                    refresh_host_token_if_needed(
+                                        http_client,
+                                        ctx,
+                                        &host_identity,
+                                        false,
+                                    )
+                                    .await
+                                {
+                                    teardown_active_session(
+                                        &daemon,
+                                        &mut active_peer_alive,
+                                        &mut active_pc,
+                                        &mut active_ctrl_dc,
+                                        &mut active_device,
+                                        &mut active_telemetry,
+                                    )
+                                    .await;
+                                    unbind_local_host_account(&daemon);
+                                    return Ok(());
+                                }
+                                match fetch_ice_servers_with_client(
+                                    http_client,
+                                    &effective_signal_url,
+                                    &effective_host_id,
+                                    Some(&ctx.session_token),
+                                )
+                                .await
+                                {
+                                    Ok(servers) => Ok(servers),
+                                    Err(IceFetchError::Unauthorized) => {
+                                        match refresh_host_token_if_needed(
+                                            http_client,
+                                            ctx,
+                                            &host_identity,
+                                            true,
+                                        )
+                                        .await
+                                        {
+                                            Ok(()) => match fetch_ice_servers_with_client(
+                                                http_client,
+                                                &effective_signal_url,
+                                                &effective_host_id,
+                                                Some(&ctx.session_token),
+                                            )
+                                            .await
+                                            {
+                                                Ok(servers) => Ok(servers),
+                                                Err(IceFetchError::Unauthorized) => {
+                                                    Err(anyhow::anyhow!(
+                                                        "ice-config returned 401 after token refresh"
+                                                    ))
+                                                }
+                                                Err(IceFetchError::Other(e)) => Err(e),
+                                            },
+                                            Err(HostAuthError::DeviceRevoked) => {
+                                                teardown_active_session(
+                                                    &daemon,
+                                                    &mut active_peer_alive,
+                                                    &mut active_pc,
+                                                    &mut active_ctrl_dc,
+                                                    &mut active_device,
+                                                    &mut active_telemetry,
+                                                )
+                                                .await;
+                                                unbind_local_host_account(&daemon);
+                                                return Ok(());
+                                            }
+                                            Err(HostAuthError::Other(e)) => Err(e),
+                                        }
+                                    }
+                                    Err(IceFetchError::Other(e)) => Err(e),
+                                }
+                            } else {
+                                match fetch_ice_servers_with_client(
+                                    http_client,
+                                    &effective_signal_url,
+                                    &effective_host_id,
+                                    None,
+                                )
+                                .await
+                                {
+                                    Ok(servers) => Ok(servers),
+                                    Err(IceFetchError::Unauthorized) => {
+                                        Err(anyhow::anyhow!("ice-config returned 401 unauthorized"))
+                                    }
+                                    Err(IceFetchError::Other(e)) => Err(e),
+                                }
+                            };
+                        let ice_servers = match ice_res {
                             Ok(servers) => servers,
                             Err(err) => {
                                 let msg = SignalMessage::Error {
@@ -535,7 +1458,7 @@ pub async fn run_signaling_loop(
                         let _ = out_tx.send(serde_json::to_string(&ans)?).await;
                     }
                     SignalMessage::IceCandidate { host_id, device_id, candidate, sdp_mid, sdp_mline_index } => {
-                        if host_id != config.host_id { continue; }
+                        if host_id != effective_host_id { continue; }
                         if active_device.as_deref() == Some(device_id.as_str())
                             && let Some(pc) = &active_pc
                         {
@@ -547,6 +1470,21 @@ pub async fn run_signaling_loop(
                                     username_fragment: None,
                                 })
                                 .await;
+                        }
+                    }
+                    SignalMessage::DeviceRenamed {
+                        device_id,
+                        display_name,
+                    } => {
+                        if let Some(ref mut ctx) = account_ctx
+                            && ctx.device_id == device_id
+                        {
+                            {
+                                let d = daemon.lock().unwrap();
+                                let mut ledger = d.ledger.lock().unwrap();
+                                let _ = ledger.update_host_display_name(&display_name);
+                            }
+                            ctx.last_synced_display_name = display_name;
                         }
                     }
                     _ => {}

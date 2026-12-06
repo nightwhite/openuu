@@ -321,3 +321,266 @@ public func rsdesk_mac_shortcut_configure(
         }
     }
 }
+
+private func writeUtf8Output(_ text: String, into buf: UnsafeMutablePointer<CChar>?, capacity: Int) -> Bool {
+    guard let buf, capacity > 1 else { return false }
+    let bytes = Array(text.utf8)
+    guard bytes.count < capacity else { return false }
+    for (idx, b) in bytes.enumerated() {
+        buf[idx] = CChar(bitPattern: b)
+    }
+    buf[bytes.count] = 0
+    return true
+}
+
+private final class AsyncResultBox<T: Sendable>: @unchecked Sendable {
+    var result: Result<T, Error> = .failure(MacPasskeyError.authorizationFailed("请求未完成"))
+}
+
+private func runMainAsyncSync<T: Sendable>(_ work: @escaping @MainActor () async throws -> T) -> Result<T, Error> {
+    let box = AsyncResultBox<T>()
+    let sem = DispatchSemaphore(value: 0)
+    Task { @MainActor in
+        do {
+            let value = try await work()
+            box.result = .success(value)
+        } catch {
+            box.result = .failure(error)
+        }
+        sem.signal()
+    }
+    if Thread.isMainThread {
+        while sem.wait(timeout: .now()) == .timedOut {
+            RunLoop.current.run(mode: .default, before: Date(timeIntervalSinceNow: 0.02))
+        }
+    } else {
+        sem.wait()
+    }
+    return box.result
+}
+
+@_cdecl("rsdesk_mac_passkey_capability")
+public func rsdesk_mac_passkey_capability(
+    _ rpIdPtr: UnsafePointer<CChar>?,
+    _ outBuf: UnsafeMutablePointer<CChar>?,
+    _ outCap: Int
+) -> Bool {
+    let rpId = rpIdPtr.map { String(cString: $0) } ?? ""
+    let cap = runOnMainSync {
+        MacPasskeyBridge.capability(serverRpId: rpId)
+    }
+    guard let data = try? JSONEncoder().encode(cap),
+          let json = String(data: data, encoding: .utf8) else {
+        return false
+    }
+    return writeUtf8Output(json, into: outBuf, capacity: outCap)
+}
+
+private func signalHttpURL(from signalUrl: String, path: String) -> URL? {
+    guard var comps = URLComponents(string: signalUrl) else { return nil }
+    switch comps.scheme?.lowercased() {
+    case "ws": comps.scheme = "http"
+    case "wss": comps.scheme = "https"
+    case "http", "https": break
+    default: return nil
+    }
+    comps.path = path
+    comps.query = nil
+    return comps.url
+}
+
+@_cdecl("rsdesk_mac_passkey_register")
+public func rsdesk_mac_passkey_register(
+    _ reqJsonPtr: UnsafePointer<CChar>?,
+    _ outBuf: UnsafeMutablePointer<CChar>?,
+    _ outCap: Int,
+    _ errBuf: UnsafeMutablePointer<CChar>?,
+    _ errCap: Int
+) -> Bool {
+    struct Req: Decodable {
+        let signalUrl: String?
+        let rpId: String
+        let challengeId: String?
+        let challengeB64Url: String?
+        let userIdB64Url: String?
+        let userName: String?
+        let label: String?
+        let prfEvalFirstB64: String?
+    }
+    guard let reqJsonPtr,
+          let reqData = String(cString: reqJsonPtr).data(using: .utf8),
+          let req = try? JSONDecoder().decode(Req.self, from: reqData) else {
+        writeErrorString("通行密钥注册参数无效", into: errBuf, capacity: errCap)
+        return false
+    }
+    let prfEval = req.prfEvalFirstB64.flatMap { Base64UrlCodec.decode($0) }
+        ?? MasterVaultCrypto.webauthnPrfEvalFirst
+    let userName = req.userName ?? req.label ?? Host.current().localizedName ?? "我的 Mac"
+    let res = runMainAsyncSync {
+        let challengeId: String
+        let challenge: Data
+        let userId: Data
+        if let cid = req.challengeId, !cid.isEmpty,
+           let chStr = req.challengeB64Url, let ch = Base64UrlCodec.decode(chStr) {
+            challengeId = cid
+            challenge = ch
+            userId = req.userIdB64Url.flatMap { Base64UrlCodec.decode($0) } ?? Data(UUID().uuidString.utf8)
+        } else if let sig = req.signalUrl,
+                  let startURL = signalHttpURL(from: sig, path: "/v2/auth/passkey/register/start") {
+            var httpReq = URLRequest(url: startURL)
+            httpReq.httpMethod = "POST"
+            httpReq.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            httpReq.httpBody = Data("{}".utf8)
+            let (respData, resp) = try await URLSession.shared.data(for: httpReq)
+            guard let http = resp as? HTTPURLResponse, (200..<300).contains(http.statusCode),
+                  let parsed = try? PasskeyStartChallengeParser.parseRegisterStart(respData) else {
+                throw MacPasskeyError.authorizationFailed("无法获取服务器通行密钥注册挑战")
+            }
+            challengeId = parsed.challengeId
+            challenge = parsed.challenge
+            userId = parsed.userId
+        } else {
+            throw MacPasskeyError.invalidRequest
+        }
+        let bridge = MacPasskeyBridge()
+        return try await bridge.register(
+            challengeId: challengeId,
+            rpId: req.rpId,
+            challenge: challenge,
+            userId: userId,
+            userName: userName,
+            prfEvalFirst: prfEval
+        )
+    }
+    switch res {
+    case .success(let output):
+        guard let data = try? JSONEncoder().encode(output),
+              let json = String(data: data, encoding: .utf8) else {
+            writeErrorString("序列化通行密钥注册结果失败", into: errBuf, capacity: errCap)
+            return false
+        }
+        return writeUtf8Output(json, into: outBuf, capacity: outCap)
+    case .failure(let err):
+        writeErrorString(err.localizedDescription, into: errBuf, capacity: errCap)
+        return false
+    }
+}
+
+@_cdecl("rsdesk_mac_passkey_login")
+public func rsdesk_mac_passkey_login(
+    _ reqJsonPtr: UnsafePointer<CChar>?,
+    _ outBuf: UnsafeMutablePointer<CChar>?,
+    _ outCap: Int,
+    _ errBuf: UnsafeMutablePointer<CChar>?,
+    _ errCap: Int
+) -> Bool {
+    struct Req: Decodable {
+        let signalUrl: String?
+        let rpId: String
+        let challengeId: String?
+        let challengeB64Url: String?
+        let credentialIdB64: String?
+        let prfEvalFirstB64: String?
+    }
+    guard let reqJsonPtr,
+          let reqData = String(cString: reqJsonPtr).data(using: .utf8),
+          let req = try? JSONDecoder().decode(Req.self, from: reqData) else {
+        writeErrorString("通行密钥登录参数无效", into: errBuf, capacity: errCap)
+        return false
+    }
+    let credId = req.credentialIdB64.flatMap { Base64UrlCodec.decode($0) }
+    let prfEval = req.prfEvalFirstB64.flatMap { Base64UrlCodec.decode($0) }
+        ?? MasterVaultCrypto.webauthnPrfEvalFirst
+    let res = runMainAsyncSync {
+        let challengeId: String
+        let challenge: Data
+        if let cid = req.challengeId, !cid.isEmpty,
+           let chStr = req.challengeB64Url, let ch = Base64UrlCodec.decode(chStr) {
+            challengeId = cid
+            challenge = ch
+        } else if let sig = req.signalUrl,
+                  let startURL = signalHttpURL(from: sig, path: "/v2/auth/passkey/login/start") {
+            var httpReq = URLRequest(url: startURL)
+            httpReq.httpMethod = "POST"
+            httpReq.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            httpReq.httpBody = Data("{}".utf8)
+            let (respData, resp) = try await URLSession.shared.data(for: httpReq)
+            guard let http = resp as? HTTPURLResponse, (200..<300).contains(http.statusCode),
+                  let parsed = try? PasskeyStartChallengeParser.parseLoginStart(respData) else {
+                throw MacPasskeyError.authorizationFailed("无法获取服务器通行密钥登录挑战")
+            }
+            challengeId = parsed.challengeId
+            challenge = parsed.challenge
+        } else {
+            throw MacPasskeyError.invalidRequest
+        }
+        let bridge = MacPasskeyBridge()
+        return try await bridge.login(
+            challengeId: challengeId,
+            rpId: req.rpId,
+            challenge: challenge,
+            credentialId: credId,
+            prfEvalFirst: prfEval
+        )
+    }
+    switch res {
+    case .success(let output):
+        guard let data = try? JSONEncoder().encode(output),
+              let json = String(data: data, encoding: .utf8) else {
+            writeErrorString("序列化通行密钥登录结果失败", into: errBuf, capacity: errCap)
+            return false
+        }
+        return writeUtf8Output(json, into: outBuf, capacity: outCap)
+    case .failure(let err):
+        writeErrorString(err.localizedDescription, into: errBuf, capacity: errCap)
+        return false
+    }
+}
+
+@_cdecl("rsdesk_mac_keychain_save_master")
+public func rsdesk_mac_keychain_save_master(
+    _ seedPtr: UnsafePointer<UInt8>?,
+    _ seedLen: Int,
+    _ errBuf: UnsafeMutablePointer<CChar>?,
+    _ errCap: Int
+) -> Bool {
+    guard let seedPtr, seedLen == 32 else {
+        writeErrorString("无效的主密钥长度", into: errBuf, capacity: errCap)
+        return false
+    }
+    do {
+        try MacKeychainVault.saveMasterSeed(Data(bytes: seedPtr, count: seedLen))
+        return true
+    } catch {
+        writeErrorString(error.localizedDescription, into: errBuf, capacity: errCap)
+        return false
+    }
+}
+
+@_cdecl("rsdesk_mac_keychain_load_master")
+public func rsdesk_mac_keychain_load_master(
+    _ reasonPtr: UnsafePointer<CChar>?,
+    _ outSeed: UnsafeMutablePointer<UInt8>?,
+    _ outCap: Int,
+    _ errBuf: UnsafeMutablePointer<CChar>?,
+    _ errCap: Int
+) -> Bool {
+    guard let outSeed, outCap >= 32 else {
+        writeErrorString("输出缓冲区不足", into: errBuf, capacity: errCap)
+        return false
+    }
+    let reason = reasonPtr.map { String(cString: $0) } ?? "验证身份以解锁账户主密钥"
+    do {
+        let data = try MacKeychainVault.loadMasterSeed(reason: reason)
+        data.copyBytes(to: outSeed, count: 32)
+        return true
+    } catch {
+        writeErrorString(error.localizedDescription, into: errBuf, capacity: errCap)
+        return false
+    }
+}
+
+@_cdecl("rsdesk_mac_keychain_wipe_account")
+public func rsdesk_mac_keychain_wipe_account() {
+    MacKeychainVault.wipeAccount()
+}

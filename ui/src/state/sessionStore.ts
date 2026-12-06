@@ -1,5 +1,6 @@
 import { host, signal } from "nsh";
 import {
+  accountBridge,
   deriveFormFactor,
   type FormFactor,
   getHostParams,
@@ -7,7 +8,7 @@ import {
   type SessionBridge,
 } from "./bridge";
 
-export type AppScreen = "devices" | "pairing" | "control" | "host";
+export type AppScreen = "auth" | "devices" | "pairing" | "control" | "host" | "account_security";
 export type { FormFactor };
 export type PointerMode = "trackpad" | "direct";
 export type RailSide = "right" | "left";
@@ -20,6 +21,11 @@ export interface HostItem {
   signalUrl?: string;
   online: boolean;
   lastLatencyMs: number | null;
+  deviceId?: string;
+  deviceCertJson?: string;
+  targetHostCertJson?: string;
+  knownRevocationSeq?: number;
+  requiresAccountCert?: boolean;
 }
 
 export interface WindowEntry {
@@ -63,7 +69,11 @@ const params = getHostParams();
 export const initialFormFactor: FormFactor = deriveFormFactor(params);
 
 export const screen = signal<AppScreen>(
-  params.initialScreen === "control" || params.initialScreen === "pairing" || params.initialScreen === "host"
+  params.initialScreen === "auth" ||
+    params.initialScreen === "control" ||
+    params.initialScreen === "pairing" ||
+    params.initialScreen === "host" ||
+    params.initialScreen === "account_security"
     ? params.initialScreen
     : "devices",
 );
@@ -230,7 +240,10 @@ function handleSessionEvent(ev: { event: string; data: unknown }): void {
   }
 }
 
+let activeSessionGen = 0;
+
 export function startControlSession(hostItem: HostItem): void {
+  const gen = ++activeSessionGen;
   activeHostId.set(hostItem.hostId);
   activeHostName.set(hostItem.hostName);
   const s = rsdeskBridge.createSession(hostItem.hostId);
@@ -245,17 +258,65 @@ export function startControlSession(hostItem: HostItem): void {
     fps: 0,
     bitrateKbps: 0,
   });
-  s.connect(JSON.stringify(currentViewportPayload(isMobile)), {
-    signalUrl: hostItem.signalUrl ?? "",
-    hostId: hostItem.hostId,
-    hostPubkeyB64: hostItem.hostPubkeyB64 ?? "",
-    deviceId: `dev-${hostItem.fingerprint.slice(0, 8)}`,
-    streamId: s.streamId,
-  });
+
+  const launch = (verifiedPubkey: string) => {
+    if (activeSessionGen !== gen || activeSession() !== s) {
+      return;
+    }
+    s.connect(JSON.stringify(currentViewportPayload(isMobile)), {
+      signalUrl: hostItem.signalUrl ?? "",
+      hostId: hostItem.hostId,
+      hostPubkeyB64: verifiedPubkey,
+      deviceId: hostItem.deviceId ?? `dev-${hostItem.fingerprint.slice(0, 8)}`,
+      streamId: s.streamId,
+      deviceCertJson: hostItem.deviceCertJson,
+      knownRevocationSeq: hostItem.knownRevocationSeq,
+    });
+  };
+
+  const isAccountMode = Boolean(
+    hostItem.requiresAccountCert ||
+      hostItem.targetHostCertJson !== undefined ||
+      hostItem.deviceCertJson !== undefined,
+  );
+  if (isAccountMode) {
+    const certJson = (hostItem.targetHostCertJson ?? "").trim();
+    if (!certJson) {
+      sessionStats.set({
+        phase: "failed",
+        path: "direct",
+        rttMs: 0,
+        fps: 0,
+        bitrateKbps: 0,
+        reason: "目标电脑缺少账户身份证书，已拦截连接",
+      });
+    } else {
+      void accountBridge
+        .verifyHostCert(certJson, hostItem.hostId)
+        .then((pk) => {
+          if (activeSessionGen !== gen || activeSession() !== s) return;
+          launch(pk);
+        })
+        .catch((err) => {
+          if (activeSessionGen !== gen || activeSession() !== s) return;
+          sessionStats.set({
+            phase: "failed",
+            path: "direct",
+            rttMs: 0,
+            fps: 0,
+            bitrateKbps: 0,
+            reason: err instanceof Error ? err.message : "目标电脑身份证书校验失败",
+          });
+        });
+    }
+  } else {
+    launch(hostItem.hostPubkeyB64 ?? "");
+  }
   screen.set("control");
 }
 
 export function endControlSession(): void {
+  activeSessionGen += 1;
   if (dragLocked()) {
     toggleDragLock();
   }

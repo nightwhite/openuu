@@ -210,8 +210,40 @@ public enum RSDeskPairingUriParser {
 }
 
 public enum RSDeskSignalURLMapper {
+    public static func wsURL(from raw: String) -> URL? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        let withScheme = trimmed.contains("://") ? trimmed : "wss://\(trimmed)"
+        guard var comps = URLComponents(string: withScheme),
+              let scheme = comps.scheme?.lowercased(),
+              let host = comps.host, !host.isEmpty else {
+            return nil
+        }
+        switch scheme {
+        case "ws", "http": comps.scheme = "ws"
+        case "wss", "https": comps.scheme = "wss"
+        default: return nil
+        }
+        if comps.path.isEmpty || comps.path == "/" {
+            comps.path = "/ws"
+        }
+        comps.query = nil
+        comps.fragment = nil
+        return comps.url
+    }
+
+    public static func wsURL(from signalURL: URL) -> URL? {
+        wsURL(from: signalURL.absoluteString)
+    }
+
+    public static func httpURL(from raw: String, path: String, queryItems: [URLQueryItem] = []) -> URL? {
+        guard let ws = wsURL(from: raw) else { return nil }
+        return httpURL(from: ws, path: path, queryItems: queryItems)
+    }
+
     public static func httpURL(from signalURL: URL, path: String, queryItems: [URLQueryItem] = []) -> URL? {
-        guard var comps = URLComponents(url: signalURL, resolvingAgainstBaseURL: false) else {
+        guard var comps = URLComponents(url: signalURL, resolvingAgainstBaseURL: false),
+              let host = comps.host, !host.isEmpty else {
             return nil
         }
         switch comps.scheme?.lowercased() {
@@ -222,6 +254,7 @@ public enum RSDeskSignalURLMapper {
         }
         comps.path = path
         comps.queryItems = queryItems.isEmpty ? nil : queryItems
+        comps.fragment = nil
         return comps.url
     }
 }

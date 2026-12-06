@@ -114,6 +114,10 @@ impl MasterIdentity {
         self.signing.verifying_key().to_bytes()
     }
 
+    pub fn seed_bytes(&self) -> [u8; 32] {
+        self.signing.to_bytes()
+    }
+
     pub fn sign(&self, message: &[u8]) -> Vec<u8> {
         self.signing.sign(message).to_bytes().to_vec()
     }
@@ -163,6 +167,14 @@ impl HostIdentity {
 
     pub fn public_key_bytes(&self) -> [u8; 32] {
         self.signing.verifying_key().to_bytes()
+    }
+
+    pub fn seed_bytes(&self) -> [u8; 32] {
+        self.signing.to_bytes()
+    }
+
+    pub fn sign_raw(&self, message: &[u8]) -> Vec<u8> {
+        self.signing.sign(message).to_bytes().to_vec()
     }
 
     pub fn pinned(&self) -> PinnedHost {

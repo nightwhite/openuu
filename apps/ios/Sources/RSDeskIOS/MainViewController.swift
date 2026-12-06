@@ -1,4 +1,5 @@
 @preconcurrency import AVFoundation
+import CryptoKit
 import NativeShell
 #if canImport(RSDeskIOSCore)
 import RSDeskIOSCore
@@ -10,11 +11,32 @@ public final class MainViewController: UIViewController {
     private let app = NshAppView()
     private let keyStore = DeviceKeyStore()
     private let webRtc = WebRtcClient()
+    private let passkeyManager = PasskeyAuthManager()
+    private let accountCache: IOSAccountOfflineCache = {
+        let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+            ?? FileManager.default.temporaryDirectory
+        return IOSAccountOfflineCache(directoryURL: base.appendingPathComponent("RSDesk", isDirectory: true))
+    }()
+    private var directorySocket: URLSessionWebSocketTask?
+    private var directoryGeneration: UInt64 = 0
+    private var directoryReconnectTask: Task<Void, Never>?
+    private var directoryBackoffSecs: UInt64 = 2
+    private var directoryNeedsAuthResume = false
     private let imeField = UITextField()
     private var pendingQrReply: NshHostReply?
 
+    deinit {
+        NotificationCenter.default.removeObserver(self)
+    }
+
     public override func viewDidLoad() {
         super.viewDidLoad()
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(handleAppWillEnterForeground),
+            name: UIApplication.willEnterForegroundNotification,
+            object: nil
+        )
         view.backgroundColor = UIColor(red: 0.071, green: 0.082, blue: 0.122, alpha: 1.0)
 
         webRtc.delegate = self
@@ -111,7 +133,7 @@ public final class MainViewController: UIViewController {
         app.handle("rsdesk.listOnlineHosts") { data in
             guard let dict = data as? [String: Any],
                   let sigStr = dict["signalUrl"] as? String,
-                  let sigUrl = URL(string: sigStr) else {
+                  let sigUrl = RSDeskSignalURLMapper.wsURL(from: sigStr) else {
                 throw NSError(domain: "RSDesk", code: 1, userInfo: [NSLocalizedDescriptionKey: "信令地址无效"])
             }
             return try await WebRtcClient.fetchOnlineHosts(signalURL: sigUrl)
@@ -121,7 +143,7 @@ public final class MainViewController: UIViewController {
             guard let self,
                   let dict = data as? [String: Any],
                   let sigStr = dict["signalUrl"] as? String,
-                  let sigUrl = URL(string: sigStr),
+                  let sigUrl = RSDeskSignalURLMapper.wsURL(from: sigStr),
                   let code = dict["code"] as? String else {
                 throw NSError(domain: "RSDesk", code: 1, userInfo: [NSLocalizedDescriptionKey: "配对参数无效"])
             }
@@ -214,15 +236,44 @@ public final class MainViewController: UIViewController {
             guard let self,
                   let dict = data as? [String: Any],
                   let signalStr = dict["signalUrl"] as? String,
-                  let signalURL = URL(string: signalStr),
+                  let signalURL = RSDeskSignalURLMapper.wsURL(from: signalStr),
                   let hostId = dict["hostId"] as? String,
                   let streamId = dict["streamId"] as? String else {
                 reply.reject("连接参数无效")
                 return
             }
-            let devId = (try? self.keyStore.persistentDeviceId()) ?? (dict["deviceId"] as? String ?? "ios-device")
             let hostPkB64 = self.keyStore.pinnedHostPubkey(hostId: hostId) ?? (dict["hostPubkeyB64"] as? String ?? "")
             let vpJson = dict["viewportJson"] as? String ?? "{}"
+            let deviceCertJson = dict["deviceCertJson"] as? String
+            let knownSeq = (dict["knownRevocationSeq"] as? NSNumber)?.uint64Value
+            let isAccountMode = !(deviceCertJson?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+
+            let devId: String
+            let sessionToken: String?
+            let refreshSessionToken: (@MainActor () async throws -> String)?
+            if isAccountMode {
+                guard let snap = self.accountCache.load() else {
+                    reply.reject("当前未登录账户")
+                    return
+                }
+                devId = snap.deviceId
+                sessionToken = self.keyStore.loadSessionToken() ?? snap.sessionToken
+                let snapSignalUrl = snap.signalUrl
+                let snapDeviceId = snap.deviceId
+                refreshSessionToken = { [weak self] in
+                    guard let self else {
+                        throw DeviceKeyStoreError.authenticationFailed
+                    }
+                    return try await self.iosRefreshDeviceSessionToken(
+                        signalUrl: snapSignalUrl,
+                        deviceId: snapDeviceId
+                    )
+                }
+            } else {
+                devId = (try? self.keyStore.persistentDeviceId()) ?? (dict["deviceId"] as? String ?? "ios-device")
+                sessionToken = nil
+                refreshSessionToken = nil
+            }
             self.webRtc.connect(
                 signalURL: signalURL,
                 hostId: hostId,
@@ -230,8 +281,688 @@ public final class MainViewController: UIViewController {
                 hostPubkeyB64: hostPkB64,
                 streamId: streamId,
                 viewportJson: vpJson,
-                keyStore: self.keyStore
+                keyStore: self.keyStore,
+                sessionToken: sessionToken,
+                deviceCertJson: deviceCertJson,
+                knownRevocationSeq: knownSeq,
+                refreshSessionToken: refreshSessionToken
             )
+            reply.resolve(["ok": true])
+        }
+
+        app.handle("rsdesk.passkey.capability") { data in
+            let dict = data as? [String: Any] ?? [:]
+            let serverRpId = dict["serverRpId"] as? String ?? ""
+            return PasskeyAuthManager.capability(serverRpId: serverRpId)
+        }
+
+        app.handle("rsdesk.passkey.register") { [weak self] data in
+            guard let self,
+                  let dict = data as? [String: Any],
+                  let rpId = dict["rpId"] as? String else {
+                throw IOSPasskeyError.invalidRequest
+            }
+            self.passkeyManager.setAnchorWindow(self.view.window)
+            let challengeId: String
+            let challenge: Data
+            let userId: Data
+            if let cid = dict["challengeId"] as? String, !cid.isEmpty,
+               let chStr = dict["challengeB64Url"] as? String,
+               let ch = IOSBase64UrlCodec.decode(chStr) {
+                challengeId = cid
+                challenge = ch
+                userId = (dict["userIdB64Url"] as? String).flatMap { IOSBase64UrlCodec.decode($0) }
+                    ?? Data(UUID().uuidString.utf8)
+            } else if let sigStr = dict["signalUrl"] as? String,
+                      let startURL = RSDeskSignalURLMapper.httpURL(from: sigStr, path: "/v2/auth/passkey/register/start") {
+                var req = URLRequest(url: startURL)
+                req.httpMethod = "POST"
+                req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+                req.httpBody = Data("{}".utf8)
+                let (respData, resp) = try await URLSession.shared.data(for: req)
+                guard let http = resp as? HTTPURLResponse, (200..<300).contains(http.statusCode),
+                      let parsed = try? IOSPasskeyStartChallengeParser.parseRegisterStart(respData) else {
+                    throw IOSPasskeyError.authorizationFailed("无法获取服务器通行密钥注册挑战")
+                }
+                challengeId = parsed.challengeId
+                challenge = parsed.challenge
+                userId = parsed.userId
+            } else {
+                throw IOSPasskeyError.invalidRequest
+            }
+            let prfEval = (dict["prfEvalFirstB64"] as? String).flatMap { IOSBase64UrlCodec.decode($0) }
+                ?? IOSMasterVaultCrypto.webauthnPrfEvalFirst
+            let label = dict["label"] as? String ?? UIDevice.current.name
+            return try await self.passkeyManager.register(
+                challengeId: challengeId,
+                rpId: rpId,
+                challenge: challenge,
+                userId: userId,
+                userName: label,
+                prfEvalFirst: prfEval
+            )
+        }
+
+        app.handle("rsdesk.passkey.login") { [weak self] data in
+            guard let self,
+                  let dict = data as? [String: Any],
+                  let rpId = dict["rpId"] as? String else {
+                throw IOSPasskeyError.invalidRequest
+            }
+            self.passkeyManager.setAnchorWindow(self.view.window)
+            let challengeId: String
+            let challenge: Data
+            if let cid = dict["challengeId"] as? String, !cid.isEmpty,
+               let chStr = dict["challengeB64Url"] as? String,
+               let ch = IOSBase64UrlCodec.decode(chStr) {
+                challengeId = cid
+                challenge = ch
+            } else if let sigStr = dict["signalUrl"] as? String,
+                      let startURL = RSDeskSignalURLMapper.httpURL(from: sigStr, path: "/v2/auth/passkey/login/start") {
+                var req = URLRequest(url: startURL)
+                req.httpMethod = "POST"
+                req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+                req.httpBody = Data("{}".utf8)
+                let (respData, resp) = try await URLSession.shared.data(for: req)
+                guard let http = resp as? HTTPURLResponse, (200..<300).contains(http.statusCode),
+                      let parsed = try? IOSPasskeyStartChallengeParser.parseLoginStart(respData) else {
+                    throw IOSPasskeyError.authorizationFailed("无法获取服务器通行密钥登录挑战")
+                }
+                challengeId = parsed.challengeId
+                challenge = parsed.challenge
+            } else {
+                throw IOSPasskeyError.invalidRequest
+            }
+            let credId = (dict["credentialIdB64"] as? String).flatMap { IOSBase64UrlCodec.decode($0) }
+            let prfEval = (dict["prfEvalFirstB64"] as? String).flatMap { IOSBase64UrlCodec.decode($0) }
+                ?? IOSMasterVaultCrypto.webauthnPrfEvalFirst
+            return try await self.passkeyManager.login(
+                challengeId: challengeId,
+                rpId: rpId,
+                challenge: challenge,
+                credentialId: credId,
+                prfEvalFirst: prfEval
+            )
+        }
+
+        app.handle("rsdesk.account.loadLocalState") { [weak self] _ in
+            guard let self, let snap = self.accountCache.load() else {
+                return ["signedIn": false, "state": NSNull()]
+            }
+            return ["signedIn": true, "state": self.snapshotToStateDict(snap)]
+        }
+
+        app.handle("rsdesk.account.probeServer") { data in
+            guard let dict = data as? [String: Any],
+                  let sigStr = dict["signalUrl"] as? String,
+                  let wsURL = RSDeskSignalURLMapper.wsURL(from: sigStr),
+                  let infoURL = RSDeskSignalURLMapper.httpURL(from: wsURL, path: "/v2/server-info") else {
+                throw NSError(domain: "RSDesk", code: 1, userInfo: [NSLocalizedDescriptionKey: "服务器地址无效"])
+            }
+            let (respData, resp) = try await URLSession.shared.data(from: infoURL)
+            guard let http = resp as? HTTPURLResponse, (200..<300).contains(http.statusCode),
+                  let json = try JSONSerialization.jsonObject(with: respData) as? [String: Any] else {
+                throw NSError(domain: "RSDesk", code: 2, userInfo: [NSLocalizedDescriptionKey: "无法连接同步服务器"])
+            }
+            return [
+                "protocolVersion": json["protocol_version"] as? Int ?? 2,
+                "passkeyEnabled": json["passkey_enabled"] as? Bool ?? false,
+                "rpId": json["rp_id"] as Any,
+                "prfEvalFirstB64": json["prf_eval_first_b64"] as? String
+                    ?? IOSMasterVaultCrypto.webauthnPrfEvalFirst.base64EncodedString(),
+                "allowLegacyMode": json["allow_legacy_mode"] as? Bool ?? false,
+                "signalUrl": wsURL.absoluteString,
+            ]
+        }
+
+        app.handle("rsdesk.account.registerWithRecoveryKey") { [weak self] data in
+            guard let self,
+                  let dict = data as? [String: Any],
+                  let signalUrl = dict["signalUrl"] as? String else {
+                throw NSError(domain: "RSDesk", code: 1, userInfo: [NSLocalizedDescriptionKey: "缺少服务器地址"])
+            }
+            let deviceName = (dict["deviceName"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let effectiveName = (deviceName?.isEmpty == false) ? deviceName! : UIDevice.current.name
+            let existingSecret = (dict["recoverySecretOpt"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let master = existingSecret.isEmpty
+                ? try IOSMasterIdentity.generate()
+                : try IOSMasterIdentity(walletSecret: existingSecret)
+            let ownerToken = try await self.iosRecoveryAuth(
+                signalUrl: signalUrl,
+                master: master,
+                createIfMissing: true
+            )
+            let snap = try await self.iosEnrollAndPersistDevice(
+                signalUrl: signalUrl,
+                ownerBearerToken: ownerToken,
+                master: master,
+                displayName: effectiveName
+            )
+            return [
+                "recoverySecret": master.walletSecret,
+                "state": self.snapshotToStateDict(snap),
+            ]
+        }
+
+        app.handle("rsdesk.account.loginWithRecoveryKey") { [weak self] data in
+            guard let self,
+                  let dict = data as? [String: Any],
+                  let signalUrl = dict["signalUrl"] as? String,
+                  let recoverySecret = dict["recoverySecret"] as? String else {
+                throw NSError(domain: "RSDesk", code: 1, userInfo: [NSLocalizedDescriptionKey: "恢复密钥登录参数无效"])
+            }
+            let deviceName = (dict["deviceName"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let effectiveName = (deviceName?.isEmpty == false) ? deviceName! : UIDevice.current.name
+            let master = try IOSMasterIdentity(walletSecret: recoverySecret)
+            let ownerToken = try await self.iosRecoveryAuth(
+                signalUrl: signalUrl,
+                master: master,
+                createIfMissing: false
+            )
+            let snap = try await self.iosEnrollAndPersistDevice(
+                signalUrl: signalUrl,
+                ownerBearerToken: ownerToken,
+                master: master,
+                displayName: effectiveName
+            )
+            return ["state": self.snapshotToStateDict(snap)]
+        }
+
+        app.handle("rsdesk.account.completePasskeyRegister") { [weak self] data in
+            guard let self,
+                  let dict = data as? [String: Any],
+                  let signalUrl = dict["signalUrl"] as? String,
+                  let challengeId = dict["challengeId"] as? String, !challengeId.isEmpty,
+                  let credIdRawStr = dict["credentialIdB64"] as? String,
+                  let credIdBytes = IOSBase64UrlCodec.decode(credIdRawStr), !credIdBytes.isEmpty,
+                  let clientDataJsonB64 = dict["clientDataJsonB64"] as? String,
+                  let attestationObjectB64 = dict["attestationObjectB64"] as? String,
+                  let finishURL = RSDeskSignalURLMapper.httpURL(from: signalUrl, path: "/v2/auth/passkey/register/finish") else {
+                throw NSError(domain: "RSDesk", code: 1, userInfo: [NSLocalizedDescriptionKey: "通行密钥注册提交参数无效"])
+            }
+            let credIdB64Url = IOSBase64UrlCodec.encodeNoPad(credIdBytes)
+            let deviceName = (dict["deviceName"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let effectiveName = (deviceName?.isEmpty == false) ? deviceName! : UIDevice.current.name
+            let label = (dict["label"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "iOS 通行密钥"
+
+            let master: IOSMasterIdentity
+            if let existingSecret = dict["recoverySecret"] as? String, !existingSecret.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                master = try IOSMasterIdentity(walletSecret: existingSecret)
+            } else if self.accountCache.load() != nil {
+                let existingSeed = try await self.keyStore.loadMasterSeed(reason: "验证身份以绑定新通行密钥")
+                master = try IOSMasterIdentity(seed: existingSeed)
+            } else {
+                master = try IOSMasterIdentity.generate()
+            }
+
+            var supportsPrf = dict["supportsPrf"] as? Bool ?? false
+            var vaultObj: [String: Any]?
+            if let prfB64 = dict["prfOutputB64"] as? String, !prfB64.isEmpty,
+               let prfBytes = IOSBase64UrlCodec.decode(prfB64), prfBytes.count == 32 {
+                let vault = try IOSMasterVaultCrypto.seal(
+                    masterSeed: master.seed,
+                    ownerPubkey: master.publicKeyRaw,
+                    credId: credIdBytes,
+                    prfOutputFirst: prfBytes
+                )
+                vaultObj = [
+                    "version": Int(vault.version),
+                    "hkdf_salt_b64": vault.hkdfSaltB64,
+                    "nonce_b64": vault.nonceB64,
+                    "ciphertext_b64": vault.ciphertextB64,
+                ]
+                supportsPrf = true
+            }
+
+            let ownerSigB64 = try master.signPasskeyBind(challengeId: challengeId, credIdB64Url: credIdB64Url)
+            var body: [String: Any] = [
+                "challenge_id": challengeId,
+                "owner_pubkey_b64": master.ownerPubkeyB64,
+                "owner_sig_b64": ownerSigB64,
+                "display_name": "我的账户",
+                "label": label,
+                "client_data_json_b64": clientDataJsonB64,
+                "attestation_object_b64": attestationObjectB64,
+                "supports_prf": supportsPrf,
+            ]
+            if let vaultObj {
+                body["vault_wrap"] = vaultObj
+            }
+
+            var req = URLRequest(url: finishURL)
+            req.httpMethod = "POST"
+            req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            req.httpBody = try JSONSerialization.data(withJSONObject: body)
+            let (respData, resp) = try await URLSession.shared.data(for: req)
+            guard let http = resp as? HTTPURLResponse, (200..<300).contains(http.statusCode),
+                  let resJson = try JSONSerialization.jsonObject(with: respData) as? [String: Any],
+                  let sessionToken = resJson["session_token"] as? String else {
+                let txt = String(data: respData, encoding: .utf8) ?? ""
+                throw NSError(domain: "RSDesk", code: 2, userInfo: [NSLocalizedDescriptionKey: "通行密钥注册被拒绝: \(txt)"])
+            }
+
+            let snap: IOSAccountOfflineSnapshot
+            if let existing = self.accountCache.load() {
+                snap = existing
+            } else {
+                snap = try await self.iosEnrollAndPersistDevice(
+                    signalUrl: signalUrl,
+                    ownerBearerToken: sessionToken,
+                    master: master,
+                    displayName: effectiveName
+                )
+            }
+            return [
+                "recoverySecret": master.walletSecret,
+                "credIdB64": resJson["cred_id_b64"] as? String ?? credIdB64Url,
+                "hasVaultWrap": resJson["has_vault_wrap"] as? Bool ?? (vaultObj != nil),
+                "state": self.snapshotToStateDict(snap),
+            ]
+        }
+
+        app.handle("rsdesk.account.completePasskeyLogin") { [weak self] data in
+            guard let self,
+                  let dict = data as? [String: Any],
+                  let signalUrl = dict["signalUrl"] as? String,
+                  let challengeId = dict["challengeId"] as? String,
+                  let credIdB64 = dict["credentialIdB64"] as? String,
+                  let clientDataJsonB64 = dict["clientDataJsonB64"] as? String,
+                  let authenticatorDataB64 = dict["authenticatorDataB64"] as? String,
+                  let signatureB64 = dict["signatureB64"] as? String,
+                  let finishURL = RSDeskSignalURLMapper.httpURL(from: signalUrl, path: "/v2/auth/passkey/login/finish") else {
+                throw NSError(domain: "RSDesk", code: 1, userInfo: [NSLocalizedDescriptionKey: "通行密钥登录参数无效"])
+            }
+            let deviceName = (dict["deviceName"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let effectiveName = (deviceName?.isEmpty == false) ? deviceName! : UIDevice.current.name
+
+            var req = URLRequest(url: finishURL)
+            req.httpMethod = "POST"
+            req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            req.httpBody = try JSONSerialization.data(withJSONObject: [
+                "challenge_id": challengeId,
+                "credential_id_b64": credIdB64,
+                "client_data_json_b64": clientDataJsonB64,
+                "authenticator_data_b64": authenticatorDataB64,
+                "signature_b64": signatureB64,
+            ])
+            let (respData, resp) = try await URLSession.shared.data(for: req)
+            guard let http = resp as? HTTPURLResponse, (200..<300).contains(http.statusCode),
+                  let resJson = try JSONSerialization.jsonObject(with: respData) as? [String: Any],
+                  let sessionToken = resJson["session_token"] as? String,
+                  let ownerPkB64 = resJson["owner_pubkey_b64"] as? String else {
+                let txt = String(data: respData, encoding: .utf8) ?? ""
+                throw NSError(domain: "RSDesk", code: 2, userInfo: [NSLocalizedDescriptionKey: "通行密钥登录失败: \(txt)"])
+            }
+            let ownerId = resJson["owner_id"] as? String ?? ""
+            let returnedCredId = resJson["cred_id_b64"] as? String ?? credIdB64
+
+            if let prfB64 = dict["prfOutputB64"] as? String, !prfB64.isEmpty,
+               let prfBytes = IOSBase64UrlCodec.decode(prfB64), prfBytes.count == 32,
+               let vaultDict = resJson["vault_wrap"] as? [String: Any],
+               let vaultData = try? JSONSerialization.data(withJSONObject: vaultDict),
+               let vault = try? JSONDecoder().decode(IOSEncryptedMasterVault.self, from: vaultData),
+               let ownerPkRaw = Data(base64Encoded: ownerPkB64),
+               let credRaw = IOSBase64UrlCodec.decode(returnedCredId) {
+                let seed = try IOSMasterVaultCrypto.open(
+                    vault: vault,
+                    ownerPubkey: ownerPkRaw,
+                    credId: credRaw,
+                    prfOutputFirst: prfBytes
+                )
+                let master = try IOSMasterIdentity(seed: seed)
+                let snap = try await self.iosEnrollAndPersistDevice(
+                    signalUrl: signalUrl,
+                    ownerBearerToken: sessionToken,
+                    master: master,
+                    displayName: effectiveName
+                )
+                return [
+                    "needsRecoveryUnlock": false,
+                    "state": self.snapshotToStateDict(snap),
+                ]
+            }
+
+            return [
+                "needsRecoveryUnlock": true,
+                "ownerId": ownerId,
+                "ownerPubkeyB64": ownerPkB64,
+            ]
+        }
+
+        app.handle("rsdesk.account.createQrEnrollment") { [weak self] _ in
+            guard let self,
+                  let snap = self.accountCache.load(),
+                  let slotURL = RSDeskSignalURLMapper.httpURL(from: snap.signalUrl, path: "/v2/enroll-qr/slot") else {
+                throw NSError(domain: "RSDesk", code: 1, userInfo: [NSLocalizedDescriptionKey: "当前未登录账户"])
+            }
+            let seed = try await self.keyStore.loadMasterSeed(reason: "验证身份以生成新设备加入二维码")
+            let ephemKey = Curve25519.KeyAgreement.PrivateKey()
+            let envelope = try IOSQrEnrollmentCrypto.seal(
+                masterSeed: seed,
+                receiverX25519PublicKey: ephemKey.publicKey.rawRepresentation
+            )
+            let reqBody = try JSONSerialization.data(withJSONObject: ["envelope": envelope])
+            let (respData, http) = try await self.iosAuthorizedData(snap: snap) { token in
+                var req = URLRequest(url: slotURL)
+                req.httpMethod = "POST"
+                req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+                req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+                req.httpBody = reqBody
+                return req
+            }
+            guard (200..<300).contains(http.statusCode),
+                  let resJson = try JSONSerialization.jsonObject(with: respData) as? [String: Any],
+                  let slotId = resJson["slot_id"] as? String else {
+                throw NSError(domain: "RSDesk", code: 2, userInfo: [NSLocalizedDescriptionKey: "创建扫码会话失败"])
+            }
+            let expiresAt = (resJson["expires_at"] as? NSNumber)?.int64Value ?? (Int64(Date().timeIntervalSince1970) + 120)
+            let normalizedSignal = RSDeskSignalURLMapper.wsURL(from: snap.signalUrl)?.absoluteString ?? snap.signalUrl
+            let qrUri = IOSQrEnrollmentCrypto.buildUri(
+                signalUrl: normalizedSignal,
+                slotId: slotId,
+                ephemeralSecret: ephemKey.rawRepresentation
+            )
+            return [
+                "qrUri": qrUri,
+                "slotId": slotId,
+                "expiresAt": expiresAt,
+            ]
+        }
+
+        app.handle("rsdesk.account.joinViaQr") { [weak self] data in
+            guard let self,
+                  let dict = data as? [String: Any],
+                  let qrUri = dict["qrUri"] as? String else {
+                throw NSError(domain: "RSDesk", code: 1, userInfo: [NSLocalizedDescriptionKey: "无效的加入二维码"])
+            }
+            let deviceName = (dict["deviceName"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let effectiveName = (deviceName?.isEmpty == false) ? deviceName! : UIDevice.current.name
+            let parsed = try IOSQrEnrollmentCrypto.parseUri(qrUri)
+            guard let takeURL = RSDeskSignalURLMapper.httpURL(from: parsed.signalUrl, path: "/v2/enroll-qr/slot/\(parsed.slotId)") else {
+                throw NSError(domain: "RSDesk", code: 1, userInfo: [NSLocalizedDescriptionKey: "二维码服务器地址无效"])
+            }
+            let (respData, resp) = try await URLSession.shared.data(from: takeURL)
+            guard let http = resp as? HTTPURLResponse, (200..<300).contains(http.statusCode),
+                  let resJson = try JSONSerialization.jsonObject(with: respData) as? [String: Any],
+                  let envDict = resJson["envelope"] as? [String: Any] else {
+                throw NSError(domain: "RSDesk", code: 2, userInfo: [NSLocalizedDescriptionKey: "二维码已过期或已被使用"])
+            }
+            let seed = try IOSQrEnrollmentCrypto.open(
+                envelopeDict: envDict,
+                receiverX25519SecretKey: parsed.ephemeralSecret
+            )
+            let master = try IOSMasterIdentity(seed: seed)
+            let ownerToken = try await self.iosRecoveryAuth(
+                signalUrl: parsed.signalUrl,
+                master: master,
+                createIfMissing: false
+            )
+            let snap = try await self.iosEnrollAndPersistDevice(
+                signalUrl: parsed.signalUrl,
+                ownerBearerToken: ownerToken,
+                master: master,
+                displayName: effectiveName
+            )
+            return ["state": self.snapshotToStateDict(snap)]
+        }
+
+        app.handle("rsdesk.account.revokeDevice") { [weak self] data in
+            guard let self,
+                  let dict = data as? [String: Any],
+                  let targetDeviceId = dict["deviceId"] as? String, !targetDeviceId.isEmpty,
+                  let snap = self.accountCache.load(),
+                  let startURL = RSDeskSignalURLMapper.httpURL(from: snap.signalUrl, path: "/v2/devices/\(targetDeviceId)/revoke/start"),
+                  let finishURL = RSDeskSignalURLMapper.httpURL(from: snap.signalUrl, path: "/v2/devices/\(targetDeviceId)/revoke/finish") else {
+                throw NSError(domain: "RSDesk", code: 1, userInfo: [NSLocalizedDescriptionKey: "移除设备参数无效"])
+            }
+            let seed = try await self.keyStore.loadMasterSeed(reason: "验证身份以永久移除设备")
+            let master = try IOSMasterIdentity(seed: seed)
+            let startBody = try JSONSerialization.data(withJSONObject: ["known_seq": snap.maxRevocationSeq])
+            let (startData, startHttp) = try await self.iosAuthorizedData(snap: snap) { token in
+                var startReq = URLRequest(url: startURL)
+                startReq.httpMethod = "POST"
+                startReq.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+                startReq.setValue("application/json", forHTTPHeaderField: "Content-Type")
+                startReq.httpBody = startBody
+                return startReq
+            }
+            guard (200..<300).contains(startHttp.statusCode),
+                  let startJson = try JSONSerialization.jsonObject(with: startData) as? [String: Any],
+                  var nextSeq = (startJson["next_seq"] as? NSNumber)?.uint64Value else {
+                throw NSError(domain: "RSDesk", code: 2, userInfo: [NSLocalizedDescriptionKey: "无法开始移除设备"])
+            }
+            var maxSeq = snap.maxRevocationSeq
+            var revokedSet = Set(snap.revokedDeviceIds)
+            if let missingRaw = startJson["missing_events"] {
+                guard let missingArr = missingRaw as? [[String: Any]] else {
+                    throw NSError(domain: "RSDesk", code: 2, userInfo: [NSLocalizedDescriptionKey: "服务器返回的撤销增量格式无效"])
+                }
+                for item in missingArr {
+                    let verified = try IOSRevocationEventVerifier.verify(
+                        eventDict: item,
+                        expectedOwnerPubkeyB64: master.ownerPubkeyB64
+                    )
+                    revokedSet.insert(verified.revokedDeviceId)
+                    maxSeq = max(maxSeq, verified.seq)
+                }
+            }
+
+            var appliedSeq: UInt64?
+            for attempt in 0..<2 {
+                let evDict = try master.signRevocationEventDict(
+                    seq: nextSeq,
+                    revokedDeviceId: targetDeviceId,
+                    revokedAtUnix: Int64(Date().timeIntervalSince1970)
+                )
+                let finBody = try JSONSerialization.data(withJSONObject: ["event": evDict])
+                let (finData, finHttp) = try await self.iosAuthorizedData(snap: snap) { token in
+                    var finReq = URLRequest(url: finishURL)
+                    finReq.httpMethod = "POST"
+                    finReq.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+                    finReq.setValue("application/json", forHTTPHeaderField: "Content-Type")
+                    finReq.httpBody = finBody
+                    return finReq
+                }
+                if (200..<300).contains(finHttp.statusCode) {
+                    appliedSeq = nextSeq
+                    break
+                }
+                if finHttp.statusCode == 409 && attempt == 0 {
+                    guard let conflict = try JSONSerialization.jsonObject(with: finData) as? [String: Any],
+                          let missingArr = conflict["missing_events"] as? [[String: Any]],
+                          let retrySeq = (conflict["next_seq"] as? NSNumber)?.uint64Value else {
+                        throw NSError(domain: "RSDesk", code: 2, userInfo: [NSLocalizedDescriptionKey: "服务器返回的撤销增量格式无效"])
+                    }
+                    for item in missingArr {
+                        let verified = try IOSRevocationEventVerifier.verify(
+                            eventDict: item,
+                            expectedOwnerPubkeyB64: master.ownerPubkeyB64
+                        )
+                        revokedSet.insert(verified.revokedDeviceId)
+                        maxSeq = max(maxSeq, verified.seq)
+                    }
+                    nextSeq = retrySeq
+                    continue
+                }
+                let txt = String(data: finData, encoding: .utf8) ?? ""
+                throw NSError(domain: "RSDesk", code: 2, userInfo: [NSLocalizedDescriptionKey: "移除设备失败: \(txt)"])
+            }
+
+            guard let finalSeq = appliedSeq else {
+                throw NSError(domain: "RSDesk", code: 2, userInfo: [NSLocalizedDescriptionKey: "移除设备冲突重试失败"])
+            }
+            revokedSet.insert(targetDeviceId)
+            maxSeq = max(maxSeq, finalSeq)
+            if targetDeviceId == snap.deviceId {
+                if self.accountCache.load()?.deviceId == snap.deviceId {
+                    self.handleSelfRevoked()
+                }
+            } else if let latest = self.accountCache.load(), latest.deviceId == snap.deviceId {
+                let mergedRevoked = Set(latest.revokedDeviceIds).union(revokedSet)
+                let mergedSeq = max(latest.maxRevocationSeq, maxSeq)
+                let latestToken = self.keyStore.loadSessionToken() ?? latest.sessionToken
+                let updated = IOSAccountOfflineSnapshot(
+                    ownerId: latest.ownerId,
+                    ownerShortId: latest.ownerShortId,
+                    ownerPubkeyB64: latest.ownerPubkeyB64,
+                    deviceId: latest.deviceId,
+                    displayName: latest.displayName,
+                    signalUrl: latest.signalUrl,
+                    certVersion: latest.certVersion,
+                    deviceCertJson: latest.deviceCertJson,
+                    sessionToken: latestToken,
+                    maxRevocationSeq: mergedSeq,
+                    cachedDevices: latest.cachedDevices.filter { !mergedRevoked.contains($0.deviceId) },
+                    revokedDeviceIds: Array(mergedRevoked)
+                )
+                try? self.accountCache.save(updated)
+            }
+            return [
+                "ok": true,
+                "seq": finalSeq,
+                "revokedDeviceId": targetDeviceId,
+            ]
+        }
+
+        app.handle("rsdesk.account.unlockVaultWithPrf") { [weak self] data in
+            guard let self,
+                  let dict = data as? [String: Any],
+                  let credIdB64 = dict["credIdB64"] as? String,
+                  let credId = IOSBase64UrlCodec.decode(credIdB64),
+                  let prfB64 = dict["prfOutputB64"] as? String,
+                  let prfOut = IOSBase64UrlCodec.decode(prfB64),
+                  let vaultJson = dict["vaultJson"] as? String,
+                  let vaultData = vaultJson.data(using: .utf8),
+                  let snap = self.accountCache.load(),
+                  let ownerPk = Data(base64Encoded: snap.ownerPubkeyB64) else {
+                throw IOSMasterVaultCryptoError.decryptFailed
+            }
+            let vault = try JSONDecoder().decode(IOSEncryptedMasterVault.self, from: vaultData)
+            let seed = try IOSMasterVaultCrypto.open(
+                vault: vault,
+                ownerPubkey: ownerPk,
+                credId: credId,
+                prfOutputFirst: prfOut
+            )
+            try self.keyStore.saveMasterSeed(seed)
+            return ["unlocked": true]
+        }
+
+        app.handle("rsdesk.account.exportRecoverySecret") { [weak self] _ in
+            guard let self else {
+                throw DeviceKeyStoreError.authenticationFailed
+            }
+            let seed = try await self.keyStore.loadMasterSeed(reason: "验证面容或密码以查看账户恢复密钥")
+            let master = try IOSMasterIdentity(seed: seed)
+            return ["recoverySecret": master.walletSecret]
+        }
+
+        app.handle("rsdesk.account.verifyHostCert") { [weak self] data in
+            guard let self,
+                  let dict = data as? [String: Any],
+                  let certJson = dict["deviceCertJson"] as? String,
+                  let expectedDeviceId = dict["expectedDeviceId"] as? String,
+                  !expectedDeviceId.isEmpty,
+                  let snap = self.accountCache.load() else {
+                throw IOSMasterVaultCryptoError.decryptFailed
+            }
+            let hostPkB64 = try IOSDeviceCertVerifier.verifyAndExtractHostPubkey(
+                deviceCertJson: certJson,
+                expectedOwnerPubkeyB64: snap.ownerPubkeyB64,
+                expectedDeviceId: expectedDeviceId,
+                revokedDeviceIds: Set(snap.revokedDeviceIds)
+            )
+            return ["hostPubkeyB64": hostPkB64]
+        }
+
+        app.handle("rsdesk.account.renameDevice") { [weak self] data in
+            guard let self,
+                  let dict = data as? [String: Any],
+                  let deviceId = dict["deviceId"] as? String,
+                  let newName = dict["newName"] as? String,
+                  let snap = self.accountCache.load(),
+                  let url = RSDeskSignalURLMapper.httpURL(from: snap.signalUrl, path: "/v2/devices/\(deviceId)") else {
+                throw NSError(domain: "RSDesk", code: 1, userInfo: [NSLocalizedDescriptionKey: "修改设备名称参数无效"])
+            }
+            let reqBody = try JSONSerialization.data(withJSONObject: ["display_name": newName])
+            let (_, http) = try await self.iosAuthorizedData(snap: snap) { token in
+                var req = URLRequest(url: url)
+                req.httpMethod = "PATCH"
+                req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+                req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+                req.httpBody = reqBody
+                return req
+            }
+            guard (200..<300).contains(http.statusCode) else {
+                throw NSError(domain: "RSDesk", code: 2, userInfo: [NSLocalizedDescriptionKey: "保存设备备注名失败"])
+            }
+            return ["deviceId": deviceId, "displayName": newName]
+        }
+
+        app.handle("rsdesk.account.listPasskeys") { [weak self] _ in
+            guard let self,
+                  let snap = self.accountCache.load(),
+                  let url = RSDeskSignalURLMapper.httpURL(from: snap.signalUrl, path: "/v2/account/passkeys") else {
+                return ["passkeys": []]
+            }
+            let seed = try await self.keyStore.loadMasterSeed(reason: "验证身份以查看账户通行密钥")
+            let master = try IOSMasterIdentity(seed: seed)
+            let (respData, http) = try await self.iosAuthorizedData(snap: snap) { token in
+                let ts = Int64(Date().timeIntervalSince1970)
+                let ownerSig = try master.signPasskeyAdmin(action: "list", target: "", timestampUnix: ts)
+                var req = URLRequest(url: url)
+                req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+                req.setValue(String(ts), forHTTPHeaderField: "X-RSDesk-Timestamp")
+                req.setValue(ownerSig, forHTTPHeaderField: "X-RSDesk-Owner-Sig")
+                return req
+            }
+            guard (200..<300).contains(http.statusCode),
+                  let obj = try JSONSerialization.jsonObject(with: respData) as? [String: Any] else {
+                return ["passkeys": []]
+            }
+            return obj
+        }
+
+        app.handle("rsdesk.account.deletePasskey") { [weak self] data in
+            guard let self,
+                  let dict = data as? [String: Any],
+                  let credIdB64 = dict["credIdB64"] as? String,
+                  let snap = self.accountCache.load(),
+                  let encoded = credIdB64.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed),
+                  let url = RSDeskSignalURLMapper.httpURL(from: snap.signalUrl, path: "/v2/account/passkeys/\(encoded)") else {
+                return ["deleted": false]
+            }
+            let seed = try await self.keyStore.loadMasterSeed(reason: "验证身份以删除账户通行密钥")
+            let master = try IOSMasterIdentity(seed: seed)
+            let (_, http) = try await self.iosAuthorizedData(snap: snap) { token in
+                let ts = Int64(Date().timeIntervalSince1970)
+                let ownerSig = try master.signPasskeyAdmin(action: "delete", target: credIdB64, timestampUnix: ts)
+                var req = URLRequest(url: url)
+                req.httpMethod = "DELETE"
+                req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+                req.setValue(String(ts), forHTTPHeaderField: "X-RSDesk-Timestamp")
+                req.setValue(ownerSig, forHTTPHeaderField: "X-RSDesk-Owner-Sig")
+                return req
+            }
+            let ok = (200..<300).contains(http.statusCode)
+            return ["deleted": ok]
+        }
+
+        app.handle("rsdesk.account.signOut") { [weak self] _ in
+            guard let self else { return ["ok": true] }
+            self.stopAccountDirectoryStream()
+            self.webRtc.disconnect()
+            self.keyStore.wipeAllAccountMaterial(cache: self.accountCache)
+            return ["ok": true]
+        }
+
+        app.handle("rsdesk.account.connectDirectory") { [weak self] _, reply in
+            self?.startAccountDirectoryStream()
+            reply.resolve(["ok": true])
+        }
+
+        app.handle("rsdesk.account.disconnectDirectory") { [weak self] _, reply in
+            self?.stopAccountDirectoryStream()
             reply.resolve(["ok": true])
         }
 
@@ -262,6 +993,676 @@ public final class MainViewController: UIViewController {
             }
             reply.resolve(["focused": focused])
         }
+    }
+
+    private func snapshotToStateDict(_ snap: IOSAccountOfflineSnapshot) -> [String: Any] {
+        let mappedDevices: [[String: Any]] = snap.cachedDevices.map { d in
+            var item: [String: Any] = [
+                "deviceId": d.deviceId,
+                "displayName": d.displayName,
+                "platform": d.platform,
+                "canBeControlled": d.canBeControlled,
+                "canControl": d.canControl,
+                "sharingEnabled": d.sharingEnabled,
+                "certVersion": Int(d.certVersion),
+                "deviceCertJson": d.deviceCertJson,
+                "online": d.online,
+                "lastSeenAt": d.lastSeenAt,
+                "isCurrentDevice": d.isCurrentDevice,
+            ]
+            if let hpk = d.hostPubkeyB64 {
+                item["hostPubkeyB64"] = hpk
+            }
+            return item
+        }
+        return [
+            "ownerId": snap.ownerId,
+            "ownerShortId": snap.ownerShortId,
+            "ownerPubkeyB64": snap.ownerPubkeyB64,
+            "displayName": snap.displayName,
+            "deviceId": snap.deviceId,
+            "signalUrl": snap.signalUrl,
+            "certVersion": Int(snap.certVersion),
+            "deviceCertJson": snap.deviceCertJson,
+            "sharingEnabled": false,
+            "canBeControlled": false,
+            "maxRevocationSeq": snap.maxRevocationSeq,
+            "cachedDevices": mappedDevices,
+            "revokedDeviceIds": snap.revokedDeviceIds,
+        ]
+    }
+
+    private func iosRecoveryAuth(
+        signalUrl: String,
+        master: IOSMasterIdentity,
+        createIfMissing: Bool
+    ) async throws -> String {
+        guard let chURL = RSDeskSignalURLMapper.httpURL(from: signalUrl, path: "/v2/auth/recovery/challenge"),
+              let verifyURL = RSDeskSignalURLMapper.httpURL(from: signalUrl, path: "/v2/auth/recovery/verify") else {
+            throw NSError(domain: "RSDesk", code: 1, userInfo: [NSLocalizedDescriptionKey: "服务器地址无效"])
+        }
+        var chReq = URLRequest(url: chURL)
+        chReq.httpMethod = "POST"
+        chReq.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        chReq.httpBody = try JSONSerialization.data(withJSONObject: ["owner_pubkey_b64": master.ownerPubkeyB64])
+        let (chData, chResp) = try await URLSession.shared.data(for: chReq)
+        guard let chHttp = chResp as? HTTPURLResponse, (200..<300).contains(chHttp.statusCode),
+              let chJson = try JSONSerialization.jsonObject(with: chData) as? [String: Any],
+              let challengeId = chJson["challenge_id"] as? String,
+              let challengeB64 = chJson["challenge_b64"] as? String,
+              let challengeBytes = Data(base64Encoded: challengeB64) else {
+            throw NSError(domain: "RSDesk", code: 2, userInfo: [NSLocalizedDescriptionKey: "获取账户认证挑战失败"])
+        }
+        let sigB64 = try master.sign(challengeBytes).base64EncodedString()
+        var vReq = URLRequest(url: verifyURL)
+        vReq.httpMethod = "POST"
+        vReq.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        vReq.httpBody = try JSONSerialization.data(withJSONObject: [
+            "challenge_id": challengeId,
+            "owner_pubkey_b64": master.ownerPubkeyB64,
+            "signature_b64": sigB64,
+            "create_if_missing": createIfMissing,
+            "display_name": "我的账户",
+        ])
+        let (vData, vResp) = try await URLSession.shared.data(for: vReq)
+        guard let vHttp = vResp as? HTTPURLResponse, (200..<300).contains(vHttp.statusCode),
+              let vJson = try JSONSerialization.jsonObject(with: vData) as? [String: Any],
+              let token = vJson["session_token"] as? String else {
+            let txt = String(data: vData, encoding: .utf8) ?? ""
+            throw NSError(domain: "RSDesk", code: 2, userInfo: [NSLocalizedDescriptionKey: "账户验证失败: \(txt)"])
+        }
+        return token
+    }
+
+    private func iosFetchDeviceSessionToken(
+        signalUrl: String,
+        deviceId: String,
+        persistForExistingSnapshot: Bool = true
+    ) async throws -> String {
+        guard let chURL = RSDeskSignalURLMapper.httpURL(from: signalUrl, path: "/v2/auth/device/challenge"),
+              let verifyURL = RSDeskSignalURLMapper.httpURL(from: signalUrl, path: "/v2/auth/device/verify") else {
+            throw NSError(domain: "RSDesk", code: 1, userInfo: [NSLocalizedDescriptionKey: "服务器地址无效"])
+        }
+        var chReq = URLRequest(url: chURL)
+        chReq.httpMethod = "POST"
+        chReq.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        chReq.httpBody = try JSONSerialization.data(withJSONObject: [
+            "device_id": deviceId,
+            "actor": "controller",
+        ])
+        let (chData, chResp) = try await URLSession.shared.data(for: chReq)
+        guard let chHttp = chResp as? HTTPURLResponse else {
+            throw NSError(domain: "RSDesk", code: 2, userInfo: [NSLocalizedDescriptionKey: "获取设备认证挑战失败"])
+        }
+        if chHttp.statusCode == 403,
+           (String(data: chData, encoding: .utf8) ?? "").contains("device_revoked") {
+            if accountCache.load()?.deviceId == deviceId {
+                handleSelfRevoked()
+            }
+            throw NSError(domain: "RSDesk", code: 403, userInfo: [NSLocalizedDescriptionKey: "此设备已被撤销"])
+        }
+        guard (200..<300).contains(chHttp.statusCode),
+              let chJson = try JSONSerialization.jsonObject(with: chData) as? [String: Any],
+              let challengeId = chJson["challenge_id"] as? String,
+              let nonceB64 = chJson["nonce_b64"] as? String,
+              let nonceBytes = Data(base64Encoded: nonceB64) else {
+            throw NSError(domain: "RSDesk", code: 2, userInfo: [NSLocalizedDescriptionKey: "获取设备认证挑战失败"])
+        }
+        let sigB64 = try await keyStore.signRawNonce(nonce: nonceBytes, reason: "验证本机设备身份以同步设备列表")
+        var vReq = URLRequest(url: verifyURL)
+        vReq.httpMethod = "POST"
+        vReq.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        vReq.httpBody = try JSONSerialization.data(withJSONObject: [
+            "challenge_id": challengeId,
+            "device_id": deviceId,
+            "actor": "controller",
+            "signature_b64": sigB64,
+        ])
+        let (vData, vResp) = try await URLSession.shared.data(for: vReq)
+        guard let vHttp = vResp as? HTTPURLResponse else {
+            throw NSError(domain: "RSDesk", code: 2, userInfo: [NSLocalizedDescriptionKey: "设备会话认证失败"])
+        }
+        if vHttp.statusCode == 403,
+           (String(data: vData, encoding: .utf8) ?? "").contains("device_revoked") {
+            if accountCache.load()?.deviceId == deviceId {
+                handleSelfRevoked()
+            }
+            throw NSError(domain: "RSDesk", code: 403, userInfo: [NSLocalizedDescriptionKey: "此设备已被撤销"])
+        }
+        guard (200..<300).contains(vHttp.statusCode),
+              let vJson = try JSONSerialization.jsonObject(with: vData) as? [String: Any],
+              let token = vJson["session_token"] as? String else {
+            throw NSError(domain: "RSDesk", code: 2, userInfo: [NSLocalizedDescriptionKey: "设备会话认证失败"])
+        }
+        if !persistForExistingSnapshot {
+            return token
+        }
+        guard let cur = accountCache.load(), cur.deviceId == deviceId else {
+            throw NSError(domain: "RSDesk", code: 409, userInfo: [NSLocalizedDescriptionKey: "账户状态已变更，请重新操作"])
+        }
+        try keyStore.saveSessionToken(token)
+        let updated = IOSAccountOfflineSnapshot(
+            ownerId: cur.ownerId,
+            ownerShortId: cur.ownerShortId,
+            ownerPubkeyB64: cur.ownerPubkeyB64,
+            deviceId: cur.deviceId,
+            displayName: cur.displayName,
+            signalUrl: cur.signalUrl,
+            certVersion: cur.certVersion,
+            deviceCertJson: cur.deviceCertJson,
+            sessionToken: token,
+            maxRevocationSeq: cur.maxRevocationSeq,
+            cachedDevices: cur.cachedDevices,
+            revokedDeviceIds: cur.revokedDeviceIds
+        )
+        try? accountCache.save(updated)
+        return token
+    }
+
+    private func iosClearCachedSessionToken(forDeviceId expectedDeviceId: String) {
+        guard let cur = accountCache.load(), cur.deviceId == expectedDeviceId else { return }
+        keyStore.clearSessionToken()
+        if !cur.sessionToken.isEmpty {
+            let updated = IOSAccountOfflineSnapshot(
+                ownerId: cur.ownerId,
+                ownerShortId: cur.ownerShortId,
+                ownerPubkeyB64: cur.ownerPubkeyB64,
+                deviceId: cur.deviceId,
+                displayName: cur.displayName,
+                signalUrl: cur.signalUrl,
+                certVersion: cur.certVersion,
+                deviceCertJson: cur.deviceCertJson,
+                sessionToken: "",
+                maxRevocationSeq: cur.maxRevocationSeq,
+                cachedDevices: cur.cachedDevices,
+                revokedDeviceIds: cur.revokedDeviceIds
+            )
+            try? accountCache.save(updated)
+        }
+    }
+
+    private func iosRefreshDeviceSessionToken(signalUrl: String, deviceId: String) async throws -> String {
+        iosClearCachedSessionToken(forDeviceId: deviceId)
+        return try await iosFetchDeviceSessionToken(signalUrl: signalUrl, deviceId: deviceId)
+    }
+
+    private func iosEnsureDeviceSessionToken(snap: IOSAccountOfflineSnapshot) async throws -> String {
+        if let existing = keyStore.loadSessionToken(), !existing.isEmpty {
+            return existing
+        }
+        if !snap.sessionToken.isEmpty {
+            return snap.sessionToken
+        }
+        return try await iosFetchDeviceSessionToken(signalUrl: snap.signalUrl, deviceId: snap.deviceId)
+    }
+
+    private func iosAuthorizedData(
+        snap: IOSAccountOfflineSnapshot,
+        buildRequest: (String) throws -> URLRequest
+    ) async throws -> (Data, HTTPURLResponse) {
+        let token = try await iosEnsureDeviceSessionToken(snap: snap)
+        let req = try buildRequest(token)
+        let (data, resp) = try await URLSession.shared.data(for: req)
+        guard let http = resp as? HTTPURLResponse else {
+            throw NSError(domain: "RSDesk", code: 2, userInfo: [NSLocalizedDescriptionKey: "网络请求失败"])
+        }
+        if http.statusCode != 401 {
+            return (data, http)
+        }
+        let refreshed = try await iosRefreshDeviceSessionToken(signalUrl: snap.signalUrl, deviceId: snap.deviceId)
+        let retryReq = try buildRequest(refreshed)
+        let (retryData, retryResp) = try await URLSession.shared.data(for: retryReq)
+        guard let retryHttp = retryResp as? HTTPURLResponse else {
+            throw NSError(domain: "RSDesk", code: 2, userInfo: [NSLocalizedDescriptionKey: "网络请求失败"])
+        }
+        return (retryData, retryHttp)
+    }
+
+    private func iosEnrollAndPersistDevice(
+        signalUrl: String,
+        ownerBearerToken: String,
+        master: IOSMasterIdentity,
+        displayName: String
+    ) async throws -> IOSAccountOfflineSnapshot {
+        guard let wsURL = RSDeskSignalURLMapper.wsURL(from: signalUrl),
+              let enrollURL = RSDeskSignalURLMapper.httpURL(from: wsURL, path: "/v2/devices/enroll") else {
+            throw NSError(domain: "RSDesk", code: 1, userInfo: [NSLocalizedDescriptionKey: "服务器地址无效"])
+        }
+        let normalizedSignalUrl = wsURL.absoluteString
+        let deviceId = "ios-\(UUID().uuidString.lowercased())"
+        let spkiB64 = try await keyStore.ensurePublicKeySpkiBase64(reason: "验证本机身份以加入账户")
+        guard let spkiDer = Data(base64Encoded: spkiB64) else {
+            throw DeviceKeyStoreError.invalidNonce
+        }
+        let platform = (UIDevice.current.userInterfaceIdiom == .pad) ? "ipad_os" : "ios"
+        let certDict = try master.signDeviceCertificateDict(
+            certVersion: 1,
+            deviceId: deviceId,
+            devicePubkeySpkiDer: spkiDer,
+            platform: platform,
+            issuedAtUnix: Int64(Date().timeIntervalSince1970)
+        )
+        let certData = try JSONSerialization.data(withJSONObject: certDict, options: [])
+        let certJson = String(data: certData, encoding: .utf8) ?? "{}"
+
+        var enrollReq = URLRequest(url: enrollURL)
+        enrollReq.httpMethod = "POST"
+        enrollReq.setValue("Bearer \(ownerBearerToken)", forHTTPHeaderField: "Authorization")
+        enrollReq.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        enrollReq.httpBody = try JSONSerialization.data(withJSONObject: [
+            "display_name": displayName,
+            "device_cert": certDict,
+        ])
+        let (enrollData, enrollResp) = try await URLSession.shared.data(for: enrollReq)
+        guard let enrollHttp = enrollResp as? HTTPURLResponse, (200..<300).contains(enrollHttp.statusCode) else {
+            let txt = String(data: enrollData, encoding: .utf8) ?? ""
+            throw NSError(domain: "RSDesk", code: 2, userInfo: [NSLocalizedDescriptionKey: "登记本机设备失败: \(txt)"])
+        }
+
+        try keyStore.saveMasterSeed(master.seed)
+        let deviceToken = try await iosFetchDeviceSessionToken(
+            signalUrl: normalizedSignalUrl,
+            deviceId: deviceId,
+            persistForExistingSnapshot: false
+        )
+
+        let snap = IOSAccountOfflineSnapshot(
+            ownerId: master.ownerId,
+            ownerShortId: master.ownerShortId,
+            ownerPubkeyB64: master.ownerPubkeyB64,
+            deviceId: deviceId,
+            displayName: displayName,
+            signalUrl: normalizedSignalUrl,
+            certVersion: 1,
+            deviceCertJson: certJson,
+            sessionToken: deviceToken,
+            maxRevocationSeq: 0,
+            cachedDevices: [],
+            revokedDeviceIds: []
+        )
+        try keyStore.saveSessionToken(deviceToken)
+        try accountCache.save(snap)
+        return snap
+    }
+
+    @objc private func handleAppWillEnterForeground() {
+        guard directoryNeedsAuthResume, accountCache.load() != nil else { return }
+        directoryNeedsAuthResume = false
+        startAccountDirectoryStream()
+    }
+
+    private func stopAccountDirectoryStream() {
+        directoryNeedsAuthResume = false
+        directoryGeneration &+= 1
+        directoryReconnectTask?.cancel()
+        directoryReconnectTask = nil
+        directorySocket?.cancel(with: .goingAway, reason: nil)
+        directorySocket = nil
+    }
+
+    private func startAccountDirectoryStream() {
+        stopAccountDirectoryStream()
+        directoryNeedsAuthResume = false
+        directoryBackoffSecs = 2
+        let gen = directoryGeneration
+        guard let snap = accountCache.load() else { return }
+        let existingToken = keyStore.loadSessionToken() ?? snap.sessionToken
+        if !existingToken.isEmpty {
+            openAccountDirectorySocket(generation: gen)
+        } else {
+            scheduleAccountDirectoryReconnect(generation: gen, forceRefreshToken: true, immediate: true)
+        }
+    }
+
+    private func openAccountDirectorySocket(generation: UInt64) {
+        guard generation == directoryGeneration,
+              let snap = accountCache.load(),
+              let wsURL = RSDeskSignalURLMapper.wsURL(from: snap.signalUrl) else {
+            return
+        }
+        let token = keyStore.loadSessionToken() ?? snap.sessionToken
+        guard !token.isEmpty else {
+            scheduleAccountDirectoryReconnect(generation: generation, forceRefreshToken: true, immediate: true)
+            return
+        }
+
+        directorySocket?.cancel(with: .goingAway, reason: nil)
+        let task = URLSession(configuration: .default).webSocketTask(with: wsURL)
+        directorySocket = task
+        task.resume()
+
+        let authObj: [String: Any] = [
+            "type": "auth_session",
+            "session_token": token,
+            "device_id": snap.deviceId,
+            "actor": "controller",
+            "last_revocation_seq": snap.maxRevocationSeq,
+        ]
+        if let data = try? JSONSerialization.data(withJSONObject: authObj),
+           let text = String(data: data, encoding: .utf8) {
+            task.send(.string(text)) { _ in }
+        }
+        receiveAccountDirectoryFrame(
+            task: task,
+            generation: generation,
+            currentDeviceId: snap.deviceId,
+            expectedOwnerPubkeyB64: snap.ownerPubkeyB64
+        )
+    }
+
+    private func scheduleAccountDirectoryReconnect(
+        generation: UInt64,
+        forceRefreshToken: Bool,
+        immediate: Bool = false
+    ) {
+        guard generation == directoryGeneration, accountCache.load() != nil else { return }
+        directoryReconnectTask?.cancel()
+        let delaySecs: UInt64
+        if immediate {
+            delaySecs = 0
+        } else {
+            delaySecs = directoryBackoffSecs
+            directoryBackoffSecs = min(directoryBackoffSecs * 2, 30)
+        }
+        directoryReconnectTask = Task { @MainActor [weak self] in
+            if delaySecs > 0 {
+                try? await Task.sleep(nanoseconds: delaySecs * 1_000_000_000)
+            }
+            guard let self,
+                  !Task.isCancelled,
+                  self.directoryGeneration == generation,
+                  let snap = self.accountCache.load() else {
+                return
+            }
+            if forceRefreshToken || (self.keyStore.loadSessionToken() ?? snap.sessionToken).isEmpty {
+                do {
+                    _ = try await self.iosRefreshDeviceSessionToken(
+                        signalUrl: snap.signalUrl,
+                        deviceId: snap.deviceId
+                    )
+                } catch {
+                    if case DeviceKeyStoreError.authenticationCanceled = error {
+                        self.directoryNeedsAuthResume = true
+                        self.app.send("accountEvent", [
+                            "type": "connection_state",
+                            "state": "auth_required",
+                        ])
+                        return
+                    }
+                    if case DeviceKeyStoreError.authenticationFailed = error {
+                        self.directoryNeedsAuthResume = true
+                        self.app.send("accountEvent", [
+                            "type": "connection_state",
+                            "state": "auth_required",
+                        ])
+                        return
+                    }
+                    if self.directoryGeneration == generation, self.accountCache.load() != nil {
+                        self.scheduleAccountDirectoryReconnect(generation: generation, forceRefreshToken: true)
+                    }
+                    return
+                }
+            }
+            guard !Task.isCancelled, self.directoryGeneration == generation else { return }
+            self.openAccountDirectorySocket(generation: generation)
+        }
+    }
+
+    private func sendRevocationAck(task: URLSessionWebSocketTask, appliedSeq: UInt64) {
+        let ack: [String: Any] = [
+            "type": "revocation_ack",
+            "applied_seq": appliedSeq,
+        ]
+        if let data = try? JSONSerialization.data(withJSONObject: ack),
+           let text = String(data: data, encoding: .utf8) {
+            task.send(.string(text)) { _ in }
+        }
+    }
+
+    private func receiveAccountDirectoryFrame(
+        task: URLSessionWebSocketTask,
+        generation: UInt64,
+        currentDeviceId: String,
+        expectedOwnerPubkeyB64: String
+    ) {
+        task.receive { [weak self] result in
+            Task { @MainActor [weak self] in
+                guard let self,
+                      self.directoryGeneration == generation,
+                      self.directorySocket === task else { return }
+                switch result {
+                case .success(.string(let text)):
+                    if let data = text.data(using: .utf8),
+                       let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                       let type = json["type"] as? String {
+                        if type == "error" {
+                            let code = json["code"] as? String ?? ""
+                            if code == "device_revoked" {
+                                if self.accountCache.load()?.deviceId == currentDeviceId {
+                                    self.handleSelfRevoked()
+                                }
+                                return
+                            }
+                            if code == "unauthorized" || code == "session_expired" {
+                                self.iosClearCachedSessionToken(forDeviceId: currentDeviceId)
+                                task.cancel(with: .goingAway, reason: nil)
+                                self.directorySocket = nil
+                                self.app.send("accountEvent", [
+                                    "type": "connection_state",
+                                    "state": "reconnecting",
+                                ])
+                                self.scheduleAccountDirectoryReconnect(generation: generation, forceRefreshToken: true)
+                                return
+                            }
+                        }
+                        if type == "revocation_sync",
+                           let rawEvents = json["events"] as? [[String: Any]] {
+                            var verifiedRevokedIds: [String] = []
+                            var maxSeq: UInt64 = 0
+                            var selfRevoked = false
+                            for ev in rawEvents {
+                                guard let verified = try? IOSRevocationEventVerifier.verify(
+                                    eventDict: ev,
+                                    expectedOwnerPubkeyB64: expectedOwnerPubkeyB64
+                                ) else {
+                                    continue
+                                }
+                                if verified.revokedDeviceId == currentDeviceId {
+                                    selfRevoked = true
+                                }
+                                verifiedRevokedIds.append(verified.revokedDeviceId)
+                                maxSeq = max(maxSeq, verified.seq)
+                            }
+                            if !verifiedRevokedIds.isEmpty {
+                                self.sendRevocationAck(task: task, appliedSeq: maxSeq)
+                                if selfRevoked {
+                                    if self.accountCache.load()?.deviceId == currentDeviceId {
+                                        self.handleSelfRevoked()
+                                    }
+                                    return
+                                }
+                                guard let cur = self.accountCache.load(), cur.deviceId == currentDeviceId else {
+                                    return
+                                }
+                                let removedSet = Set(verifiedRevokedIds)
+                                let mergedRevoked = Array(Set(cur.revokedDeviceIds).union(removedSet))
+                                let updated = IOSAccountOfflineSnapshot(
+                                    ownerId: cur.ownerId,
+                                    ownerShortId: cur.ownerShortId,
+                                    ownerPubkeyB64: cur.ownerPubkeyB64,
+                                    deviceId: cur.deviceId,
+                                    displayName: cur.displayName,
+                                    signalUrl: cur.signalUrl,
+                                    certVersion: cur.certVersion,
+                                    deviceCertJson: cur.deviceCertJson,
+                                    sessionToken: cur.sessionToken,
+                                    maxRevocationSeq: max(cur.maxRevocationSeq, maxSeq),
+                                    cachedDevices: cur.cachedDevices.filter { !removedSet.contains($0.deviceId) },
+                                    revokedDeviceIds: mergedRevoked
+                                )
+                                try? self.accountCache.save(updated)
+                                self.app.send("accountEvent", [
+                                    "type": "revocation",
+                                    "revokedDeviceIds": verifiedRevokedIds,
+                                    "maxRevocationSeq": updated.maxRevocationSeq,
+                                ])
+                            }
+                        }
+                        if type == "device_directory_snapshot" {
+                            self.directoryBackoffSecs = 2
+                            var verifiedRevokedIds: Set<String> = []
+                            var verifiedMaxSeq: UInt64 = 0
+                            var selfRevoked = false
+                            if let revs = json["revocations"] as? [[String: Any]] {
+                                for ev in revs {
+                                    guard let verified = try? IOSRevocationEventVerifier.verify(
+                                        eventDict: ev,
+                                        expectedOwnerPubkeyB64: expectedOwnerPubkeyB64
+                                    ) else {
+                                        continue
+                                    }
+                                    verifiedRevokedIds.insert(verified.revokedDeviceId)
+                                    verifiedMaxSeq = max(verifiedMaxSeq, verified.seq)
+                                    if verified.revokedDeviceId == currentDeviceId {
+                                        selfRevoked = true
+                                    }
+                                }
+                            }
+                            if selfRevoked {
+                                self.sendRevocationAck(task: task, appliedSeq: verifiedMaxSeq)
+                                if self.accountCache.load()?.deviceId == currentDeviceId {
+                                    self.handleSelfRevoked()
+                                }
+                                return
+                            }
+                            guard let cur = self.accountCache.load(), cur.deviceId == currentDeviceId else {
+                                return
+                            }
+                            let rawDevices = json["devices"] as? [[String: Any]] ?? []
+                            var cachedDevices: [IOSAccountCachedDevice] = []
+                            let mapped: [[String: Any]] = rawDevices.compactMap { d in
+                                let devId = d["device_id"] as? String ?? ""
+                                guard !devId.isEmpty, !verifiedRevokedIds.contains(devId) else { return nil }
+                                let disp = d["display_name"] as? String ?? devId
+                                let plat = d["platform"] as? String ?? "mac_os"
+                                let canBe = d["can_be_controlled"] as? Bool ?? false
+                                let canCtrl = d["can_control"] as? Bool ?? true
+                                let sharing = d["sharing_enabled"] as? Bool ?? false
+                                let hpk = d["host_pubkey_b64"] as? String
+                                let rawCv = d["cert_version"] as? Int ?? 1
+                                let cv = UInt32(clamping: max(rawCv, 1))
+                                let certJson = d["device_cert_json"] as? String ?? ""
+                                let online = d["online"] as? Bool ?? false
+                                let lastSeen = (d["last_seen_at"] as? NSNumber)?.int64Value ?? 0
+                                cachedDevices.append(IOSAccountCachedDevice(
+                                    deviceId: devId,
+                                    displayName: disp,
+                                    platform: plat,
+                                    canBeControlled: canBe,
+                                    canControl: canCtrl,
+                                    sharingEnabled: sharing,
+                                    hostPubkeyB64: hpk,
+                                    certVersion: cv,
+                                    deviceCertJson: certJson,
+                                    online: online,
+                                    lastSeenAt: lastSeen,
+                                    isCurrentDevice: devId == currentDeviceId
+                                ))
+                                var item: [String: Any] = [
+                                    "deviceId": devId,
+                                    "displayName": disp,
+                                    "platform": plat,
+                                    "canBeControlled": canBe,
+                                    "canControl": canCtrl,
+                                    "sharingEnabled": sharing,
+                                    "certVersion": Int(cv),
+                                    "deviceCertJson": certJson,
+                                    "online": online,
+                                    "lastSeenAt": lastSeen,
+                                    "isCurrentDevice": devId == currentDeviceId,
+                                ]
+                                if let hpk {
+                                    item["hostPubkeyB64"] = hpk
+                                }
+                                return item
+                            }
+                            let appliedSeq = max(verifiedMaxSeq, cur.maxRevocationSeq)
+                            self.sendRevocationAck(task: task, appliedSeq: appliedSeq)
+                            let updated = IOSAccountOfflineSnapshot(
+                                ownerId: cur.ownerId,
+                                ownerShortId: cur.ownerShortId,
+                                ownerPubkeyB64: cur.ownerPubkeyB64,
+                                deviceId: cur.deviceId,
+                                displayName: cur.displayName,
+                                signalUrl: cur.signalUrl,
+                                certVersion: cur.certVersion,
+                                deviceCertJson: cur.deviceCertJson,
+                                sessionToken: cur.sessionToken,
+                                maxRevocationSeq: appliedSeq,
+                                cachedDevices: cachedDevices,
+                                revokedDeviceIds: Array(Set(cur.revokedDeviceIds).union(verifiedRevokedIds))
+                            )
+                            try? self.accountCache.save(updated)
+                            self.app.send("accountEvent", [
+                                "type": "snapshot",
+                                "devices": mapped,
+                                "maxRevocationSeq": appliedSeq,
+                            ])
+                            self.app.send("accountEvent", [
+                                "type": "connection_state",
+                                "state": "connected",
+                            ])
+                        }
+                        if type == "device_presence_changed" {
+                            self.app.send("accountEvent", [
+                                "type": "presence",
+                                "deviceId": json["device_id"] as? String ?? "",
+                                "online": json["online"] as? Bool ?? false,
+                                "lastSeenAt": json["last_seen_at"] as? Int64 ?? 0,
+                                "sharingEnabled": json["sharing_enabled"] as? Bool ?? false,
+                            ])
+                        }
+                        if type == "device_renamed" {
+                            self.app.send("accountEvent", [
+                                "type": "renamed",
+                                "deviceId": json["device_id"] as? String ?? "",
+                                "displayName": json["display_name"] as? String ?? "",
+                            ])
+                        }
+                    }
+                    self.receiveAccountDirectoryFrame(
+                        task: task,
+                        generation: generation,
+                        currentDeviceId: currentDeviceId,
+                        expectedOwnerPubkeyB64: expectedOwnerPubkeyB64
+                    )
+                case .success:
+                    self.receiveAccountDirectoryFrame(
+                        task: task,
+                        generation: generation,
+                        currentDeviceId: currentDeviceId,
+                        expectedOwnerPubkeyB64: expectedOwnerPubkeyB64
+                    )
+                case .failure:
+                    self.directorySocket = nil
+                    self.app.send("accountEvent", [
+                        "type": "connection_state",
+                        "state": "reconnecting",
+                    ])
+                    self.scheduleAccountDirectoryReconnect(generation: generation, forceRefreshToken: false)
+                }
+            }
+        }
+    }
+
+    private func handleSelfRevoked() {
+        stopAccountDirectoryStream()
+        webRtc.disconnect()
+        keyStore.wipeAllAccountMaterial(cache: accountCache)
+        app.send("accountEvent", [
+            "type": "revoked_self",
+            "reason": "device_revoked",
+        ])
     }
 }
 

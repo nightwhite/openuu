@@ -109,6 +109,7 @@ PY
 if grep -q "SKIPPED" "$ROOT_DIR/apps/ios/scripts/verify-ios-build.sh"; then
   fail "verify-ios-build.sh must not silently print SKIPPED"
 fi
+grep -q '^android\.useAndroidX=true$' "$ROOT_DIR/apps/android/gradle.properties" || fail "apps/android/gradle.properties missing android.useAndroidX=true"
 set +e
 bash "$ROOT_DIR/apps/ios/scripts/verify-ios-build.sh" --unknown-flag >/dev/null 2>&1
 RC_IOS_FLAG=$?
@@ -138,5 +139,29 @@ for s in \
   [[ "$RC_LUCIDE" -ne 0 ]] || fail "$s succeeded despite missing ui/node_modules/lucide"
   assert_contains "$ERR_LUCIDE" "npm ci --prefix ui" "$s missing lucide remediation"
 done
+
+if ! grep -q "RSDESK_PASSKEY_DOMAIN" "$ROOT_DIR/apps/macos/scripts/package-macos.sh"; then
+  fail "package-macos.sh missing RSDESK_PASSKEY_DOMAIN associated-domains packaging support"
+fi
+if ! grep -q "com.apple.developer.associated-domains" "$ROOT_DIR/apps/macos/scripts/package-macos.sh"; then
+  fail "package-macos.sh missing com.apple.developer.associated-domains entitlement generation"
+fi
+if [[ ! -f "$ROOT_DIR/apps/ios/Resources/RSDesk.entitlements" ]]; then
+  fail "apps/ios/Resources/RSDesk.entitlements missing"
+fi
+python3 - "$ROOT_DIR/apps/ios/RSDesk.xcodeproj/project.pbxproj" <<'PY'
+import re, sys
+text = open(sys.argv[1], encoding="utf-8").read()
+ent = re.findall(r"CODE_SIGN_ENTITLEMENTS\s*=\s*Resources/RSDesk\.entitlements;", text)
+dom = re.findall(r"RSDESK_PASSKEY_DOMAIN\s*=\s*[^;]+;", text)
+assert len(ent) >= 2, f"Expected Debug+Release CODE_SIGN_ENTITLEMENTS in project.pbxproj, found {len(ent)}"
+assert len(dom) >= 2, f"Expected Debug+Release RSDESK_PASSKEY_DOMAIN in project.pbxproj, found {len(dom)}"
+PY
+
+if grep -Eq '^[[:space:]]*"\$\{PASSKEY_ARGS\[@\]\}"' "$ROOT_DIR/apps/ios/scripts/verify-ios-build.sh"; then
+  fail "verify-ios-build.sh must guard empty PASSKEY_ARGS for Bash 3.2 set -u compatibility"
+fi
+/bin/bash -n "$ROOT_DIR/apps/ios/scripts/verify-ios-build.sh" || fail "verify-ios-build.sh syntax invalid under /bin/bash"
+/bin/bash -c 'set -euo pipefail; PASSKEY_ARGS=(); set -- ${PASSKEY_ARGS[@]+"${PASSKEY_ARGS[@]}"}; [[ $# -eq 0 ]]' || fail "Bash 3.2 empty-array guard check failed"
 
 echo "build_scripts_test.sh: ALL PASSED"

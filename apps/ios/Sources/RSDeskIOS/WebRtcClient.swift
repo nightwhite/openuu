@@ -43,6 +43,7 @@ public final class WebRtcClient: NSObject {
     private var keyStore: DeviceKeyStore?
     private var previousVideoBytes: UInt64 = 0
     private var previousStatsTimestampUs: Double = 0
+    private var sessionGen: UInt64 = 0
 
     public func connect(
         signalURL: URL,
@@ -51,21 +52,33 @@ public final class WebRtcClient: NSObject {
         hostPubkeyB64: String,
         streamId: String,
         viewportJson: String,
-        keyStore: DeviceKeyStore
+        keyStore: DeviceKeyStore,
+        sessionToken: String? = nil,
+        deviceCertJson: String? = nil,
+        knownRevocationSeq: UInt64? = nil,
+        refreshSessionToken: (@MainActor () async throws -> String)? = nil
     ) {
         disconnect()
-        activeSignalURL = signalURL
+        guard let wsURL = RSDeskSignalURLMapper.wsURL(from: signalURL) else {
+            delegate?.webRtcClient(self, didUpdateStatus: [
+                "phase": "failed",
+                "path": "direct",
+                "rttMs": 0,
+                "fps": 0,
+                "bitrateKbps": 0,
+                "reason": "信令地址无效",
+            ])
+            return
+        }
+        let gen = sessionGen
+        activeSignalURL = wsURL
         activeHostId = hostId
         activeDeviceId = deviceId
         activeStreamId = streamId
         activeViewportJson = viewportJson
         self.keyStore = keyStore
         activePinnedHostPubkey = Data(base64Encoded: hostPubkeyB64) ?? Data()
-
-        let ws = URLSession(configuration: .default).webSocketTask(with: signalURL)
-        socketTask = ws
-        ws.resume()
-        receiveSignalLoop()
+        let isAccountMode = !(deviceCertJson?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
 
         delegate?.webRtcClient(self, didUpdateStatus: [
             "phase": "probing_direct",
@@ -78,18 +91,62 @@ public final class WebRtcClient: NSObject {
         Task { @MainActor [weak self] in
             guard let self else { return }
             do {
-                let ice = try await Self.fetchIceConfig(signalURL: signalURL, hostId: hostId, deviceId: deviceId)
+                var activeToken = isAccountMode ? sessionToken : nil
+                let ice: FetchedIceConfig
+                do {
+                    ice = try await Self.fetchIceConfig(
+                        signalURL: wsURL,
+                        hostId: hostId,
+                        deviceId: deviceId,
+                        sessionToken: activeToken
+                    )
+                } catch let err as NSError where err.domain == "RSDesk" && err.code == 401 && isAccountMode {
+                    guard let refreshSessionToken else { throw err }
+                    let refreshed = try await refreshSessionToken()
+                    guard self.sessionGen == gen else { return }
+                    activeToken = refreshed
+                    ice = try await Self.fetchIceConfig(
+                        signalURL: wsURL,
+                        hostId: hostId,
+                        deviceId: deviceId,
+                        sessionToken: refreshed
+                    )
+                }
+                guard self.sessionGen == gen else { return }
                 self.fetchedIce = ice
                 self.iceController = IOSIcePolicyController(
                     stunUrls: ice.stunUrls,
                     turnUrls: ice.turnEntries.flatMap(\.urls)
                 )
-                self.sendSignal([
+
+                let ws = URLSession(configuration: .default).webSocketTask(with: wsURL)
+                self.socketTask = ws
+                ws.resume()
+                self.receiveSignalLoop()
+
+                if isAccountMode, let token = activeToken, !token.isEmpty {
+                    self.sendSignal([
+                        "type": "auth_session",
+                        "session_token": token,
+                        "device_id": deviceId,
+                        "actor": "controller",
+                        "last_revocation_seq": knownRevocationSeq ?? 0,
+                    ])
+                }
+                var hello: [String: Any] = [
                     "type": "connect_hello",
                     "host_id": hostId,
                     "device_id": deviceId,
-                ])
+                ]
+                if let cert = deviceCertJson, !cert.isEmpty {
+                    hello["device_cert_json"] = cert
+                }
+                if let seq = knownRevocationSeq {
+                    hello["known_revocation_seq"] = seq
+                }
+                self.sendSignal(hello)
             } catch {
+                guard self.sessionGen == gen else { return }
                 self.delegate?.webRtcClient(self, didUpdateStatus: [
                     "phase": "failed",
                     "path": "direct",
@@ -103,6 +160,7 @@ public final class WebRtcClient: NSObject {
     }
 
     public func disconnect() {
+        sessionGen &+= 1
         probeTimer?.invalidate()
         probeTimer = nil
         statsTimer?.invalidate()
@@ -155,7 +213,12 @@ public final class WebRtcClient: NSObject {
         return (try JSONSerialization.jsonObject(with: data) as? [[String: Any]]) ?? []
     }
 
-    public static func fetchIceConfig(signalURL: URL, hostId: String, deviceId: String) async throws -> FetchedIceConfig {
+    public static func fetchIceConfig(
+        signalURL: URL,
+        hostId: String,
+        deviceId: String,
+        sessionToken: String? = nil
+    ) async throws -> FetchedIceConfig {
         guard let httpUrl = RSDeskSignalURLMapper.httpURL(
             from: signalURL,
             path: "/v1/ice-config",
@@ -166,8 +229,18 @@ public final class WebRtcClient: NSObject {
         ) else {
             throw NSError(domain: "RSDesk", code: 1, userInfo: [NSLocalizedDescriptionKey: "信令地址无效"])
         }
-        let (data, resp) = try await URLSession.shared.data(from: httpUrl)
-        guard let http = resp as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
+        var request = URLRequest(url: httpUrl)
+        if let token = sessionToken, !token.isEmpty {
+            request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        }
+        let (data, resp) = try await URLSession.shared.data(for: request)
+        guard let http = resp as? HTTPURLResponse else {
+            throw NSError(domain: "RSDesk", code: 3, userInfo: [NSLocalizedDescriptionKey: "目标 Mac 当前未在线或拒绝连接"])
+        }
+        if http.statusCode == 401 {
+            throw NSError(domain: "RSDesk", code: 401, userInfo: [NSLocalizedDescriptionKey: "登录会话已过期"])
+        }
+        guard (200..<300).contains(http.statusCode) else {
             throw NSError(domain: "RSDesk", code: 3, userInfo: [NSLocalizedDescriptionKey: "目标 Mac 当前未在线或拒绝连接"])
         }
         guard let json = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
@@ -194,7 +267,10 @@ public final class WebRtcClient: NSObject {
         devicePubkeySpkiB64: String,
         code6Digit: String
     ) async throws -> [String: Any] {
-        let task = URLSession(configuration: .default).webSocketTask(with: signalURL)
+        guard let wsURL = RSDeskSignalURLMapper.wsURL(from: signalURL) else {
+            throw NSError(domain: "RSDesk", code: 1, userInfo: [NSLocalizedDescriptionKey: "信令地址无效"])
+        }
+        let task = URLSession(configuration: .default).webSocketTask(with: wsURL)
         task.resume()
         defer { task.cancel(with: .goingAway, reason: nil) }
 
@@ -235,7 +311,7 @@ public final class WebRtcClient: NSObject {
                     "hostName": hostId,
                     "hostPubkeyB64": hostPkB64,
                     "fingerprint": fp,
-                    "signalUrl": signalURL.absoluteString,
+                    "signalUrl": wsURL.absoluteString,
                 ]
             } else if type == "error" {
                 let reason = json["message"] as? String ?? "配对请求失败"

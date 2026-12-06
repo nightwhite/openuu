@@ -1,7 +1,8 @@
+pub mod account_client;
 mod client;
 mod host_ipc;
 #[cfg(target_os = "macos")]
-mod mac_ffi;
+pub mod mac_ffi;
 #[cfg(target_os = "macos")]
 mod video_view;
 
@@ -482,14 +483,328 @@ impl RsdeskSession {
     }
 }
 
+/// Account, Passkey vault, QR enrollment, and multi-device management operations.
+#[module]
+pub struct RsdeskAccount;
+
+#[module]
+impl RsdeskAccount {
+    /// Loads cached local account metadata, device ID, server URL, and cached grouped device snapshot JSON.
+    pub fn load_local_state() -> Result<String, String> {
+        let acct = account_client::AccountClient::new(host_ipc::default_data_dir());
+        acct.load_local_state()
+    }
+
+    /// Probes the signaling server's `/v2/server-info` endpoint for protocol version and Passkey configuration.
+    pub async fn probe_server_info(signal_url: String) -> Result<String, String> {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        std::thread::spawn(move || {
+            let acct = account_client::AccountClient::new(host_ipc::default_data_dir());
+            let _ = tx.send(client::block_on_future(acct.probe_server_info(&signal_url)));
+        });
+        rx.await.map_err(|_| "server probe cancelled".to_string())?
+    }
+
+    /// Creates a new zero-trust account with a recovery key (or generates one if empty) and enrolls this device.
+    pub async fn register_with_recovery_key(
+        signal_url: String,
+        device_name: String,
+        recovery_secret_opt: String,
+    ) -> Result<String, String> {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        std::thread::spawn(move || {
+            let acct = account_client::AccountClient::new(host_ipc::default_data_dir());
+            let _ = tx.send(client::block_on_future(acct.register_with_recovery_key(
+                &signal_url,
+                &device_name,
+                &recovery_secret_opt,
+            )));
+        });
+        rx.await
+            .map_err(|_| "register task cancelled".to_string())?
+    }
+
+    /// Signs into an existing zero-trust account using its recovery key and enrolls this device.
+    pub async fn login_with_recovery_key(
+        signal_url: String,
+        device_name: String,
+        recovery_secret: String,
+    ) -> Result<String, String> {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        std::thread::spawn(move || {
+            let acct = account_client::AccountClient::new(host_ipc::default_data_dir());
+            let _ = tx.send(client::block_on_future(acct.login_with_recovery_key(
+                &signal_url,
+                &device_name,
+                &recovery_secret,
+            )));
+        });
+        rx.await.map_err(|_| "login task cancelled".to_string())?
+    }
+
+    /// Completes native Passkey registration, optionally wrapping the master vault with PRF output.
+    pub async fn complete_passkey_register(params_json: String) -> Result<String, String> {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        std::thread::spawn(move || {
+            let acct = account_client::AccountClient::new(host_ipc::default_data_dir());
+            let _ = tx.send(client::block_on_future(
+                acct.complete_passkey_register(&params_json),
+            ));
+        });
+        rx.await
+            .map_err(|_| "passkey register task cancelled".to_string())?
+    }
+
+    /// Completes native Passkey login, unwrapping the master vault via PRF when available.
+    pub async fn complete_passkey_login(params_json: String) -> Result<String, String> {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        std::thread::spawn(move || {
+            let acct = account_client::AccountClient::new(host_ipc::default_data_dir());
+            let _ = tx.send(client::block_on_future(
+                acct.complete_passkey_login(&params_json),
+            ));
+        });
+        rx.await
+            .map_err(|_| "passkey login task cancelled".to_string())?
+    }
+
+    /// Unwraps an encrypted master vault ciphertext locally using Passkey PRF output bytes.
+    pub fn unlock_vault_with_prf(
+        cred_id_b64: String,
+        prf_output_b64: String,
+        vault_json: String,
+    ) -> Result<String, String> {
+        let acct = account_client::AccountClient::new(host_ipc::default_data_dir());
+        acct.unlock_vault_with_prf(&cred_id_b64, &prf_output_b64, &vault_json)
+    }
+
+    /// Creates a short-lived single-use end-to-end encrypted QR enrollment session for adding a new device.
+    pub async fn create_qr_enrollment_session() -> Result<String, String> {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        std::thread::spawn(move || {
+            let acct = account_client::AccountClient::new(host_ipc::default_data_dir());
+            let _ = tx.send(client::block_on_future(acct.create_qr_enrollment_session()));
+        });
+        rx.await
+            .map_err(|_| "qr enroll session cancelled".to_string())?
+    }
+
+    /// Joins an existing account by decrypting an end-to-end encrypted QR enrollment URI.
+    pub async fn join_via_qr_enrollment(
+        qr_uri: String,
+        device_name: String,
+    ) -> Result<String, String> {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        std::thread::spawn(move || {
+            let acct = account_client::AccountClient::new(host_ipc::default_data_dir());
+            let _ = tx.send(client::block_on_future(
+                acct.join_via_qr_enrollment(&qr_uri, &device_name),
+            ));
+        });
+        rx.await.map_err(|_| "qr join cancelled".to_string())?
+    }
+
+    /// Enables or pauses remote control sharing on this Mac, upgrading its DeviceCertificate and binding `rsdesk-hostd`.
+    pub async fn enable_local_mac_sharing(enabled: bool) -> Result<String, String> {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        std::thread::spawn(move || {
+            let acct = account_client::AccountClient::new(host_ipc::default_data_dir());
+            let _ = tx.send(client::block_on_future(
+                acct.enable_local_mac_sharing(enabled),
+            ));
+        });
+        rx.await
+            .map_err(|_| "sharing toggle cancelled".to_string())?
+    }
+
+    /// Renames a device in the account directory (1-40 characters) and broadcasts the update live.
+    pub async fn rename_device(device_id: String, new_name: String) -> Result<String, String> {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        std::thread::spawn(move || {
+            let acct = account_client::AccountClient::new(host_ipc::default_data_dir());
+            let _ = tx.send(client::block_on_future(
+                acct.rename_device(&device_id, &new_name),
+            ));
+        });
+        rx.await.map_err(|_| "rename task cancelled".to_string())?
+    }
+
+    /// Permanently revokes a device under this account using signed monotonic revocation CAS.
+    pub async fn revoke_device(device_id: String) -> Result<String, String> {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        std::thread::spawn(move || {
+            let acct = account_client::AccountClient::new(host_ipc::default_data_dir());
+            let _ = tx.send(client::block_on_future(acct.revoke_device(&device_id)));
+        });
+        rx.await.map_err(|_| "revoke task cancelled".to_string())?
+    }
+
+    /// Lists Passkeys registered to the current account.
+    pub async fn list_passkeys() -> Result<String, String> {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        std::thread::spawn(move || {
+            let acct = account_client::AccountClient::new(host_ipc::default_data_dir());
+            let _ = tx.send(client::block_on_future(acct.list_passkeys()));
+        });
+        rx.await
+            .map_err(|_| "list passkeys cancelled".to_string())?
+    }
+
+    /// Deletes a registered Passkey credential by ID from the current account.
+    pub async fn delete_passkey(cred_id_b64: String) -> Result<bool, String> {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        std::thread::spawn(move || {
+            let acct = account_client::AccountClient::new(host_ipc::default_data_dir());
+            let _ = tx.send(client::block_on_future(acct.delete_passkey(&cred_id_b64)));
+        });
+        rx.await
+            .map_err(|_| "delete passkey cancelled".to_string())?
+    }
+
+    /// Signs out this device locally, unbinding `rsdesk-hostd` and wiping local account keys.
+    pub fn sign_out_local_device() -> Result<bool, String> {
+        let acct = account_client::AccountClient::new(host_ipc::default_data_dir());
+        let ok = acct.sign_out_local_device()?;
+        #[cfg(target_os = "macos")]
+        mac_ffi::keychain_wipe_account();
+        Ok(ok)
+    }
+
+    /// Queries native macOS Passkey & PRF capability against the server's Relying Party ID.
+    pub fn passkey_capability(server_rp_id: String) -> Result<String, String> {
+        #[cfg(target_os = "macos")]
+        {
+            mac_ffi::passkey_capability(&server_rp_id)
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = server_rp_id;
+            Ok(json!({
+                "supported": false,
+                "prfSupported": false,
+                "domainMatched": false,
+                "reason": "当前平台不支持桌面端通行密钥，请使用恢复密钥或扫码加入。"
+            })
+            .to_string())
+        }
+    }
+
+    /// Starts native macOS Passkey registration with optional PRF evaluation.
+    pub async fn passkey_register(req_json: String) -> Result<String, String> {
+        #[cfg(target_os = "macos")]
+        {
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            std::thread::spawn(move || {
+                let _ = tx.send(mac_ffi::passkey_register(&req_json));
+            });
+            rx.await
+                .map_err(|_| "passkey register cancelled".to_string())?
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = req_json;
+            Err("当前平台不支持桌面端通行密钥".into())
+        }
+    }
+
+    /// Starts native macOS Passkey login assertion with optional PRF evaluation.
+    pub async fn passkey_login(req_json: String) -> Result<String, String> {
+        #[cfg(target_os = "macos")]
+        {
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            std::thread::spawn(move || {
+                let _ = tx.send(mac_ffi::passkey_login(&req_json));
+            });
+            rx.await
+                .map_err(|_| "passkey login cancelled".to_string())?
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = req_json;
+            Err("当前平台不支持桌面端通行密钥".into())
+        }
+    }
+
+    /// Exports the local account recovery secret after owner biometric authorization.
+    pub fn export_recovery_secret() -> Result<String, String> {
+        let acct = account_client::AccountClient::new(host_ipc::default_data_dir());
+        acct.export_recovery_secret()
+    }
+
+    /// Verifies a target Mac's signed `DeviceCertificate` against the local account owner key and expected `device_id`, then extracts `host_pubkey_b64`.
+    pub fn verify_host_cert_and_extract_pubkey(
+        device_cert_json: String,
+        expected_device_id: String,
+    ) -> Result<String, String> {
+        let acct = account_client::AccountClient::new(host_ipc::default_data_dir());
+        acct.verify_host_cert_and_extract_pubkey(&device_cert_json, &expected_device_id)
+    }
+}
+
+/// Live WebSocket session streaming account device directory snapshots, presence, renames, and revocations.
+#[class]
+pub struct AccountDirectorySession {
+    stream: Option<account_client::AccountDirectoryStream>,
+}
+
+#[class]
+impl AccountDirectorySession {
+    /// Creates an idle account directory session handle.
+    pub fn new() -> Self {
+        Self { stream: None }
+    }
+
+    /// Connects to the account directory WebSocket stream for the locally signed-in device.
+    pub fn connect(&mut self) -> Result<(), String> {
+        if let Some(prev) = self.stream.take() {
+            prev.disconnect();
+        }
+        let s =
+            account_client::AccountDirectoryStream::spawn_on_runtime(host_ipc::default_data_dir())?;
+        self.stream = Some(s);
+        Ok(())
+    }
+
+    /// Disconnects the live account directory WebSocket stream.
+    pub fn disconnect(&mut self) {
+        if let Some(prev) = self.stream.take() {
+            prev.disconnect();
+        }
+    }
+
+    /// Awaits the next JSON directory event (`snapshot`, `presence`, `renamed`, `revocation`, `revoked_self`, or `connection_state`).
+    pub async fn next_event(this: Instance<Self>) -> Result<String, String> {
+        if this.is_disposed() {
+            return Err("directory session disposed".to_string());
+        }
+        let rx_opt = this.with(|s| s.stream.as_ref().map(|st| st.receiver()));
+        let Some(rx) = rx_opt else {
+            return Err("directory session not connected".to_string());
+        };
+        let mut guard = rx.lock().await;
+        guard
+            .recv()
+            .await
+            .ok_or_else(|| "directory event stream closed".to_string())
+    }
+}
+
+impl Default for AccountDirectorySession {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 /// Registers RSDesk native modules exported to TSX under `rsdesk/native`.
 #[native_module("rsdesk/native")]
 fn native(registry: &mut Registry) {
     registry
         .module::<RsdeskAuth>()
+        .module::<RsdeskAccount>()
         .module::<VirtualScreenPresets>()
         .module::<HostControl>()
-        .class::<RsdeskSession>();
+        .class::<RsdeskSession>()
+        .class::<AccountDirectorySession>();
 }
 
 /// Registers the native `rsdesk.video` view on macOS.

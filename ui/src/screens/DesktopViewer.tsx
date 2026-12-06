@@ -38,6 +38,13 @@ export function DesktopViewer() {
           </Text>
           {() => {
             const stats = sessionStats();
+            if (stats.phase === "failed") {
+              return (
+                <Text style={{ color: "#f87171", fontSize: 12, fontWeight: "600" }}>
+                  {stats.reason ?? "连接失败"}
+                </Text>
+              );
+            }
             const pathText = stats.path === "relay" ? "中继" : "直连";
             return (
               <Text

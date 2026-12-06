@@ -42,6 +42,8 @@ data class FetchedIceConfig(
     val turnEntries: List<FetchedTurnEntry>,
 )
 
+private class UnauthorizedIceConfigException : IllegalStateException("登录会话已过期")
+
 class WebRtcClient(
     private val appContext: Context,
     private val onStatusJson: (Map<String, Any>) -> Unit,
@@ -103,14 +105,26 @@ class WebRtcClient(
         }
     }
 
-    fun fetchIceConfig(signalUrl: String, hostId: String, deviceId: String): FetchedIceConfig {
+    fun fetchIceConfig(
+        signalUrl: String,
+        hostId: String,
+        deviceId: String,
+        sessionToken: String? = null,
+    ): FetchedIceConfig {
         val url = AndroidAuthCore.signalHttpUrl(
             signalUrl,
             "/v1/ice-config",
             linkedMapOf("user" to deviceId, "host_id" to hostId),
         )
-        val req = Request.Builder().url(url).get().build()
+        val reqBuilder = Request.Builder().url(url).get()
+        if (!sessionToken.isNullOrEmpty()) {
+            reqBuilder.header("Authorization", "Bearer $sessionToken")
+        }
+        val req = reqBuilder.build()
         httpClient.newCall(req).execute().use { resp ->
+            if (resp.code == 401) {
+                throw UnauthorizedIceConfigException()
+            }
             if (!resp.isSuccessful) {
                 throw IllegalStateException("目标 Mac 当前未在线或拒绝连接（HTTP ${resp.code}）")
             }
@@ -151,7 +165,8 @@ class WebRtcClient(
         code6Digit: String,
     ): Map<String, Any> {
         val future = CompletableFuture<Map<String, Any>>()
-        val req = Request.Builder().url(signalUrl).build()
+        val wsUrl = AndroidAuthCore.normalizeWsUrl(signalUrl)
+        val req = Request.Builder().url(wsUrl).build()
         val ws = httpClient.newWebSocket(req, object : WebSocketListener() {
             override fun onOpen(webSocket: WebSocket, response: Response) {
                 val payload = JSONObject()
@@ -190,7 +205,7 @@ class WebRtcClient(
                                 "hostName" to hostId,
                                 "hostPubkeyB64" to hostPkB64,
                                 "fingerprint" to fp,
-                                "signalUrl" to signalUrl,
+                                "signalUrl" to wsUrl,
                             )
                         )
                         webSocket.close(1000, "paired")
@@ -222,8 +237,25 @@ class WebRtcClient(
         streamId: String,
         viewportJson: String,
         auth: KeystoreBiometricAuth,
+        sessionToken: String? = null,
+        deviceCertJson: String? = null,
+        knownRevocationSeq: Long? = null,
+        refreshSessionToken: (() -> String)? = null,
     ) {
         disconnect()
+        val wsUrl = runCatching { AndroidAuthCore.normalizeWsUrl(signalUrl) }.getOrElse {
+            onStatusJson(
+                mapOf(
+                    "phase" to "failed",
+                    "path" to "direct",
+                    "rttMs" to 0,
+                    "fps" to 0,
+                    "bitrateKbps" to 0,
+                    "reason" to "信令地址无效",
+                )
+            )
+            return
+        }
         val gen = ++sessionGen
         activeHostId = hostId
         activeDeviceId = deviceId
@@ -233,6 +265,7 @@ class WebRtcClient(
         prevVideoBytes = 0L
         prevStatsTimestampUs = 0.0
         activePinnedHostPubkey = runCatching { Base64.decode(hostPubkeyB64, Base64.DEFAULT) }.getOrDefault(ByteArray(0))
+        val isAccountMode = !deviceCertJson.isNullOrBlank()
 
         if (activePinnedHostPubkey.size != 32) {
             onStatusJson(
@@ -259,7 +292,20 @@ class WebRtcClient(
         )
 
         ioExecutor.execute {
-            val ice = runCatching { fetchIceConfig(signalUrl, hostId, deviceId) }.getOrElse { err ->
+            var activeToken = if (isAccountMode) sessionToken else null
+            val ice = runCatching {
+                try {
+                    fetchIceConfig(wsUrl, hostId, deviceId, activeToken)
+                } catch (err: UnauthorizedIceConfigException) {
+                    if (isAccountMode && refreshSessionToken != null) {
+                        val refreshed = refreshSessionToken.invoke()
+                        activeToken = refreshed
+                        fetchIceConfig(wsUrl, hostId, deviceId, refreshed)
+                    } else {
+                        throw err
+                    }
+                }
+            }.getOrElse { err ->
                 mainHandler.post {
                     if (gen != sessionGen) return@post
                     onStatusJson(
@@ -284,13 +330,30 @@ class WebRtcClient(
                     turnUrls = ice.turnEntries.flatMap { it.urls },
                 )
 
-                val req = Request.Builder().url(signalUrl).build()
+                val req = Request.Builder().url(wsUrl).build()
                 webSocket = httpClient.newWebSocket(req, object : WebSocketListener() {
                     override fun onOpen(webSocket: WebSocket, response: Response) {
+                        if (isAccountMode && !activeToken.isNullOrEmpty()) {
+                            webSocket.send(
+                                JSONObject()
+                                    .put("type", "auth_session")
+                                    .put("session_token", activeToken)
+                                    .put("device_id", activeDeviceId)
+                                    .put("actor", "controller")
+                                    .put("last_revocation_seq", knownRevocationSeq ?: 0L)
+                                    .toString()
+                            )
+                        }
                         val hello = JSONObject()
                             .put("type", "connect_hello")
                             .put("host_id", activeHostId)
                             .put("device_id", activeDeviceId)
+                        if (!deviceCertJson.isNullOrEmpty()) {
+                            hello.put("device_cert_json", deviceCertJson)
+                        }
+                        if (knownRevocationSeq != null) {
+                            hello.put("known_revocation_seq", knownRevocationSeq)
+                        }
                         webSocket.send(hello.toString())
                     }
 

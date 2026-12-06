@@ -17,6 +17,11 @@ use tokio::sync::broadcast;
 fn declarations_include_rsdesk_exports_and_exclude_video_buffers() {
     let ts = nsh_core::element::declarations(&rsdesk_nsh_ext::registry(), &[]);
     assert!(ts.contains("export interface RsdeskAuthModule"), "{ts}");
+    assert!(ts.contains("export interface RsdeskAccountModule"), "{ts}");
+    assert!(
+        ts.contains("export declare class AccountDirectorySession"),
+        "{ts}"
+    );
     assert!(
         ts.contains("export interface VirtualScreenPresetsModule"),
         "{ts}"
@@ -178,10 +183,14 @@ async fn mac_controller_pairs_authenticates_and_connects_over_webrtc() {
         turn_urls: Vec::new(),
         turn_shared_secret: None,
         turn_ttl_secs: 600,
+        data_dir: None,
+        webauthn: rsdesk_signal::webauthn::WebAuthnConfig::default(),
+        allow_legacy_mode: true,
+        trust_proxy_headers: false,
     };
     let listener = tokio::net::TcpListener::bind(cfg.bind_addr).await.unwrap();
     let addr = listener.local_addr().unwrap();
-    let app = build_router(AppState::new(cfg));
+    let app = build_router(AppState::new(cfg).unwrap());
     let signal_task = tokio::spawn(async move {
         axum::serve(listener, app).await.unwrap();
     });

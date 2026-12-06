@@ -49,11 +49,126 @@ export interface NativeRsdeskSession {
   onState(listener: (stateJson: string) => void): void;
 }
 
+export interface NativeRsdeskAccount {
+  loadLocalState(): string;
+  probeServerInfo(signalUrl: string): Promise<string>;
+  registerWithRecoveryKey(signalUrl: string, deviceName: string, recoverySecretOpt: string): Promise<string>;
+  loginWithRecoveryKey(signalUrl: string, deviceName: string, recoverySecret: string): Promise<string>;
+  completePasskeyRegister(paramsJson: string): Promise<string>;
+  completePasskeyLogin(paramsJson: string): Promise<string>;
+  unlockVaultWithPrf(credIdB64: string, prfOutputB64: string, vaultJson: string): string;
+  createQrEnrollmentSession(): Promise<string>;
+  joinViaQrEnrollment(qrUri: string, deviceName: string): Promise<string>;
+  enableLocalMacSharing(enabled: boolean): Promise<string>;
+  renameDevice(deviceId: string, newName: string): Promise<string>;
+  revokeDevice(deviceId: string): Promise<string>;
+  listPasskeys(): Promise<string>;
+  deletePasskey(credIdB64: string): Promise<boolean>;
+  signOutLocalDevice(): boolean;
+  exportRecoverySecret(): string;
+  verifyHostCertAndExtractPubkey(deviceCertJson: string, expectedDeviceId: string): string;
+  passkeyCapability?(serverRpId: string): string;
+  passkeyRegister?(reqJson: string): Promise<string>;
+  passkeyLogin?(reqJson: string): Promise<string>;
+}
+
+export interface NativeAccountDirectorySession {
+  connect(): void;
+  disconnect(): void;
+  nextEvent(): Promise<string>;
+}
+
 export interface NativeRsdeskModule {
   RsdeskAuth: NativeRsdeskAuth;
+  RsdeskAccount?: NativeRsdeskAccount;
   HostControl: NativeHostControl;
   RsdeskSession: new (hostId: string) => NativeRsdeskSession;
+  AccountDirectorySession?: new () => NativeAccountDirectorySession;
 }
+
+export interface AccountDevice {
+  deviceId: string;
+  displayName: string;
+  platform: "mac_os" | "ios" | "ipad_os" | "android" | string;
+  canBeControlled: boolean;
+  canControl: boolean;
+  sharingEnabled: boolean;
+  hostPubkeyB64?: string;
+  certVersion: number;
+  deviceCertJson: string;
+  online: boolean;
+  lastSeenAt: number;
+  isCurrentDevice: boolean;
+}
+
+export interface AccountState {
+  ownerId: string;
+  ownerShortId: string;
+  ownerPubkeyB64: string;
+  displayName: string;
+  deviceId: string;
+  signalUrl: string;
+  certVersion: number;
+  deviceCertJson: string;
+  sharingEnabled: boolean;
+  canBeControlled: boolean;
+  hostPubkeyB64?: string;
+  maxRevocationSeq: number;
+  cachedDevices: AccountDevice[];
+  revokedDeviceIds: string[];
+}
+
+export interface ServerInfo {
+  protocolVersion: number;
+  passkeyEnabled: boolean;
+  rpId?: string | null;
+  prfEvalFirstB64: string;
+  allowLegacyMode?: boolean;
+  signalUrl: string;
+}
+
+export interface PasskeyCapability {
+  supported: boolean;
+  prfSupported: boolean;
+  domainMatched: boolean;
+  reason?: string;
+}
+
+export interface PasskeyItem {
+  cred_id_b64: string;
+  label: string;
+  supports_prf: boolean;
+  has_vault_wrap: boolean;
+  created_at: number;
+  last_used_at: number;
+}
+
+export interface PasskeyRegisterResult {
+  prfState: "wrapped_immediate" | "needs_assertion" | "unsupported";
+  challengeId: string;
+  credentialIdB64: string;
+  clientDataJsonB64: string;
+  attestationObjectB64: string;
+  prfOutputB64?: string;
+}
+
+export interface PasskeyLoginResult {
+  prfState: "ready" | "wrapped_immediate" | "unsupported";
+  challengeId: string;
+  credentialIdB64: string;
+  clientDataJsonB64: string;
+  authenticatorDataB64: string;
+  signatureB64: string;
+  prfOutputB64?: string;
+}
+
+export type AccountDirectoryEvent =
+  | { type: "snapshot"; devices: AccountDevice[]; maxRevocationSeq: number }
+  | { type: "presence"; deviceId: string; online: boolean; lastSeenAt: number; sharingEnabled: boolean }
+  | { type: "renamed"; deviceId: string; displayName: string }
+  | { type: "revocation"; revokedDeviceIds: string[]; maxRevocationSeq: number }
+  | { type: "revoked_self"; reason?: string }
+  | { type: "connection_state"; state: "connected" | "reconnecting" | "auth_required" };
 
 export interface ParsedQrPayload {
   host_id: string;
@@ -79,6 +194,8 @@ export interface SessionConnectionConfig {
   hostPubkeyB64: string;
   deviceId: string;
   streamId: string;
+  deviceCertJson?: string;
+  knownRevocationSeq?: number;
 }
 
 export interface SessionBridge {
@@ -246,23 +363,27 @@ export const rsdeskBridge = {
 
   createSession(hostId: string): SessionBridge {
     const streamId = `stream-${hostId}`;
-    if (isEmbeddedMobileHost()) {
+    if (host.available()) {
       let currentViewport = "{}";
       return {
         streamId,
         connect(viewportJson: string, config?: SessionConnectionConfig) {
           currentViewport = viewportJson;
-          void host.call("rsdesk.attachSession", {
-            signalUrl: config?.signalUrl ?? "",
-            hostId,
-            deviceId: config?.deviceId ?? "mobile-device",
-            hostPubkeyB64: config?.hostPubkeyB64 ?? "",
-            streamId,
-            viewportJson: currentViewport,
-          });
+          void host
+            .call("rsdesk.attachSession", {
+              signalUrl: config?.signalUrl ?? "",
+              hostId,
+              deviceId: config?.deviceId ?? "mobile-device",
+              hostPubkeyB64: config?.hostPubkeyB64 ?? "",
+              streamId,
+              viewportJson: currentViewport,
+              deviceCertJson: config?.deviceCertJson,
+              knownRevocationSeq: config?.knownRevocationSeq,
+            })
+            .catch(() => {});
         },
         disconnect() {
-          void host.call("rsdesk.disconnectSession", {});
+          void host.call("rsdesk.disconnectSession", {}).catch(() => {});
         },
         sendPointerMove(x: number, y: number) {
           void host.post("rsdesk.sendPointer", { type: "mouse_move", x, y });
@@ -272,44 +393,58 @@ export const rsdeskBridge = {
         },
         sendMouseButton(x: number, y: number, button: "left" | "right", down?: boolean) {
           if (down === undefined) {
-            void host.call("rsdesk.sendControl", { type: "mouse_button", x, y, button, action: "down" });
-            void host.call("rsdesk.sendControl", { type: "mouse_button", x, y, button, action: "up" });
+            void host
+              .call("rsdesk.sendControl", { type: "mouse_button", x, y, button, action: "down" })
+              .catch(() => {});
+            void host
+              .call("rsdesk.sendControl", { type: "mouse_button", x, y, button, action: "up" })
+              .catch(() => {});
             return;
           }
-          void host.call("rsdesk.sendControl", {
-            type: "mouse_button",
-            x,
-            y,
-            button,
-            action: down ? "down" : "up",
-          });
+          void host
+            .call("rsdesk.sendControl", {
+              type: "mouse_button",
+              x,
+              y,
+              button,
+              action: down ? "down" : "up",
+            })
+            .catch(() => {});
         },
         sendKey(keyCode: number, modifiers: number) {
-          void host.call("rsdesk.sendControl", { type: "key_event", key_code: keyCode, modifiers, action: "down" });
-          void host.call("rsdesk.sendControl", { type: "key_event", key_code: keyCode, modifiers, action: "up" });
+          void host
+            .call("rsdesk.sendControl", { type: "key_event", key_code: keyCode, modifiers, action: "down" })
+            .catch(() => {});
+          void host
+            .call("rsdesk.sendControl", { type: "key_event", key_code: keyCode, modifiers, action: "up" })
+            .catch(() => {});
         },
         sendTextCommit(text: string) {
-          void host.call("rsdesk.sendControl", { type: "text_commit", text });
+          void host.call("rsdesk.sendControl", { type: "text_commit", text }).catch(() => {});
         },
         sendClipboard(text: string) {
-          void host.call("rsdesk.sendControl", { type: "clipboard_text", text });
+          void host.call("rsdesk.sendControl", { type: "clipboard_text", text }).catch(() => {});
         },
         setAudioEnabled(enabled: boolean) {
-          void host.call("rsdesk.sendControl", { type: "audio_control", enabled });
+          void host.call("rsdesk.sendControl", { type: "audio_control", enabled }).catch(() => {});
         },
         setShortcutPassthrough(_enabled: boolean) {},
         switchWindow(windowId: number, fontDelta: number) {
-          void host.call("rsdesk.sendControl", {
-            type: "switch_window",
-            window_id: windowId,
-            font_delta: fontDelta,
-          });
+          void host
+            .call("rsdesk.sendControl", {
+              type: "switch_window",
+              window_id: windowId,
+              font_delta: fontDelta,
+            })
+            .catch(() => {});
         },
         restorePhysicalDisplay() {
-          void host.call("rsdesk.sendControl", { type: "restore_physical_display", display_id: null });
+          void host
+            .call("rsdesk.sendControl", { type: "restore_physical_display", display_id: null })
+            .catch(() => {});
         },
         focusIme(focused: boolean) {
-          void host.call("rsdesk.focusIme", { focused });
+          void host.call("rsdesk.focusIme", { focused }).catch(() => {});
         },
       };
     }
@@ -325,6 +460,8 @@ export const rsdeskBridge = {
               signal_url: config.signalUrl,
               host_pubkey_b64: config.hostPubkeyB64,
               device_id: config.deviceId,
+              device_cert_json: config.deviceCertJson ?? null,
+              known_revocation_seq: config.knownRevocationSeq ?? null,
             }),
           );
         }
@@ -385,5 +522,290 @@ export const rsdeskBridge = {
         })();
       },
     };
+  },
+};
+
+function useHostAccountRpc(): boolean {
+  return host.available();
+}
+
+export const accountBridge = {
+  async loadLocalState(): Promise<{ signedIn: boolean; state: AccountState | null }> {
+    if (useHostAccountRpc()) {
+      try {
+        return await host.call<{ signedIn: boolean; state: AccountState | null }>(
+          "rsdesk.account.loadLocalState",
+          {},
+        );
+      } catch {
+        return { signedIn: false, state: null };
+      }
+    }
+    const acct = getNative().RsdeskAccount;
+    if (!acct) return { signedIn: false, state: null };
+    return JSON.parse(acct.loadLocalState()) as { signedIn: boolean; state: AccountState | null };
+  },
+
+  async probeServer(signalUrl: string): Promise<ServerInfo> {
+    if (useHostAccountRpc()) {
+      return host.call<ServerInfo>("rsdesk.account.probeServer", { signalUrl });
+    }
+    const acct = getNative().RsdeskAccount;
+    if (!acct) throw new Error("当前版本不支持账户连接");
+    return JSON.parse(await acct.probeServerInfo(signalUrl)) as ServerInfo;
+  },
+
+  async registerWithRecoveryKey(
+    signalUrl: string,
+    deviceName: string,
+    recoverySecretOpt = "",
+  ): Promise<{ recoverySecret: string; state: AccountState }> {
+    if (useHostAccountRpc()) {
+      return host.call<{ recoverySecret: string; state: AccountState }>(
+        "rsdesk.account.registerWithRecoveryKey",
+        { signalUrl, deviceName, recoverySecretOpt },
+      );
+    }
+    const raw = await getNative().RsdeskAccount!.registerWithRecoveryKey(
+      signalUrl,
+      deviceName,
+      recoverySecretOpt,
+    );
+    return JSON.parse(raw) as { recoverySecret: string; state: AccountState };
+  },
+
+  async loginWithRecoveryKey(
+    signalUrl: string,
+    deviceName: string,
+    recoverySecret: string,
+  ): Promise<{ state: AccountState }> {
+    if (useHostAccountRpc()) {
+      return host.call<{ state: AccountState }>("rsdesk.account.loginWithRecoveryKey", {
+        signalUrl,
+        deviceName,
+        recoverySecret,
+      });
+    }
+    const raw = await getNative().RsdeskAccount!.loginWithRecoveryKey(
+      signalUrl,
+      deviceName,
+      recoverySecret,
+    );
+    return JSON.parse(raw) as { state: AccountState };
+  },
+
+  async completePasskeyRegister(params: Record<string, unknown>): Promise<{
+    recoverySecret: string;
+    credIdB64: string;
+    hasVaultWrap: boolean;
+    state: AccountState;
+  }> {
+    if (useHostAccountRpc()) {
+      return host.call("rsdesk.account.completePasskeyRegister", params);
+    }
+    const raw = await getNative().RsdeskAccount!.completePasskeyRegister(JSON.stringify(params));
+    return JSON.parse(raw);
+  },
+
+  async completePasskeyLogin(params: Record<string, unknown>): Promise<{
+    needsRecoveryUnlock: boolean;
+    state?: AccountState;
+    ownerId?: string;
+    ownerPubkeyB64?: string;
+    credIdB64?: string;
+    vaultWrap?: unknown;
+  }> {
+    if (useHostAccountRpc()) {
+      return host.call("rsdesk.account.completePasskeyLogin", params);
+    }
+    const raw = await getNative().RsdeskAccount!.completePasskeyLogin(JSON.stringify(params));
+    return JSON.parse(raw);
+  },
+
+  async createQrEnrollment(): Promise<{ qrUri: string; slotId: string; expiresAt: number }> {
+    if (useHostAccountRpc()) {
+      return host.call("rsdesk.account.createQrEnrollment", {});
+    }
+    const raw = await getNative().RsdeskAccount!.createQrEnrollmentSession();
+    return JSON.parse(raw);
+  },
+
+  async joinViaQr(qrUri: string, deviceName: string): Promise<{ state: AccountState }> {
+    if (useHostAccountRpc()) {
+      return host.call("rsdesk.account.joinViaQr", { qrUri, deviceName });
+    }
+    const raw = await getNative().RsdeskAccount!.joinViaQrEnrollment(qrUri, deviceName);
+    return JSON.parse(raw);
+  },
+
+  async enableLocalMacSharing(enabled: boolean): Promise<AccountState> {
+    if (useHostAccountRpc()) {
+      return host.call("rsdesk.account.enableLocalMacSharing", { enabled });
+    }
+    const raw = await getNative().RsdeskAccount!.enableLocalMacSharing(enabled);
+    return JSON.parse(raw);
+  },
+
+  async renameDevice(deviceId: string, newName: string): Promise<AccountDevice> {
+    if (useHostAccountRpc()) {
+      return host.call("rsdesk.account.renameDevice", { deviceId, newName });
+    }
+    const raw = await getNative().RsdeskAccount!.renameDevice(deviceId, newName);
+    return JSON.parse(raw);
+  },
+
+  async revokeDevice(deviceId: string): Promise<{ ok: boolean; seq: number; revokedDeviceId: string }> {
+    if (useHostAccountRpc()) {
+      return host.call("rsdesk.account.revokeDevice", { deviceId });
+    }
+    const raw = await getNative().RsdeskAccount!.revokeDevice(deviceId);
+    return JSON.parse(raw);
+  },
+
+  async listPasskeys(): Promise<PasskeyItem[]> {
+    if (useHostAccountRpc()) {
+      const res = await host.call<{ passkeys?: PasskeyItem[] }>("rsdesk.account.listPasskeys", {});
+      return Array.isArray(res?.passkeys) ? res.passkeys : [];
+    }
+    const raw = await getNative().RsdeskAccount!.listPasskeys();
+    const parsed = JSON.parse(raw) as { passkeys?: PasskeyItem[] };
+    return Array.isArray(parsed.passkeys) ? parsed.passkeys : [];
+  },
+
+  async deletePasskey(credIdB64: string): Promise<boolean> {
+    if (useHostAccountRpc()) {
+      const res = await host.call<{ deleted?: boolean }>("rsdesk.account.deletePasskey", { credIdB64 });
+      return Boolean(res?.deleted ?? true);
+    }
+    return getNative().RsdeskAccount!.deletePasskey(credIdB64);
+  },
+
+  async signOutLocalDevice(): Promise<boolean> {
+    if (useHostAccountRpc()) {
+      const res = await host.call<{ ok?: boolean }>("rsdesk.account.signOut", {});
+      return Boolean(res?.ok ?? true);
+    }
+    return getNative().RsdeskAccount!.signOutLocalDevice();
+  },
+
+  async exportRecoverySecret(): Promise<string> {
+    if (useHostAccountRpc()) {
+      const res = await host.call<{ recoverySecret: string }>(
+        "rsdesk.account.exportRecoverySecret",
+        {},
+      );
+      return res.recoverySecret;
+    }
+    return getNative().RsdeskAccount!.exportRecoverySecret();
+  },
+
+  async verifyHostCert(deviceCertJson: string, expectedDeviceId: string): Promise<string> {
+    if (useHostAccountRpc()) {
+      const res = await host.call<{ hostPubkeyB64: string }>("rsdesk.account.verifyHostCert", {
+        deviceCertJson,
+        expectedDeviceId,
+      });
+      return res.hostPubkeyB64;
+    }
+    return getNative().RsdeskAccount!.verifyHostCertAndExtractPubkey(
+      deviceCertJson,
+      expectedDeviceId,
+    );
+  },
+
+  startDirectoryStream(onEvent: (ev: AccountDirectoryEvent) => void): () => void {
+    if (useHostAccountRpc()) {
+      void host.call("rsdesk.account.connectDirectory", {}).catch(() => {});
+      return () => {
+        void host.call("rsdesk.account.disconnectDirectory", {}).catch(() => {});
+      };
+    }
+    const Ctor = getNative().AccountDirectorySession;
+    if (!Ctor) return () => {};
+    let stopped = false;
+    const sess = new Ctor();
+    try {
+      sess.connect();
+    } catch {
+      return () => {};
+    }
+    void (async () => {
+      while (!stopped) {
+        try {
+          const raw = await sess.nextEvent();
+          const parsed = JSON.parse(raw) as AccountDirectoryEvent;
+          onEvent(parsed);
+        } catch {
+          break;
+        }
+      }
+    })();
+    return () => {
+      stopped = true;
+      sess.disconnect();
+    };
+  },
+};
+
+export const passkeyBridge = {
+  async capability(serverRpId: string): Promise<PasskeyCapability> {
+    if (useHostAccountRpc()) {
+      try {
+        return await host.call<PasskeyCapability>("rsdesk.passkey.capability", { serverRpId });
+      } catch {
+        return {
+          supported: false,
+          prfSupported: false,
+          domainMatched: false,
+          reason: "当前设备未启用系统通行密钥，请使用恢复密钥或扫码加入。",
+        };
+      }
+    }
+    const acct = getNative().RsdeskAccount;
+    if (acct?.passkeyCapability) {
+      try {
+        return JSON.parse(acct.passkeyCapability(serverRpId)) as PasskeyCapability;
+      } catch {
+        // Fall through to explicit unsupported capability when native query fails
+      }
+    }
+    return {
+      supported: false,
+      prfSupported: false,
+      domainMatched: false,
+      reason: "当前本地调试构建未配置通行密钥域名，请使用恢复密钥或扫码加入。",
+    };
+  },
+
+  async register(params: {
+    signalUrl: string;
+    rpId: string;
+    prfEvalFirstB64: string;
+    label: string;
+  }): Promise<PasskeyRegisterResult> {
+    if (useHostAccountRpc()) {
+      return host.call<PasskeyRegisterResult>("rsdesk.passkey.register", params);
+    }
+    const acct = getNative().RsdeskAccount;
+    if (acct?.passkeyRegister) {
+      return JSON.parse(await acct.passkeyRegister(JSON.stringify(params))) as PasskeyRegisterResult;
+    }
+    throw new Error("当前构建未启用系统通行密钥，请使用恢复密钥创建账户");
+  },
+
+  async login(params: {
+    signalUrl: string;
+    rpId: string;
+    prfEvalFirstB64: string;
+    credentialIdB64?: string;
+  }): Promise<PasskeyLoginResult> {
+    if (useHostAccountRpc()) {
+      return host.call<PasskeyLoginResult>("rsdesk.passkey.login", params);
+    }
+    const acct = getNative().RsdeskAccount;
+    if (acct?.passkeyLogin) {
+      return JSON.parse(await acct.passkeyLogin(JSON.stringify(params))) as PasskeyLoginResult;
+    }
+    throw new Error("当前构建未启用系统通行密钥，请使用恢复密钥登录");
   },
 };

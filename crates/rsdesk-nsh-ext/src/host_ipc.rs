@@ -1,7 +1,7 @@
 use std::io::{BufRead as _, BufReader, Write as _};
 #[cfg(unix)]
 use std::os::unix::net::UnixStream;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use serde_json::Value;
 
@@ -15,13 +15,9 @@ pub fn default_data_dir() -> PathBuf {
     PathBuf::from("./rsdesk-data")
 }
 
-pub fn default_socket_path() -> PathBuf {
-    default_data_dir().join("hostd.sock")
-}
-
 #[cfg(unix)]
-pub fn call_hostd(op: Value) -> Result<String, String> {
-    let sock_path = default_socket_path();
+pub fn call_hostd_in_dir(data_dir: &Path, op: Value) -> Result<String, String> {
+    let sock_path = data_dir.join("hostd.sock");
     let mut stream = UnixStream::connect(&sock_path)
         .map_err(|e| format!("host daemon unavailable at {}: {e}", sock_path.display()))?;
     stream
@@ -45,6 +41,20 @@ pub fn call_hostd(op: Value) -> Result<String, String> {
 }
 
 #[cfg(not(unix))]
-pub fn call_hostd(_op: Value) -> Result<String, String> {
+pub fn call_hostd_in_dir(_data_dir: &Path, _op: Value) -> Result<String, String> {
     Err("host daemon UNIX socket is only available on macOS/Unix hosts".into())
+}
+
+#[cfg(unix)]
+pub fn is_hostd_listening_in_dir(data_dir: &Path) -> bool {
+    UnixStream::connect(data_dir.join("hostd.sock")).is_ok()
+}
+
+#[cfg(not(unix))]
+pub fn is_hostd_listening_in_dir(_data_dir: &Path) -> bool {
+    false
+}
+
+pub fn call_hostd(op: Value) -> Result<String, String> {
+    call_hostd_in_dir(&default_data_dir(), op)
 }

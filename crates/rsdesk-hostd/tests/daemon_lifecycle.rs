@@ -394,10 +394,14 @@ async fn fetch_ice_servers_fetches_stun_and_turn_from_signal() {
         turn_urls: vec!["turn:127.0.0.1:3478?transport=udp".into()],
         turn_shared_secret: Some("super-secret-turn".into()),
         turn_ttl_secs: 600,
+        data_dir: None,
+        webauthn: rsdesk_signal::webauthn::WebAuthnConfig::default(),
+        allow_legacy_mode: true,
+        trust_proxy_headers: false,
     };
     let listener = tokio::net::TcpListener::bind(cfg.bind_addr).await.unwrap();
     let addr = listener.local_addr().unwrap();
-    let app = build_router(AppState::new(cfg));
+    let app = build_router(AppState::new(cfg).unwrap());
     let server_task = tokio::spawn(async move {
         axum::serve(listener, app).await.unwrap();
     });
@@ -460,10 +464,14 @@ async fn signaling_loop_enforces_challenge_auth_ice_and_revocation() {
         turn_urls: Vec::new(),
         turn_shared_secret: None,
         turn_ttl_secs: 600,
+        data_dir: None,
+        webauthn: rsdesk_signal::webauthn::WebAuthnConfig::default(),
+        allow_legacy_mode: true,
+        trust_proxy_headers: false,
     };
     let listener = tokio::net::TcpListener::bind(cfg.bind_addr).await.unwrap();
     let addr = listener.local_addr().unwrap();
-    let app = build_router(AppState::new(cfg));
+    let app = build_router(AppState::new(cfg).unwrap());
     let signal_task = tokio::spawn(async move {
         axum::serve(listener, app).await.unwrap();
     });
@@ -553,6 +561,8 @@ async fn signaling_loop_enforces_challenge_auth_ice_and_revocation() {
     let hello = SignalMessage::ConnectHello {
         host_id: "mac-local".into(),
         device_id: "iphone-1".into(),
+        device_cert_json: None,
+        known_revocation_seq: None,
     };
     ctrl_ws
         .send(tokio_tungstenite::tungstenite::Message::Text(
@@ -847,4 +857,111 @@ async fn signaling_loop_enforces_challenge_auth_ice_and_revocation() {
     let _ = pc.close().await;
     loop_task.abort();
     signal_task.abort();
+}
+
+#[tokio::test]
+async fn control_socket_bind_account_persists_binding_and_blocks_legacy_pairing() {
+    use base64::Engine as _;
+    use base64::engine::general_purpose::STANDARD;
+    use rsdesk_core::account::{DeviceCapabilities, DeviceCertParams, DeviceCertificate, OwnerId};
+    use rsdesk_core::auth::{DeviceSubkeyVerifyingKey, MasterIdentity};
+    use rsdesk_hostd::HostDaemonConfig;
+    use rsdesk_hostd::runtime::{
+        ControlSocketRequest, ControlSocketResponse, serve_control_socket,
+    };
+    use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
+    use tokio::net::UnixStream;
+
+    let tmp_dir = std::path::PathBuf::from(format!("/tmp/rsd-ipc-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+    let sock_path = tmp_dir.join("hostd.sock");
+
+    let host_identity = HostIdentity::generate();
+    let host_pubkey_b64 = STANDARD.encode(host_identity.public_key_bytes());
+    let store = LedgerStore::open(&tmp_dir.join("rsdesk.sqlite")).unwrap();
+    let bridge = Arc::new(MockBridge::new(BridgePermissions {
+        screen_recording: true,
+        accessibility: true,
+        screen_locked: false,
+    }));
+    let daemon = Arc::new(Mutex::new(HostDaemon::new(store, host_identity, bridge)));
+    let cfg = HostDaemonConfig {
+        data_dir: tmp_dir.clone(),
+        signal_url: "ws://127.0.0.1:8443/ws".into(),
+        host_id: "mac-local".into(),
+        host_name: "My Mac".into(),
+        bridge_bin: tmp_dir.join("bridge"),
+        helper_bin: tmp_dir.join("helper"),
+    };
+    let sock_clone = sock_path.clone();
+    let server = tokio::spawn(async move {
+        let _ = serve_control_socket(&sock_clone, daemon, cfg).await;
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+
+    let mut stream = UnixStream::connect(&sock_path).await.unwrap();
+    async fn rpc(stream: &mut UnixStream, req: &ControlSocketRequest) -> ControlSocketResponse {
+        let mut line = serde_json::to_string(req).unwrap();
+        line.push('\n');
+        stream.write_all(line.as_bytes()).await.unwrap();
+        let mut buf = String::new();
+        let mut reader = BufReader::new(stream);
+        reader.read_line(&mut buf).await.unwrap();
+        serde_json::from_str(buf.trim()).unwrap()
+    }
+
+    let owner = MasterIdentity::generate();
+    let owner_id = OwnerId::from_owner_pubkey(&owner.public_key_bytes());
+    let valid_cert = DeviceCertificate::sign(
+        &owner,
+        DeviceCertParams {
+            cert_version: 1,
+            device_id: "dev_mac_bound".into(),
+            device_pubkey: DeviceSubkeyVerifyingKey::Ed25519([9u8; 32]),
+            host_pubkey_b64: Some(host_pubkey_b64),
+            platform: DevicePlatform::MacOs,
+            capabilities: DeviceCapabilities {
+                can_be_controlled: true,
+                can_control: true,
+            },
+            issued_at_unix: 1_733_280_000,
+        },
+    );
+
+    let bind_resp = rpc(
+        &mut stream,
+        &ControlSocketRequest::BindAccount {
+            owner_id: owner_id.as_str().to_string(),
+            owner_pubkey_b64: STANDARD.encode(owner.public_key_bytes()),
+            device_id: "dev_mac_bound".into(),
+            signal_url: "wss://signal.example.com/ws".into(),
+            display_name: "工作室 Mac".into(),
+            device_cert_json: serde_json::to_string(&valid_cert).unwrap(),
+            sharing_enabled: true,
+        },
+    )
+    .await;
+    assert!(matches!(bind_resp, ControlSocketResponse::Ack { ok: true }));
+
+    let status_resp = rpc(&mut stream, &ControlSocketRequest::Status).await;
+    match status_resp {
+        ControlSocketResponse::Status(s) => {
+            assert!(s.account_bound);
+            assert_eq!(s.owner_id.as_deref(), Some(owner_id.as_str()));
+            assert_eq!(s.device_id, "dev_mac_bound");
+            assert!(s.sharing_enabled);
+        }
+        other => panic!("expected Status, got {other:?}"),
+    }
+
+    // Legacy 6-digit StartPairing must be blocked once bound to an account
+    let pair_resp = rpc(&mut stream, &ControlSocketRequest::StartPairing).await;
+    assert!(
+        matches!(pair_resp, ControlSocketResponse::Error { ref error } if error == "account_mode_active"),
+        "expected account_mode_active, got {pair_resp:?}"
+    );
+
+    server.abort();
+    let _ = std::fs::remove_dir_all(&tmp_dir);
 }

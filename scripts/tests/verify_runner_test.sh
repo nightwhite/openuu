@@ -266,6 +266,7 @@ VERIFY_SH="$ROOT_DIR/scripts/verify-e2e.sh"
 plan_core="$(bash "$VERIFY_SH" --profile ci-linux-core --plan)"
 printf '%s\n' "$plan_core" | grep -q "^L0:rust-lint$" || fail "ci-linux-core --plan missing L0:rust-lint"
 printf '%s\n' "$plan_core" | grep -q "^L0:rust-unit$" || fail "ci-linux-core --plan missing L0:rust-unit"
+printf '%s\n' "$plan_core" | grep -q "^L0:account-signal-e2e$" || fail "ci-linux-core --plan missing L0:account-signal-e2e"
 printf '%s\n' "$plan_core" | grep -q "^L1:signal-live-smoke$" || fail "ci-linux-core --plan missing L1:signal-live-smoke"
 
 plan_ui="$(bash "$VERIFY_SH" --profile ci-ui --plan)"

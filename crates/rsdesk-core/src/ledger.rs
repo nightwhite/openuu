@@ -1,10 +1,13 @@
 use std::collections::BTreeSet;
 use std::path::Path;
 
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD;
 use rusqlite::{Connection, OptionalExtension as _, params};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+use crate::account::{AccountError, RevocationEvent};
 use crate::protocol::{DevicePlatform, Orientation};
 
 #[derive(Debug, Error)]
@@ -15,6 +18,34 @@ pub enum LedgerError {
     InvalidPlatform(String),
     #[error("invalid orientation value stored in database: {0}")]
     InvalidOrientation(String),
+    #[error("account crypto error: {0}")]
+    Account(#[from] AccountError),
+    #[error("json serialization error: {0}")]
+    Json(#[from] serde_json::Error),
+    #[error("invalid database data: {0}")]
+    InvalidData(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HostAccountBinding {
+    pub owner_id: String,
+    pub owner_pubkey_b64: String,
+    pub device_id: String,
+    pub signal_url: String,
+    pub display_name: String,
+    pub sharing_enabled: bool,
+    pub device_cert_json: String,
+    pub bound_at: i64,
+}
+
+impl HostAccountBinding {
+    pub fn owner_pubkey_bytes(&self) -> Result<[u8; 32], LedgerError> {
+        let raw = STANDARD
+            .decode(&self.owner_pubkey_b64)
+            .map_err(|e| LedgerError::InvalidData(e.to_string()))?;
+        raw.try_into()
+            .map_err(|_| LedgerError::InvalidData("owner_pubkey_b64 must be 32 bytes".into()))
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -182,6 +213,22 @@ impl LedgerStore {
                 was_minimized INT NOT NULL,
                 font_delta INT NOT NULL,
                 deferred_at INT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS host_account_binding (
+                id INT PRIMARY KEY CHECK (id = 1),
+                owner_id TEXT NOT NULL,
+                owner_pubkey_b64 TEXT NOT NULL,
+                device_id TEXT NOT NULL,
+                signal_url TEXT NOT NULL,
+                display_name TEXT NOT NULL,
+                sharing_enabled INT NOT NULL DEFAULT 1,
+                device_cert_json TEXT NOT NULL,
+                bound_at INT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS revocation_events (
+                seq INT PRIMARY KEY,
+                revoked_device_id TEXT NOT NULL,
+                event_json TEXT NOT NULL
             );
             ",
         )?;
@@ -554,6 +601,161 @@ impl LedgerStore {
         )?;
         Ok(())
     }
+
+    pub fn get_host_account_binding(&self) -> Result<Option<HostAccountBinding>, LedgerError> {
+        self.conn
+            .query_row(
+                "SELECT owner_id, owner_pubkey_b64, device_id, signal_url, display_name, sharing_enabled, device_cert_json, bound_at
+                 FROM host_account_binding WHERE id = 1",
+                [],
+                |row| {
+                    Ok(HostAccountBinding {
+                        owner_id: row.get(0)?,
+                        owner_pubkey_b64: row.get(1)?,
+                        device_id: row.get(2)?,
+                        signal_url: row.get(3)?,
+                        display_name: row.get(4)?,
+                        sharing_enabled: row.get::<_, i64>(5)? != 0,
+                        device_cert_json: row.get(6)?,
+                        bound_at: row.get(7)?,
+                    })
+                },
+            )
+            .optional()
+            .map_err(Into::into)
+    }
+
+    pub fn bind_host_account_clearing_legacy(
+        &mut self,
+        binding: &HostAccountBinding,
+    ) -> Result<(), LedgerError> {
+        let existing_owner: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT owner_id FROM host_account_binding WHERE id = 1",
+                [],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let tx = self.conn.transaction()?;
+        tx.execute("DELETE FROM trusted_devices", [])?;
+        if existing_owner.as_deref() != Some(binding.owner_id.as_str()) {
+            tx.execute("DELETE FROM revocation_events", [])?;
+        }
+        tx.execute(
+            "INSERT INTO host_account_binding
+             (id, owner_id, owner_pubkey_b64, device_id, signal_url, display_name, sharing_enabled, device_cert_json, bound_at)
+             VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+             ON CONFLICT(id) DO UPDATE SET
+               owner_id = excluded.owner_id,
+               owner_pubkey_b64 = excluded.owner_pubkey_b64,
+               device_id = excluded.device_id,
+               signal_url = excluded.signal_url,
+               display_name = excluded.display_name,
+               sharing_enabled = excluded.sharing_enabled,
+               device_cert_json = excluded.device_cert_json,
+               bound_at = excluded.bound_at",
+            params![
+                binding.owner_id,
+                binding.owner_pubkey_b64,
+                binding.device_id,
+                binding.signal_url,
+                binding.display_name,
+                i64::from(binding.sharing_enabled),
+                binding.device_cert_json,
+                binding.bound_at,
+            ],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn unbind_host_account(&mut self) -> Result<(), LedgerError> {
+        let tx = self.conn.transaction()?;
+        tx.execute("DELETE FROM host_account_binding", [])?;
+        tx.execute("DELETE FROM revocation_events", [])?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn set_host_sharing_enabled(&mut self, enabled: bool) -> Result<bool, LedgerError> {
+        let affected = self.conn.execute(
+            "UPDATE host_account_binding SET sharing_enabled = ?1 WHERE id = 1",
+            params![i64::from(enabled)],
+        )?;
+        Ok(affected > 0)
+    }
+
+    pub fn update_host_display_name(&mut self, display_name: &str) -> Result<bool, LedgerError> {
+        let trimmed = display_name.trim();
+        let len = trimmed.chars().count();
+        if !(1..=40).contains(&len) {
+            return Err(LedgerError::InvalidData(
+                "display_name must be 1..=40 characters".into(),
+            ));
+        }
+        let affected = self.conn.execute(
+            "UPDATE host_account_binding SET display_name = ?1 WHERE id = 1",
+            params![trimmed],
+        )?;
+        Ok(affected > 0)
+    }
+
+    pub fn apply_revocation_events(
+        &mut self,
+        owner_pubkey: &[u8; 32],
+        events: &[RevocationEvent],
+    ) -> Result<u64, LedgerError> {
+        for ev in events {
+            ev.verify(owner_pubkey)?;
+        }
+        let tx = self.conn.transaction()?;
+        for ev in events {
+            let json = serde_json::to_string(ev)?;
+            tx.execute(
+                "INSERT OR IGNORE INTO revocation_events (seq, revoked_device_id, event_json)
+                 VALUES (?1, ?2, ?3)",
+                params![ev.seq as i64, ev.revoked_device_id, json],
+            )?;
+        }
+        tx.commit()?;
+        self.max_revocation_seq()
+    }
+
+    pub fn list_revocation_events(&self) -> Result<Vec<RevocationEvent>, LedgerError> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT event_json FROM revocation_events ORDER BY seq ASC")?;
+        let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+        let mut out = Vec::new();
+        for row in rows {
+            let ev: RevocationEvent = serde_json::from_str(&row?)?;
+            out.push(ev);
+        }
+        Ok(out)
+    }
+
+    pub fn max_revocation_seq(&self) -> Result<u64, LedgerError> {
+        let max_seq: i64 = self.conn.query_row(
+            "SELECT COALESCE(MAX(seq), 0) FROM revocation_events",
+            [],
+            |row| row.get(0),
+        )?;
+        Ok(max_seq.max(0) as u64)
+    }
+
+    pub fn is_account_device_revoked(&self, device_id: &str) -> Result<bool, LedgerError> {
+        let found = self
+            .conn
+            .query_row(
+                "SELECT 1 FROM revocation_events WHERE revoked_device_id = ?1 LIMIT 1",
+                params![device_id],
+                |_| Ok(true),
+            )
+            .optional()?
+            .unwrap_or(false);
+        Ok(found)
+    }
 }
 
 #[cfg(test)]
@@ -729,5 +931,73 @@ mod tests {
             .unwrap()
             .expect("matching reopened window must dequeue from deferred_windows");
         assert_eq!(restored.orig_x, 10.0);
+    }
+
+    #[test]
+    fn binding_host_account_clears_legacy_trusted_devices_and_tracks_monotonic_revocations() {
+        use crate::account::{
+            DeviceCapabilities, DeviceCertParams, DeviceCertificate, OwnerId, RevocationEvent,
+        };
+        use crate::auth::{DeviceSubkeyVerifyingKey, MasterIdentity};
+        use base64::Engine as _;
+        use base64::engine::general_purpose::STANDARD;
+
+        let mut store = LedgerStore::open_in_memory().unwrap();
+        store
+            .upsert_trusted_device(&TrustedDeviceRecord {
+                device_id: "old-iphone".into(),
+                name: "Old iPhone".into(),
+                platform: DevicePlatform::Ios,
+                pubkey_pem: vec![1, 2, 3],
+                created_at: 100,
+                last_seen_at: 100,
+                revoked: false,
+            })
+            .unwrap();
+        assert_eq!(store.list_trusted_devices().unwrap().len(), 1);
+
+        let owner = MasterIdentity::generate();
+        let owner_id = OwnerId::from_owner_pubkey(&owner.public_key_bytes());
+        let cert = DeviceCertificate::sign(
+            &owner,
+            DeviceCertParams {
+                cert_version: 1,
+                device_id: "dev_mac_1".into(),
+                device_pubkey: DeviceSubkeyVerifyingKey::Ed25519([3u8; 32]),
+                host_pubkey_b64: Some(STANDARD.encode([4u8; 32])),
+                platform: DevicePlatform::MacOs,
+                capabilities: DeviceCapabilities {
+                    can_be_controlled: true,
+                    can_control: true,
+                },
+                issued_at_unix: 100,
+            },
+        );
+        let binding = HostAccountBinding {
+            owner_id: owner_id.as_str().to_string(),
+            owner_pubkey_b64: STANDARD.encode(owner.public_key_bytes()),
+            device_id: "dev_mac_1".into(),
+            signal_url: "wss://signal.example.com/ws".into(),
+            display_name: "Studio Mac".into(),
+            sharing_enabled: true,
+            device_cert_json: serde_json::to_string(&cert).unwrap(),
+            bound_at: 100,
+        };
+        store.bind_host_account_clearing_legacy(&binding).unwrap();
+        assert!(store.list_trusted_devices().unwrap().is_empty());
+        assert_eq!(
+            store.get_host_account_binding().unwrap().unwrap().device_id,
+            "dev_mac_1"
+        );
+
+        let ev1 = RevocationEvent::sign(&owner, 1, "dev_lost".into(), 200);
+        assert_eq!(
+            store
+                .apply_revocation_events(&owner.public_key_bytes(), &[ev1])
+                .unwrap(),
+            1
+        );
+        assert!(store.is_account_device_revoked("dev_lost").unwrap());
+        assert_eq!(store.max_revocation_seq().unwrap(), 1);
     }
 }

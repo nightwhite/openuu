@@ -20,13 +20,17 @@ fn test_config() -> SignalConfig {
         turn_urls: vec!["turns:turn.rsdesk.test:5349?transport=tcp".into()],
         turn_shared_secret: Some("super-secret-coturn-key".into()),
         turn_ttl_secs: 3600,
+        data_dir: None,
+        webauthn: rsdesk_signal::webauthn::WebAuthnConfig::default(),
+        allow_legacy_mode: true,
+        trust_proxy_headers: false,
     }
 }
 
 async fn spawn_server() -> SocketAddr {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
-    let router = build_router(AppState::new(test_config()));
+    let router = build_router(AppState::new(test_config()).unwrap());
     tokio::spawn(async move {
         axum::serve(listener, router).await.unwrap();
     });
@@ -217,6 +221,8 @@ async fn rejects_controller_spoofing_host_responses_and_duplicate_host_hijack() 
             serde_json::to_string(&SignalMessage::ConnectHello {
                 host_id: "mac-studio".into(),
                 device_id: "iphone-17".into(),
+                device_cert_json: None,
+                known_revocation_seq: None,
             })
             .unwrap()
             .into(),

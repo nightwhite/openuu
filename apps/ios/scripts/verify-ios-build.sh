@@ -45,13 +45,17 @@ xcrun --sdk iphoneos swiftc \
   -framework Network \
   -framework CoreTelephony \
   -lc++ \
-  "$IOS_DIR/Sources/RSDeskIOSCore/IOSCore.swift" \
+  "$IOS_DIR"/Sources/RSDeskIOSCore/*.swift \
   "$IOS_DIR"/Sources/RSDeskIOS/*.swift \
   -emit-executable -o "$OUT/RSDesk"
 
 file "$OUT/RSDesk"
 
 if [[ "$RUN_XCODEBUILD" -eq 1 ]]; then
+  PASSKEY_ARGS=()
+  if [[ -n "${RSDESK_PASSKEY_DOMAIN:-}" ]]; then
+    PASSKEY_ARGS+=("RSDESK_PASSKEY_DOMAIN=${RSDESK_PASSKEY_DOMAIN}")
+  fi
   if [[ "$CODESIGNING" == "NO" ]]; then
     xcodebuild \
       -project "$IOS_DIR/RSDesk.xcodeproj" \
@@ -62,6 +66,7 @@ if [[ "$RUN_XCODEBUILD" -eq 1 ]]; then
       CODE_SIGNING_ALLOWED=NO \
       CODE_SIGNING_REQUIRED=NO \
       CODE_SIGN_IDENTITY="" \
+      ${PASSKEY_ARGS[@]+"${PASSKEY_ARGS[@]}"} \
       build
   else
     xcodebuild \
@@ -71,6 +76,7 @@ if [[ "$RUN_XCODEBUILD" -eq 1 ]]; then
       -destination 'generic/platform=iOS' \
       -configuration Debug \
       CODE_SIGNING_ALLOWED=YES \
+      ${PASSKEY_ARGS[@]+"${PASSKEY_ARGS[@]}"} \
       build
   fi
 fi

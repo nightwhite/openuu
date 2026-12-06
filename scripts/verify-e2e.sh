@@ -219,6 +219,11 @@ step_rust_unit() {
   cargo test --manifest-path "$ROOT_DIR/Cargo.toml" --locked --workspace
 }
 
+step_account_signal_e2e() {
+  cargo test --manifest-path "$ROOT_DIR/Cargo.toml" --locked -p rsdesk-signal --test account_flow
+  cargo test --manifest-path "$ROOT_DIR/Cargo.toml" --locked -p rsdesk-hostd --test account_host_flow
+}
+
 step_ext_unit() {
   cargo test --manifest-path "$ROOT_DIR/crates/rsdesk-nsh-ext/Cargo.toml" --locked
 }
@@ -269,6 +274,30 @@ step_signal_live_smoke() {
   port="$(_ephemeral_port)"
   start_supervised_bg sig_pid "$sig_log" \
     env \
+      RSDESK_DATA_DIR="$tmp_dir/account-data" \
+      RSDESK_SIGNAL_BIND="127.0.0.1:$port" \
+      RSDESK_STUN_URLS="stun:127.0.0.1:3478" \
+      RSDESK_TURN_SECRET="smoke-turn-secret" \
+      RSDESK_TURN_URLS="turns:turn.example.com:5349?transport=tcp" \
+      "$ROOT_DIR/target/debug/rsdesk-signal"
+  ACTIVE_BG_PIDS+=("$sig_pid")
+
+  wait_for_condition_or_die "$sig_pid" "rsdesk-signal" "$sig_log" 50 0.1 check_http_ok "http://127.0.0.1:$port/healthz"
+
+  # Default production mode disables legacy /v1/hosts and exposes v2 account metadata.
+  curl -sf --connect-timeout 1 --max-time 5 "http://127.0.0.1:$port/v2/server-info" \
+    | python3 -c "import sys,json; d=json.load(sys.stdin); assert d['protocol_version'] == 2 and d['allow_legacy_mode'] is False, d"
+  local http_legacy_off
+  http_legacy_off="$(curl -s --connect-timeout 1 --max-time 5 -o /dev/null -w '%{http_code}' "http://127.0.0.1:$port/v1/hosts")"
+  test "$http_legacy_off" = "404"
+  stop_bg_clean "$sig_pid"
+
+  # Now exercise explicit legacy-mode smoke compatibility when RSDESK_ALLOW_LEGACY_MODE=1.
+  port="$(_ephemeral_port)"
+  start_supervised_bg sig_pid "$sig_log" \
+    env \
+      RSDESK_DATA_DIR="$tmp_dir/legacy-data" \
+      RSDESK_ALLOW_LEGACY_MODE="1" \
       RSDESK_SIGNAL_BIND="127.0.0.1:$port" \
       RSDESK_STUN_URLS="stun:127.0.0.1:3478" \
       RSDESK_TURN_SECRET="smoke-turn-secret" \
@@ -408,6 +437,8 @@ _start_local_smoke_stack() {
 
   start_supervised_bg SIG_PID "$SMOKE_DIR/signal.log" \
     env \
+      RSDESK_DATA_DIR="$SMOKE_DIR/signal-data" \
+      RSDESK_ALLOW_LEGACY_MODE="1" \
       RSDESK_SIGNAL_BIND="127.0.0.1:$SIGNAL_PORT" \
       RSDESK_STUN_URLS="stun:127.0.0.1:3478" \
       RSDESK_TURN_SECRET="smoke-turn-secret" \
@@ -419,6 +450,7 @@ _start_local_smoke_stack() {
   start_supervised_bg HOSTD_PID "$SMOKE_DIR/hostd.log" \
     env \
       RSDESK_DATA_DIR="$SMOKE_DIR/data" \
+      RSDESK_FORCE_LEGACY_ENV="1" \
       RSDESK_SIGNAL_URL="ws://127.0.0.1:$SIGNAL_PORT/ws" \
       RSDESK_HOST_ID="smoke-mac" \
       RSDESK_HOST_NAME="Smoke Mac" \
@@ -547,6 +579,7 @@ run_step() {
     rust-lint) step_rust_lint ;;
     ext-lint) step_ext_lint ;;
     rust-unit) step_rust_unit ;;
+    account-signal-e2e) step_account_signal_e2e ;;
     ext-unit) step_ext_unit ;;
     ui-verify) step_ui_verify ;;
     swift-macos-unit) step_swift_macos_unit ;;
