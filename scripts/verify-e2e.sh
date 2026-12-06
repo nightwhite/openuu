@@ -161,6 +161,13 @@ ensure_nsh_cli() {
   if [[ ! -x "$NSH_BIN" ]]; then
     cargo build --manifest-path "$ROOT_DIR/reference/nsh/Cargo.toml" --locked -p nsh-cli
   fi
+  # CARGO_TARGET_DIR redirects build output away from the workspace target/ tree
+  # (used by self-hosted CI runners for persistent caching); expose the binary at
+  # the conventional path the rest of this script expects.
+  if [[ ! -x "$NSH_BIN" && -n "${CARGO_TARGET_DIR:-}" && -x "$CARGO_TARGET_DIR/debug/nsh" ]]; then
+    mkdir -p "$(dirname "$NSH_BIN")"
+    ln -sf "$CARGO_TARGET_DIR/debug/nsh" "$NSH_BIN"
+  fi
 }
 
 ensure_bridge_bins() {

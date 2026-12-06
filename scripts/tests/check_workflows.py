@@ -128,45 +128,23 @@ def main() -> int:
         for s in ui_steps
     ), "ui-and-nsh-ext must not run hosted-runner disk cleanup on the self-hosted runner"
 
-    # android-app stays on hosted ubuntu — its disk cleanup contract is unchanged.
-    for linux_nsh_job in ("android-app",):
-        steps = jobs[linux_nsh_job]["steps"]
-        cleanup_idx = next(
-            (
-                i
-                for i, s in enumerate(steps)
-                if "rm -rf" in str(s.get("run", "")) and "/usr/share/dotnet" in str(s.get("run", ""))
-            ),
-            None,
-        )
-        assert cleanup_idx is not None, (
-            f"{linux_nsh_job} missing runner disk-space cleanup step before NSH build"
-        )
-        cleanup_run = str(steps[cleanup_idx].get("run", ""))
-        assert "df -h" in cleanup_run, f"{linux_nsh_job} disk cleanup step should log 'df -h'"
-        for expected_dir in (
-            "/usr/share/dotnet",
-            "/opt/ghc",
-            "/usr/local/.ghcup",
-            "/usr/local/share/boost",
-            "/opt/hostedtoolcache/CodeQL",
-        ):
-            assert expected_dir in cleanup_run, (
-                f"{linux_nsh_job} disk cleanup missing {expected_dir}"
-            )
-        verify_idx = next(
-            i for i, s in enumerate(steps) if "verify-e2e.sh" in str(s.get("run", ""))
-        )
-        assert cleanup_idx < verify_idx, f"{linux_nsh_job} disk cleanup must run before verify-e2e.sh"
-        assert "/usr/local/lib/android" not in cleanup_run, (
-            "android-app disk cleanup must preserve /usr/local/lib/android"
-        )
-        sdk_idx = next(
-            i for i, s in enumerate(steps) if "sdkmanager" in str(s.get("run", ""))
-        )
-        assert cleanup_idx < sdk_idx, (
-            "android-app disk cleanup must run before Android SDK installation"
-        )
+    # android-app also runs on the self-hosted runner with a pre-provisioned SDK at
+    # /opt/android-sdk; it must verify (not install) the SDK and must not run hosted cleanup.
+    android_steps = jobs["android-app"]["steps"]
+    assert not any(
+        "rm -rf" in str(s.get("run", "")) and "/usr/share/dotnet" in str(s.get("run", ""))
+        for s in android_steps
+    ), "android-app must not run hosted-runner disk cleanup on the self-hosted runner"
+    assert not any("sdkmanager" in str(s.get("run", "")) for s in android_steps), (
+        "android-app must not install the SDK per-job; provision it on the runner image instead"
+    )
+    assert any(
+        "/opt/android-sdk" in str(s.get("run", "")) for s in android_steps
+    ), "android-app must verify the pre-provisioned SDK at /opt/android-sdk"
+    android_runs_on = jobs["android-app"].get("runs-on", [])
+    assert "self-hosted" in android_runs_on and "openuu" in android_runs_on, (
+        f"android-app must run on the self-hosted openuu runner, got {android_runs_on}"
+    )
 
     for job_name, job in jobs.items():
         for step in job.get("steps", []):
@@ -181,10 +159,11 @@ def main() -> int:
                             f"target is relative to workspace (use '{ws} -> target')"
                         )
 
-    android_steps = jobs["android-app"]["steps"]
-    java_steps = [s for s in android_steps if str(s.get("uses", "")).startswith("actions/setup-java")]
+    # JDK 17 is pre-provisioned on the runner via apt (openjdk-17), no setup-java step.
+    assert not any(
+        str(s.get("uses", "")).startswith("actions/setup-java") for s in android_steps
+    ), "android-app must use the runner's pre-provisioned JDK, not actions/setup-java"
     gradle_steps = [s for s in android_steps if str(s.get("uses", "")).startswith("gradle/actions/setup-gradle")]
-    assert java_steps and str(java_steps[0].get("with", {}).get("java-version")) == "17", java_steps
     assert gradle_steps and str(gradle_steps[0].get("with", {}).get("gradle-version")) == "8.10.2", gradle_steps
 
     ios_yaml = json.dumps(jobs["ios-app"])

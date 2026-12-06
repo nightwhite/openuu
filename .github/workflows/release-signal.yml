@@ -259,55 +259,29 @@ jobs:
 
   android-app:
     needs: version
-    runs-on: ubuntu-24.04
+    runs-on: [self-hosted, linux, x64, openuu]
     timeout-minutes: 75
+    env:
+      RUSTFLAGS: "-C debuginfo=0"
+      CARGO_TARGET_DIR: /home/ci/ci-target/openuu-release-android
     steps:
       - uses: actions/checkout@v4
         with:
           submodules: true
 
-      - name: Free disk space on runner
+      - name: Add cargo to PATH
+        run: echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+
+      - name: Verify Android SDK platform, build-tools, and NDK
         run: |
           set -euo pipefail
-          df -h /
-          sudo rm -rf \
-            /usr/share/dotnet \
-            /opt/ghc \
-            /usr/local/.ghcup \
-            /usr/local/share/boost \
-            /opt/hostedtoolcache/CodeQL
-          df -h /
-
-      - name: Install bindgen clang dependencies
-        run: sudo apt-get update && sudo apt-get install -y clang libclang-dev
-
-      - uses: actions/setup-java@v4
-        with:
-          distribution: temurin
-          java-version: "17"
-
-      - name: Ensure Android SDK platform, build-tools, and NDK
-        run: |
-          set -euo pipefail
-          SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
-          sdkmanager="$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager"
-          if [[ ! -x "$sdkmanager" ]]; then
-            for cand in "$SDK_ROOT"/cmdline-tools/latest/bin/sdkmanager*; do
-              if [[ -x "$cand" ]]; then
-                sdkmanager="$cand"
-                break
-              fi
-            done
-          fi
-          test -x "$sdkmanager"
-          if [[ ! -f "$SDK_ROOT/platforms/android-35/android.jar" || ! -d "$SDK_ROOT/build-tools/35.0.0" || ! -d "$SDK_ROOT/ndk/27.2.12479018" ]]; then
-            { yes || true; } | "$sdkmanager" "platforms;android-35" "build-tools;35.0.0" "ndk;27.2.12479018" >/dev/null
-          fi
+          SDK_ROOT="/opt/android-sdk"
           test -f "$SDK_ROOT/platforms/android-35/android.jar"
           test -d "$SDK_ROOT/build-tools/35.0.0"
           test -d "$SDK_ROOT/ndk/27.2.12479018"
           echo "ANDROID_HOME=$SDK_ROOT" >> "$GITHUB_ENV"
           echo "ANDROID_NDK_HOME=$SDK_ROOT/ndk/27.2.12479018" >> "$GITHUB_ENV"
+          java -version 2>&1 | head -1
 
       - uses: actions/setup-node@v4
         with:
