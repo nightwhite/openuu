@@ -1,6 +1,10 @@
 name: CI
 
 on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
   workflow_dispatch:
 
 permissions:
@@ -17,10 +21,17 @@ env:
 
 jobs:
   rust-core:
-    runs-on: ubuntu-24.04
+    runs-on: [self-hosted, linux, x64, openuu]
     timeout-minutes: 20
+    env:
+      # target outside workspace: checkout's git clean -ffdx wipes untracked files incl. target/;
+      # runner disk persists across builds. Per-repo dir avoids cargo lock contention.
+      CARGO_TARGET_DIR: /home/ci/ci-target/openuu-core
     steps:
       - uses: actions/checkout@v4
+
+      - name: Add cargo to PATH
+        run: echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
 
       - name: Verify test orchestrator, build scripts, and workflow contracts
         run: |
@@ -32,35 +43,22 @@ jobs:
         with:
           components: rustfmt, clippy
 
-      - uses: Swatinem/rust-cache@v2
-        with:
-          save-if: ${{ github.ref == 'refs/heads/main' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository) }}
-
       - name: Run Rust core lint, unit tests, and signal live smoke
         run: bash scripts/verify-e2e.sh --profile ci-linux-core
 
   ui-and-nsh-ext:
-    runs-on: ubuntu-24.04
+    runs-on: [self-hosted, linux, x64, openuu]
     timeout-minutes: 60
     env:
       RUSTFLAGS: "-C debuginfo=0"
+      CARGO_TARGET_DIR: /home/ci/ci-target/openuu-ui
     steps:
       - uses: actions/checkout@v4
         with:
           submodules: true
 
-      - name: Free disk space on runner
-        run: |
-          set -euo pipefail
-          df -h /
-          sudo rm -rf \
-            /usr/share/dotnet \
-            /usr/local/lib/android \
-            /opt/ghc \
-            /usr/local/.ghcup \
-            /usr/local/share/boost \
-            /opt/hostedtoolcache/CodeQL
-          df -h /
+      - name: Add cargo to PATH
+        run: echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
 
       - name: Install bindgen clang dependencies
         run: sudo apt-get update && sudo apt-get install -y clang libclang-dev pkg-config
@@ -97,7 +95,7 @@ jobs:
         run: bash scripts/verify-e2e.sh --profile ci-ui
 
   signal-container:
-    runs-on: ubuntu-24.04
+    runs-on: [self-hosted, linux, x64, openuu]
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
@@ -139,6 +137,9 @@ jobs:
 
   macos-app:
     needs: [rust-core, ui-and-nsh-ext]
+    # hosted macos-15 bills at 10x on private repos — PR validation only, not every main push;
+    # release matrix covers main-line packaging on tags.
+    if: github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch'
     runs-on: macos-15
     timeout-minutes: 75
     env:
@@ -199,6 +200,7 @@ jobs:
 
   ios-app:
     needs: [rust-core, ui-and-nsh-ext]
+    if: github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch'
     runs-on: macos-15
     timeout-minutes: 75
     steps:
@@ -257,6 +259,8 @@ jobs:
 
   android-app:
     needs: [rust-core, ui-and-nsh-ext]
+    # no Android SDK on self-hosted runners yet; hosted ubuntu only for PR/manual validation
+    if: github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-24.04
     timeout-minutes: 75
     steps:
@@ -368,6 +372,8 @@ jobs:
             echo "| android-app | ${{ needs.android-app.result }} |"
           } >> "$GITHUB_STEP_SUMMARY"
 
+          # platform jobs (macos/ios/android) are skipped on main pushes by design;
+          # only actual failures or cancellations fail the gate.
           for r in \
             "${{ needs.rust-core.result }}" \
             "${{ needs.ui-and-nsh-ext.result }}" \
@@ -375,8 +381,8 @@ jobs:
             "${{ needs.macos-app.result }}" \
             "${{ needs.ios-app.result }}" \
             "${{ needs.android-app.result }}"; do
-            if [[ "$r" != "success" ]]; then
-              echo "Upstream CI job did not succeed (result=$r)" >&2
+            if [[ "$r" != "success" && "$r" != "skipped" ]]; then
+              echo "Upstream CI job failed or cancelled (result=$r)" >&2
               exit 1
             fi
           done

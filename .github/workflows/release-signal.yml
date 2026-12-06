@@ -1,36 +1,95 @@
-name: Release Signal Container
+name: Release
 
+# Tag push v* (e.g. v0.2.0) or manual dispatch → full-platform release build:
+#   - server: static musl binary + GHCR container image (self-hosted runner, mbx warmed)
+#   - macos/ios/android client artifacts (hosted matrix, same build logic as CI)
+#   - GitHub Release with all artifacts attached
+# Cost note: macos-15 hosted minutes bill 10x on private repos — release tags only, never per-push.
 on:
+  push:
+    tags: ["v*"]
   workflow_dispatch:
+    inputs:
+      version:
+        description: Release version without the v prefix (e.g. 0.2.0), required for manual dispatch
+        type: string
+        required: true
 
 permissions:
-  contents: read
+  contents: write
   packages: write
 
 concurrency:
-  group: release-signal-${{ github.ref }}
+  group: release-${{ github.ref }}
   cancel-in-progress: false
 
+env:
+  CARGO_INCREMENTAL: "0"
+  CARGO_TERM_COLOR: always
+
 jobs:
-  publish-signal:
+  version:
     runs-on: ubuntu-24.04
-    timeout-minutes: 25
+    outputs:
+      version: ${{ steps.v.outputs.version }}
+    steps:
+      - id: v
+        run: |
+          set -euo pipefail
+          if [[ "${{ github.event_name }}" == "push" ]]; then
+            ver="${GITHUB_REF_NAME#v}"
+          else
+            ver="${{ inputs.version }}"
+          fi
+          [[ "$ver" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[a-z0-9.]+)?$ ]] || { echo "bad version: $ver" >&2; exit 1; }
+          echo "version=$ver" >> "$GITHUB_OUTPUT"
+          echo "releasing v$ver"
+
+  server:
+    needs: version
+    runs-on: [self-hosted, linux, x64, openuu]
+    timeout-minutes: 40
+    env:
+      CARGO_TARGET_DIR: /home/ci/ci-target/openuu-release-server
+    outputs:
+      version: ${{ needs.version.outputs.version }}
     steps:
       - uses: actions/checkout@v4
 
+      - name: Add cargo to PATH
+        run: echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-linux-musl
+
+      - name: Build static musl server binaries
+        run: |
+          set -euo pipefail
+          cargo build --release --locked -p rsdesk-signal --target x86_64-unknown-linux-musl
+          cargo build --release --locked -p rsdesk-hostd --target x86_64-unknown-linux-musl
+
+      - name: Assemble binary tarball
+        run: |
+          set -euo pipefail
+          ver="${{ needs.version.outputs.version }}"
+          stage="dist/rsdesk-server-v${ver}-linux-amd64"
+          mkdir -p "$stage"
+          cp "$CARGO_TARGET_DIR/x86_64-unknown-linux-musl/release/rsdesk-signal" "$stage/"
+          cp "$CARGO_TARGET_DIR/x86_64-unknown-linux-musl/release/rsdesk-hostd" "$stage/"
+          cp deploy/coturn/signal-account.env.example "$stage/signal.env.example"
+          tar -czf "dist/rsdesk-server-v${ver}-linux-amd64.tar.gz" -C dist "rsdesk-server-v${ver}-linux-amd64"
+          ls -la dist/
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: server-linux-amd64
+          path: dist/rsdesk-server-v*-linux-amd64.tar.gz
+          retention-days: 7
+
       - uses: docker/setup-buildx-action@v3
 
-      - name: Compute GHCR tags
-        id: meta
-        uses: docker/metadata-action@v5
-        with:
-          images: ghcr.io/${{ github.repository_owner }}/rsdesk-signal
-          tags: |
-            type=sha,prefix=sha-
-            type=raw,value=latest,enable=${{ github.ref == format('refs/heads/{0}', github.event.repository.default_branch) }}
-            type=semver,pattern={{version}}
-
-      - name: Build rsdesk-signal for verification
+      - name: Build verification image and probe /healthz
         uses: docker/build-push-action@v6
         with:
           context: .
@@ -39,8 +98,6 @@ jobs:
           load: true
           push: false
           tags: rsdesk-signal:verify
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
 
       - name: Verify /healthz on built container before pushing
         run: |
@@ -49,7 +106,7 @@ jobs:
           trap 'docker rm -f "$cname" >/dev/null 2>&1 || true' EXIT
           docker run -d --name "$cname" -p 127.0.0.1:8443:8443 \
             -e RSDESK_SIGNAL_BIND=0.0.0.0:8443 \
-            -e RSDESK_TURN_SECRET=release-verify-secret \
+            -e RSDESK_TURN_SECRET={{SECRET_iqaus5dy}} \
             -e RSDESK_STUN_URLS=stun:127.0.0.1:3478 \
             rsdesk-signal:verify
           ok=0
@@ -79,6 +136,259 @@ jobs:
           file: deploy/coturn/Dockerfile.signal
           platforms: linux/amd64
           push: true
-          tags: ${{ steps.meta.outputs.tags }}
-          labels: ${{ steps.meta.outputs.labels }}
-          cache-from: type=gha
+          tags: |
+            ghcr.io/nightwhite/rsdesk-signal:v${{ needs.version.outputs.version }}
+            ghcr.io/nightwhite/rsdesk-signal:sha-${{ github.sha }}
+            ghcr.io/nightwhite/rsdesk-signal:latest
+
+  macos-app:
+    needs: version
+    runs-on: macos-15
+    timeout-minutes: 75
+    env:
+      RUSTFLAGS: "-C debuginfo=0"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: true
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: ui/package-lock.json
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            . -> target
+            crates/rsdesk-nsh-ext -> target
+            reference/nsh -> target
+
+      - name: Cache NSH UI Rust workspace target
+        uses: actions/cache@v4
+        with:
+          path: ui/target
+          key: ${{ runner.os }}-${{ github.job }}-nsh-ui-target-${{ hashFiles('crates/rsdesk-nsh-ext/Cargo.lock', 'reference/nsh/Cargo.lock', 'ui/nsh.json') }}
+          restore-keys: |
+            ${{ runner.os }}-${{ github.job }}-nsh-ui-target-
+
+      - name: Cache SwiftPM build directories
+        uses: actions/cache@v4
+        with:
+          path: |
+            bridges/macos-host/.build
+            apps/macos/.build
+          key: ${{ runner.os }}-swiftpm-${{ hashFiles('bridges/macos-host/Package.swift', 'apps/macos/Package.swift') }}
+
+      - name: Install UI dependencies
+        run: npm ci --prefix ui
+
+      - name: Run macOS CI profile
+        run: bash scripts/verify-e2e.sh --profile ci-macos
+
+      - name: Archive RSDesk.app
+        run: tar -czf build/macos/RSDesk-v${{ needs.version.outputs.version }}-macos-arm64.tar.gz -C build/macos RSDesk.app
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: rsdesk-macos-app
+          path: build/macos/RSDesk-v*-macos-arm64.tar.gz
+          retention-days: 7
+
+  ios-app:
+    needs: version
+    runs-on: macos-15
+    timeout-minutes: 75
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: true
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: ui/package-lock.json
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-ios, aarch64-apple-ios-sim
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: reference/nsh -> target
+
+      - name: Cache NSH UI Rust workspace target
+        uses: actions/cache@v4
+        with:
+          path: ui/target
+          key: ${{ runner.os }}-${{ github.job }}-nsh-ui-target-${{ hashFiles('crates/rsdesk-nsh-ext/Cargo.lock', 'reference/nsh/Cargo.lock', 'ui/nsh.json') }}
+          restore-keys: |
+            ${{ runner.os }}-${{ github.job }}-nsh-ui-target-
+
+      - name: Cache iOS WebRTC.xcframework
+        uses: actions/cache@v4
+        with:
+          path: apps/ios/Frameworks/WebRTC.xcframework
+          key: ios-webrtc-dd26ba28fb9c8dbc82f4be3085e8d112a4e2a4e654e1786a9977a748c24c4912
+
+      - name: Install UI dependencies
+        run: npm ci --prefix ui
+
+      - name: Run iOS CI profile (unsigned xcodebuild)
+        run: bash scripts/verify-e2e.sh --profile ci-ios
+
+      - name: Package unsigned iOS .app artifact
+        run: |
+          set -euo pipefail
+          mkdir -p build/ios
+          APP_PATH="$(find "$HOME/Library/Developer/Xcode/DerivedData" -maxdepth 5 -path '*/Build/Products/Debug-iphoneos/RSDesk.app' -print -quit)"
+          test -d "$APP_PATH"
+          tar -czf build/ios/RSDesk-v${{ needs.version.outputs.version }}-ios-unsigned.tar.gz -C "$(dirname "$APP_PATH")" RSDesk.app
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: rsdesk-ios-unsigned
+          path: build/ios/RSDesk-v*-ios-unsigned.tar.gz
+          retention-days: 7
+
+  android-app:
+    needs: version
+    runs-on: ubuntu-24.04
+    timeout-minutes: 75
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: true
+
+      - name: Free disk space on runner
+        run: |
+          set -euo pipefail
+          df -h /
+          sudo rm -rf \
+            /usr/share/dotnet \
+            /opt/ghc \
+            /usr/local/.ghcup \
+            /usr/local/share/boost \
+            /opt/hostedtoolcache/CodeQL
+          df -h /
+
+      - name: Install bindgen clang dependencies
+        run: sudo apt-get update && sudo apt-get install -y clang libclang-dev
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Ensure Android SDK platform, build-tools, and NDK
+        run: |
+          set -euo pipefail
+          SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          sdkmanager="$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager"
+          if [[ ! -x "$sdkmanager" ]]; then
+            for cand in "$SDK_ROOT"/cmdline-tools/latest/bin/sdkmanager*; do
+              if [[ -x "$cand" ]]; then
+                sdkmanager="$cand"
+                break
+              fi
+            done
+          fi
+          test -x "$sdkmanager"
+          if [[ ! -f "$SDK_ROOT/platforms/android-35/android.jar" || ! -d "$SDK_ROOT/build-tools/35.0.0" || ! -d "$SDK_ROOT/ndk/27.2.12479018" ]]; then
+            { yes || true; } | "$sdkmanager" "platforms;android-35" "build-tools;35.0.0" "ndk;27.2.12479018" >/dev/null
+          fi
+          test -f "$SDK_ROOT/platforms/android-35/android.jar"
+          test -d "$SDK_ROOT/build-tools/35.0.0"
+          test -d "$SDK_ROOT/ndk/27.2.12479018"
+          echo "ANDROID_HOME=$SDK_ROOT" >> "$GITHUB_ENV"
+          echo "ANDROID_NDK_HOME=$SDK_ROOT/ndk/27.2.12479018" >> "$GITHUB_ENV"
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: ui/package-lock.json
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android, armv7-linux-androideabi, x86_64-linux-android
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: reference/nsh -> target
+
+      - name: Cache NSH UI Rust workspace target
+        uses: actions/cache@v4
+        with:
+          path: ui/target
+          key: ${{ runner.os }}-${{ github.job }}-nsh-ui-target-${{ hashFiles('crates/rsdesk-nsh-ext/Cargo.lock', 'reference/nsh/Cargo.lock', 'ui/nsh.json') }}
+          restore-keys: |
+            ${{ runner.os }}-${{ github.job }}-nsh-ui-target-
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.10.2"
+
+      - name: Install UI dependencies
+        run: npm ci --prefix ui
+
+      - name: Run Android CI profile
+        run: bash scripts/verify-e2e.sh --profile ci-android
+
+      - name: Rename APK with version
+        run: |
+          set -euo pipefail
+          cp apps/android/app/build/outputs/apk/debug/app-debug.apk \
+            "apps/android/app/build/outputs/apk/debug/RSDesk-v${{ needs.version.outputs.version }}-android-debug.apk"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: rsdesk-android-debug
+          path: apps/android/app/build/outputs/apk/debug/RSDesk-v*-android-debug.apk
+          retention-days: 7
+
+  publish:
+    needs: [version, server, macos-app, ios-app, android-app]
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: "*"
+          merge-multiple: true
+          path: artifacts
+
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          ver="${{ needs.version.outputs.version }}"
+          ls -la artifacts/
+          notes=$(cat <<EOF
+          ## RSDesk v${ver}
+
+          | Artifact | Platform | Notes |
+          |---|---|---|
+          | rsdesk-server-v${ver}-linux-amd64.tar.gz | Linux server | static musl binaries: rsdesk-signal + rsdesk-hostd |
+          | RSDesk-v${ver}-macos-arm64.tar.gz | macOS client | ad-hoc signed; first run: \`xattr -dr com.apple.quarantine RSDesk.app\` or re-sign with your own Apple Development cert |
+          | RSDesk-v${ver}-ios-unsigned.tar.gz | iOS client | unsigned — sign with your own cert before installing |
+          | RSDesk-v${ver}-android-debug.apk | Android client | debug build |
+
+          Server container image: \`ghcr.io/nightwhite/rsdesk-signal:v${ver}\`
+          EOF
+          )
+          gh release create "v${ver}" artifacts/* \
+            --repo nightwhite/openuu \
+            --title "RSDesk v${ver}" \
+            --notes "$notes" \
+            --verify-tag 2>/dev/null || \
+          gh release create "v${ver}" artifacts/* \
+            --repo nightwhite/openuu \
+            --title "RSDesk v${ver}" \
+            --notes "$notes"

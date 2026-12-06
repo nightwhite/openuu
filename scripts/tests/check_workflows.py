@@ -37,13 +37,29 @@ def main() -> int:
     assert ci.get("permissions") == {"contents": "read"}, ci.get("permissions")
     assert ci.get("concurrency", {}).get("cancel-in-progress") is True, ci.get("concurrency")
     on_block = ci.get("on") or ci.get("true")
-    assert isinstance(on_block, dict) and set(on_block.keys()) == {"workflow_dispatch"}, on_block
+    assert isinstance(on_block, dict), on_block
+    assert set(on_block.keys()) == {"push", "pull_request", "workflow_dispatch"}, on_block
+    assert on_block["push"].get("branches") == ["main"], on_block["push"]
+    assert on_block["pull_request"].get("branches") == ["main"], on_block["pull_request"]
 
     jobs = ci["jobs"]
     phase_a = {"rust-core", "ui-and-nsh-ext", "signal-container"}
     phase_b = {"macos-app", "ios-app", "android-app"}
     for name in phase_a | phase_b | {"ci-gate"}:
         assert name in jobs, f"Missing job '{name}' in ci.yml"
+
+    # Linux phase-A jobs run on the self-hosted openuu runners (runner-1/runner-2, PVE VMs);
+    # the heavy platform matrix stays on hosted runners but only for PR/manual validation.
+    for name in phase_a:
+        runs_on = jobs[name].get("runs-on", [])
+        assert "self-hosted" in runs_on and "openuu" in runs_on, (
+            f"{name} must run on [self-hosted, linux, x64, openuu], got {runs_on}"
+        )
+    for name in phase_b:
+        cond = str(jobs[name].get("if", ""))
+        assert "pull_request" in cond, (
+            f"{name} must be gated to pull_request/manual to control hosted-minutes cost, got if={cond!r}"
+        )
 
     for name in phase_b:
         needs = set(jobs[name].get("needs", []))
@@ -104,7 +120,16 @@ def main() -> int:
             f"to override generated ui/.nsh/rust/Cargo.toml per-package debug=true (got {rustflags!r})"
         )
 
-    for linux_nsh_job in ("ui-and-nsh-ext", "android-app"):
+    # ui-and-nsh-ext runs on the persistent self-hosted runner: the hosted-runner
+    # disk-cleanup step does not apply there (and must not delete the shared ci-target cache).
+    ui_steps = jobs["ui-and-nsh-ext"]["steps"]
+    assert not any(
+        "rm -rf" in str(s.get("run", "")) and "/usr/share/dotnet" in str(s.get("run", ""))
+        for s in ui_steps
+    ), "ui-and-nsh-ext must not run hosted-runner disk cleanup on the self-hosted runner"
+
+    # android-app stays on hosted ubuntu — its disk cleanup contract is unchanged.
+    for linux_nsh_job in ("android-app",):
         steps = jobs[linux_nsh_job]["steps"]
         cleanup_idx = next(
             (
@@ -133,20 +158,15 @@ def main() -> int:
             i for i, s in enumerate(steps) if "verify-e2e.sh" in str(s.get("run", ""))
         )
         assert cleanup_idx < verify_idx, f"{linux_nsh_job} disk cleanup must run before verify-e2e.sh"
-        if linux_nsh_job == "ui-and-nsh-ext":
-            assert "/usr/local/lib/android" in cleanup_run, (
-                "ui-and-nsh-ext disk cleanup should remove /usr/local/lib/android"
-            )
-        else:
-            assert "/usr/local/lib/android" not in cleanup_run, (
-                "android-app disk cleanup must preserve /usr/local/lib/android"
-            )
-            sdk_idx = next(
-                i for i, s in enumerate(steps) if "sdkmanager" in str(s.get("run", ""))
-            )
-            assert cleanup_idx < sdk_idx, (
-                "android-app disk cleanup must run before Android SDK installation"
-            )
+        assert "/usr/local/lib/android" not in cleanup_run, (
+            "android-app disk cleanup must preserve /usr/local/lib/android"
+        )
+        sdk_idx = next(
+            i for i, s in enumerate(steps) if "sdkmanager" in str(s.get("run", ""))
+        )
+        assert cleanup_idx < sdk_idx, (
+            "android-app disk cleanup must run before Android SDK installation"
+        )
 
     for job_name, job in jobs.items():
         for step in job.get("steps", []):
@@ -185,11 +205,28 @@ def main() -> int:
 
     rel = load_yaml(".github/workflows/release-signal.yml")
     rel_on = rel.get("on") or rel.get("true")
-    assert isinstance(rel_on, dict) and set(rel_on.keys()) == {"workflow_dispatch"}, rel_on
+    assert isinstance(rel_on, dict), rel_on
+    assert set(rel_on.keys()) == {"push", "workflow_dispatch"}, rel_on
+    assert rel_on["push"].get("tags") == ["v*"], rel_on["push"]
     assert rel.get("permissions", {}).get("packages") == "write", rel.get("permissions")
+    assert rel.get("permissions", {}).get("contents") == "write", rel.get("permissions")
     rel_text = json.dumps(rel)
-    assert "ghcr.io/${{ github.repository_owner }}/rsdesk-signal" in rel_text
+    assert "ghcr.io/nightwhite/rsdesk-signal" in rel_text
     assert "/healthz" in rel_text
+    rel_jobs = rel["jobs"]
+    for name in ("version", "server", "macos-app", "ios-app", "android-app", "publish"):
+        assert name in rel_jobs, f"Missing release job '{name}'"
+    server_runs_on = rel_jobs["server"].get("runs-on", [])
+    assert "self-hosted" in server_runs_on and "openuu" in server_runs_on, (
+        f"release server job must run on the self-hosted openuu runner, got {server_runs_on}"
+    )
+    assert "x86_64-unknown-linux-musl" in json.dumps(rel_jobs["server"]), (
+        "release server job must build static musl binaries"
+    )
+    assert set(rel_jobs["publish"].get("needs", [])) == {
+        "version", "server", "macos-app", "ios-app", "android-app",
+    }, rel_jobs["publish"].get("needs")
+    assert "gh release create" in job_scripts(rel_jobs["publish"]), "publish job must create a GitHub Release"
 
     print("check_workflows.py: ALL PASSED")
     return 0
