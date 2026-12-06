@@ -3,6 +3,19 @@
 
 VERIFY_SUMMARY_ROWS=()
 
+# Resolve a workspace-crate debug binary, honoring CARGO_TARGET_DIR redirects
+# (self-hosted CI runners redirect output for persistent caching; the workspace
+# target/ tree stays empty there). Falls back to the conventional path so
+# builds without the redirect behave exactly as before.
+ws_debug_bin() {
+  local root_dir="$1" name="$2"
+  if [[ -n "${CARGO_TARGET_DIR:-}" && -x "$CARGO_TARGET_DIR/debug/$name" ]]; then
+    printf '%s' "$CARGO_TARGET_DIR/debug/$name"
+  else
+    printf '%s' "$root_dir/target/debug/$name"
+  fi
+}
+
 require_ui_deps() {
   local root_dir="$1"
   local lucide_entry="$root_dir/ui/node_modules/lucide/dist/esm/lucide.mjs"

@@ -286,7 +286,7 @@ step_signal_live_smoke() {
       RSDESK_STUN_URLS="stun:127.0.0.1:3478" \
       RSDESK_TURN_SECRET="smoke-turn-secret" \
       RSDESK_TURN_URLS="turns:turn.example.com:5349?transport=tcp" \
-      "$ROOT_DIR/target/debug/rsdesk-signal"
+      "$(ws_debug_bin "$ROOT_DIR" rsdesk-signal)"
   ACTIVE_BG_PIDS+=("$sig_pid")
 
   wait_for_condition_or_die "$sig_pid" "rsdesk-signal" "$sig_log" 50 0.1 check_http_ok "http://127.0.0.1:$port/healthz"
@@ -309,7 +309,7 @@ step_signal_live_smoke() {
       RSDESK_STUN_URLS="stun:127.0.0.1:3478" \
       RSDESK_TURN_SECRET="smoke-turn-secret" \
       RSDESK_TURN_URLS="turns:turn.example.com:5349?transport=tcp" \
-      "$ROOT_DIR/target/debug/rsdesk-signal"
+      "$(ws_debug_bin "$ROOT_DIR" rsdesk-signal)"
   ACTIVE_BG_PIDS+=("$sig_pid")
 
   wait_for_condition_or_die "$sig_pid" "rsdesk-signal" "$sig_log" 50 0.1 check_http_ok "http://127.0.0.1:$port/healthz"
@@ -450,7 +450,7 @@ _start_local_smoke_stack() {
       RSDESK_STUN_URLS="stun:127.0.0.1:3478" \
       RSDESK_TURN_SECRET="smoke-turn-secret" \
       RSDESK_TURN_URLS="turns:turn.example.com:5349?transport=tcp" \
-      "$ROOT_DIR/target/debug/rsdesk-signal"
+      "$(ws_debug_bin "$ROOT_DIR" rsdesk-signal)"
   ACTIVE_BG_PIDS+=("$SIG_PID")
   wait_for_condition_or_die "$SIG_PID" "rsdesk-signal" "$SMOKE_DIR/signal.log" 50 0.1 check_http_ok "http://127.0.0.1:$SIGNAL_PORT/healthz"
 
@@ -463,7 +463,7 @@ _start_local_smoke_stack() {
       RSDESK_HOST_NAME="Smoke Mac" \
       RSDESK_BRIDGE_BIN="$BRIDGE_BIN_DIR/rsdesk-bridge-host" \
       RSDESK_HELPER_BIN="$BRIDGE_BIN_DIR/rsdesk-helper" \
-      "$ROOT_DIR/target/debug/rsdesk-hostd"
+      "$(ws_debug_bin "$ROOT_DIR" rsdesk-hostd)"
   ACTIVE_BG_PIDS+=("$HOSTD_PID")
   wait_for_condition_or_die "$HOSTD_PID" "rsdesk-hostd" "$SMOKE_DIR/hostd.log" 60 0.1 _check_hostd_ready "$SMOKE_DIR/data/hostd.sock" "$SIGNAL_PORT" "smoke-mac"
 }
@@ -545,7 +545,7 @@ PY
       RSDESK_HOST_NAME="Smoke Mac" \
       RSDESK_BRIDGE_BIN="$BRIDGE_BIN_DIR/rsdesk-bridge-host" \
       RSDESK_HELPER_BIN="$BRIDGE_BIN_DIR/rsdesk-helper" \
-      "$ROOT_DIR/target/debug/rsdesk-hostd"
+      "$(ws_debug_bin "$ROOT_DIR" rsdesk-hostd)"
   ACTIVE_BG_PIDS+=("$HOSTD_PID")
   wait_for_condition_or_die "$HOSTD_PID" "rsdesk-hostd-restart" "$SMOKE_DIR/hostd-restart.log" 60 0.1 _check_hostd_recovered "$SMOKE_DIR/data/hostd.sock" "$SMOKE_DIR/hostd-restart.log"
 
