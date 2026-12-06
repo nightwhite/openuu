@@ -31,7 +31,7 @@ function Root() {
 mount(() => (
   <Window
     id="main"
-    title="RSDesk"
+    title="openuu"
     defaultSize={{ width: 980, height: 680 }}
     minSize={{ width: 760, height: 520 }}
   >

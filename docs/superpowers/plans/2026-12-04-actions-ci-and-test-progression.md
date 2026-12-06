@@ -1,8 +1,8 @@
-# RSDesk GitHub Actions CI/CD & Progressive Testing Implementation Plan
+# openuu GitHub Actions CI/CD & Progressive Testing Implementation Plan
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
-**Goal:** Eliminate RSDesk's private submodule CI blocker, resolve existing Rust fmt/clippy lints, harden platform packaging scripts, refactor `scripts/verify-e2e.sh` into a staged `L0 -> L1 -> L2 -> L3` fail-fast runner, and add full GitHub Actions CI + `rsdesk-signal` GHCR delivery workflows.
+**Goal:** Eliminate openuu's private submodule CI blocker, resolve existing Rust fmt/clippy lints, harden platform packaging scripts, refactor `scripts/verify-e2e.sh` into a staged `L0 -> L1 -> L2 -> L3` fail-fast runner, and add full GitHub Actions CI + `openuu-server` GHCR delivery workflows.
 
 **Architecture:** First bring existing Rust crates into clean `rustfmt` and `clippy -D warnings` compliance and vendor `ui/theme.json` so all `actions/checkout` jobs need only `GITHUB_TOKEN`. Next harden Android/iOS/macOS dependency scripts, extract a testable shell/Python verification library (`scripts/lib/verify_common.sh`, `scripts/lib/ws_register_probe.py`) verified by TDD, rebuild `scripts/verify-e2e.sh` around explicit `--profile` gate matrices, and wire `.github/workflows/{ci,release-signal}.yml` to run fast Ubuntu gates before macOS/iOS/Android jobs.
 
@@ -14,31 +14,31 @@
 
 - **Zero silent fallbacks or skips:** Never fall back to software encoding, never spoof or bypass TCC `check_permissions`, and never exit `0` with `SKIPPED` when a requested target/profile lacks prerequisites.
 - **No `#[allow(clippy::...)]` suppressions:** Resolve existing clippy diagnostics cleanly with zero runtime behavior changes.
-- **Keep `reference/nsh` submodule untouched:** Never run `cargo fmt` inside `crates/rsdesk-nsh-ext` (it traverses into `reference/nsh`); pass explicit paths to `rustfmt --edition 2024`.
+- **Keep `reference/nsh` submodule untouched:** Never run `cargo fmt` inside `crates/openuu-nsh-ext` (it traverses into `reference/nsh`); pass explicit paths to `rustfmt --edition 2024`.
 - **Self-contained checkout:** `ui/` must reference `./theme.json` and `./node_modules/lucide/dist/esm/lucide.mjs` only; `.gitmodules` must contain only `reference/nsh`.
 - **Pinned Rust & Gradle baselines:** Pass `--locked` to all `cargo build`/`cargo test`/`cargo clippy`/`cargo run` calls; pin `gradle/actions/setup-gradle@v4` to `gradle-version: "8.10.2"` (since local host has no JDK/Gradle to generate `gradle-wrapper.jar`).
 - **Two-phase CI cost guard:** `macos-app`, `ios-app`, and `android-app` jobs in `ci.yml` must `needs: [rust-core, ui-and-nsh-ext]`.
 
 ## Review Focus
 
-1. **Immediate child death in `wait_for_condition_or_die`:** If a daemon (`rsdesk-signal` or `rsdesk-hostd`) crashes immediately on startup, polling must abort on the first dead-PID check (<0.5s) and print the daemon log instead of waiting out the full timeout — pinned in Task 4 (`verify_runner_test.sh`).
+1. **Immediate child death in `wait_for_condition_or_die`:** If a daemon (`openuu-server` or `openuu-hostd`) crashes immediately on startup, polling must abort on the first dead-PID check (<0.5s) and print the daemon log instead of waiting out the full timeout — pinned in Task 4 (`verify_runner_test.sh`).
 2. **RFC 6455 framing & clean teardown in `ws_register_probe.py`:** Must send valid masked client WebSocket frames (`FIN|0x1`, `MASK=1`), decode arbitrary-length server frames (including >125 byte JSON payloads), hold registration alive via `--ready-file`, and exit cleanly on `SIGTERM` — pinned in Task 4 (`verify_runner_test.sh`).
 3. **Android missing-SDK failure & `--no-dev` idempotency (`build-android-deps.sh`):** Calling `build-android-deps.sh` without `ANDROID_HOME`/`ANDROID_SDK_ROOT` must exit non-zero unless `--ui-only` is passed, and passing `--no-dev` must stay idempotent with the new default — pinned in Task 3.
 4. **Missing `ui/node_modules/lucide` preflight:** Clean checkouts without `npm ci --prefix ui` must fail immediately at preflight with actionable `npm ci --prefix ui` instructions across `verify-e2e.sh` and platform packaging scripts — pinned in Task 3 & Task 4.
-5. **Submodule isolation during `crates/rsdesk-nsh-ext` formatting checks:** `ext-lint` must pass `rustfmt --edition 2024 --check` on explicit `crates/rsdesk-nsh-ext/` source paths so `git -C reference/nsh status --porcelain` stays completely clean — pinned in Task 1 & Task 5.
+5. **Submodule isolation during `crates/openuu-nsh-ext` formatting checks:** `ext-lint` must pass `rustfmt --edition 2024 --check` on explicit `crates/openuu-nsh-ext/` source paths so `git -C reference/nsh status --porcelain` stays completely clean — pinned in Task 1 & Task 5.
 
 ---
 
-### Task 1: Format & Fix Clippy Diagnostics Across Workspace & `rsdesk-nsh-ext`
+### Task 1: Format & Fix Clippy Diagnostics Across Workspace & `openuu-nsh-ext`
 
 **Files:**
-- Modify: `crates/rsdesk-core/src/{auth.rs,ledger.rs,protocol.rs,session.rs,virtual_display.rs}`
-- Modify: `crates/rsdesk-signal/src/{lib.rs,main.rs}` and `crates/rsdesk-signal/tests/signal_flow.rs`
-- Modify: `crates/rsdesk-hostd/src/{bridge_ipc.rs,lib.rs,webrtc_peer.rs}` and `crates/rsdesk-hostd/tests/daemon_lifecycle.rs`
-- Modify: `crates/rsdesk-nsh-ext/{build.rs,src/{client.rs,host_ipc.rs,lib.rs,mac_ffi.rs,video_view.rs},tests/exports.rs,examples/loopback_smoke.rs}`
+- Modify: `crates/openuu-core/src/{auth.rs,ledger.rs,protocol.rs,session.rs,virtual_display.rs}`
+- Modify: `crates/openuu-server/src/{lib.rs,main.rs}` and `crates/openuu-server/tests/signal_flow.rs`
+- Modify: `crates/openuu-hostd/src/{bridge_ipc.rs,lib.rs,webrtc_peer.rs}` and `crates/openuu-hostd/tests/daemon_lifecycle.rs`
+- Modify: `crates/openuu-nsh-ext/{build.rs,src/{client.rs,host_ipc.rs,lib.rs,mac_ffi.rs,video_view.rs},tests/exports.rs,examples/loopback_smoke.rs}`
 
 **Interfaces:**
-- Consumes: Existing `Cargo.lock` & `crates/rsdesk-nsh-ext/Cargo.lock` (do not modify lockfiles).
+- Consumes: Existing `Cargo.lock` & `crates/openuu-nsh-ext/Cargo.lock` (do not modify lockfiles).
 - Produces: Clean `cargo fmt --check`, explicit `rustfmt --edition 2024 --check`, and `cargo clippy --locked --all-targets -- -D warnings` gates on both workspaces.
 
 - [ ] **Step 1: Verify current lint failures (RED)**
@@ -48,38 +48,38 @@ Run:
 cargo fmt --manifest-path Cargo.toml --all -- --check
 cargo clippy --manifest-path Cargo.toml --locked --workspace --all-targets -- -D warnings
 ```
-Expected: FAIL with formatting diffs and `collapsible_if` / `manual_div_ceil` in `rsdesk-core`.
+Expected: FAIL with formatting diffs and `collapsible_if` / `manual_div_ceil` in `openuu-core`.
 
 - [ ] **Step 2: Apply formatting cleanly without touching `reference/nsh`**
 
 Run:
 ```bash
 cargo fmt --manifest-path Cargo.toml --all
-rustfmt --edition 2024 crates/rsdesk-nsh-ext/build.rs crates/rsdesk-nsh-ext/src/*.rs crates/rsdesk-nsh-ext/tests/*.rs crates/rsdesk-nsh-ext/examples/*.rs
+rustfmt --edition 2024 crates/openuu-nsh-ext/build.rs crates/openuu-nsh-ext/src/*.rs crates/openuu-nsh-ext/tests/*.rs crates/openuu-nsh-ext/examples/*.rs
 ```
 
-- [ ] **Step 3: Fix all clippy diagnostics across `rsdesk-core`, `rsdesk-signal`, `rsdesk-hostd`, and `rsdesk-nsh-ext`**
+- [ ] **Step 3: Fix all clippy diagnostics across `openuu-core`, `openuu-server`, `openuu-hostd`, and `openuu-nsh-ext`**
 
 Apply strictly mechanical/idiomatic fixes with zero behavior changes and zero `#[allow]`:
-- `crates/rsdesk-core/src/session.rs:239`: collapse `if let SessionState::GracePeriod { ... } = self.state && now_ms >= expires_at_ms`.
-- `crates/rsdesk-core/src/virtual_display.rs:44`: replace `(w + 1) / 2` with `w.div_ceil(2)`.
-- `crates/rsdesk-signal/src/lib.rs:255`: collapse nested `if let Some(existing)` + `if !existing.tx...`.
-- `crates/rsdesk-hostd/src/bridge_ipc.rs`: collapse lines `137`, `147`; replace `.unwrap_or_else(|| json!(false))` at lines `337`, `362`, `391`, `403`, `413` with `.unwrap_or(Value::Bool(false))` (avoids `unnecessary_lazy_evaluations` for constant constructor).
-- `crates/rsdesk-hostd/src/webrtc_peer.rs`: introduce private `struct OfferContext { daemon, media_rx, host_id, device_id, out_tx, peer_alive, audio_enabled, telemetry }` so `accept_webrtc_offer(offer_sdp: String, ice_servers: Vec<RTCIceServer>, ctx: OfferContext)` takes 3 arguments; iterate `for report in stats.reports.values()` at line `256`; collapse nested `if`/`if let` blocks at lines `234`, `257`, `261`, `266`, `482`, `528`, `635`, `709`, `714`, `720`.
-- `crates/rsdesk-hostd/tests/daemon_lifecycle.rs`: replace `assert_eq!(..., false)` with `assert!(!...)` at lines `316-317`; collapse nested `if` at line `619`.
-- `crates/rsdesk-nsh-ext/src/client.rs`: collapse nested `if` blocks at lines `151`, `565-566`, `787`, `791`; iterate `for report in stats.reports.values()` at line `786`.
-- Re-run clippy after fixing `rsdesk-core` to catch and fix any remaining target-gated warnings if present, then re-run `cargo fmt` / `rustfmt --edition 2024`.
+- `crates/openuu-core/src/session.rs:239`: collapse `if let SessionState::GracePeriod { ... } = self.state && now_ms >= expires_at_ms`.
+- `crates/openuu-core/src/virtual_display.rs:44`: replace `(w + 1) / 2` with `w.div_ceil(2)`.
+- `crates/openuu-server/src/lib.rs:255`: collapse nested `if let Some(existing)` + `if !existing.tx...`.
+- `crates/openuu-hostd/src/bridge_ipc.rs`: collapse lines `137`, `147`; replace `.unwrap_or_else(|| json!(false))` at lines `337`, `362`, `391`, `403`, `413` with `.unwrap_or(Value::Bool(false))` (avoids `unnecessary_lazy_evaluations` for constant constructor).
+- `crates/openuu-hostd/src/webrtc_peer.rs`: introduce private `struct OfferContext { daemon, media_rx, host_id, device_id, out_tx, peer_alive, audio_enabled, telemetry }` so `accept_webrtc_offer(offer_sdp: String, ice_servers: Vec<RTCIceServer>, ctx: OfferContext)` takes 3 arguments; iterate `for report in stats.reports.values()` at line `256`; collapse nested `if`/`if let` blocks at lines `234`, `257`, `261`, `266`, `482`, `528`, `635`, `709`, `714`, `720`.
+- `crates/openuu-hostd/tests/daemon_lifecycle.rs`: replace `assert_eq!(..., false)` with `assert!(!...)` at lines `316-317`; collapse nested `if` at line `619`.
+- `crates/openuu-nsh-ext/src/client.rs`: collapse nested `if` blocks at lines `151`, `565-566`, `787`, `791`; iterate `for report in stats.reports.values()` at line `786`.
+- Re-run clippy after fixing `openuu-core` to catch and fix any remaining target-gated warnings if present, then re-run `cargo fmt` / `rustfmt --edition 2024`.
 
 - [ ] **Step 4: Run all lint and unit test gates (GREEN)**
 
 Run:
 ```bash
 cargo fmt --manifest-path Cargo.toml --all -- --check
-rustfmt --edition 2024 --check crates/rsdesk-nsh-ext/build.rs crates/rsdesk-nsh-ext/src/*.rs crates/rsdesk-nsh-ext/tests/*.rs crates/rsdesk-nsh-ext/examples/*.rs
+rustfmt --edition 2024 --check crates/openuu-nsh-ext/build.rs crates/openuu-nsh-ext/src/*.rs crates/openuu-nsh-ext/tests/*.rs crates/openuu-nsh-ext/examples/*.rs
 cargo clippy --manifest-path Cargo.toml --locked --workspace --all-targets -- -D warnings
-cargo clippy --manifest-path crates/rsdesk-nsh-ext/Cargo.toml --locked --all-targets -- -D warnings
+cargo clippy --manifest-path crates/openuu-nsh-ext/Cargo.toml --locked --all-targets -- -D warnings
 cargo test --manifest-path Cargo.toml --locked --workspace
-cargo test --manifest-path crates/rsdesk-nsh-ext/Cargo.toml --locked
+cargo test --manifest-path crates/openuu-nsh-ext/Cargo.toml --locked
 test -z "$(git -C reference/nsh status --porcelain)"
 ```
 Expected: All commands exit `0` with zero warnings and clean `reference/nsh`.
@@ -159,7 +159,7 @@ git commit -m "chore: vendor UI theme and drop private nsh-coss submodule"
 - Consumes: `ui/node_modules/lucide/dist/esm/lucide.mjs`, `Cargo.lock`, `reference/nsh/Cargo.lock`
 - Produces:
   - `apps/android/scripts/build-android-deps.sh [--no-dev|--with-dev] [--ui-only]`
-  - `apps/ios/scripts/verify-ios-build.sh [--xcode]` (reads `RSDESK_IOS_XCODEBUILD=0|1`, `RSDESK_IOS_CODESIGNING=NO|YES` default `NO`)
+  - `apps/ios/scripts/verify-ios-build.sh [--xcode]` (reads `OPENUU_IOS_XCODEBUILD=0|1`, `OPENUU_IOS_CODESIGNING=NO|YES` default `NO`)
   - `apps/macos/scripts/package-macos.sh` (fails fast on missing `lucide` or missing bundle artifacts; uses `--locked`)
 
 - [ ] **Step 1: Write failing script contract tests in `scripts/tests/build_scripts_test.sh` (RED)**
@@ -168,7 +168,7 @@ Write `scripts/tests/build_scripts_test.sh` asserting:
 1. All modified scripts (`package-macos.sh`, `build-android-deps.sh`, `build-ios-deps.sh`) pass `--locked` to every `cargo build` / `cargo run` call and explicitly check `ui/node_modules/lucide/dist/esm/lucide.mjs`.
 2. Running `env -u ANDROID_HOME -u ANDROID_SDK_ROOT bash apps/android/scripts/build-android-deps.sh` fails non-zero with `"ANDROID_HOME"` in stderr (unless `--ui-only` is passed), and `--no-dev` is accepted idempotently alongside `--with-dev`.
 3. Passing an unknown flag to `build-android-deps.sh` or `verify-ios-build.sh` exits non-zero.
-4. `verify-ios-build.sh` supports `--xcode` and `RSDESK_IOS_CODESIGNING=NO` (`CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY=""`) without silently skipping when `--xcode` is passed.
+4. `verify-ios-build.sh` supports `--xcode` and `OPENUU_IOS_CODESIGNING=NO` (`CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY=""`) without silently skipping when `--xcode` is passed.
 
 Run: `bash scripts/tests/build_scripts_test.sh`
 Expected: FAIL (current scripts lack `--locked`, `--ui-only`, `--xcode`, and silently skip `nsh.aar`).
@@ -177,8 +177,8 @@ Expected: FAIL (current scripts lack `--locked`, `--ui-only`, `--xcode`, and sil
 
 - **`apps/macos/scripts/package-macos.sh`:**
   - Verify `[[ -f "$ROOT_DIR/ui/node_modules/lucide/dist/esm/lucide.mjs" ]]` up front; exit 1 with `Run 'npm ci --prefix ui' first` if absent.
-  - Add `--locked` to `cargo build --manifest-path "$ROOT_DIR/reference/nsh/Cargo.toml" --locked -p nsh-cli` and both `rsdesk-hostd` `cargo build` lines.
-  - Assert `RSDesk`, `rsdesk-hostd`, `rsdesk-bridge-host`, `rsdesk-helper` are executable and `dev.rsdesk.hostd.plist.template` exists before signing.
+  - Add `--locked` to `cargo build --manifest-path "$ROOT_DIR/reference/nsh/Cargo.toml" --locked -p nsh-cli` and both `openuu-hostd` `cargo build` lines.
+  - Assert `openuu`, `openuu-hostd`, `openuu-bridge-host`, `openuu-helper` are executable and `dev.openuu.hostd.plist.template` exists before signing.
 - **`apps/android/scripts/build-android-deps.sh`:**
   - Parse `--no-dev` (default behavior, accepted idempotently), `--with-dev`, `--ui-only`, rejecting unknown flags exit 2.
   - Check `ui/node_modules/lucide/dist/esm/lucide.mjs` up front.
@@ -187,9 +187,9 @@ Expected: FAIL (current scripts lack `--locked`, `--ui-only`, `--xcode`, and sil
 - **`apps/ios/scripts/build-ios-deps.sh`:**
   - Check `ui/node_modules/lucide/dist/esm/lucide.mjs` up front; pass `--locked` to `cargo run` (`xtask ios-embed`) and `cargo build` (`nsh-cli`).
 - **`apps/ios/scripts/verify-ios-build.sh`:**
-  - Parse `--xcode` (or `RSDESK_IOS_XCODEBUILD=1`), rejecting unknown flags exit 2.
+  - Parse `--xcode` (or `OPENUU_IOS_XCODEBUILD=1`), rejecting unknown flags exit 2.
   - Keep plain invocation running `swift test` + `xcrun --sdk iphoneos swiftc` check only.
-  - When `--xcode` / `RSDESK_IOS_XCODEBUILD=1` is enabled, read `RSDESK_IOS_CODESIGNING="${RSDESK_IOS_CODESIGNING:-NO}"`; for `NO`, run `xcodebuild -project "$IOS_DIR/RSDesk.xcodeproj" -scheme RSDesk -sdk iphoneos -destination 'generic/platform=iOS' -configuration Debug CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" build`; for `YES`, run `CODE_SIGNING_ALLOWED=YES`; for any other value, fail exit 2. Never print `SKIPPED`.
+  - When `--xcode` / `OPENUU_IOS_XCODEBUILD=1` is enabled, read `OPENUU_IOS_CODESIGNING="${OPENUU_IOS_CODESIGNING:-NO}"`; for `NO`, run `xcodebuild -project "$IOS_DIR/openuu.xcodeproj" -scheme openuu -sdk iphoneos -destination 'generic/platform=iOS' -configuration Debug CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" build`; for `YES`, run `CODE_SIGNING_ALLOWED=YES`; for any other value, fail exit 2. Never print `SKIPPED`.
 
 - [ ] **Step 3: Re-run `scripts/tests/build_scripts_test.sh` and `package-macos.sh` (GREEN)**
 
@@ -288,13 +288,13 @@ Expected: FAIL (`scripts/verify-e2e.sh` does not yet support `--profile` / `--pl
 - [ ] **Step 2: Refactor `scripts/verify-e2e.sh`**
 
 Source `scripts/lib/verify_common.sh` and implement each discrete step function:
-- **Preflight & `L0`:** `preflight_ui` (`require_ui_deps`), `preflight_android` (assert `ANDROID_HOME`/`ANDROID_SDK_ROOT`, `ui/node_modules/lucide`, and executable `apps/android/gradlew` or `gradle` on `PATH`), `rust-lint` (`cargo fmt --check` + `cargo clippy --locked --workspace --all-targets -- -D warnings`), `ext-lint` (`rustfmt --edition 2024 --check` on explicit `crates/rsdesk-nsh-ext` files + `cargo clippy --manifest-path crates/rsdesk-nsh-ext/Cargo.toml --locked --all-targets -- -D warnings`), `rust-unit`, `ext-unit`, `ui-verify` (builds `nsh-cli --locked` if absent, runs `nsh check ui` & `nsh test ui`), `swift-macos-unit`, `swift-ios-unit`.
+- **Preflight & `L0`:** `preflight_ui` (`require_ui_deps`), `preflight_android` (assert `ANDROID_HOME`/`ANDROID_SDK_ROOT`, `ui/node_modules/lucide`, and executable `apps/android/gradlew` or `gradle` on `PATH`), `rust-lint` (`cargo fmt --check` + `cargo clippy --locked --workspace --all-targets -- -D warnings`), `ext-lint` (`rustfmt --edition 2024 --check` on explicit `crates/openuu-nsh-ext` files + `cargo clippy --manifest-path crates/openuu-nsh-ext/Cargo.toml --locked --all-targets -- -D warnings`), `rust-unit`, `ext-unit`, `ui-verify` (builds `nsh-cli --locked` if absent, runs `nsh check ui` & `nsh test ui`), `swift-macos-unit`, `swift-ios-unit`.
 - **`L1`:**
-  - `signal-live-smoke`: builds `rsdesk-signal --locked`, starts with `start_supervised_bg`, polls `/healthz` with `wait_for_condition_or_die`, checks `/v1/ice-config` 403 without `host_id`, runs `ws_register_probe.py` against `/ws`, verifies `/v1/hosts` & `/v1/ice-config?user=smoke&host_id=smoke-mac`, stops cleanly with `stop_bg_clean`.
-  - `bridge-ipc-contract`: builds `rsdesk-bridge-host`, executes `--check-permissions`, validates JSON contains boolean keys `screenRecording`, `accessibility`, `screenLocked` (does not require `true`).
+  - `signal-live-smoke`: builds `openuu-server --locked`, starts with `start_supervised_bg`, polls `/healthz` with `wait_for_condition_or_die`, checks `/v1/ice-config` 403 without `host_id`, runs `ws_register_probe.py` against `/ws`, verifies `/v1/hosts` & `/v1/ice-config?user=smoke&host_id=smoke-mac`, stops cleanly with `stop_bg_clean`.
+  - `bridge-ipc-contract`: builds `openuu-bridge-host`, executes `--check-permissions`, validates JSON contains boolean keys `screenRecording`, `accessibility`, `screenLocked` (does not require `true`).
   - `signal-docker-smoke` (when `--with-docker`): builds `deploy/coturn/Dockerfile.signal`, starts ephemeral container, probes `/healthz`, cleans up container on `EXIT`.
-- **`L2`:** `package-macos`, `ios-build` (`build-ios-deps.sh` + `RSDESK_IOS_CODESIGNING=NO bash apps/ios/scripts/verify-ios-build.sh --xcode`), `android-build` (`build-android-deps.sh --no-dev` + assert `nsh.aar` & `assets/nsh` + `(cd apps/android && "$GRADLE_BIN" --no-daemon testDebugUnitTest assembleDebug)` + assert `app-debug.apk`).
-- **`L3` (`local-mac` + `--with-coturn`):** `hardware-encode-selftest`, `permissions-strict-true` (requires all `screenRecording == true`, `accessibility == true`, `screenLocked == false`), `real-loopback-smoke` (supervised `rsdesk-signal` + `rsdesk-hostd` + `loopback_smoke`), `sigkill-ledger-recovery` (intentional `kill -9` + restart + `"recovered"` log check), `coturn-live-probe` (fails if neither `turnserver` nor running Docker daemon exists).
+- **`L2`:** `package-macos`, `ios-build` (`build-ios-deps.sh` + `OPENUU_IOS_CODESIGNING=NO bash apps/ios/scripts/verify-ios-build.sh --xcode`), `android-build` (`build-android-deps.sh --no-dev` + assert `nsh.aar` & `assets/nsh` + `(cd apps/android && "$GRADLE_BIN" --no-daemon testDebugUnitTest assembleDebug)` + assert `app-debug.apk`).
+- **`L3` (`local-mac` + `--with-coturn`):** `hardware-encode-selftest`, `permissions-strict-true` (requires all `screenRecording == true`, `accessibility == true`, `screenLocked == false`), `real-loopback-smoke` (supervised `openuu-server` + `openuu-hostd` + `loopback_smoke`), `sigkill-ledger-recovery` (intentional `kill -9` + restart + `"recovered"` log check), `coturn-live-probe` (fails if neither `turnserver` nor running Docker daemon exists).
 - **Traps & Summary:** `ERR` trap dumps all active smoke logs; `EXIT` trap cleans temp dir and stops background PIDs cleanly via `stop_bg_clean` (zero `Killed: 9`); prints final Markdown stage table and appends to `$GITHUB_STEP_SUMMARY` if set.
 
 - [ ] **Step 3: Run self-tests and real local verification profiles (GREEN)**
@@ -318,7 +318,7 @@ git commit -m "refactor: implement staged L0-L3 progressive verification runner"
 
 ---
 
-### Task 6: Add GitHub Actions CI & `rsdesk-signal` GHCR Release Workflows
+### Task 6: Add GitHub Actions CI & `openuu-server` GHCR Release Workflows
 
 **Files:**
 - Create: `.github/workflows/ci.yml`
@@ -326,10 +326,10 @@ git commit -m "refactor: implement staged L0-L3 progressive verification runner"
 - Create: `scripts/tests/check_workflows.py`
 
 **Interfaces:**
-- Consumes: `scripts/tests/verify_runner_test.sh`, `scripts/verify-e2e.sh`, `deploy/coturn/Dockerfile.signal`, `ui/package-lock.json`, `Cargo.lock`, `crates/rsdesk-nsh-ext/Cargo.lock`, `reference/nsh/Cargo.lock`
+- Consumes: `scripts/tests/verify_runner_test.sh`, `scripts/verify-e2e.sh`, `deploy/coturn/Dockerfile.signal`, `ui/package-lock.json`, `Cargo.lock`, `crates/openuu-nsh-ext/Cargo.lock`, `reference/nsh/Cargo.lock`
 - Produces:
   - `.github/workflows/ci.yml`: Phase A (`rust-core`, `ui-and-nsh-ext`, `signal-container`) -> Phase B (`macos-app`, `ios-app`, `android-app` with `needs: [rust-core, ui-and-nsh-ext]`) -> Phase C (`ci-gate` `if: always()`)
-  - `.github/workflows/release-signal.yml`: builds & `/healthz`-verifies `linux/amd64` `rsdesk-signal` container and pushes to `ghcr.io/${{ github.repository_owner }}/rsdesk-signal`
+  - `.github/workflows/release-signal.yml`: builds & `/healthz`-verifies `linux/amd64` `openuu-server` container and pushes to `ghcr.io/${{ github.repository_owner }}/openuu-server`
 
 - [ ] **Step 1: Write failing workflow contract test in `scripts/tests/check_workflows.py` (RED)**
 
@@ -338,7 +338,7 @@ Write `scripts/tests/check_workflows.py` (parsing YAML to JSON via stdlib `ruby 
 2. `ci.yml` defines `permissions: contents: read`, concurrency cancellation, Phase A jobs (`rust-core`, `ui-and-nsh-ext`, `signal-container`), Phase B jobs (`macos-app`, `ios-app`, `android-app`) each declaring `needs: [rust-core, ui-and-nsh-ext]`, and `ci-gate` depending on all 6 jobs with `if: always()`.
 3. Every `--profile <name>` passed in `ci.yml` is accepted by `bash scripts/verify-e2e.sh --profile <name> --plan`.
 4. `rust-core` runs `scripts/tests/verify_runner_test.sh`; `ui-and-nsh-ext` and `macos-app` include `rustfmt` & `clippy` toolchain components; `android-app` pins `gradle/actions/setup-gradle@v4` `gradle-version: "8.10.2"` and `java-version: "17"`; `ios-app` caches `WebRTC.xcframework` by SHA256 `dd26ba28fb9c8dbc82f4be3085e8d112a4e2a4e654e1786a9977a748c24c4912`.
-5. `release-signal.yml` grants `packages: write` and verifies `/healthz` before pushing to `ghcr.io/${{ github.repository_owner }}/rsdesk-signal`.
+5. `release-signal.yml` grants `packages: write` and verifies `/healthz` before pushing to `ghcr.io/${{ github.repository_owner }}/openuu-server`.
 
 Run: `python3 scripts/tests/check_workflows.py`
 Expected: FAIL (`.github/workflows/ci.yml` does not exist yet).
@@ -360,5 +360,5 @@ Expected: `check_workflows.py` exits `0` (and `actionlint`, if present, passes w
 
 ```bash
 git add .github/workflows/ci.yml .github/workflows/release-signal.yml scripts/tests/check_workflows.py
-git commit -m "ci: add multi-platform CI gates and rsdesk-signal GHCR release workflow"
+git commit -m "ci: add multi-platform CI gates and openuu-server GHCR release workflow"
 ```

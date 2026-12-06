@@ -2,13 +2,13 @@
 import PackageDescription
 
 let package = Package(
-    name: "RSDeskIOSCore",
+    name: "OpenuuIOSCore",
     platforms: [.iOS(.v15), .macOS(.v14)],
     products: [
-        .library(name: "RSDeskIOSCore", targets: ["RSDeskIOSCore"]),
+        .library(name: "OpenuuIOSCore", targets: ["OpenuuIOSCore"]),
     ],
     targets: [
-        .target(name: "RSDeskIOSCore"),
-        .testTarget(name: "RSDeskIOSTests", dependencies: ["RSDeskIOSCore"]),
+        .target(name: "OpenuuIOSCore"),
+        .testTarget(name: "OpenuuIOSTests", dependencies: ["OpenuuIOSCore"]),
     ]
 )

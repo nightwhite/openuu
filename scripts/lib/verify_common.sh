@@ -134,7 +134,7 @@ emit_summary_markdown() {
   done
   printf '\n%s\n' "$table"
   if [[ -n "$summary_file" ]]; then
-    printf '\n### RSDesk Verification Summary\n%s\n' "$table" >> "$summary_file"
+    printf '\n### openuu Verification Summary\n%s\n' "$table" >> "$summary_file"
   fi
 }
 

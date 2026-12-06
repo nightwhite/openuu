@@ -11,7 +11,7 @@
 
     <application
         android:allowBackup="false"
-        android:label="RSDesk"
+        android:label="openuu"
         android:networkSecurityConfig="@xml/network_security_config"
         android:supportsRtl="true">
         <activity
@@ -27,7 +27,7 @@
                 <action android:name="android.intent.action.VIEW" />
                 <category android:name="android.intent.category.DEFAULT" />
                 <category android:name="android.intent.category.BROWSABLE" />
-                <data android:scheme="rsdesk" />
+                <data android:scheme="openuu" />
             </intent-filter>
         </activity>
     </application>

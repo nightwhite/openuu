@@ -127,7 +127,7 @@ function WideWorkspace() {
       >
         <View style={{ gap: 8 }}>
           <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
-            <Text style={{ fontSize: 17, fontWeight: "700" }}>RSDesk</Text>
+            <Text style={{ fontSize: 17, fontWeight: "700" }}>openuu</Text>
             <Button variant="outline" onPress={() => screen.set("account_security")}>
               账户与安全
             </Button>
@@ -328,7 +328,7 @@ function MobileWorkspace() {
             <View style={{ gap: 16 }}>
               <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
                 <View style={{ gap: 2 }}>
-                  <Text style={{ fontSize: 20, fontWeight: "700" }}>RSDesk</Text>
+                  <Text style={{ fontSize: 20, fontWeight: "700" }}>openuu</Text>
                   <Text class="text-muted-foreground" style={{ fontSize: 12 }}>
                     {st ? `账户 ${st.ownerShortId}` : ""}
                   </Text>

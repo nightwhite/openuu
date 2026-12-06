@@ -1,14 +1,14 @@
 {
-  "name": "RSDesk",
-  "id": "dev.rsdesk.app",
+  "name": "openuu",
+  "id": "dev.openuu.app",
   "version": "0.1.0",
   "appearance": "system",
   "theme": "./theme.json",
-  "rust": "../crates/rsdesk-nsh-ext",
+  "rust": "../crates/openuu-nsh-ext",
   "capabilities": {
     "application": true,
     "windows": true,
-    "host": ["rsdesk.*"]
+    "host": ["openuu.*"]
   },
   "resolve": {
     "alias": {

@@ -1,9 +1,9 @@
 [workspace]
 resolver = "3"
 members = [
-    "crates/rsdesk-core",
-    "crates/rsdesk-signal",
-    "crates/rsdesk-hostd",
+    "crates/openuu-core",
+    "crates/openuu-server",
+    "crates/openuu-hostd",
 ]
 
 [workspace.package]

@@ -2,7 +2,7 @@ import { host, nativeModule } from "nsh";
 
 export type FormFactor = "phone" | "tablet" | "desktop";
 
-export interface NativeRsdeskAuth {
+export interface NativeOpenuuAuth {
   createWalletSecret(): string;
   importWalletSecret(secret: string): string;
   parsePairingQr(uri: string): string;
@@ -28,7 +28,7 @@ export interface NativeHostControl {
   authorizeOwner(reason: string): Promise<boolean>;
 }
 
-export interface NativeRsdeskSession {
+export interface NativeOpenuuSession {
   readonly streamId: string;
   readonly stateJson: string;
   readonly hostId: string;
@@ -49,7 +49,7 @@ export interface NativeRsdeskSession {
   onState(listener: (stateJson: string) => void): void;
 }
 
-export interface NativeRsdeskAccount {
+export interface NativeOpenuuAccount {
   loadLocalState(): string;
   probeServerInfo(signalUrl: string): Promise<string>;
   registerWithRecoveryKey(signalUrl: string, deviceName: string, recoverySecretOpt: string): Promise<string>;
@@ -78,11 +78,11 @@ export interface NativeAccountDirectorySession {
   nextEvent(): Promise<string>;
 }
 
-export interface NativeRsdeskModule {
-  RsdeskAuth: NativeRsdeskAuth;
-  RsdeskAccount?: NativeRsdeskAccount;
+export interface NativeOpenuuModule {
+  OpenuuAuth: NativeOpenuuAuth;
+  OpenuuAccount?: NativeOpenuuAccount;
   HostControl: NativeHostControl;
-  RsdeskSession: new (hostId: string) => NativeRsdeskSession;
+  OpenuuSession: new (hostId: string) => NativeOpenuuSession;
   AccountDirectorySession?: new () => NativeAccountDirectorySession;
 }
 
@@ -241,53 +241,53 @@ export function isEmbeddedMobileHost(): boolean {
   return plat === "ios" || plat === "ipad_os" || plat === "ipados" || plat === "android";
 }
 
-let cachedNative: NativeRsdeskModule | null = null;
-function getNative(): NativeRsdeskModule {
+let cachedNative: NativeOpenuuModule | null = null;
+function getNative(): NativeOpenuuModule {
   if (cachedNative) return cachedNative;
-  cachedNative = nativeModule<NativeRsdeskModule>("rsdesk/native");
+  cachedNative = nativeModule<NativeOpenuuModule>("openuu/native");
   return cachedNative;
 }
 
-export const rsdeskBridge = {
+export const openuuBridge = {
   isEmbeddedMobile: isEmbeddedMobileHost,
 
   async createWalletSecret(): Promise<string> {
     if (isEmbeddedMobileHost()) {
-      const res = await host.call<{ secret: string }>("rsdesk.createWalletSecret", {});
+      const res = await host.call<{ secret: string }>("openuu.createWalletSecret", {});
       return res.secret;
     }
-    return getNative().RsdeskAuth.createWalletSecret();
+    return getNative().OpenuuAuth.createWalletSecret();
   },
 
   async importWalletSecret(secret: string): Promise<string> {
     if (isEmbeddedMobileHost()) {
-      const res = await host.call<{ pubkeyB64: string }>("rsdesk.importWalletSecret", { secret });
+      const res = await host.call<{ pubkeyB64: string }>("openuu.importWalletSecret", { secret });
       return res.pubkeyB64;
     }
-    return getNative().RsdeskAuth.importWalletSecret(secret);
+    return getNative().OpenuuAuth.importWalletSecret(secret);
   },
 
   async parsePairingQr(uri: string): Promise<ParsedQrPayload> {
     if (isEmbeddedMobileHost()) {
-      return host.call<ParsedQrPayload>("rsdesk.parsePairingQr", { uri });
+      return host.call<ParsedQrPayload>("openuu.parsePairingQr", { uri });
     }
-    return JSON.parse(getNative().RsdeskAuth.parsePairingQr(uri)) as ParsedQrPayload;
+    return JSON.parse(getNative().OpenuuAuth.parsePairingQr(uri)) as ParsedQrPayload;
   },
 
   async scanQr(): Promise<string> {
-    const res = await host.call<{ uri: string }>("rsdesk.scanQr", {});
+    const res = await host.call<{ uri: string }>("openuu.scanQr", {});
     return res.uri;
   },
 
   async listOnlineHosts(signalUrl: string): Promise<Array<{ host_id: string; host_name: string; host_pubkey_b64: string }>> {
     if (isEmbeddedMobileHost()) {
       const res = await host.call<Array<{ host_id: string; host_name: string; host_pubkey_b64: string }>>(
-        "rsdesk.listOnlineHosts",
+        "openuu.listOnlineHosts",
         { signalUrl },
       );
       return Array.isArray(res) ? res : [];
     }
-    const raw = await getNative().RsdeskAuth.listOnlineHosts(signalUrl);
+    const raw = await getNative().OpenuuAuth.listOnlineHosts(signalUrl);
     const parsed = JSON.parse(raw);
     return Array.isArray(parsed) ? parsed : [];
   },
@@ -301,9 +301,9 @@ export const rsdeskBridge = {
     deviceName: string;
   }): Promise<PairedHostResult> {
     if (isEmbeddedMobileHost()) {
-      return host.call<PairedHostResult>("rsdesk.pair", opts);
+      return host.call<PairedHostResult>("openuu.pair", opts);
     }
-    const nat = getNative().RsdeskAuth;
+    const nat = getNative().OpenuuAuth;
     const pubkeyB64 = nat.ensureControllerPubkey("");
     let targetHostId = opts.hostId;
     let targetHostName = opts.hostName ?? opts.hostId;
@@ -370,7 +370,7 @@ export const rsdeskBridge = {
         connect(viewportJson: string, config?: SessionConnectionConfig) {
           currentViewport = viewportJson;
           void host
-            .call("rsdesk.attachSession", {
+            .call("openuu.attachSession", {
               signalUrl: config?.signalUrl ?? "",
               hostId,
               deviceId: config?.deviceId ?? "mobile-device",
@@ -383,26 +383,26 @@ export const rsdeskBridge = {
             .catch(() => {});
         },
         disconnect() {
-          void host.call("rsdesk.disconnectSession", {}).catch(() => {});
+          void host.call("openuu.disconnectSession", {}).catch(() => {});
         },
         sendPointerMove(x: number, y: number) {
-          void host.post("rsdesk.sendPointer", { type: "mouse_move", x, y });
+          void host.post("openuu.sendPointer", { type: "mouse_move", x, y });
         },
         sendWheel(dx: number, dy: number, precise: boolean) {
-          void host.post("rsdesk.sendPointer", { type: "wheel", dx, dy, precise });
+          void host.post("openuu.sendPointer", { type: "wheel", dx, dy, precise });
         },
         sendMouseButton(x: number, y: number, button: "left" | "right", down?: boolean) {
           if (down === undefined) {
             void host
-              .call("rsdesk.sendControl", { type: "mouse_button", x, y, button, action: "down" })
+              .call("openuu.sendControl", { type: "mouse_button", x, y, button, action: "down" })
               .catch(() => {});
             void host
-              .call("rsdesk.sendControl", { type: "mouse_button", x, y, button, action: "up" })
+              .call("openuu.sendControl", { type: "mouse_button", x, y, button, action: "up" })
               .catch(() => {});
             return;
           }
           void host
-            .call("rsdesk.sendControl", {
+            .call("openuu.sendControl", {
               type: "mouse_button",
               x,
               y,
@@ -413,25 +413,25 @@ export const rsdeskBridge = {
         },
         sendKey(keyCode: number, modifiers: number) {
           void host
-            .call("rsdesk.sendControl", { type: "key_event", key_code: keyCode, modifiers, action: "down" })
+            .call("openuu.sendControl", { type: "key_event", key_code: keyCode, modifiers, action: "down" })
             .catch(() => {});
           void host
-            .call("rsdesk.sendControl", { type: "key_event", key_code: keyCode, modifiers, action: "up" })
+            .call("openuu.sendControl", { type: "key_event", key_code: keyCode, modifiers, action: "up" })
             .catch(() => {});
         },
         sendTextCommit(text: string) {
-          void host.call("rsdesk.sendControl", { type: "text_commit", text }).catch(() => {});
+          void host.call("openuu.sendControl", { type: "text_commit", text }).catch(() => {});
         },
         sendClipboard(text: string) {
-          void host.call("rsdesk.sendControl", { type: "clipboard_text", text }).catch(() => {});
+          void host.call("openuu.sendControl", { type: "clipboard_text", text }).catch(() => {});
         },
         setAudioEnabled(enabled: boolean) {
-          void host.call("rsdesk.sendControl", { type: "audio_control", enabled }).catch(() => {});
+          void host.call("openuu.sendControl", { type: "audio_control", enabled }).catch(() => {});
         },
         setShortcutPassthrough(_enabled: boolean) {},
         switchWindow(windowId: number, fontDelta: number) {
           void host
-            .call("rsdesk.sendControl", {
+            .call("openuu.sendControl", {
               type: "switch_window",
               window_id: windowId,
               font_delta: fontDelta,
@@ -440,16 +440,16 @@ export const rsdeskBridge = {
         },
         restorePhysicalDisplay() {
           void host
-            .call("rsdesk.sendControl", { type: "restore_physical_display", display_id: null })
+            .call("openuu.sendControl", { type: "restore_physical_display", display_id: null })
             .catch(() => {});
         },
         focusIme(focused: boolean) {
-          void host.call("rsdesk.focusIme", { focused }).catch(() => {});
+          void host.call("openuu.focusIme", { focused }).catch(() => {});
         },
       };
     }
 
-    const nativeSess = new (getNative().RsdeskSession)(hostId);
+    const nativeSess = new (getNative().OpenuuSession)(hostId);
     let stopped = false;
     return {
       streamId: nativeSess.streamId,
@@ -534,23 +534,23 @@ export const accountBridge = {
     if (useHostAccountRpc()) {
       try {
         return await host.call<{ signedIn: boolean; state: AccountState | null }>(
-          "rsdesk.account.loadLocalState",
+          "openuu.account.loadLocalState",
           {},
         );
       } catch {
         return { signedIn: false, state: null };
       }
     }
-    const acct = getNative().RsdeskAccount;
+    const acct = getNative().OpenuuAccount;
     if (!acct) return { signedIn: false, state: null };
     return JSON.parse(acct.loadLocalState()) as { signedIn: boolean; state: AccountState | null };
   },
 
   async probeServer(signalUrl: string): Promise<ServerInfo> {
     if (useHostAccountRpc()) {
-      return host.call<ServerInfo>("rsdesk.account.probeServer", { signalUrl });
+      return host.call<ServerInfo>("openuu.account.probeServer", { signalUrl });
     }
-    const acct = getNative().RsdeskAccount;
+    const acct = getNative().OpenuuAccount;
     if (!acct) throw new Error("当前版本不支持账户连接");
     return JSON.parse(await acct.probeServerInfo(signalUrl)) as ServerInfo;
   },
@@ -562,11 +562,11 @@ export const accountBridge = {
   ): Promise<{ recoverySecret: string; state: AccountState }> {
     if (useHostAccountRpc()) {
       return host.call<{ recoverySecret: string; state: AccountState }>(
-        "rsdesk.account.registerWithRecoveryKey",
+        "openuu.account.registerWithRecoveryKey",
         { signalUrl, deviceName, recoverySecretOpt },
       );
     }
-    const raw = await getNative().RsdeskAccount!.registerWithRecoveryKey(
+    const raw = await getNative().OpenuuAccount!.registerWithRecoveryKey(
       signalUrl,
       deviceName,
       recoverySecretOpt,
@@ -580,13 +580,13 @@ export const accountBridge = {
     recoverySecret: string,
   ): Promise<{ state: AccountState }> {
     if (useHostAccountRpc()) {
-      return host.call<{ state: AccountState }>("rsdesk.account.loginWithRecoveryKey", {
+      return host.call<{ state: AccountState }>("openuu.account.loginWithRecoveryKey", {
         signalUrl,
         deviceName,
         recoverySecret,
       });
     }
-    const raw = await getNative().RsdeskAccount!.loginWithRecoveryKey(
+    const raw = await getNative().OpenuuAccount!.loginWithRecoveryKey(
       signalUrl,
       deviceName,
       recoverySecret,
@@ -601,9 +601,9 @@ export const accountBridge = {
     state: AccountState;
   }> {
     if (useHostAccountRpc()) {
-      return host.call("rsdesk.account.completePasskeyRegister", params);
+      return host.call("openuu.account.completePasskeyRegister", params);
     }
-    const raw = await getNative().RsdeskAccount!.completePasskeyRegister(JSON.stringify(params));
+    const raw = await getNative().OpenuuAccount!.completePasskeyRegister(JSON.stringify(params));
     return JSON.parse(raw);
   },
 
@@ -616,98 +616,98 @@ export const accountBridge = {
     vaultWrap?: unknown;
   }> {
     if (useHostAccountRpc()) {
-      return host.call("rsdesk.account.completePasskeyLogin", params);
+      return host.call("openuu.account.completePasskeyLogin", params);
     }
-    const raw = await getNative().RsdeskAccount!.completePasskeyLogin(JSON.stringify(params));
+    const raw = await getNative().OpenuuAccount!.completePasskeyLogin(JSON.stringify(params));
     return JSON.parse(raw);
   },
 
   async createQrEnrollment(): Promise<{ qrUri: string; slotId: string; expiresAt: number }> {
     if (useHostAccountRpc()) {
-      return host.call("rsdesk.account.createQrEnrollment", {});
+      return host.call("openuu.account.createQrEnrollment", {});
     }
-    const raw = await getNative().RsdeskAccount!.createQrEnrollmentSession();
+    const raw = await getNative().OpenuuAccount!.createQrEnrollmentSession();
     return JSON.parse(raw);
   },
 
   async joinViaQr(qrUri: string, deviceName: string): Promise<{ state: AccountState }> {
     if (useHostAccountRpc()) {
-      return host.call("rsdesk.account.joinViaQr", { qrUri, deviceName });
+      return host.call("openuu.account.joinViaQr", { qrUri, deviceName });
     }
-    const raw = await getNative().RsdeskAccount!.joinViaQrEnrollment(qrUri, deviceName);
+    const raw = await getNative().OpenuuAccount!.joinViaQrEnrollment(qrUri, deviceName);
     return JSON.parse(raw);
   },
 
   async enableLocalMacSharing(enabled: boolean): Promise<AccountState> {
     if (useHostAccountRpc()) {
-      return host.call("rsdesk.account.enableLocalMacSharing", { enabled });
+      return host.call("openuu.account.enableLocalMacSharing", { enabled });
     }
-    const raw = await getNative().RsdeskAccount!.enableLocalMacSharing(enabled);
+    const raw = await getNative().OpenuuAccount!.enableLocalMacSharing(enabled);
     return JSON.parse(raw);
   },
 
   async renameDevice(deviceId: string, newName: string): Promise<AccountDevice> {
     if (useHostAccountRpc()) {
-      return host.call("rsdesk.account.renameDevice", { deviceId, newName });
+      return host.call("openuu.account.renameDevice", { deviceId, newName });
     }
-    const raw = await getNative().RsdeskAccount!.renameDevice(deviceId, newName);
+    const raw = await getNative().OpenuuAccount!.renameDevice(deviceId, newName);
     return JSON.parse(raw);
   },
 
   async revokeDevice(deviceId: string): Promise<{ ok: boolean; seq: number; revokedDeviceId: string }> {
     if (useHostAccountRpc()) {
-      return host.call("rsdesk.account.revokeDevice", { deviceId });
+      return host.call("openuu.account.revokeDevice", { deviceId });
     }
-    const raw = await getNative().RsdeskAccount!.revokeDevice(deviceId);
+    const raw = await getNative().OpenuuAccount!.revokeDevice(deviceId);
     return JSON.parse(raw);
   },
 
   async listPasskeys(): Promise<PasskeyItem[]> {
     if (useHostAccountRpc()) {
-      const res = await host.call<{ passkeys?: PasskeyItem[] }>("rsdesk.account.listPasskeys", {});
+      const res = await host.call<{ passkeys?: PasskeyItem[] }>("openuu.account.listPasskeys", {});
       return Array.isArray(res?.passkeys) ? res.passkeys : [];
     }
-    const raw = await getNative().RsdeskAccount!.listPasskeys();
+    const raw = await getNative().OpenuuAccount!.listPasskeys();
     const parsed = JSON.parse(raw) as { passkeys?: PasskeyItem[] };
     return Array.isArray(parsed.passkeys) ? parsed.passkeys : [];
   },
 
   async deletePasskey(credIdB64: string): Promise<boolean> {
     if (useHostAccountRpc()) {
-      const res = await host.call<{ deleted?: boolean }>("rsdesk.account.deletePasskey", { credIdB64 });
+      const res = await host.call<{ deleted?: boolean }>("openuu.account.deletePasskey", { credIdB64 });
       return Boolean(res?.deleted ?? true);
     }
-    return getNative().RsdeskAccount!.deletePasskey(credIdB64);
+    return getNative().OpenuuAccount!.deletePasskey(credIdB64);
   },
 
   async signOutLocalDevice(): Promise<boolean> {
     if (useHostAccountRpc()) {
-      const res = await host.call<{ ok?: boolean }>("rsdesk.account.signOut", {});
+      const res = await host.call<{ ok?: boolean }>("openuu.account.signOut", {});
       return Boolean(res?.ok ?? true);
     }
-    return getNative().RsdeskAccount!.signOutLocalDevice();
+    return getNative().OpenuuAccount!.signOutLocalDevice();
   },
 
   async exportRecoverySecret(): Promise<string> {
     if (useHostAccountRpc()) {
       const res = await host.call<{ recoverySecret: string }>(
-        "rsdesk.account.exportRecoverySecret",
+        "openuu.account.exportRecoverySecret",
         {},
       );
       return res.recoverySecret;
     }
-    return getNative().RsdeskAccount!.exportRecoverySecret();
+    return getNative().OpenuuAccount!.exportRecoverySecret();
   },
 
   async verifyHostCert(deviceCertJson: string, expectedDeviceId: string): Promise<string> {
     if (useHostAccountRpc()) {
-      const res = await host.call<{ hostPubkeyB64: string }>("rsdesk.account.verifyHostCert", {
+      const res = await host.call<{ hostPubkeyB64: string }>("openuu.account.verifyHostCert", {
         deviceCertJson,
         expectedDeviceId,
       });
       return res.hostPubkeyB64;
     }
-    return getNative().RsdeskAccount!.verifyHostCertAndExtractPubkey(
+    return getNative().OpenuuAccount!.verifyHostCertAndExtractPubkey(
       deviceCertJson,
       expectedDeviceId,
     );
@@ -715,9 +715,9 @@ export const accountBridge = {
 
   startDirectoryStream(onEvent: (ev: AccountDirectoryEvent) => void): () => void {
     if (useHostAccountRpc()) {
-      void host.call("rsdesk.account.connectDirectory", {}).catch(() => {});
+      void host.call("openuu.account.connectDirectory", {}).catch(() => {});
       return () => {
-        void host.call("rsdesk.account.disconnectDirectory", {}).catch(() => {});
+        void host.call("openuu.account.disconnectDirectory", {}).catch(() => {});
       };
     }
     const Ctor = getNative().AccountDirectorySession;
@@ -751,7 +751,7 @@ export const passkeyBridge = {
   async capability(serverRpId: string): Promise<PasskeyCapability> {
     if (useHostAccountRpc()) {
       try {
-        return await host.call<PasskeyCapability>("rsdesk.passkey.capability", { serverRpId });
+        return await host.call<PasskeyCapability>("openuu.passkey.capability", { serverRpId });
       } catch {
         return {
           supported: false,
@@ -761,7 +761,7 @@ export const passkeyBridge = {
         };
       }
     }
-    const acct = getNative().RsdeskAccount;
+    const acct = getNative().OpenuuAccount;
     if (acct?.passkeyCapability) {
       try {
         return JSON.parse(acct.passkeyCapability(serverRpId)) as PasskeyCapability;
@@ -784,9 +784,9 @@ export const passkeyBridge = {
     label: string;
   }): Promise<PasskeyRegisterResult> {
     if (useHostAccountRpc()) {
-      return host.call<PasskeyRegisterResult>("rsdesk.passkey.register", params);
+      return host.call<PasskeyRegisterResult>("openuu.passkey.register", params);
     }
-    const acct = getNative().RsdeskAccount;
+    const acct = getNative().OpenuuAccount;
     if (acct?.passkeyRegister) {
       return JSON.parse(await acct.passkeyRegister(JSON.stringify(params))) as PasskeyRegisterResult;
     }
@@ -800,9 +800,9 @@ export const passkeyBridge = {
     credentialIdB64?: string;
   }): Promise<PasskeyLoginResult> {
     if (useHostAccountRpc()) {
-      return host.call<PasskeyLoginResult>("rsdesk.passkey.login", params);
+      return host.call<PasskeyLoginResult>("openuu.passkey.login", params);
     }
-    const acct = getNative().RsdeskAccount;
+    const acct = getNative().OpenuuAccount;
     if (acct?.passkeyLogin) {
       return JSON.parse(await acct.passkeyLogin(JSON.stringify(params))) as PasskeyLoginResult;
     }

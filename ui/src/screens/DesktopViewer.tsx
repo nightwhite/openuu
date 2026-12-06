@@ -10,7 +10,7 @@ import {
   toggleRemoteAudio,
 } from "../state/sessionStore";
 
-const RsdeskVideo = nativeComponent<{ streamId: string }>("rsdesk.video", {
+const OpenuuVideo = nativeComponent<{ streamId: string }>("openuu.video", {
   props: ["streamId"],
 });
 
@@ -144,7 +144,7 @@ export function DesktopViewer() {
         </View>
       </View>
 
-      <RsdeskVideo streamId={streamId} style={{ flex: 1 }} />
+      <OpenuuVideo streamId={streamId} style={{ flex: 1 }} />
     </View>
   );
 }

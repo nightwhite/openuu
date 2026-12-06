@@ -172,8 +172,8 @@ ensure_nsh_cli() {
 
 ensure_bridge_bins() {
   if [[ -z "$BRIDGE_BIN_DIR" ]]; then
-    swift build --package-path "$ROOT_DIR/bridges/macos-host" --product rsdesk-bridge-host
-    swift build --package-path "$ROOT_DIR/bridges/macos-host" --product rsdesk-helper
+    swift build --package-path "$ROOT_DIR/bridges/macos-host" --product openuu-bridge-host
+    swift build --package-path "$ROOT_DIR/bridges/macos-host" --product openuu-helper
     BRIDGE_BIN_DIR="$(swift build --package-path "$ROOT_DIR/bridges/macos-host" --show-bin-path)"
   fi
 }
@@ -215,11 +215,11 @@ step_rust_lint() {
 
 step_ext_lint() {
   rustfmt --edition 2024 --check \
-    "$ROOT_DIR"/crates/rsdesk-nsh-ext/build.rs \
-    "$ROOT_DIR"/crates/rsdesk-nsh-ext/src/*.rs \
-    "$ROOT_DIR"/crates/rsdesk-nsh-ext/tests/*.rs \
-    "$ROOT_DIR"/crates/rsdesk-nsh-ext/examples/*.rs
-  cargo clippy --manifest-path "$ROOT_DIR/crates/rsdesk-nsh-ext/Cargo.toml" --locked --all-targets -- -D warnings
+    "$ROOT_DIR"/crates/openuu-nsh-ext/build.rs \
+    "$ROOT_DIR"/crates/openuu-nsh-ext/src/*.rs \
+    "$ROOT_DIR"/crates/openuu-nsh-ext/tests/*.rs \
+    "$ROOT_DIR"/crates/openuu-nsh-ext/examples/*.rs
+  cargo clippy --manifest-path "$ROOT_DIR/crates/openuu-nsh-ext/Cargo.toml" --locked --all-targets -- -D warnings
 }
 
 step_rust_unit() {
@@ -227,12 +227,12 @@ step_rust_unit() {
 }
 
 step_account_signal_e2e() {
-  cargo test --manifest-path "$ROOT_DIR/Cargo.toml" --locked -p rsdesk-signal --test account_flow
-  cargo test --manifest-path "$ROOT_DIR/Cargo.toml" --locked -p rsdesk-hostd --test account_host_flow
+  cargo test --manifest-path "$ROOT_DIR/Cargo.toml" --locked -p openuu-server --test account_flow
+  cargo test --manifest-path "$ROOT_DIR/Cargo.toml" --locked -p openuu-hostd --test account_host_flow
 }
 
 step_ext_unit() {
-  cargo test --manifest-path "$ROOT_DIR/crates/rsdesk-nsh-ext/Cargo.toml" --locked
+  cargo test --manifest-path "$ROOT_DIR/crates/openuu-nsh-ext/Cargo.toml" --locked
 }
 
 step_ui_verify() {
@@ -269,7 +269,7 @@ _check_hostd_recovered() {
 }
 
 step_signal_live_smoke() {
-  cargo build --manifest-path "$ROOT_DIR/Cargo.toml" --locked -p rsdesk-signal
+  cargo build --manifest-path "$ROOT_DIR/Cargo.toml" --locked -p openuu-server
   local tmp_dir port sig_log ws_log ready_file sig_pid ws_pid
   tmp_dir="$(mktemp -d)"
   ACTIVE_TMP_DIRS+=("$tmp_dir")
@@ -281,15 +281,15 @@ step_signal_live_smoke() {
   port="$(_ephemeral_port)"
   start_supervised_bg sig_pid "$sig_log" \
     env \
-      RSDESK_DATA_DIR="$tmp_dir/account-data" \
-      RSDESK_SIGNAL_BIND="127.0.0.1:$port" \
-      RSDESK_STUN_URLS="stun:127.0.0.1:3478" \
-      RSDESK_TURN_SECRET="smoke-turn-secret" \
-      RSDESK_TURN_URLS="turns:turn.example.com:5349?transport=tcp" \
-      "$(ws_debug_bin "$ROOT_DIR" rsdesk-signal)"
+      OPENUU_DATA_DIR="$tmp_dir/account-data" \
+      OPENUU_SERVER_BIND="127.0.0.1:$port" \
+      OPENUU_STUN_URLS="stun:127.0.0.1:3478" \
+      OPENUU_TURN_SECRET="smoke-turn-secret" \
+      OPENUU_TURN_URLS="turns:turn.example.com:5349?transport=tcp" \
+      "$(ws_debug_bin "$ROOT_DIR" openuu-server)"
   ACTIVE_BG_PIDS+=("$sig_pid")
 
-  wait_for_condition_or_die "$sig_pid" "rsdesk-signal" "$sig_log" 50 0.1 check_http_ok "http://127.0.0.1:$port/healthz"
+  wait_for_condition_or_die "$sig_pid" "openuu-server" "$sig_log" 50 0.1 check_http_ok "http://127.0.0.1:$port/healthz"
 
   # Default production mode disables legacy /v1/hosts and exposes v2 account metadata.
   curl -sf --connect-timeout 1 --max-time 5 "http://127.0.0.1:$port/v2/server-info" \
@@ -299,20 +299,20 @@ step_signal_live_smoke() {
   test "$http_legacy_off" = "404"
   stop_bg_clean "$sig_pid"
 
-  # Now exercise explicit legacy-mode smoke compatibility when RSDESK_ALLOW_LEGACY_MODE=1.
+  # Now exercise explicit legacy-mode smoke compatibility when OPENUU_ALLOW_LEGACY_MODE=1.
   port="$(_ephemeral_port)"
   start_supervised_bg sig_pid "$sig_log" \
     env \
-      RSDESK_DATA_DIR="$tmp_dir/legacy-data" \
-      RSDESK_ALLOW_LEGACY_MODE="1" \
-      RSDESK_SIGNAL_BIND="127.0.0.1:$port" \
-      RSDESK_STUN_URLS="stun:127.0.0.1:3478" \
-      RSDESK_TURN_SECRET="smoke-turn-secret" \
-      RSDESK_TURN_URLS="turns:turn.example.com:5349?transport=tcp" \
-      "$(ws_debug_bin "$ROOT_DIR" rsdesk-signal)"
+      OPENUU_DATA_DIR="$tmp_dir/legacy-data" \
+      OPENUU_ALLOW_LEGACY_MODE="1" \
+      OPENUU_SERVER_BIND="127.0.0.1:$port" \
+      OPENUU_STUN_URLS="stun:127.0.0.1:3478" \
+      OPENUU_TURN_SECRET="smoke-turn-secret" \
+      OPENUU_TURN_URLS="turns:turn.example.com:5349?transport=tcp" \
+      "$(ws_debug_bin "$ROOT_DIR" openuu-server)"
   ACTIVE_BG_PIDS+=("$sig_pid")
 
-  wait_for_condition_or_die "$sig_pid" "rsdesk-signal" "$sig_log" 50 0.1 check_http_ok "http://127.0.0.1:$port/healthz"
+  wait_for_condition_or_die "$sig_pid" "openuu-server" "$sig_log" 50 0.1 check_http_ok "http://127.0.0.1:$port/healthz"
 
   local http_no_host
   http_no_host="$(curl -s --connect-timeout 1 --max-time 5 -o /dev/null -w '%{http_code}' "http://127.0.0.1:$port/v1/ice-config?user=smoke")"
@@ -339,7 +339,7 @@ step_signal_live_smoke() {
 
 step_bridge_ipc_contract() {
   ensure_bridge_bins
-  "$BRIDGE_BIN_DIR/rsdesk-bridge-host" --check-permissions \
+  "$BRIDGE_BIN_DIR/openuu-bridge-host" --check-permissions \
     | python3 -c "import sys,json; d=json.load(sys.stdin); assert all(isinstance(d.get(k), bool) for k in ('screenRecording','accessibility','screenLocked')), d"
 }
 
@@ -348,16 +348,16 @@ step_signal_docker_smoke() {
     echo "Docker daemon is not running (required for signal-docker-smoke)" >&2
     return 1
   }
-  local cname="rsdesk-signal-smoke-$$"
+  local cname="openuu-server-smoke-$$"
   local port
   port="$(_ephemeral_port)"
-  docker build -f "$ROOT_DIR/deploy/coturn/Dockerfile.signal" -t rsdesk-signal:verify "$ROOT_DIR"
+  docker build -f "$ROOT_DIR/deploy/coturn/Dockerfile.signal" -t openuu-server:verify "$ROOT_DIR"
   ACTIVE_DOCKER_NAMES+=("$cname")
   docker run -d --name "$cname" -p "127.0.0.1:$port:8443" \
-    -e RSDESK_SIGNAL_BIND="0.0.0.0:8443" \
-    -e RSDESK_TURN_SECRET="smoke-turn-secret" \
-    -e RSDESK_STUN_URLS="stun:127.0.0.1:3478" \
-    rsdesk-signal:verify >/dev/null
+    -e OPENUU_SERVER_BIND="0.0.0.0:8443" \
+    -e OPENUU_TURN_SECRET="smoke-turn-secret" \
+    -e OPENUU_STUN_URLS="stun:127.0.0.1:3478" \
+    openuu-server:verify >/dev/null
 
   local ok=0 i
   for i in $(seq 1 40); do
@@ -381,7 +381,7 @@ step_package_macos() {
 
 step_ios_build() {
   bash "$ROOT_DIR/apps/ios/scripts/build-ios-deps.sh"
-  RSDESK_IOS_CODESIGNING="${RSDESK_IOS_CODESIGNING:-NO}" bash "$ROOT_DIR/apps/ios/scripts/verify-ios-build.sh" --xcode
+  OPENUU_IOS_CODESIGNING="${OPENUU_IOS_CODESIGNING:-NO}" bash "$ROOT_DIR/apps/ios/scripts/verify-ios-build.sh" --xcode
 }
 
 step_android_build() {
@@ -409,7 +409,7 @@ step_android_build() {
 step_hardware_encode_selftest() {
   ensure_bridge_bins
   local out
-  out="$("$BRIDGE_BIN_DIR/rsdesk-bridge-host" --encode-selftest)"
+  out="$("$BRIDGE_BIN_DIR/openuu-bridge-host" --encode-selftest)"
   echo "$out"
   grep -q "hardware=true" <<< "$out"
 }
@@ -417,7 +417,7 @@ step_hardware_encode_selftest() {
 step_permissions_strict_true() {
   ensure_bridge_bins
   local status_json
-  status_json="$("$BRIDGE_BIN_DIR/rsdesk-bridge-host" --check-permissions)"
+  status_json="$("$BRIDGE_BIN_DIR/openuu-bridge-host" --check-permissions)"
   if ! python3 - "$status_json" <<'PY'
 import json, sys
 d = json.loads(sys.argv[1])
@@ -426,7 +426,7 @@ assert d.get("accessibility") is True, d
 assert d.get("screenLocked") is False, d
 PY
   then
-    echo "macOS TCC permissions or screen state failed strict check for: $BRIDGE_BIN_DIR/rsdesk-bridge-host" >&2
+    echo "macOS TCC permissions or screen state failed strict check for: $BRIDGE_BIN_DIR/openuu-bridge-host" >&2
     echo "Grant Screen Recording & Accessibility in System Settings -> Privacy & Security (got: $status_json)" >&2
     return 1
   fi
@@ -434,8 +434,8 @@ PY
 
 _start_local_smoke_stack() {
   ensure_bridge_bins
-  cargo build --manifest-path "$ROOT_DIR/Cargo.toml" --locked -p rsdesk-signal -p rsdesk-hostd
-  cargo build --manifest-path "$ROOT_DIR/crates/rsdesk-nsh-ext/Cargo.toml" --locked --example loopback_smoke
+  cargo build --manifest-path "$ROOT_DIR/Cargo.toml" --locked -p openuu-server -p openuu-hostd
+  cargo build --manifest-path "$ROOT_DIR/crates/openuu-nsh-ext/Cargo.toml" --locked --example loopback_smoke
 
   SMOKE_DIR="$(mktemp -d)"
   ACTIVE_TMP_DIRS+=("$SMOKE_DIR")
@@ -444,28 +444,28 @@ _start_local_smoke_stack() {
 
   start_supervised_bg SIG_PID "$SMOKE_DIR/signal.log" \
     env \
-      RSDESK_DATA_DIR="$SMOKE_DIR/signal-data" \
-      RSDESK_ALLOW_LEGACY_MODE="1" \
-      RSDESK_SIGNAL_BIND="127.0.0.1:$SIGNAL_PORT" \
-      RSDESK_STUN_URLS="stun:127.0.0.1:3478" \
-      RSDESK_TURN_SECRET="smoke-turn-secret" \
-      RSDESK_TURN_URLS="turns:turn.example.com:5349?transport=tcp" \
-      "$(ws_debug_bin "$ROOT_DIR" rsdesk-signal)"
+      OPENUU_DATA_DIR="$SMOKE_DIR/signal-data" \
+      OPENUU_ALLOW_LEGACY_MODE="1" \
+      OPENUU_SERVER_BIND="127.0.0.1:$SIGNAL_PORT" \
+      OPENUU_STUN_URLS="stun:127.0.0.1:3478" \
+      OPENUU_TURN_SECRET="smoke-turn-secret" \
+      OPENUU_TURN_URLS="turns:turn.example.com:5349?transport=tcp" \
+      "$(ws_debug_bin "$ROOT_DIR" openuu-server)"
   ACTIVE_BG_PIDS+=("$SIG_PID")
-  wait_for_condition_or_die "$SIG_PID" "rsdesk-signal" "$SMOKE_DIR/signal.log" 50 0.1 check_http_ok "http://127.0.0.1:$SIGNAL_PORT/healthz"
+  wait_for_condition_or_die "$SIG_PID" "openuu-server" "$SMOKE_DIR/signal.log" 50 0.1 check_http_ok "http://127.0.0.1:$SIGNAL_PORT/healthz"
 
   start_supervised_bg HOSTD_PID "$SMOKE_DIR/hostd.log" \
     env \
-      RSDESK_DATA_DIR="$SMOKE_DIR/data" \
-      RSDESK_FORCE_LEGACY_ENV="1" \
-      RSDESK_SIGNAL_URL="ws://127.0.0.1:$SIGNAL_PORT/ws" \
-      RSDESK_HOST_ID="smoke-mac" \
-      RSDESK_HOST_NAME="Smoke Mac" \
-      RSDESK_BRIDGE_BIN="$BRIDGE_BIN_DIR/rsdesk-bridge-host" \
-      RSDESK_HELPER_BIN="$BRIDGE_BIN_DIR/rsdesk-helper" \
-      "$(ws_debug_bin "$ROOT_DIR" rsdesk-hostd)"
+      OPENUU_DATA_DIR="$SMOKE_DIR/data" \
+      OPENUU_FORCE_LEGACY_ENV="1" \
+      OPENUU_SERVER_URL="ws://127.0.0.1:$SIGNAL_PORT/ws" \
+      OPENUU_HOST_ID="smoke-mac" \
+      OPENUU_HOST_NAME="Smoke Mac" \
+      OPENUU_BRIDGE_BIN="$BRIDGE_BIN_DIR/openuu-bridge-host" \
+      OPENUU_HELPER_BIN="$BRIDGE_BIN_DIR/openuu-helper" \
+      "$(ws_debug_bin "$ROOT_DIR" openuu-hostd)"
   ACTIVE_BG_PIDS+=("$HOSTD_PID")
-  wait_for_condition_or_die "$HOSTD_PID" "rsdesk-hostd" "$SMOKE_DIR/hostd.log" 60 0.1 _check_hostd_ready "$SMOKE_DIR/data/hostd.sock" "$SIGNAL_PORT" "smoke-mac"
+  wait_for_condition_or_die "$HOSTD_PID" "openuu-hostd" "$SMOKE_DIR/hostd.log" 60 0.1 _check_hostd_ready "$SMOKE_DIR/data/hostd.sock" "$SIGNAL_PORT" "smoke-mac"
 }
 
 step_real_loopback_smoke() {
@@ -497,7 +497,7 @@ PY
 )"
 
   mkdir -p "$SMOKE_DIR/ctrl"
-  "$ROOT_DIR/crates/rsdesk-nsh-ext/target/debug/examples/loopback_smoke" \
+  "$ROOT_DIR/crates/openuu-nsh-ext/target/debug/examples/loopback_smoke" \
     "ws://127.0.0.1:$SIGNAL_PORT/ws" \
     "smoke-mac" \
     "$pair_code" \
@@ -509,7 +509,7 @@ step_sigkill_ledger_recovery() {
     _start_local_smoke_stack
   fi
 
-  python3 - "$SMOKE_DIR/data/rsdesk.sqlite" "$BRIDGE_BIN_DIR/rsdesk-bridge-host" <<'PY'
+  python3 - "$SMOKE_DIR/data/openuu.sqlite" "$BRIDGE_BIN_DIR/openuu-bridge-host" <<'PY'
 import json, sqlite3, subprocess, sys
 db_path, bridge_bin = sys.argv[1], sys.argv[2]
 proc = subprocess.Popen([bridge_bin], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
@@ -539,15 +539,15 @@ PY
 
   start_supervised_bg HOSTD_PID "$SMOKE_DIR/hostd-restart.log" \
     env \
-      RSDESK_DATA_DIR="$SMOKE_DIR/data" \
-      RSDESK_SIGNAL_URL="ws://127.0.0.1:$SIGNAL_PORT/ws" \
-      RSDESK_HOST_ID="smoke-mac" \
-      RSDESK_HOST_NAME="Smoke Mac" \
-      RSDESK_BRIDGE_BIN="$BRIDGE_BIN_DIR/rsdesk-bridge-host" \
-      RSDESK_HELPER_BIN="$BRIDGE_BIN_DIR/rsdesk-helper" \
-      "$(ws_debug_bin "$ROOT_DIR" rsdesk-hostd)"
+      OPENUU_DATA_DIR="$SMOKE_DIR/data" \
+      OPENUU_SERVER_URL="ws://127.0.0.1:$SIGNAL_PORT/ws" \
+      OPENUU_HOST_ID="smoke-mac" \
+      OPENUU_HOST_NAME="Smoke Mac" \
+      OPENUU_BRIDGE_BIN="$BRIDGE_BIN_DIR/openuu-bridge-host" \
+      OPENUU_HELPER_BIN="$BRIDGE_BIN_DIR/openuu-helper" \
+      "$(ws_debug_bin "$ROOT_DIR" openuu-hostd)"
   ACTIVE_BG_PIDS+=("$HOSTD_PID")
-  wait_for_condition_or_die "$HOSTD_PID" "rsdesk-hostd-restart" "$SMOKE_DIR/hostd-restart.log" 60 0.1 _check_hostd_recovered "$SMOKE_DIR/data/hostd.sock" "$SMOKE_DIR/hostd-restart.log"
+  wait_for_condition_or_die "$HOSTD_PID" "openuu-hostd-restart" "$SMOKE_DIR/hostd-restart.log" 60 0.1 _check_hostd_recovered "$SMOKE_DIR/data/hostd.sock" "$SMOKE_DIR/hostd-restart.log"
 
   stop_bg_clean "$HOSTD_PID"
   stop_bg_clean "$SIG_PID"
@@ -559,7 +559,7 @@ step_coturn_live_probe() {
   if command -v turnserver >/dev/null 2>&1; then
     turnserver --version >/dev/null 2>&1 || true
   elif docker info >/dev/null 2>&1; then
-    local cname="rsdesk-coturn-probe-$$"
+    local cname="openuu-coturn-probe-$$"
     ACTIVE_DOCKER_NAMES+=("$cname")
     docker run -d --name "$cname" coturn/coturn:4.6-alpine --version >/dev/null
     docker rm -f "$cname" >/dev/null 2>&1 || true

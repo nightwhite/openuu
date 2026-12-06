@@ -4,11 +4,11 @@ plugins {
 }
 
 android {
-    namespace = "dev.rsdesk.app"
+    namespace = "dev.openuu.app"
     compileSdk = 35
 
     defaultConfig {
-        applicationId = "dev.rsdesk.app"
+        applicationId = "dev.openuu.app"
         minSdk = 26
         targetSdk = 35
         versionCode = 1

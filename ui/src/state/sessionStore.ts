@@ -4,7 +4,7 @@ import {
   deriveFormFactor,
   type FormFactor,
   getHostParams,
-  rsdeskBridge,
+  openuuBridge,
   type SessionBridge,
 } from "./bridge";
 
@@ -112,7 +112,7 @@ export const activeHostId = signal<string>(
   typeof params.hostId === "string" ? params.hostId : "mac-studio",
 );
 export const activeSession = signal<SessionBridge | null>(
-  params.initialScreen === "control" ? rsdeskBridge.createSession(activeHostId()) : null,
+  params.initialScreen === "control" ? openuuBridge.createSession(activeHostId()) : null,
 );
 
 export const savedHosts = signal<HostItem[]>([]);
@@ -246,7 +246,7 @@ export function startControlSession(hostItem: HostItem): void {
   const gen = ++activeSessionGen;
   activeHostId.set(hostItem.hostId);
   activeHostName.set(hostItem.hostName);
-  const s = rsdeskBridge.createSession(hostItem.hostId);
+  const s = openuuBridge.createSession(hostItem.hostId);
   activeSession.set(s);
   s.startEventLoop?.(handleSessionEvent);
 

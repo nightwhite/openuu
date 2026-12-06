@@ -66,25 +66,25 @@ jobs:
       - name: Build static musl server binaries
         run: |
           set -euo pipefail
-          cargo build --release --locked -p rsdesk-signal --target x86_64-unknown-linux-musl
-          cargo build --release --locked -p rsdesk-hostd --target x86_64-unknown-linux-musl
+          cargo build --release --locked -p openuu-server --target x86_64-unknown-linux-musl
+          cargo build --release --locked -p openuu-hostd --target x86_64-unknown-linux-musl
 
       - name: Assemble binary tarball
         run: |
           set -euo pipefail
           ver="${{ needs.version.outputs.version }}"
-          stage="dist/rsdesk-server-v${ver}-linux-amd64"
+          stage="dist/openuu-server-v${ver}-linux-amd64"
           mkdir -p "$stage"
-          cp "$CARGO_TARGET_DIR/x86_64-unknown-linux-musl/release/rsdesk-signal" "$stage/"
-          cp "$CARGO_TARGET_DIR/x86_64-unknown-linux-musl/release/rsdesk-hostd" "$stage/"
+          cp "$CARGO_TARGET_DIR/x86_64-unknown-linux-musl/release/openuu-server" "$stage/"
+          cp "$CARGO_TARGET_DIR/x86_64-unknown-linux-musl/release/openuu-hostd" "$stage/"
           cp deploy/coturn/signal-account.env.example "$stage/signal.env.example"
-          tar -czf "dist/rsdesk-server-v${ver}-linux-amd64.tar.gz" -C dist "rsdesk-server-v${ver}-linux-amd64"
+          tar -czf "dist/openuu-server-v${ver}-linux-amd64.tar.gz" -C dist "openuu-server-v${ver}-linux-amd64"
           ls -la dist/
 
       - uses: actions/upload-artifact@v4
         with:
           name: server-linux-amd64
-          path: dist/rsdesk-server-v*-linux-amd64.tar.gz
+          path: dist/openuu-server-v*-linux-amd64.tar.gz
           retention-days: 7
 
       - uses: docker/setup-buildx-action@v3
@@ -97,18 +97,18 @@ jobs:
           platforms: linux/amd64
           load: true
           push: false
-          tags: rsdesk-signal:verify
+          tags: openuu-server:verify
 
       - name: Verify /healthz on built container before pushing
         run: |
           set -euo pipefail
-          cname="rsdesk-signal-verify-${GITHUB_RUN_ID}"
+          cname="openuu-server-verify-${GITHUB_RUN_ID}"
           trap 'docker rm -f "$cname" >/dev/null 2>&1 || true' EXIT
           docker run -d --name "$cname" -p 127.0.0.1:8443:8443 \
-            -e RSDESK_SIGNAL_BIND=0.0.0.0:8443 \
-            -e RSDESK_TURN_SECRET={{SECRET_iqaus5dy}} \
-            -e RSDESK_STUN_URLS=stun:127.0.0.1:3478 \
-            rsdesk-signal:verify
+            -e OPENUU_SERVER_BIND=0.0.0.0:8443 \
+            -e OPENUU_TURN_SECRET={{SECRET_iqaus5dy}} \
+            -e OPENUU_STUN_URLS=stun:127.0.0.1:3478 \
+            openuu-server:verify
           ok=0
           for _ in $(seq 1 40); do
             if curl -sf --connect-timeout 1 --max-time 2 http://127.0.0.1:8443/healthz | grep -q "ok"; then
@@ -129,7 +129,7 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Push rsdesk-signal image to GHCR
+      - name: Push openuu-server image to GHCR
         uses: docker/build-push-action@v6
         with:
           context: .
@@ -137,9 +137,9 @@ jobs:
           platforms: linux/amd64
           push: true
           tags: |
-            ghcr.io/nightwhite/rsdesk-signal:v${{ needs.version.outputs.version }}
-            ghcr.io/nightwhite/rsdesk-signal:sha-${{ github.sha }}
-            ghcr.io/nightwhite/rsdesk-signal:latest
+            ghcr.io/nightwhite/openuu-server:v${{ needs.version.outputs.version }}
+            ghcr.io/nightwhite/openuu-server:sha-${{ github.sha }}
+            ghcr.io/nightwhite/openuu-server:latest
 
   macos-app:
     needs: version
@@ -166,14 +166,14 @@ jobs:
         with:
           workspaces: |
             . -> target
-            crates/rsdesk-nsh-ext -> target
+            crates/openuu-nsh-ext -> target
             reference/nsh -> target
 
       - name: Cache NSH UI Rust workspace target
         uses: actions/cache@v4
         with:
           path: ui/target
-          key: ${{ runner.os }}-${{ github.job }}-nsh-ui-target-${{ hashFiles('crates/rsdesk-nsh-ext/Cargo.lock', 'reference/nsh/Cargo.lock', 'ui/nsh.json') }}
+          key: ${{ runner.os }}-${{ github.job }}-nsh-ui-target-${{ hashFiles('crates/openuu-nsh-ext/Cargo.lock', 'reference/nsh/Cargo.lock', 'ui/nsh.json') }}
           restore-keys: |
             ${{ runner.os }}-${{ github.job }}-nsh-ui-target-
 
@@ -191,13 +191,13 @@ jobs:
       - name: Run macOS CI profile
         run: bash scripts/verify-e2e.sh --profile ci-macos
 
-      - name: Archive RSDesk.app
-        run: tar -czf build/macos/RSDesk-v${{ needs.version.outputs.version }}-macos-arm64.tar.gz -C build/macos RSDesk.app
+      - name: Archive openuu.app
+        run: tar -czf build/macos/openuu-v${{ needs.version.outputs.version }}-macos-arm64.tar.gz -C build/macos openuu.app
 
       - uses: actions/upload-artifact@v4
         with:
-          name: rsdesk-macos-app
-          path: build/macos/RSDesk-v*-macos-arm64.tar.gz
+          name: openuu-macos-app
+          path: build/macos/openuu-v*-macos-arm64.tar.gz
           retention-days: 7
 
   ios-app:
@@ -227,7 +227,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ui/target
-          key: ${{ runner.os }}-${{ github.job }}-nsh-ui-target-${{ hashFiles('crates/rsdesk-nsh-ext/Cargo.lock', 'reference/nsh/Cargo.lock', 'ui/nsh.json') }}
+          key: ${{ runner.os }}-${{ github.job }}-nsh-ui-target-${{ hashFiles('crates/openuu-nsh-ext/Cargo.lock', 'reference/nsh/Cargo.lock', 'ui/nsh.json') }}
           restore-keys: |
             ${{ runner.os }}-${{ github.job }}-nsh-ui-target-
 
@@ -247,14 +247,14 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p build/ios
-          APP_PATH="$(find "$HOME/Library/Developer/Xcode/DerivedData" -maxdepth 5 -path '*/Build/Products/Debug-iphoneos/RSDesk.app' -print -quit)"
+          APP_PATH="$(find "$HOME/Library/Developer/Xcode/DerivedData" -maxdepth 5 -path '*/Build/Products/Debug-iphoneos/openuu.app' -print -quit)"
           test -d "$APP_PATH"
-          tar -czf build/ios/RSDesk-v${{ needs.version.outputs.version }}-ios-unsigned.tar.gz -C "$(dirname "$APP_PATH")" RSDesk.app
+          tar -czf build/ios/openuu-v${{ needs.version.outputs.version }}-ios-unsigned.tar.gz -C "$(dirname "$APP_PATH")" openuu.app
 
       - uses: actions/upload-artifact@v4
         with:
-          name: rsdesk-ios-unsigned
-          path: build/ios/RSDesk-v*-ios-unsigned.tar.gz
+          name: openuu-ios-unsigned
+          path: build/ios/openuu-v*-ios-unsigned.tar.gz
           retention-days: 7
 
   android-app:
@@ -301,7 +301,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ui/target
-          key: ${{ runner.os }}-${{ github.job }}-nsh-ui-target-${{ hashFiles('crates/rsdesk-nsh-ext/Cargo.lock', 'reference/nsh/Cargo.lock', 'ui/nsh.json') }}
+          key: ${{ runner.os }}-${{ github.job }}-nsh-ui-target-${{ hashFiles('crates/openuu-nsh-ext/Cargo.lock', 'reference/nsh/Cargo.lock', 'ui/nsh.json') }}
           restore-keys: |
             ${{ runner.os }}-${{ github.job }}-nsh-ui-target-
 
@@ -319,12 +319,12 @@ jobs:
         run: |
           set -euo pipefail
           cp apps/android/app/build/outputs/apk/debug/app-debug.apk \
-            "apps/android/app/build/outputs/apk/debug/RSDesk-v${{ needs.version.outputs.version }}-android-debug.apk"
+            "apps/android/app/build/outputs/apk/debug/openuu-v${{ needs.version.outputs.version }}-android-debug.apk"
 
       - uses: actions/upload-artifact@v4
         with:
-          name: rsdesk-android-debug
-          path: apps/android/app/build/outputs/apk/debug/RSDesk-v*-android-debug.apk
+          name: openuu-android-debug
+          path: apps/android/app/build/outputs/apk/debug/openuu-v*-android-debug.apk
           retention-days: 7
 
   publish:
@@ -345,24 +345,24 @@ jobs:
           ver="${{ needs.version.outputs.version }}"
           ls -la artifacts/
           notes=$(cat <<EOF
-          ## RSDesk v${ver}
+          ## openuu v${ver}
 
           | Artifact | Platform | Notes |
           |---|---|---|
-          | rsdesk-server-v${ver}-linux-amd64.tar.gz | Linux server | static musl binaries: rsdesk-signal + rsdesk-hostd |
-          | RSDesk-v${ver}-macos-arm64.tar.gz | macOS client | ad-hoc signed; first run: \`xattr -dr com.apple.quarantine RSDesk.app\` or re-sign with your own Apple Development cert |
-          | RSDesk-v${ver}-ios-unsigned.tar.gz | iOS client | unsigned — sign with your own cert before installing |
-          | RSDesk-v${ver}-android-debug.apk | Android client | debug build |
+          | openuu-server-v${ver}-linux-amd64.tar.gz | Linux server | static musl binaries: openuu-server + openuu-hostd |
+          | openuu-v${ver}-macos-arm64.tar.gz | macOS client | ad-hoc signed; first run: \`xattr -dr com.apple.quarantine openuu.app\` or re-sign with your own Apple Development cert |
+          | openuu-v${ver}-ios-unsigned.tar.gz | iOS client | unsigned — sign with your own cert before installing |
+          | openuu-v${ver}-android-debug.apk | Android client | debug build |
 
-          Server container image: \`ghcr.io/nightwhite/rsdesk-signal:v${ver}\`
+          Server container image: \`ghcr.io/nightwhite/openuu-server:v${ver}\`
           EOF
           )
           gh release create "v${ver}" artifacts/* \
             --repo nightwhite/openuu \
-            --title "RSDesk v${ver}" \
+            --title "openuu v${ver}" \
             --notes "$notes" \
             --verify-tag 2>/dev/null || \
           gh release create "v${ver}" artifacts/* \
             --repo nightwhite/openuu \
-            --title "RSDesk v${ver}" \
+            --title "openuu v${ver}" \
             --notes "$notes"
