@@ -241,8 +241,11 @@ impl PinnedHost {
         }
         // Hosts running a build from between the rename and the freeze sign
         // over the renamed domain.
-        let renamed =
-            host_handshake_transcript_with_domain(RENAMED_HOST_HANDSHAKE_DOMAIN, nonce, controller_id);
+        let renamed = host_handshake_transcript_with_domain(
+            RENAMED_HOST_HANDSHAKE_DOMAIN,
+            nonce,
+            controller_id,
+        );
         vk.verify(&renamed, &signature)
             .map_err(|_| AuthError::InvalidSignature)
     }

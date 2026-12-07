@@ -70,8 +70,11 @@ pub fn verify_passkey_bind(
         return Ok(());
     }
     // Builds between the rename and the freeze signed over the renamed domain.
-    let renamed =
-        passkey_bind_transcript_with_domain(RENAMED_PASSKEY_BIND_DOMAIN, challenge_id, cred_id_b64url);
+    let renamed = passkey_bind_transcript_with_domain(
+        RENAMED_PASSKEY_BIND_DOMAIN,
+        challenge_id,
+        cred_id_b64url,
+    );
     MasterIdentity::verify_with_pubkey(owner_pubkey, &renamed, sig)
         .map_err(|_| AccountError::InvalidSignature)
 }
@@ -83,8 +86,7 @@ fn passkey_admin_transcript_with_domain(
     timestamp_unix: i64,
 ) -> Vec<u8> {
     let ts = timestamp_unix.to_string();
-    let mut out =
-        Vec::with_capacity(domain.len() + action.len() + 1 + target.len() + 1 + ts.len());
+    let mut out = Vec::with_capacity(domain.len() + action.len() + 1 + target.len() + 1 + ts.len());
     out.extend_from_slice(domain);
     out.extend_from_slice(action.as_bytes());
     out.push(b':');
@@ -957,8 +959,12 @@ mod tests {
         let bind_t =
             passkey_bind_transcript_with_domain(RENAMED_PASSKEY_BIND_DOMAIN, "ch-1", "cred-1");
         let bind_sig = owner.sign(&bind_t);
-        assert!(verify_passkey_bind(&owner.public_key_bytes(), "ch-1", "cred-1", &bind_sig).is_ok());
-        assert!(verify_passkey_bind(&other.public_key_bytes(), "ch-1", "cred-1", &bind_sig).is_err());
+        assert!(
+            verify_passkey_bind(&owner.public_key_bytes(), "ch-1", "cred-1", &bind_sig).is_ok()
+        );
+        assert!(
+            verify_passkey_bind(&other.public_key_bytes(), "ch-1", "cred-1", &bind_sig).is_err()
+        );
 
         let admin_t = passkey_admin_transcript_with_domain(
             RENAMED_PASSKEY_ADMIN_DOMAIN,
@@ -968,12 +974,24 @@ mod tests {
         );
         let admin_sig = owner.sign(&admin_t);
         assert!(
-            verify_passkey_admin(&owner.public_key_bytes(), "delete", "cred-1", 1_733_280_100, &admin_sig)
-                .is_ok()
+            verify_passkey_admin(
+                &owner.public_key_bytes(),
+                "delete",
+                "cred-1",
+                1_733_280_100,
+                &admin_sig
+            )
+            .is_ok()
         );
         assert!(
-            verify_passkey_admin(&owner.public_key_bytes(), "delete", "cred-2", 1_733_280_100, &admin_sig)
-                .is_err()
+            verify_passkey_admin(
+                &owner.public_key_bytes(),
+                "delete",
+                "cred-2",
+                1_733_280_100,
+                &admin_sig
+            )
+            .is_err()
         );
     }
 

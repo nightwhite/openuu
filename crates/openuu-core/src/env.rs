@@ -51,13 +51,15 @@ pub fn env_var_os(name: &str) -> Option<std::ffi::OsString> {
 /// Read an `OPENUU_*` variable as UTF-8, falling back to the legacy name.
 /// A non-UTF-8 value behaves like an unset one: the legacy name is tried next.
 pub fn env_var(name: &str) -> Option<String> {
-    env_var_os(name).and_then(|v| v.into_string().ok()).or_else(|| {
-        // Non-UTF-8 under the new name must not shadow the legacy value.
-        legacy_env_name(name)
-            .and_then(std::env::var_os)
-            .filter(|v| !v.is_empty())
-            .and_then(|v| v.into_string().ok())
-    })
+    env_var_os(name)
+        .and_then(|v| v.into_string().ok())
+        .or_else(|| {
+            // Non-UTF-8 under the new name must not shadow the legacy value.
+            legacy_env_name(name)
+                .and_then(std::env::var_os)
+                .filter(|v| !v.is_empty())
+                .and_then(|v| v.into_string().ok())
+        })
 }
 
 /// Parse a boolean-ish variable (`1`/`true`/`yes`) with the legacy fallback.
