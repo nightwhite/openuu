@@ -499,7 +499,8 @@ impl EncryptedMasterVault {
         let pt = match decrypt_with(key, aad) {
             Ok(pt) => pt,
             Err(_) => {
-                // Pre-rename vaults were sealed with rsdesk-era HKDF info and AAD prefix.
+                // Vaults sealed by a build between the rename and the
+                // wire-format freeze used the renamed HKDF info and AAD prefix.
                 let renamed_key = derive_vault_key_with_info(
                     RENAMED_VAULT_HKDF_INFO,
                     prf_output_first,

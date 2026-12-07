@@ -926,10 +926,11 @@ pub async fn passkey_register_finish(
         );
     }
 
-    // Accounts created before the openuu rebrand are keyed by the rsdesk-era
-    // owner id. Look them up under that id as well and keep using it for the
-    // passkey/vault rows: inserting them under the current id would collide
-    // with the existing row's unique owner public key.
+    // An account created by a build between the rename and the wire-format
+    // freeze is keyed by the renamed owner id. Look those up under that id as
+    // well and keep using it for the passkey/vault rows: inserting them under
+    // the current id would collide with the existing row's unique owner public
+    // key.
     let existing_account = match state.storage.get_account(&owner_id).await {
         Ok(acc) => acc,
         Err(e) => {
