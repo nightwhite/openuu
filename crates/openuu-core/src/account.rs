@@ -495,8 +495,11 @@ impl EncryptedMasterVault {
             Ok(pt) => pt,
             Err(_) => {
                 // Pre-rename vaults were sealed with rsdesk-era HKDF info and AAD prefix.
-                let legacy_key =
-                    derive_vault_key_with_info(LEGACY_VAULT_HKDF_INFO, prf_output_first, &hkdf_salt)?;
+                let legacy_key = derive_vault_key_with_info(
+                    LEGACY_VAULT_HKDF_INFO,
+                    prf_output_first,
+                    &hkdf_salt,
+                )?;
                 let legacy_aad =
                     vault_aad_with_prefix(LEGACY_VAULT_AAD_PREFIX, owner_pubkey, cred_id);
                 decrypt_with(legacy_key, legacy_aad)?
@@ -852,8 +855,7 @@ mod tests {
         let nonce = [0x22u8; 12];
 
         // seal exactly as a pre-rename build did: rsdesk HKDF info + rsdesk AAD prefix
-        let key = derive_vault_key_with_info(LEGACY_VAULT_HKDF_INFO, &prf_out, &hkdf_salt)
-            .unwrap();
+        let key = derive_vault_key_with_info(LEGACY_VAULT_HKDF_INFO, &prf_out, &hkdf_salt).unwrap();
         let cipher = Aes256Gcm::new_from_slice(&key).unwrap();
         let aad = vault_aad_with_prefix(LEGACY_VAULT_AAD_PREFIX, &owner_pk, cred_id);
         let ct = cipher

@@ -1,4 +1,3 @@
-
 fn copy_dir_recursive(src: &std::path::Path, dst: &std::path::Path) -> std::io::Result<()> {
     std::fs::create_dir_all(dst)?;
     for entry in std::fs::read_dir(src)? {
@@ -41,7 +40,9 @@ async fn main() -> anyhow::Result<()> {
             let legacy_dir = PathBuf::from(&home).join("Library/Application Support/RSDesk");
             if legacy_dir.is_dir() && !data_dir.exists() {
                 if let Err(e) = std::fs::rename(&legacy_dir, &data_dir) {
-                    eprintln!("openuu-hostd: could not migrate legacy data dir {legacy_dir:?}: {e}; copying instead");
+                    eprintln!(
+                        "openuu-hostd: could not migrate legacy data dir {legacy_dir:?}: {e}; copying instead"
+                    );
                     if copy_dir_recursive(&legacy_dir, &data_dir).is_ok() {
                         // keep the legacy copy in place; removal is the user's call
                     }

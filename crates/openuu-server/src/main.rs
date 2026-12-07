@@ -55,8 +55,7 @@ async fn main() -> anyhow::Result<()> {
         .map(|s| s.trim().to_string())
         .collect();
     let turn_urls = split_csv_env_compat("OPENUU_TURN_URLS");
-    let turn_shared_secret = env_var("OPENUU_TURN_SECRET")
-        .filter(|s| !s.is_empty());
+    let turn_shared_secret = env_var("OPENUU_TURN_SECRET").filter(|s| !s.is_empty());
     let turn_ttl_secs = env_var("OPENUU_TURN_TTL")
         .and_then(|s| s.parse().ok())
         .unwrap_or(3600);
