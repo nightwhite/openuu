@@ -386,22 +386,24 @@ fn corrupt_seed_file_fails_without_regeneration() {
 async fn fetch_ice_servers_fetches_stun_and_turn_from_signal() {
     use futures_util::{SinkExt as _, StreamExt as _};
     use openuu_core::protocol::SignalMessage;
+    use openuu_server::testsupport::TestDatabase;
     use openuu_server::{AppState, SignalConfig, build_router};
 
+    let test_db = TestDatabase::new().await;
     let cfg = SignalConfig {
         bind_addr: "127.0.0.1:0".parse().unwrap(),
         stun_urls: vec!["stun:127.0.0.1:3478".into()],
         turn_urls: vec!["turn:127.0.0.1:3478?transport=udp".into()],
         turn_shared_secret: Some("super-secret-turn".into()),
         turn_ttl_secs: 600,
-        data_dir: None,
+        database_url: test_db.database_url().to_string(),
         webauthn: openuu_server::webauthn::WebAuthnConfig::default(),
         allow_legacy_mode: true,
         trust_proxy_headers: false,
     };
     let listener = tokio::net::TcpListener::bind(cfg.bind_addr).await.unwrap();
     let addr = listener.local_addr().unwrap();
-    let app = build_router(AppState::new(cfg).unwrap());
+    let app = build_router(AppState::new(cfg).await.unwrap());
     let server_task = tokio::spawn(async move {
         axum::serve(listener, app).await.unwrap();
     });
@@ -458,20 +460,21 @@ async fn signaling_loop_enforces_challenge_auth_ice_and_revocation() {
     use webrtc::peer_connection::configuration::RTCConfiguration;
     use webrtc::peer_connection::sdp::session_description::RTCSessionDescription;
 
+    let test_db = openuu_server::testsupport::TestDatabase::new().await;
     let cfg = SignalConfig {
         bind_addr: "127.0.0.1:0".parse().unwrap(),
         stun_urls: Vec::new(),
         turn_urls: Vec::new(),
         turn_shared_secret: None,
         turn_ttl_secs: 600,
-        data_dir: None,
+        database_url: test_db.database_url().to_string(),
         webauthn: openuu_server::webauthn::WebAuthnConfig::default(),
         allow_legacy_mode: true,
         trust_proxy_headers: false,
     };
     let listener = tokio::net::TcpListener::bind(cfg.bind_addr).await.unwrap();
     let addr = listener.local_addr().unwrap();
-    let app = build_router(AppState::new(cfg).unwrap());
+    let app = build_router(AppState::new(cfg).await.unwrap());
     let signal_task = tokio::spawn(async move {
         axum::serve(listener, app).await.unwrap();
     });

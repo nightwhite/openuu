@@ -81,6 +81,93 @@ if args.contains("--encode-selftest") {
     }
 }
 
+if args.contains("--capture-bench") {
+    // Live-pipeline validation: real ScreenCaptureKit capture of the main
+    // display through the real MediaBridge path (static gating, encoder,
+    // annex-B). Prints the metrics snapshot after the run — the same counters
+    // the media_stats IPC op exposes.
+    func argInt(_ flag: String, _ fallback: Int) -> Int {
+        guard let idx = args.firstIndex(of: flag), args.indices.contains(idx + 1), let v = Int(args[idx + 1]) else { return fallback }
+        return v
+    }
+    let seconds = argInt("--seconds", 8)
+    let width = argInt("--width", 1920)
+    let height = argInt("--height", 1080)
+    let fps = Int32(argInt("--fps", 60))
+
+    final class Counter: @unchecked Sendable {
+        var frames = 0
+        var bytes = 0
+    }
+    let counter = Counter()
+    let media = MediaBridge(
+        onVideoFrame: { data, _ in
+            counter.frames += 1
+            counter.bytes += data.count
+        },
+        onAudioPcm: { _, _ in },
+        onError: { err in
+            FileHandle.standardError.write(Data("capture-bench error: \(err)\n".utf8))
+        }
+    )
+    if let idx = args.firstIndex(of: "--idle-refeed-ms"), args.indices.contains(idx + 1), let ms = UInt64(args[idx + 1]) {
+        media.idleRefeedIntervalNs = ms * 1_000_000
+    }
+    do {
+        try await media.start(
+            displayID: CGMainDisplayID(),
+            encodeWidth: width,
+            encodeHeight: height,
+            bitrateBps: 8_000_000,
+            fps: fps
+        )
+    } catch {
+        FileHandle.standardError.write(Data("capture-bench start failed: \(error)\n".utf8))
+        exit(1)
+    }
+    print("capture-bench running \(seconds)s on display \(CGMainDisplayID()) — vary screen content for realistic input", to: &standardErrorStream)
+    try? await Task.sleep(nanoseconds: UInt64(seconds) * 1_000_000_000)
+    await media.stop()
+    let snap = media.metrics.snapshot()
+    print("capture-bench frames_out=\(counter.frames) bytes_out=\(counter.bytes)")
+    if let data = try? JSONEncoder().encode(snap), let json = String(data: data, encoding: .utf8) {
+        print("metrics=\(json)")
+    }
+    exit(0)
+}
+
+struct StandardErrorStream: TextOutputStream {
+    mutating func write(_ string: String) {
+        FileHandle.standardError.write(Data(string.utf8))
+    }
+}
+var standardErrorStream = StandardErrorStream()
+
+if args.contains("--encode-bench") {
+    func argInt(_ flag: String, _ fallback: Int) -> Int {
+        guard let idx = args.firstIndex(of: flag), args.indices.contains(idx + 1), let v = Int(args[idx + 1]) else { return fallback }
+        return v
+    }
+    let width = argInt("--width", 1920)
+    let height = argInt("--height", 1080)
+    let fps = Int32(argInt("--fps", 60))
+    let bitrate = argInt("--bitrate", 8_000_000)
+    let seconds = argInt("--seconds", 10)
+    let legacy = args.contains("--legacy")
+    let content: EncodeBench.Content = args.contains("--content-noise") ? .noise : .screen
+    let report = EncodeBench.run(
+        width: width,
+        height: height,
+        fps: fps,
+        bitrateBps: bitrate,
+        frames: Int(fps) * seconds,
+        legacy: legacy,
+        content: content
+    )
+    print(report)
+    exit(0)
+}
+
 let helperIdx = args.firstIndex(of: "--helper")
 let helperPath = helperIdx.flatMap { idx in args.indices.contains(idx + 1) ? args[idx + 1] : nil }
     ?? CommandLine.arguments[0].replacingOccurrences(of: "openuu-bridge-host", with: "openuu-helper")
@@ -222,6 +309,18 @@ while let line = readLine(strippingNewline: true) {
         }
     case "stop_media":
         await media.stop()
+        writeJsonLine(BridgeResponse(id: req.id, ok: true, data: true, error: nil))
+    case "media_stats":
+        // Additive op (pre-change hostd never sends it): pipeline counters
+        // for end-to-end latency decomposition — capture/encode rates, drops,
+        // static skips, encode latency percentiles, encoder queue depth.
+        writeJsonLine(BridgeResponse(id: req.id, ok: true, data: media.metrics.snapshot(), error: nil))
+    case "request_keyframe":
+        // Additive op: pre-change builds exposed no way to ask for an IDR at
+        // all (MediaBridge.requestKeyframe existed but was unreachable over
+        // IPC). Required for the infinite-GOP configuration: decoder recovery
+        // after packet loss depends on the client being able to force one.
+        media.requestKeyframe()
         writeJsonLine(BridgeResponse(id: req.id, ok: true, data: true, error: nil))
     case "inject_move":
         await MainActor.run { injector.move(to: CGPoint(x: req.x ?? 0, y: req.y ?? 0)) }

@@ -10,6 +10,7 @@ publish.workspace = true
 anyhow.workspace = true
 axum.workspace = true
 base64.workspace = true
+chrono.workspace = true
 ciborium.workspace = true
 ed25519-dalek.workspace = true
 hex.workspace = true
@@ -17,11 +18,11 @@ hmac.workspace = true
 p256.workspace = true
 rand.workspace = true
 openuu-core = { path = "../openuu-core" }
-rusqlite.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha1.workspace = true
 sha2.workspace = true
+sqlx.workspace = true
 tokio.workspace = true
 uuid.workspace = true
 

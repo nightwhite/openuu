@@ -1,5 +1,4 @@
 use std::net::SocketAddr;
-use std::path::PathBuf;
 
 use openuu_server::webauthn::WebAuthnConfig;
 use openuu_server::{AppState, SignalConfig, build_router};
@@ -7,20 +6,31 @@ use openuu_server::{AppState, SignalConfig, build_router};
 /// Read an OPENUU_* env var, falling back to the pre-rename RSDESK_* name so
 /// deployments that have not updated their configuration keep working after
 /// upgrade. The new name wins when both are set.
-/// Legacy mapping renames the prefix only; RSDESK_SIGNAL_BIND additionally maps
-/// to OPENUU_SERVER_BIND.
+/// Legacy mapping renames the prefix only; OPENUU_SERVER_* additionally maps
+/// to RSDESK_SIGNAL_* (the pre-rename signal server's env namespace).
 fn env_var(name: &str) -> Option<String> {
     if let Ok(v) = std::env::var(name) {
         return Some(v);
     }
-    let legacy = name
-        .strip_prefix("OPENUU_SERVER_")
+    let legacy = legacy_env_name(name)?;
+    std::env::var(legacy).ok()
+}
+
+fn env_var_os(name: &str) -> Option<std::ffi::OsString> {
+    if let Some(v) = std::env::var_os(name) {
+        return Some(v);
+    }
+    let legacy = legacy_env_name(name)?;
+    std::env::var_os(legacy)
+}
+
+fn legacy_env_name(name: &str) -> Option<String> {
+    name.strip_prefix("OPENUU_SERVER_")
         .map(|rest| format!("RSDESK_SIGNAL_{rest}"))
         .or_else(|| {
             name.strip_prefix("OPENUU_")
                 .map(|rest| format!("RSDESK_{rest}"))
-        })?;
-    std::env::var(legacy).ok()
+        })
 }
 
 fn split_csv_env_compat(name: &str) -> Vec<String> {
@@ -31,6 +41,17 @@ fn split_csv_env_compat(name: &str) -> Vec<String> {
         .filter(|s| !s.is_empty())
         .map(ToString::to_string)
         .collect()
+}
+
+fn env_flag(name: &str) -> bool {
+    matches!(
+        env_var(name)
+            .unwrap_or_default()
+            .trim()
+            .to_ascii_lowercase()
+            .as_str(),
+        "1" | "true" | "yes"
+    )
 }
 
 #[tokio::main]
@@ -50,10 +71,22 @@ async fn main() -> anyhow::Result<()> {
         .and_then(|s| s.parse().ok())
         .unwrap_or(3600);
 
-    let data_dir = env_var("OPENUU_DATA_DIR")
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .map(PathBuf::from);
+    let database_url = match env_var("OPENUU_DATABASE_URL") {
+        Some(url) if !url.trim().is_empty() => url.trim().to_string(),
+        _ => {
+            eprintln!(
+                "FATAL: OPENUU_DATABASE_URL is not set.\n\
+                 openuu-server requires PostgreSQL (embedded SQLite storage was removed).\n\
+                 Example: OPENUU_DATABASE_URL=postgresql://USER@db-host:5432/openuu_server"
+            );
+            std::process::exit(2);
+        }
+    };
+    if env_var_os("OPENUU_DATA_DIR").is_some() {
+        eprintln!(
+            "warning: OPENUU_DATA_DIR is ignored by openuu-server (server state now lives in PostgreSQL)"
+        );
+    }
     let rp_id = env_var("OPENUU_RP_ID")
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
@@ -62,22 +95,8 @@ async fn main() -> anyhow::Result<()> {
     let android_package_name =
         env_var("OPENUU_ANDROID_PACKAGE_NAME").unwrap_or_else(|| "dev.openuu.app".into());
     let android_cert_sha256 = split_csv_env_compat("OPENUU_ANDROID_CERT_SHA256");
-    let allow_legacy_mode = matches!(
-        env_var("OPENUU_ALLOW_LEGACY_MODE")
-            .unwrap_or_default()
-            .trim()
-            .to_ascii_lowercase()
-            .as_str(),
-        "1" | "true" | "yes"
-    );
-    let trust_proxy_headers = matches!(
-        env_var("OPENUU_TRUST_PROXY_HEADERS")
-            .unwrap_or_default()
-            .trim()
-            .to_ascii_lowercase()
-            .as_str(),
-        "1" | "true" | "yes"
-    );
+    let allow_legacy_mode = env_flag("OPENUU_ALLOW_LEGACY_MODE");
+    let trust_proxy_headers = env_flag("OPENUU_TRUST_PROXY_HEADERS");
 
     let state = AppState::new(SignalConfig {
         bind_addr,
@@ -85,7 +104,7 @@ async fn main() -> anyhow::Result<()> {
         turn_urls,
         turn_shared_secret,
         turn_ttl_secs,
-        data_dir,
+        database_url,
         webauthn: WebAuthnConfig {
             rp_id,
             rp_origins,
@@ -95,7 +114,8 @@ async fn main() -> anyhow::Result<()> {
         },
         allow_legacy_mode,
         trust_proxy_headers,
-    })?;
+    })
+    .await?;
     let listener = tokio::net::TcpListener::bind(bind_addr).await?;
     axum::serve(
         listener,

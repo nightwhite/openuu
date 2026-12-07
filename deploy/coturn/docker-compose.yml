@@ -1,11 +1,3 @@
-# Upgrade notes for pre-rename (rsdesk) self-hosters:
-#   1. RSDESK_* values in an existing .env are still honoured as fallbacks —
-#      OPENUU_* takes precedence when set. Rename them at your convenience.
-#   2. The service was renamed rsdesk-signal -> openuu-server, so the old
-#      container is orphaned by `docker compose up -d` and keeps holding 8443.
-#      Remove it once before the first upgrade:
-#        docker compose down --remove-orphans
-#      (or: docker rm -f <old-rsdesk-signal-container>)
 services:
   openuu-server:
     build:
@@ -14,7 +6,9 @@ services:
     restart: unless-stopped
     environment:
       OPENUU_SERVER_BIND: "0.0.0.0:8443"
-      OPENUU_TURN_SECRET: "${OPENUU_TURN_SECRET:-${RSDESK_TURN_SECRET:-}}"
+      # PostgreSQL is supplied separately; use a reachable database URL.
+      OPENUU_DATABASE_URL: "${OPENUU_DATABASE_URL:?set OPENUU_DATABASE_URL in .env}"
+      OPENUU_TURN_SECRET: "${OPENUU_TURN_SECRET:?set OPENUU_TURN_SECRET in .env}"
       OPENUU_STUN_URLS: "${OPENUU_STUN_URLS:-stun:stun.example.com:3478}"
       OPENUU_TURN_URLS: "${OPENUU_TURN_URLS:-turns:turn.example.com:5349?transport=tcp,turn:turn.example.com:3478?transport=udp}"
     ports:
@@ -26,8 +20,8 @@ services:
     command:
       - "-c"
       - "/etc/coturn/turnserver.conf"
-      - "--static-auth-secret=${OPENUU_TURN_SECRET:-${RSDESK_TURN_SECRET:-}}"
-      - "--realm=${OPENUU_TURN_REALM:-${RSDESK_TURN_REALM:-turn.example.com}"
+      - "--static-auth-secret=${OPENUU_TURN_SECRET:?set OPENUU_TURN_SECRET in .env}"
+      - "--realm=${OPENUU_TURN_REALM:-turn.example.com}"
     volumes:
       - ./turnserver.conf:/etc/coturn/turnserver.conf:ro
       - ./certs:/etc/coturn/certs:ro

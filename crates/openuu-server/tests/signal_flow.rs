@@ -5,6 +5,7 @@ use base64::engine::general_purpose::STANDARD;
 use futures_util::{SinkExt as _, StreamExt as _};
 use hmac::{Hmac, Mac as _};
 use openuu_core::protocol::SignalMessage;
+use openuu_server::testsupport::TestDatabase;
 use openuu_server::{
     AppState, IceConfigResponse, SignalConfig, build_router, mint_turn_credentials,
 };
@@ -13,28 +14,33 @@ use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::{TcpListener, TcpStream};
 use tokio_tungstenite::tungstenite::Message;
 
-fn test_config() -> SignalConfig {
+fn test_config(database_url: String) -> SignalConfig {
     SignalConfig {
         bind_addr: "127.0.0.1:0".parse().unwrap(),
         stun_urls: vec!["stun:stun.openuu.test:3478".into()],
         turn_urls: vec!["turns:turn.openuu.test:5349?transport=tcp".into()],
         turn_shared_secret: Some("super-secret-coturn-key".into()),
         turn_ttl_secs: 3600,
-        data_dir: None,
+        database_url,
         webauthn: openuu_server::webauthn::WebAuthnConfig::default(),
         allow_legacy_mode: true,
         trust_proxy_headers: false,
     }
 }
 
-async fn spawn_server() -> SocketAddr {
+async fn spawn_server() -> (SocketAddr, TestDatabase) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
-    let router = build_router(AppState::new(test_config()).unwrap());
+    let test_db = TestDatabase::new().await;
+    let router = build_router(
+        AppState::new(test_config(test_db.database_url().to_string()))
+            .await
+            .unwrap(),
+    );
     tokio::spawn(async move {
         axum::serve(listener, router).await.unwrap();
     });
-    addr
+    (addr, test_db)
 }
 
 #[test]
@@ -51,7 +57,7 @@ fn coturn_hmac_credential_matches_rfc_format() {
 
 #[tokio::test]
 async fn ice_config_separates_stun_and_turn_without_leaking_secret() {
-    let addr = spawn_server().await;
+    let (addr, _db) = spawn_server().await;
     let url = format!("ws://{addr}/ws");
     let (mut host_ws, _) = tokio_tungstenite::connect_async(&url).await.unwrap();
     let reg = SignalMessage::RegisterHost {
@@ -110,7 +116,7 @@ async fn ice_config_separates_stun_and_turn_without_leaking_secret() {
 
 #[tokio::test]
 async fn routes_offer_answer_ice_between_host_and_controller_preserving_pubkey() {
-    let addr = spawn_server().await;
+    let (addr, _db) = spawn_server().await;
     let url = format!("ws://{addr}/ws");
 
     let (mut host_ws, _) = tokio_tungstenite::connect_async(&url).await.unwrap();
@@ -177,7 +183,7 @@ async fn routes_offer_answer_ice_between_host_and_controller_preserving_pubkey()
 
 #[tokio::test]
 async fn rejects_controller_spoofing_host_responses_and_duplicate_host_hijack() {
-    let addr = spawn_server().await;
+    let (addr, _db) = spawn_server().await;
     let url = format!("ws://{addr}/ws");
 
     let (mut host_ws, _) = tokio_tungstenite::connect_async(&url).await.unwrap();

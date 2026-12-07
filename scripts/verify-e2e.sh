@@ -77,11 +77,15 @@ ACTIVE_BG_PIDS=()
 ACTIVE_LOG_FILES=()
 ACTIVE_TMP_DIRS=()
 ACTIVE_DOCKER_NAMES=()
+ACTIVE_DOCKER_NETWORKS=()
+ACTIVE_PG_DBS=()
 SMOKE_DIR=""
 SIG_PID=""
 HOSTD_PID=""
 WS_PID=""
 SIGNAL_PORT=""
+SMOKE_PG_DB=""
+SMOKE_PG_URL=""
 BRIDGE_BIN_DIR=""
 VERIFY_STARTED=0
 VERIFY_COMPLETE=0
@@ -105,6 +109,12 @@ cleanup() {
   done
   for c in "${ACTIVE_DOCKER_NAMES[@]+"${ACTIVE_DOCKER_NAMES[@]}"}"; do
     docker rm -f "$c" >/dev/null 2>&1 || true
+  done
+  for c in "${ACTIVE_DOCKER_NETWORKS[@]+"${ACTIVE_DOCKER_NETWORKS[@]}"}"; do
+    docker network rm "$c" >/dev/null 2>&1 || true
+  done
+  for d in "${ACTIVE_PG_DBS[@]+"${ACTIVE_PG_DBS[@]}"}"; do
+    verify_pg_drop_scratch_db "$d"
   done
   for d in "${ACTIVE_TMP_DIRS[@]+"${ACTIVE_TMP_DIRS[@]}"}"; do
     rm -rf "$d"
@@ -270,7 +280,7 @@ _check_hostd_recovered() {
 
 step_signal_live_smoke() {
   cargo build --manifest-path "$ROOT_DIR/Cargo.toml" --locked -p openuu-server
-  local tmp_dir port sig_log ws_log ready_file sig_pid ws_pid
+  local tmp_dir port sig_log ws_log ready_file sig_pid ws_pid pg_db pg_url
   tmp_dir="$(mktemp -d)"
   ACTIVE_TMP_DIRS+=("$tmp_dir")
   sig_log="$tmp_dir/signal.log"
@@ -278,10 +288,15 @@ step_signal_live_smoke() {
   ready_file="$tmp_dir/ws.ready"
   ACTIVE_LOG_FILES+=("$sig_log" "$ws_log")
 
+  pg_db="openuu_smoke_live_$$_$(python3 -c 'import secrets; print(secrets.token_hex(6))')"
+  ACTIVE_PG_DBS+=("$pg_db")
+  pg_url="$(verify_pg_create_scratch_db "$pg_db")"
+  echo "signal-live-smoke using PostgreSQL scratch database $pg_db"
+
   port="$(_ephemeral_port)"
   start_supervised_bg sig_pid "$sig_log" \
     env \
-      OPENUU_DATA_DIR="$tmp_dir/account-data" \
+      OPENUU_DATABASE_URL="$pg_url" \
       OPENUU_SERVER_BIND="127.0.0.1:$port" \
       OPENUU_STUN_URLS="stun:127.0.0.1:3478" \
       OPENUU_TURN_SECRET="smoke-turn-secret" \
@@ -303,7 +318,7 @@ step_signal_live_smoke() {
   port="$(_ephemeral_port)"
   start_supervised_bg sig_pid "$sig_log" \
     env \
-      OPENUU_DATA_DIR="$tmp_dir/legacy-data" \
+      OPENUU_DATABASE_URL="$pg_url" \
       OPENUU_ALLOW_LEGACY_MODE="1" \
       OPENUU_SERVER_BIND="127.0.0.1:$port" \
       OPENUU_STUN_URLS="stun:127.0.0.1:3478" \
@@ -349,12 +364,38 @@ step_signal_docker_smoke() {
     return 1
   }
   local cname="openuu-server-smoke-$$"
+  local pgname="openuu-server-pg-$$"
+  local netname="openuu-server-net-$$"
   local port
   port="$(_ephemeral_port)"
   docker build -f "$ROOT_DIR/deploy/coturn/Dockerfile.signal" -t openuu-server:verify "$ROOT_DIR"
-  ACTIVE_DOCKER_NAMES+=("$cname")
-  docker run -d --name "$cname" -p "127.0.0.1:$port:8443" \
+  ACTIVE_DOCKER_NAMES+=("$cname" "$pgname")
+  docker network create "$netname" >/dev/null
+  ACTIVE_DOCKER_NETWORKS+=("$netname")
+  # Scratch PostgreSQL sidecar: the signal server requires OPENUU_DATABASE_URL and
+  # migrates its own schema on boot. POSTGRES_HOST_AUTH_METHOD=trust is confined to
+  # this throwaway private network.
+  docker run -d --name "$pgname" --network "$netname" \
+    -e POSTGRES_HOST_AUTH_METHOD=trust \
+    postgres:16-alpine >/dev/null
+  local pg_ready=0 i
+  for i in $(seq 1 50); do
+    if docker exec "$pgname" pg_isready -h 127.0.0.1 -U postgres -q >/dev/null 2>&1; then
+      pg_ready=1
+      break
+    fi
+    sleep 0.2
+  done
+  if [[ "$pg_ready" -ne 1 ]]; then
+    echo "PostgreSQL sidecar failed to become ready" >&2
+    docker logs "$pgname" >&2 || true
+    docker rm -f "$pgname" >/dev/null 2>&1 || true
+    docker network rm "$netname" >/dev/null 2>&1 || true
+    return 1
+  fi
+  docker run -d --name "$cname" --network "$netname" -p "127.0.0.1:$port:8443" \
     -e OPENUU_SERVER_BIND="0.0.0.0:8443" \
+    -e OPENUU_DATABASE_URL="postgres://postgres@$pgname:5432/postgres" \
     -e OPENUU_TURN_SECRET="smoke-turn-secret" \
     -e OPENUU_STUN_URLS="stun:127.0.0.1:3478" \
     openuu-server:verify >/dev/null
@@ -369,10 +410,12 @@ step_signal_docker_smoke() {
   done
   if [[ "$ok" -ne 1 ]]; then
     docker logs "$cname" >&2 || true
-    docker rm -f "$cname" >/dev/null 2>&1 || true
+    docker rm -f "$cname" "$pgname" >/dev/null 2>&1 || true
+    docker network rm "$netname" >/dev/null 2>&1 || true
     return 1
   fi
-  docker rm -f "$cname" >/dev/null 2>&1 || true
+  docker rm -f "$cname" "$pgname" >/dev/null 2>&1 || true
+  docker network rm "$netname" >/dev/null 2>&1 || true
 }
 
 step_package_macos() {
@@ -441,10 +484,13 @@ _start_local_smoke_stack() {
   ACTIVE_TMP_DIRS+=("$SMOKE_DIR")
   ACTIVE_LOG_FILES+=("$SMOKE_DIR/signal.log" "$SMOKE_DIR/hostd.log" "$SMOKE_DIR/hostd-restart.log")
   SIGNAL_PORT="$(_ephemeral_port)"
+  SMOKE_PG_DB="openuu_smoke_stack_$$_$(python3 -c 'import secrets; print(secrets.token_hex(6))')"
+  ACTIVE_PG_DBS+=("$SMOKE_PG_DB")
+  SMOKE_PG_URL="$(verify_pg_create_scratch_db "$SMOKE_PG_DB")"
 
   start_supervised_bg SIG_PID "$SMOKE_DIR/signal.log" \
     env \
-      OPENUU_DATA_DIR="$SMOKE_DIR/signal-data" \
+      OPENUU_DATABASE_URL="$SMOKE_PG_URL" \
       OPENUU_ALLOW_LEGACY_MODE="1" \
       OPENUU_SERVER_BIND="127.0.0.1:$SIGNAL_PORT" \
       OPENUU_STUN_URLS="stun:127.0.0.1:3478" \

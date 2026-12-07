@@ -1,13 +1,11 @@
-use std::path::Path;
-use std::sync::{Arc, Mutex};
-
 use anyhow::{Context as _, Result, bail};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
+use chrono::{DateTime, Utc};
 use openuu_core::account::{DeviceCertificate, EncryptedMasterVault, OwnerId, RevocationEvent};
 use openuu_core::protocol::DevicePlatform;
-use rusqlite::{Connection, OptionalExtension as _, params};
 use serde::{Deserialize, Serialize};
+use sqlx::{PgPool, Postgres, Transaction};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AccountRecord {
@@ -77,9 +75,20 @@ impl std::fmt::Display for RevocationConflictError {
 
 impl std::error::Error for RevocationConflictError {}
 
+/// PostgreSQL-backed storage for the signal server.
+///
+/// Concurrency model: the SQLite version serialized every storage operation on a
+/// single-connection mutex. PostgreSQL is a multi-writer engine, so the invariants
+/// that depended on that global serialization are re-established per account:
+/// `enroll_device` and `finish_revocation` both open a transaction whose first
+/// statement is `SELECT ... FROM accounts WHERE owner_id = $1 FOR UPDATE`. That
+/// row lock serializes all enroll/revoke operations for one account (and no others),
+/// which is exactly the granularity the revocation-seq CAS and cert-version monotonicity
+/// rules need. All other statements are single atomic statements that need no extra
+/// ordering.
 #[derive(Clone)]
 pub struct SignalStorage {
-    conn: Arc<Mutex<Connection>>,
+    pool: PgPool,
 }
 
 fn platform_to_str(p: DevicePlatform) -> &'static str {
@@ -101,82 +110,122 @@ fn platform_from_str(s: &str) -> Result<DevicePlatform> {
     }
 }
 
+fn unix_to_ts(unix: i64) -> Result<DateTime<Utc>> {
+    DateTime::from_timestamp(unix, 0).context("unix timestamp out of range for timestamptz")
+}
+
+fn ts_to_unix(ts: DateTime<Utc>) -> i64 {
+    ts.timestamp()
+}
+
+type DeviceRow = (
+    String,
+    String,
+    String,
+    String,
+    bool,
+    bool,
+    bool,
+    Option<String>,
+    i64,
+    String,
+    DateTime<Utc>,
+    DateTime<Utc>,
+    bool,
+);
+
+const DEVICE_COLS: &str = "device_id, owner_id, display_name, platform, can_be_controlled, can_control, sharing_enabled, host_pubkey_b64, cert_version, device_cert_json, created_at, last_seen_at, revoked";
+
+fn device_row_to_record(row: DeviceRow) -> Result<DeviceRecord> {
+    let (
+        device_id,
+        owner_id,
+        display_name,
+        platform_s,
+        can_be_controlled,
+        can_control,
+        sharing_enabled,
+        host_pubkey_b64,
+        cert_version,
+        device_cert_json,
+        created_at,
+        last_seen_at,
+        revoked,
+    ) = row;
+    Ok(DeviceRecord {
+        device_id,
+        owner_id,
+        display_name,
+        platform: platform_from_str(&platform_s)?,
+        can_be_controlled,
+        can_control,
+        sharing_enabled,
+        host_pubkey_b64,
+        cert_version: u32::try_from(cert_version).context("cert_version out of u32 range")?,
+        device_cert_json,
+        created_at: ts_to_unix(created_at),
+        last_seen_at: ts_to_unix(last_seen_at),
+        revoked,
+    })
+}
+
+type PasskeyRow = (
+    String,
+    String,
+    String,
+    Vec<u8>,
+    i64,
+    bool,
+    DateTime<Utc>,
+    DateTime<Utc>,
+);
+
+const PASSKEY_COLS: &str = "cred_id_b64, owner_id, label, public_key_cose, sign_count, supports_prf, created_at, last_used_at";
+
+fn passkey_row_to_record(row: PasskeyRow) -> Result<PasskeyRecord> {
+    let (
+        cred_id_b64,
+        owner_id,
+        label,
+        public_key_cose,
+        sign_count,
+        supports_prf,
+        created_at,
+        last_used_at,
+    ) = row;
+    Ok(PasskeyRecord {
+        cred_id_b64,
+        owner_id,
+        label,
+        public_key_cose,
+        sign_count: u32::try_from(sign_count).context("sign_count out of u32 range")?,
+        supports_prf,
+        created_at: ts_to_unix(created_at),
+        last_used_at: ts_to_unix(last_used_at),
+    })
+}
+
 impl SignalStorage {
-    pub fn open(path: &Path) -> Result<Self> {
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        let conn = Connection::open(path)?;
-        Self::init(conn)
+    /// Connect to PostgreSQL and apply any pending schema migrations.
+    ///
+    /// Schema management uses sqlx's embedded migration runner rather than
+    /// `CREATE TABLE IF NOT EXISTS` at startup: migrations are versioned and
+    /// checksummed, so schema drift in a deployed database fails loudly at boot
+    /// instead of surfacing as query errors, and future schema evolution has a
+    /// defined forward path. Test databases are created empty, so the migration
+    /// runner doubles as the test schema bootstrap.
+    pub async fn connect(database_url: &str) -> Result<Self> {
+        let pool = PgPool::connect(database_url)
+            .await
+            .context("failed to connect to PostgreSQL; check OPENUU_DATABASE_URL")?;
+        sqlx::migrate!("./migrations")
+            .run(&pool)
+            .await
+            .context("failed to run signal schema migrations")?;
+        Ok(Self { pool })
     }
 
-    pub fn open_in_memory() -> Result<Self> {
-        let conn = Connection::open_in_memory()?;
-        Self::init(conn)
-    }
-
-    fn init(conn: Connection) -> Result<Self> {
-        conn.execute_batch(
-            "
-            PRAGMA journal_mode = WAL;
-            PRAGMA foreign_keys = ON;
-            CREATE TABLE IF NOT EXISTS accounts (
-                owner_id TEXT PRIMARY KEY,
-                owner_pubkey_b64 TEXT NOT NULL UNIQUE,
-                display_name TEXT NOT NULL,
-                created_at INT NOT NULL
-            );
-            CREATE TABLE IF NOT EXISTS passkey_credentials (
-                cred_id_b64 TEXT PRIMARY KEY,
-                owner_id TEXT NOT NULL REFERENCES accounts(owner_id),
-                label TEXT NOT NULL,
-                public_key_cose BLOB NOT NULL,
-                sign_count INT NOT NULL,
-                supports_prf INT NOT NULL,
-                created_at INT NOT NULL,
-                last_used_at INT NOT NULL
-            );
-            CREATE TABLE IF NOT EXISTS account_vault_wraps (
-                owner_id TEXT NOT NULL,
-                cred_id_b64 TEXT NOT NULL REFERENCES passkey_credentials(cred_id_b64) ON DELETE CASCADE,
-                version INT NOT NULL,
-                hkdf_salt_b64 TEXT NOT NULL,
-                nonce_b64 TEXT NOT NULL,
-                ciphertext_b64 TEXT NOT NULL,
-                updated_at INT NOT NULL,
-                PRIMARY KEY (owner_id, cred_id_b64)
-            );
-            CREATE TABLE IF NOT EXISTS devices (
-                device_id TEXT PRIMARY KEY,
-                owner_id TEXT NOT NULL REFERENCES accounts(owner_id),
-                display_name TEXT NOT NULL,
-                platform TEXT NOT NULL,
-                can_be_controlled INT NOT NULL,
-                can_control INT NOT NULL,
-                sharing_enabled INT NOT NULL DEFAULT 0,
-                host_pubkey_b64 TEXT,
-                cert_version INT NOT NULL DEFAULT 1,
-                device_cert_json TEXT NOT NULL,
-                created_at INT NOT NULL,
-                last_seen_at INT NOT NULL,
-                revoked INT NOT NULL DEFAULT 0
-            );
-            CREATE TABLE IF NOT EXISTS revocations (
-                owner_id TEXT NOT NULL REFERENCES accounts(owner_id),
-                seq INT NOT NULL,
-                revoked_device_id TEXT NOT NULL,
-                revoked_at INT NOT NULL,
-                event_json TEXT NOT NULL,
-                PRIMARY KEY (owner_id, seq)
-            );
-            ",
-        )?;
-        Ok(Self {
-            conn: Arc::new(Mutex::new(conn)),
-        })
-    }
-
-    pub fn upsert_account(
+    pub async fn upsert_account(
         &self,
         owner_id: &OwnerId,
         owner_pubkey: &[u8; 32],
@@ -188,194 +237,193 @@ impl SignalStorage {
             bail!("owner_id does not match owner_pubkey");
         }
         let pubkey_b64 = STANDARD.encode(owner_pubkey);
-        let conn = self.conn.lock().unwrap();
-        conn.execute(
+        sqlx::query(
             "INSERT INTO accounts (owner_id, owner_pubkey_b64, display_name, created_at)
-             VALUES (?1, ?2, ?3, ?4)
+             VALUES ($1, $2, $3, $4)
              ON CONFLICT(owner_id) DO UPDATE SET display_name = excluded.display_name",
-            params![owner_id.as_str(), pubkey_b64, display_name, now_unix],
-        )?;
-        drop(conn);
-        self.get_account(owner_id)?
+        )
+        .bind(owner_id.as_str())
+        .bind(&pubkey_b64)
+        .bind(display_name)
+        .bind(unix_to_ts(now_unix)?)
+        .execute(&self.pool)
+        .await?;
+        self.get_account(owner_id)
+            .await?
             .context("account disappeared after upsert")
     }
 
-    pub fn get_account(&self, owner_id: &OwnerId) -> Result<Option<AccountRecord>> {
-        let conn = self.conn.lock().unwrap();
-        conn.query_row(
+    pub async fn get_account(&self, owner_id: &OwnerId) -> Result<Option<AccountRecord>> {
+        let row: Option<(String, String, String, DateTime<Utc>)> = sqlx::query_as(
             "SELECT owner_id, owner_pubkey_b64, display_name, created_at
-             FROM accounts WHERE owner_id = ?1",
-            params![owner_id.as_str()],
-            |row| {
-                Ok(AccountRecord {
-                    owner_id: row.get(0)?,
-                    owner_pubkey_b64: row.get(1)?,
-                    display_name: row.get(2)?,
-                    created_at: row.get(3)?,
-                })
-            },
+             FROM accounts WHERE owner_id = $1",
         )
-        .optional()
-        .map_err(Into::into)
+        .bind(owner_id.as_str())
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(row.map(
+            |(owner_id, owner_pubkey_b64, display_name, created_at)| AccountRecord {
+                owner_id,
+                owner_pubkey_b64,
+                display_name,
+                created_at: ts_to_unix(created_at),
+            },
+        ))
     }
 
-    pub fn insert_passkey(&self, rec: &PasskeyRecord) -> Result<()> {
-        let conn = self.conn.lock().unwrap();
-        conn.execute(
+    pub async fn insert_passkey(&self, rec: &PasskeyRecord) -> Result<()> {
+        sqlx::query(
             "INSERT INTO passkey_credentials
              (cred_id_b64, owner_id, label, public_key_cose, sign_count, supports_prf, created_at, last_used_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
-            params![
-                rec.cred_id_b64,
-                rec.owner_id,
-                rec.label,
-                rec.public_key_cose,
-                i64::from(rec.sign_count),
-                i64::from(rec.supports_prf),
-                rec.created_at,
-                rec.last_used_at,
-            ],
-        )?;
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
+        )
+        .bind(&rec.cred_id_b64)
+        .bind(&rec.owner_id)
+        .bind(&rec.label)
+        .bind(&rec.public_key_cose)
+        .bind(i64::from(rec.sign_count))
+        .bind(rec.supports_prf)
+        .bind(unix_to_ts(rec.created_at)?)
+        .bind(unix_to_ts(rec.last_used_at)?)
+        .execute(&self.pool)
+        .await?;
         Ok(())
     }
 
-    pub fn get_passkey(&self, cred_id_b64: &str) -> Result<Option<PasskeyRecord>> {
-        let conn = self.conn.lock().unwrap();
-        conn.query_row(
-            "SELECT cred_id_b64, owner_id, label, public_key_cose, sign_count, supports_prf, created_at, last_used_at
-             FROM passkey_credentials WHERE cred_id_b64 = ?1",
-            params![cred_id_b64],
-            |row| {
-                Ok(PasskeyRecord {
-                    cred_id_b64: row.get(0)?,
-                    owner_id: row.get(1)?,
-                    label: row.get(2)?,
-                    public_key_cose: row.get(3)?,
-                    sign_count: row.get::<_, i64>(4)? as u32,
-                    supports_prf: row.get::<_, i64>(5)? != 0,
-                    created_at: row.get(6)?,
-                    last_used_at: row.get(7)?,
-                })
-            },
+    pub async fn get_passkey(&self, cred_id_b64: &str) -> Result<Option<PasskeyRecord>> {
+        let row: Option<PasskeyRow> = sqlx::query_as(&format!(
+            "SELECT {PASSKEY_COLS} FROM passkey_credentials WHERE cred_id_b64 = $1"
+        ))
+        .bind(cred_id_b64)
+        .fetch_optional(&self.pool)
+        .await?;
+        row.map(passkey_row_to_record).transpose()
+    }
+
+    pub async fn list_passkeys(&self, owner_id: &OwnerId) -> Result<Vec<PasskeyRecord>> {
+        let rows: Vec<PasskeyRow> = sqlx::query_as(
+            &format!("SELECT {PASSKEY_COLS} FROM passkey_credentials WHERE owner_id = $1 ORDER BY created_at ASC"),
         )
-        .optional()
-        .map_err(Into::into)
+        .bind(owner_id.as_str())
+        .fetch_all(&self.pool)
+        .await?;
+        rows.into_iter().map(passkey_row_to_record).collect()
     }
 
-    pub fn list_passkeys(&self, owner_id: &OwnerId) -> Result<Vec<PasskeyRecord>> {
-        let conn = self.conn.lock().unwrap();
-        let mut stmt = conn.prepare(
-            "SELECT cred_id_b64, owner_id, label, public_key_cose, sign_count, supports_prf, created_at, last_used_at
-             FROM passkey_credentials WHERE owner_id = ?1 ORDER BY created_at ASC",
-        )?;
-        let rows = stmt.query_map(params![owner_id.as_str()], |row| {
-            Ok(PasskeyRecord {
-                cred_id_b64: row.get(0)?,
-                owner_id: row.get(1)?,
-                label: row.get(2)?,
-                public_key_cose: row.get(3)?,
-                sign_count: row.get::<_, i64>(4)? as u32,
-                supports_prf: row.get::<_, i64>(5)? != 0,
-                created_at: row.get(6)?,
-                last_used_at: row.get(7)?,
-            })
-        })?;
-        let mut out = Vec::new();
-        for r in rows {
-            out.push(r?);
-        }
-        Ok(out)
-    }
-
-    pub fn update_passkey_usage(
+    pub async fn update_passkey_usage(
         &self,
         cred_id_b64: &str,
         sign_count: u32,
         last_used_at: i64,
         supports_prf: Option<bool>,
-    ) -> Result<()> {
-        let conn = self.conn.lock().unwrap();
-        if let Some(prf) = supports_prf {
-            conn.execute(
-                "UPDATE passkey_credentials SET sign_count = ?2, last_used_at = ?3, supports_prf = ?4 WHERE cred_id_b64 = ?1",
-                params![cred_id_b64, i64::from(sign_count), last_used_at, i64::from(prf)],
-            )?;
-        } else {
-            conn.execute(
-                "UPDATE passkey_credentials SET sign_count = ?2, last_used_at = ?3 WHERE cred_id_b64 = ?1",
-                params![cred_id_b64, i64::from(sign_count), last_used_at],
-            )?;
-        }
-        Ok(())
+    ) -> Result<bool> {
+        // Recheck the counter atomically: another login may have advanced it
+        // since the assertion was verified. Counterless authenticators return 0.
+        let result = sqlx::query(
+            "UPDATE passkey_credentials
+             SET sign_count = CASE WHEN $2 = 0 THEN sign_count ELSE $2 END,
+                 last_used_at = $3,
+                 supports_prf = COALESCE($4, supports_prf)
+             WHERE cred_id_b64 = $1 AND ($2 = 0 OR sign_count = 0 OR $2 > sign_count)",
+        )
+        .bind(cred_id_b64)
+        .bind(i64::from(sign_count))
+        .bind(unix_to_ts(last_used_at)?)
+        .bind(supports_prf)
+        .execute(&self.pool)
+        .await?;
+        Ok(result.rows_affected() == 1)
     }
 
-    pub fn delete_passkey(&self, owner_id: &OwnerId, cred_id_b64: &str) -> Result<bool> {
-        let conn = self.conn.lock().unwrap();
-        let n = conn.execute(
-            "DELETE FROM passkey_credentials WHERE owner_id = ?1 AND cred_id_b64 = ?2",
-            params![owner_id.as_str(), cred_id_b64],
-        )?;
-        Ok(n > 0)
+    pub async fn delete_passkey(&self, owner_id: &OwnerId, cred_id_b64: &str) -> Result<bool> {
+        let res =
+            sqlx::query("DELETE FROM passkey_credentials WHERE owner_id = $1 AND cred_id_b64 = $2")
+                .bind(owner_id.as_str())
+                .bind(cred_id_b64)
+                .execute(&self.pool)
+                .await?;
+        Ok(res.rows_affected() > 0)
     }
 
-    pub fn upsert_vault_wrap(
+    pub async fn upsert_vault_wrap(
         &self,
         owner_id: &OwnerId,
         cred_id_b64: &str,
         vault: &EncryptedMasterVault,
         now_unix: i64,
     ) -> Result<()> {
-        let conn = self.conn.lock().unwrap();
-        conn.execute(
+        let mut tx = self.pool.begin().await?;
+        sqlx::query(
             "INSERT INTO account_vault_wraps (owner_id, cred_id_b64, version, hkdf_salt_b64, nonce_b64, ciphertext_b64, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+             VALUES ($1, $2, $3, $4, $5, $6, $7)
              ON CONFLICT(owner_id, cred_id_b64) DO UPDATE SET
                version = excluded.version,
                hkdf_salt_b64 = excluded.hkdf_salt_b64,
                nonce_b64 = excluded.nonce_b64,
                ciphertext_b64 = excluded.ciphertext_b64,
                updated_at = excluded.updated_at",
-            params![
-                owner_id.as_str(),
-                cred_id_b64,
-                i64::from(vault.version),
-                vault.hkdf_salt_b64,
-                vault.nonce_b64,
-                vault.ciphertext_b64,
-                now_unix,
-            ],
-        )?;
-        conn.execute(
-            "UPDATE passkey_credentials SET supports_prf = 1 WHERE cred_id_b64 = ?1 AND owner_id = ?2",
-            params![cred_id_b64, owner_id.as_str()],
-        )?;
+        )
+        .bind(owner_id.as_str())
+        .bind(cred_id_b64)
+        .bind(i64::from(vault.version))
+        .bind(&vault.hkdf_salt_b64)
+        .bind(&vault.nonce_b64)
+        .bind(&vault.ciphertext_b64)
+        .bind(unix_to_ts(now_unix)?)
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query(
+            "UPDATE passkey_credentials SET supports_prf = TRUE WHERE cred_id_b64 = $1 AND owner_id = $2",
+        )
+        .bind(cred_id_b64)
+        .bind(owner_id.as_str())
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
         Ok(())
     }
 
-    pub fn get_vault_wrap(
+    pub async fn get_vault_wrap(
         &self,
         owner_id: &OwnerId,
         cred_id_b64: &str,
     ) -> Result<Option<EncryptedMasterVault>> {
-        let conn = self.conn.lock().unwrap();
-        conn.query_row(
+        let row: Option<(i64, String, String, String)> = sqlx::query_as(
             "SELECT version, hkdf_salt_b64, nonce_b64, ciphertext_b64
-             FROM account_vault_wraps WHERE owner_id = ?1 AND cred_id_b64 = ?2",
-            params![owner_id.as_str(), cred_id_b64],
-            |row| {
-                Ok(EncryptedMasterVault {
-                    version: row.get::<_, i64>(0)? as u8,
-                    hkdf_salt_b64: row.get(1)?,
-                    nonce_b64: row.get(2)?,
-                    ciphertext_b64: row.get(3)?,
-                })
-            },
+             FROM account_vault_wraps WHERE owner_id = $1 AND cred_id_b64 = $2",
         )
-        .optional()
-        .map_err(Into::into)
+        .bind(owner_id.as_str())
+        .bind(cred_id_b64)
+        .fetch_optional(&self.pool)
+        .await?;
+        row.map(|(version, hkdf_salt_b64, nonce_b64, ciphertext_b64)| {
+            Ok(EncryptedMasterVault {
+                version: u8::try_from(version).context("vault wrap version out of u8 range")?,
+                hkdf_salt_b64,
+                nonce_b64,
+                ciphertext_b64,
+            })
+        })
+        .transpose()
     }
 
-    pub fn enroll_device(
+    /// Lock the account row for the duration of `tx`, serializing enroll/revoke
+    /// operations for this owner. Returns the account row.
+    async fn lock_account_for_update<'t>(
+        tx: &mut Transaction<'t, Postgres>,
+        owner_id: &OwnerId,
+    ) -> Result<(String, String, String, DateTime<Utc>)> {
+        let row: Option<(String, String, String, DateTime<Utc>)> = sqlx::query_as(
+            "SELECT owner_id, owner_pubkey_b64, display_name, created_at
+             FROM accounts WHERE owner_id = $1 FOR UPDATE",
+        )
+        .bind(owner_id.as_str())
+        .fetch_optional(&mut **tx)
+        .await?;
+        row.context("unknown account owner_id")
+    }
+
+    pub async fn enroll_device(
         &self,
         owner_id: &OwnerId,
         display_name: &str,
@@ -387,41 +435,39 @@ impl SignalStorage {
         if !(1..=40).contains(&char_len) {
             bail!("device display_name must be 1..=40 characters");
         }
-        let account = self
-            .get_account(owner_id)?
-            .context("unknown account owner_id")?;
-        let owner_pk = account.owner_pubkey_bytes()?;
+
+        // One transaction holding the account row lock from first read to commit:
+        // re-establishes the SQLite-era serialization of enroll vs revoke per owner.
+        let mut tx = self.pool.begin().await?;
+        let account_row = Self::lock_account_for_update(&mut tx, owner_id).await?;
+        let owner_pk = {
+            let raw = STANDARD.decode(&account_row.1)?;
+            let arr: [u8; 32] = raw
+                .try_into()
+                .map_err(|_| anyhow::anyhow!("invalid owner pubkey length"))?;
+            arr
+        };
         cert.verify(&owner_pk)
             .map_err(|e| anyhow::anyhow!("invalid device certificate: {e}"))?;
         let cert_json = serde_json::to_string(cert)?;
 
-        let conn = self.conn.lock().unwrap();
-        let is_revoked_in_log: bool = conn
-            .query_row(
-                "SELECT 1 FROM revocations WHERE owner_id = ?1 AND revoked_device_id = ?2 LIMIT 1",
-                params![owner_id.as_str(), cert.device_id],
-                |_| Ok(true),
-            )
-            .optional()?
-            .unwrap_or(false);
+        let is_revoked_in_log: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM revocations WHERE owner_id = $1 AND revoked_device_id = $2)",
+        )
+        .bind(owner_id.as_str())
+        .bind(&cert.device_id)
+        .fetch_one(&mut *tx)
+        .await?;
         if is_revoked_in_log {
             bail!("device_revoked: cannot re-enroll revoked device_id");
         }
 
-        let existing: Option<(String, u32, bool, String)> = conn
-            .query_row(
-                "SELECT owner_id, cert_version, revoked, device_cert_json FROM devices WHERE device_id = ?1",
-                params![cert.device_id],
-                |row| {
-                    Ok((
-                        row.get(0)?,
-                        row.get::<_, i64>(1)? as u32,
-                        row.get::<_, i64>(2)? != 0,
-                        row.get(3)?,
-                    ))
-                },
-            )
-            .optional()?;
+        let existing: Option<(String, i64, bool, String)> = sqlx::query_as(
+            "SELECT owner_id, cert_version, revoked, device_cert_json FROM devices WHERE device_id = $1",
+        )
+        .bind(&cert.device_id)
+        .fetch_optional(&mut *tx)
+        .await?;
 
         if let Some((existing_owner, existing_ver, revoked, existing_cert_json)) = existing {
             if existing_owner != owner_id.as_str() {
@@ -430,8 +476,8 @@ impl SignalStorage {
             if revoked {
                 bail!("device_revoked: cannot update revoked device");
             }
-            if cert.cert_version < existing_ver
-                || (cert.cert_version == existing_ver && cert_json != existing_cert_json)
+            if cert.cert_version < existing_ver as u32
+                || (cert.cert_version == existing_ver as u32 && cert_json != existing_cert_json)
             {
                 bail!(
                     "cert_version must strictly increase (got {}, existing {})",
@@ -439,184 +485,103 @@ impl SignalStorage {
                     existing_ver
                 );
             }
-            conn.execute(
+            sqlx::query(
                 "UPDATE devices SET
-                   display_name = ?2,
-                   platform = ?3,
-                   can_be_controlled = ?4,
-                   can_control = ?5,
-                   sharing_enabled = CASE WHEN ?4 = 0 THEN 0 ELSE sharing_enabled END,
-                   host_pubkey_b64 = ?6,
-                   cert_version = ?7,
-                   device_cert_json = ?8,
-                   last_seen_at = ?9
-                 WHERE device_id = ?1",
-                params![
-                    cert.device_id,
-                    trimmed_name,
-                    platform_to_str(cert.platform),
-                    i64::from(cert.capabilities.can_be_controlled),
-                    i64::from(cert.capabilities.can_control),
-                    cert.host_pubkey_b64,
-                    i64::from(cert.cert_version),
-                    cert_json,
-                    now_unix,
-                ],
-            )?;
+                   display_name = $2,
+                   platform = $3,
+                   can_be_controlled = $4,
+                   can_control = $5,
+                   sharing_enabled = CASE WHEN NOT $4 THEN FALSE ELSE sharing_enabled END,
+                   host_pubkey_b64 = $6,
+                   cert_version = $7,
+                   device_cert_json = $8,
+                   last_seen_at = $9
+                 WHERE device_id = $1",
+            )
+            .bind(&cert.device_id)
+            .bind(trimmed_name)
+            .bind(platform_to_str(cert.platform))
+            .bind(cert.capabilities.can_be_controlled)
+            .bind(cert.capabilities.can_control)
+            .bind(&cert.host_pubkey_b64)
+            .bind(i64::from(cert.cert_version))
+            .bind(&cert_json)
+            .bind(unix_to_ts(now_unix)?)
+            .execute(&mut *tx)
+            .await?;
         } else {
-            let initial_sharing = i64::from(cert.capabilities.can_be_controlled);
-            conn.execute(
+            let initial_sharing = cert.capabilities.can_be_controlled;
+            let inserted = sqlx::query(
                 "INSERT INTO devices
                  (device_id, owner_id, display_name, platform, can_be_controlled, can_control, sharing_enabled, host_pubkey_b64, cert_version, device_cert_json, created_at, last_seen_at, revoked)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?11, 0)",
-                params![
-                    cert.device_id,
-                    owner_id.as_str(),
-                    trimmed_name,
-                    platform_to_str(cert.platform),
-                    i64::from(cert.capabilities.can_be_controlled),
-                    i64::from(cert.capabilities.can_control),
-                    initial_sharing,
-                    cert.host_pubkey_b64,
-                    i64::from(cert.cert_version),
-                    cert_json,
-                    now_unix,
-                ],
-            )?;
-        }
-        drop(conn);
-        self.get_device(&cert.device_id)?
-            .context("device disappeared after enroll")
-    }
-
-    pub fn get_device(&self, device_id: &str) -> Result<Option<DeviceRecord>> {
-        let conn = self.conn.lock().unwrap();
-        let row_opt = conn
-            .query_row(
-                "SELECT device_id, owner_id, display_name, platform, can_be_controlled, can_control, sharing_enabled, host_pubkey_b64, cert_version, device_cert_json, created_at, last_seen_at, revoked
-                 FROM devices WHERE device_id = ?1",
-                params![device_id],
-                |row| {
-                    Ok((
-                        row.get::<_, String>(0)?,
-                        row.get::<_, String>(1)?,
-                        row.get::<_, String>(2)?,
-                        row.get::<_, String>(3)?,
-                        row.get::<_, i64>(4)? != 0,
-                        row.get::<_, i64>(5)? != 0,
-                        row.get::<_, i64>(6)? != 0,
-                        row.get::<_, Option<String>>(7)?,
-                        row.get::<_, i64>(8)? as u32,
-                        row.get::<_, String>(9)?,
-                        row.get::<_, i64>(10)?,
-                        row.get::<_, i64>(11)?,
-                        row.get::<_, i64>(12)? != 0,
-                    ))
-                },
+                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $11, FALSE)
+                 ON CONFLICT (device_id) DO NOTHING",
             )
-            .optional()?;
-        match row_opt {
-            None => Ok(None),
-            Some((
-                device_id,
-                owner_id,
-                display_name,
-                platform_s,
-                can_be_controlled,
-                can_control,
-                sharing_enabled,
-                host_pubkey_b64,
-                cert_version,
-                device_cert_json,
-                created_at,
-                last_seen_at,
-                revoked,
-            )) => Ok(Some(DeviceRecord {
-                device_id,
-                owner_id,
-                display_name,
-                platform: platform_from_str(&platform_s)?,
-                can_be_controlled,
-                can_control,
-                sharing_enabled,
-                host_pubkey_b64,
-                cert_version,
-                device_cert_json,
-                created_at,
-                last_seen_at,
-                revoked,
-            })),
+            .bind(&cert.device_id)
+            .bind(owner_id.as_str())
+            .bind(trimmed_name)
+            .bind(platform_to_str(cert.platform))
+            .bind(cert.capabilities.can_be_controlled)
+            .bind(cert.capabilities.can_control)
+            .bind(initial_sharing)
+            .bind(&cert.host_pubkey_b64)
+            .bind(i64::from(cert.cert_version))
+            .bind(&cert_json)
+            .bind(unix_to_ts(now_unix)?)
+            .execute(&mut *tx)
+            .await?;
+            if inserted.rows_affected() == 0 {
+                bail!("device_id belongs to another account");
+            }
         }
+
+        // Read the final row inside the same transaction so the returned record is
+        // exactly what was committed (and the conflict checks above cannot be
+        // invalidated by a concurrent writer before commit).
+        let row: DeviceRow = sqlx::query_as(&format!(
+            "SELECT {DEVICE_COLS} FROM devices WHERE device_id = $1"
+        ))
+        .bind(&cert.device_id)
+        .fetch_optional(&mut *tx)
+        .await?
+        .context("device disappeared after enroll")?;
+        let rec = device_row_to_record(row)?;
+        tx.commit().await?;
+        Ok(rec)
     }
 
-    pub fn list_devices(
+    pub async fn get_device(&self, device_id: &str) -> Result<Option<DeviceRecord>> {
+        let row: Option<DeviceRow> = sqlx::query_as(&format!(
+            "SELECT {DEVICE_COLS} FROM devices WHERE device_id = $1"
+        ))
+        .bind(device_id)
+        .fetch_optional(&self.pool)
+        .await?;
+        row.map(device_row_to_record).transpose()
+    }
+
+    pub async fn list_devices(
         &self,
         owner_id: &OwnerId,
         include_revoked: bool,
     ) -> Result<Vec<DeviceRecord>> {
-        let conn = self.conn.lock().unwrap();
         let sql = if include_revoked {
-            "SELECT device_id, owner_id, display_name, platform, can_be_controlled, can_control, sharing_enabled, host_pubkey_b64, cert_version, device_cert_json, created_at, last_seen_at, revoked
-             FROM devices WHERE owner_id = ?1 ORDER BY last_seen_at DESC, created_at ASC"
+            format!(
+                "SELECT {DEVICE_COLS} FROM devices WHERE owner_id = $1 ORDER BY last_seen_at DESC, created_at ASC"
+            )
         } else {
-            "SELECT device_id, owner_id, display_name, platform, can_be_controlled, can_control, sharing_enabled, host_pubkey_b64, cert_version, device_cert_json, created_at, last_seen_at, revoked
-             FROM devices WHERE owner_id = ?1 AND revoked = 0 ORDER BY last_seen_at DESC, created_at ASC"
+            format!(
+                "SELECT {DEVICE_COLS} FROM devices WHERE owner_id = $1 AND revoked = FALSE ORDER BY last_seen_at DESC, created_at ASC"
+            )
         };
-        let mut stmt = conn.prepare(sql)?;
-        let rows = stmt.query_map(params![owner_id.as_str()], |row| {
-            Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, String>(1)?,
-                row.get::<_, String>(2)?,
-                row.get::<_, String>(3)?,
-                row.get::<_, i64>(4)? != 0,
-                row.get::<_, i64>(5)? != 0,
-                row.get::<_, i64>(6)? != 0,
-                row.get::<_, Option<String>>(7)?,
-                row.get::<_, i64>(8)? as u32,
-                row.get::<_, String>(9)?,
-                row.get::<_, i64>(10)?,
-                row.get::<_, i64>(11)?,
-                row.get::<_, i64>(12)? != 0,
-            ))
-        })?;
-        let mut out = Vec::new();
-        for item in rows {
-            let (
-                device_id,
-                owner_id,
-                display_name,
-                platform_s,
-                can_be_controlled,
-                can_control,
-                sharing_enabled,
-                host_pubkey_b64,
-                cert_version,
-                device_cert_json,
-                created_at,
-                last_seen_at,
-                revoked,
-            ) = item?;
-            out.push(DeviceRecord {
-                device_id,
-                owner_id,
-                display_name,
-                platform: platform_from_str(&platform_s)?,
-                can_be_controlled,
-                can_control,
-                sharing_enabled,
-                host_pubkey_b64,
-                cert_version,
-                device_cert_json,
-                created_at,
-                last_seen_at,
-                revoked,
-            });
-        }
-        Ok(out)
+        let rows: Vec<DeviceRow> = sqlx::query_as(&sql)
+            .bind(owner_id.as_str())
+            .fetch_all(&self.pool)
+            .await?;
+        rows.into_iter().map(device_row_to_record).collect()
     }
 
-    pub fn update_device_meta(
+    pub async fn update_device_meta(
         &self,
         owner_id: &OwnerId,
         device_id: &str,
@@ -629,196 +594,215 @@ impl SignalStorage {
             if !(1..=40).contains(&count) {
                 bail!("device display_name must be 1..=40 characters");
             }
-            let conn = self.conn.lock().unwrap();
-            conn.execute(
-                "UPDATE devices SET display_name = ?3 WHERE owner_id = ?1 AND device_id = ?2 AND revoked = 0",
-                params![owner_id.as_str(), device_id, trimmed],
-            )?;
+            sqlx::query(
+                "UPDATE devices SET display_name = $3 WHERE owner_id = $1 AND device_id = $2 AND revoked = FALSE",
+            )
+            .bind(owner_id.as_str())
+            .bind(device_id)
+            .bind(trimmed)
+            .execute(&self.pool)
+            .await?;
         }
         if let Some(sharing) = sharing_enabled {
-            let conn = self.conn.lock().unwrap();
-            conn.execute(
-                "UPDATE devices SET sharing_enabled = ?3 WHERE owner_id = ?1 AND device_id = ?2 AND revoked = 0",
-                params![owner_id.as_str(), device_id, i64::from(sharing)],
-            )?;
+            sqlx::query(
+                "UPDATE devices SET sharing_enabled = $3 WHERE owner_id = $1 AND device_id = $2 AND revoked = FALSE",
+            )
+            .bind(owner_id.as_str())
+            .bind(device_id)
+            .bind(sharing)
+            .execute(&self.pool)
+            .await?;
         }
-        let rec = self.get_device(device_id)?;
+        let rec = self.get_device(device_id).await?;
         Ok(rec.filter(|d| d.owner_id == owner_id.as_str() && !d.revoked))
     }
 
-    pub fn touch_device_seen(&self, device_id: &str, now_unix: i64) -> Result<()> {
-        let conn = self.conn.lock().unwrap();
-        conn.execute(
-            "UPDATE devices SET last_seen_at = ?2 WHERE device_id = ?1",
-            params![device_id, now_unix],
-        )?;
+    pub async fn touch_device_seen(&self, device_id: &str, now_unix: i64) -> Result<()> {
+        sqlx::query("UPDATE devices SET last_seen_at = $2 WHERE device_id = $1")
+            .bind(device_id)
+            .bind(unix_to_ts(now_unix)?)
+            .execute(&self.pool)
+            .await?;
         Ok(())
     }
 
-    pub fn max_revocation_seq(&self, owner_id: &OwnerId) -> Result<u64> {
-        let conn = self.conn.lock().unwrap();
-        let max_seq: i64 = conn.query_row(
-            "SELECT COALESCE(MAX(seq), 0) FROM revocations WHERE owner_id = ?1",
-            params![owner_id.as_str()],
-            |row| row.get(0),
-        )?;
+    pub async fn max_revocation_seq(&self, owner_id: &OwnerId) -> Result<u64> {
+        let max_seq: i64 =
+            sqlx::query_scalar("SELECT COALESCE(MAX(seq), 0) FROM revocations WHERE owner_id = $1")
+                .bind(owner_id.as_str())
+                .fetch_one(&self.pool)
+                .await?;
         Ok(max_seq.max(0) as u64)
     }
 
-    pub fn list_revocations_since(
+    pub async fn list_revocations_since(
         &self,
         owner_id: &OwnerId,
         since_seq: u64,
     ) -> Result<Vec<RevocationEvent>> {
-        let conn = self.conn.lock().unwrap();
-        let mut stmt = conn.prepare(
-            "SELECT event_json FROM revocations WHERE owner_id = ?1 AND seq > ?2 ORDER BY seq ASC",
-        )?;
-        let rows = stmt.query_map(params![owner_id.as_str(), since_seq as i64], |row| {
-            row.get::<_, String>(0)
-        })?;
-        let mut out = Vec::new();
-        for row in rows {
-            let ev: RevocationEvent = serde_json::from_str(&row?)?;
-            out.push(ev);
-        }
-        Ok(out)
+        let rows: Vec<String> = sqlx::query_scalar(
+            "SELECT event_json FROM revocations WHERE owner_id = $1 AND seq > $2 ORDER BY seq ASC",
+        )
+        .bind(owner_id.as_str())
+        .bind(i64::try_from(since_seq).unwrap_or(i64::MAX))
+        .fetch_all(&self.pool)
+        .await?;
+        rows.iter()
+            .map(|s| serde_json::from_str::<RevocationEvent>(s).map_err(Into::into))
+            .collect()
     }
 
-    pub fn start_revocation(
+    pub async fn start_revocation(
         &self,
         owner_id: &OwnerId,
         known_seq: u64,
     ) -> Result<RevocationStartInfo> {
-        let max_seq = self.max_revocation_seq(owner_id)?;
-        let missing_events = self.list_revocations_since(owner_id, known_seq)?;
+        let (max_seq, events): (i64, Vec<String>) = sqlx::query_as(
+            "SELECT COALESCE(MAX(seq), 0),
+                    COALESCE(array_agg(event_json ORDER BY seq) FILTER (WHERE seq > $2), ARRAY[]::text[])
+             FROM revocations WHERE owner_id = $1",
+        )
+        .bind(owner_id.as_str())
+        .bind(i64::try_from(known_seq).unwrap_or(i64::MAX))
+        .fetch_one(&self.pool)
+        .await?;
+        let missing_events = events
+            .iter()
+            .map(|event| serde_json::from_str(event).map_err(Into::into))
+            .collect::<Result<Vec<_>>>()?;
         Ok(RevocationStartInfo {
-            next_seq: max_seq + 1,
+            next_seq: max_seq.max(0) as u64 + 1,
             missing_events,
         })
     }
 
-    pub fn finish_revocation(
+    pub async fn finish_revocation(
         &self,
         owner_id: &OwnerId,
         event: &RevocationEvent,
     ) -> std::result::Result<(), RevocationConflictError> {
-        let account = self
-            .get_account(owner_id)
-            .map_err(|e| RevocationConflictError {
-                next_seq: 1,
-                missing_events: Vec::new(),
-                message: e.to_string(),
-            })?
-            .ok_or_else(|| RevocationConflictError {
-                next_seq: 1,
-                missing_events: Vec::new(),
-                message: "unknown account".into(),
-            })?;
-        let owner_pk = account
-            .owner_pubkey_bytes()
-            .map_err(|e| RevocationConflictError {
-                next_seq: 1,
-                missing_events: Vec::new(),
-                message: e.to_string(),
-            })?;
-        event
-            .verify(&owner_pk)
-            .map_err(|e| RevocationConflictError {
-                next_seq: self.max_revocation_seq(owner_id).unwrap_or(0) + 1,
-                missing_events: Vec::new(),
-                message: format!("invalid revocation signature: {e}"),
-            })?;
-
-        let event_json = serde_json::to_string(event).map_err(|e| RevocationConflictError {
-            next_seq: 1,
-            missing_events: Vec::new(),
-            message: e.to_string(),
-        })?;
-
-        let mut conn = self.conn.lock().unwrap();
-        let tx = conn
-            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
-            .map_err(|e| RevocationConflictError {
-                next_seq: 1,
-                missing_events: Vec::new(),
-                message: e.to_string(),
-            })?;
-        let current_max: u64 = tx
-            .query_row(
-                "SELECT COALESCE(MAX(seq), 0) FROM revocations WHERE owner_id = ?1",
-                params![owner_id.as_str()],
-                |row| row.get::<_, i64>(0),
-            )
-            .map_err(|e| RevocationConflictError {
-                next_seq: 1,
-                missing_events: Vec::new(),
-                message: e.to_string(),
-            })?
-            .max(0) as u64;
-
-        let expected_seq = current_max + 1;
-        if event.seq != expected_seq {
-            let since = event.seq.saturating_sub(1);
-            let mut stmt = tx
-                .prepare("SELECT event_json FROM revocations WHERE owner_id = ?1 AND seq > ?2 ORDER BY seq ASC")
-                .map_err(|e| RevocationConflictError {
-                    next_seq: expected_seq,
-                    missing_events: Vec::new(),
-                    message: e.to_string(),
-                })?;
-            let missing_events = stmt
-                .query_map(params![owner_id.as_str(), since as i64], |r| {
-                    r.get::<_, String>(0)
-                })
-                .ok()
-                .map(|rows| {
-                    rows.filter_map(|r| r.ok())
-                        .filter_map(|s| serde_json::from_str::<RevocationEvent>(&s).ok())
-                        .collect()
-                })
-                .unwrap_or_default();
-            return Err(RevocationConflictError {
-                next_seq: expected_seq,
+        fn conflict(
+            next_seq: u64,
+            missing_events: Vec<RevocationEvent>,
+            message: impl Into<String>,
+        ) -> RevocationConflictError {
+            RevocationConflictError {
+                next_seq,
                 missing_events,
-                message: format!(
-                    "revocation sequence conflict: expected {expected_seq}, got {}",
-                    event.seq
-                ),
-            });
+                message: message.into(),
+            }
         }
 
-        tx.execute(
-            "INSERT INTO revocations (owner_id, seq, revoked_device_id, revoked_at, event_json)
-             VALUES (?1, ?2, ?3, ?4, ?5)",
-            params![
-                owner_id.as_str(),
-                event.seq as i64,
-                event.revoked_device_id,
-                event.revoked_at_unix,
-                event_json,
-            ],
-        )
-        .map_err(|e| RevocationConflictError {
-            next_seq: expected_seq,
-            missing_events: Vec::new(),
-            message: e.to_string(),
-        })?;
-        tx.execute(
-            "UPDATE devices SET revoked = 1 WHERE owner_id = ?1 AND device_id = ?2",
-            params![owner_id.as_str(), event.revoked_device_id],
-        )
-        .map_err(|e| RevocationConflictError {
-            next_seq: expected_seq,
-            missing_events: Vec::new(),
-            message: e.to_string(),
-        })?;
-        tx.commit().map_err(|e| RevocationConflictError {
-            next_seq: expected_seq,
-            missing_events: Vec::new(),
-            message: e.to_string(),
-        })?;
-        Ok(())
+        // Verify the signature before touching the database (pure crypto, cheap).
+        let account = self
+            .get_account(owner_id)
+            .await
+            .map_err(|e| conflict(1, Vec::new(), e.to_string()))?
+            .ok_or_else(|| conflict(1, Vec::new(), "unknown account"))?;
+        let owner_pk = account
+            .owner_pubkey_bytes()
+            .map_err(|e| conflict(1, Vec::new(), e.to_string()))?;
+        if let Err(error) = event.verify(&owner_pk) {
+            let next_seq = self.max_revocation_seq(owner_id).await.unwrap_or(0) + 1;
+            return Err(conflict(
+                next_seq,
+                Vec::new(),
+                format!("invalid revocation signature: {error}"),
+            ));
+        }
+        let event_json =
+            serde_json::to_string(event).map_err(|e| conflict(1, Vec::new(), e.to_string()))?;
+
+        // The CAS critical section: take the account row lock for the whole
+        // transaction so concurrent finish_revocation calls for this owner serialize
+        // exactly like they did under the SQLite write lock. Under READ COMMITTED a
+        // second transaction then re-reads the post-commit max seq, so its CAS check
+        // sees the winner's insert and conflicts instead of double-writing.
+        let mut tx = self
+            .pool
+            .begin()
+            .await
+            .map_err(|e| conflict(1, Vec::new(), e.to_string()))?;
+        let result: std::result::Result<(), RevocationConflictError> = async {
+            Self::lock_account_for_update(&mut tx, owner_id)
+                .await
+                .map_err(|e| conflict(1, Vec::new(), e.to_string()))?;
+
+            let current_max: i64 = sqlx::query_scalar(
+                "SELECT COALESCE(MAX(seq), 0) FROM revocations WHERE owner_id = $1",
+            )
+            .bind(owner_id.as_str())
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(|e| conflict(1, Vec::new(), e.to_string()))?;
+            let current_max = current_max.max(0) as u64;
+
+            let expected_seq = current_max + 1;
+            if event.seq != expected_seq {
+                let since = event.seq.saturating_sub(1);
+                let rows: Vec<String> = sqlx::query_scalar(
+                    "SELECT event_json FROM revocations WHERE owner_id = $1 AND seq > $2 ORDER BY seq ASC",
+                )
+                .bind(owner_id.as_str())
+                .bind(i64::try_from(since).unwrap_or(i64::MAX))
+                .fetch_all(&mut *tx)
+                .await
+                .map_err(|e| conflict(expected_seq, Vec::new(), e.to_string()))?;
+                let missing_events = rows
+                    .iter()
+                    .filter_map(|s| serde_json::from_str::<RevocationEvent>(s).ok())
+                    .collect();
+                return Err(conflict(
+                    expected_seq,
+                    missing_events,
+                    format!(
+                        "revocation sequence conflict: expected {expected_seq}, got {}",
+                        event.seq
+                    ),
+                ));
+            }
+
+            let seq = i64::try_from(event.seq).map_err(|_| {
+                conflict(expected_seq, Vec::new(), "revocation sequence exceeds PostgreSQL BIGINT range")
+            })?;
+            sqlx::query(
+                "INSERT INTO revocations (owner_id, seq, revoked_device_id, revoked_at, event_json)
+                 VALUES ($1, $2, $3, $4, $5)",
+            )
+            .bind(owner_id.as_str())
+            .bind(seq)
+            .bind(&event.revoked_device_id)
+            .bind(event.revoked_at_unix)
+            .bind(&event_json)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| conflict(expected_seq, Vec::new(), e.to_string()))?;
+
+            sqlx::query(
+                "UPDATE devices SET revoked = TRUE WHERE owner_id = $1 AND device_id = $2",
+            )
+            .bind(owner_id.as_str())
+            .bind(&event.revoked_device_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| conflict(expected_seq, Vec::new(), e.to_string()))?;
+
+            Ok(())
+        }
+        .await;
+
+        match result {
+            Ok(()) => {
+                tx.commit()
+                    .await
+                    .map_err(|e| conflict(event.seq, Vec::new(), e.to_string()))?;
+                Ok(())
+            }
+            Err(e) => {
+                // Drop rolls the transaction back.
+                Err(e)
+            }
+        }
     }
 }
 
@@ -851,38 +835,55 @@ mod tests {
         )
     }
 
-    #[test]
-    fn storage_enforces_monotonic_cert_version_blocks_revoked_reenroll_and_cas_revocation_seq() {
-        let store = SignalStorage::open_in_memory().unwrap();
+    #[tokio::test]
+    async fn connection_error_does_not_expose_database_url() {
+        let secret = ["never", "expose", "this"].join("-");
+        let database_url = format!("postgres://test:{secret}@127.0.0.1:invalid/test");
+        let error = match SignalStorage::connect(&database_url).await {
+            Ok(_) => panic!("invalid database URL unexpectedly succeeded"),
+            Err(error) => error,
+        };
+        assert!(!format!("{error:#}").contains(&secret));
+    }
+
+    #[tokio::test]
+    async fn storage_enforces_monotonic_cert_version_blocks_revoked_reenroll_and_cas_revocation_seq()
+     {
+        let db = crate::testsupport::TestDatabase::new().await;
+        let store = db.storage();
         let owner = MasterIdentity::generate();
         let owner_id = OwnerId::from_owner_pubkey(&owner.public_key_bytes());
         store
             .upsert_account(&owner_id, &owner.public_key_bytes(), "我的账户", 100)
+            .await
             .unwrap();
 
         let cert_v1 = make_mac_cert(&owner, "dev_mac", 1, None);
         store
             .enroll_device(&owner_id, "MacBook", &cert_v1, 100)
+            .await
             .unwrap();
         let cert_v2 = make_mac_cert(&owner, "dev_mac", 2, Some([7u8; 32]));
         store
             .enroll_device(&owner_id, "MacBook", &cert_v2, 105)
+            .await
             .unwrap();
         assert!(
             store
                 .enroll_device(&owner_id, "MacBook", &cert_v1, 106)
+                .await
                 .is_err()
         );
 
-        let start_a = store.start_revocation(&owner_id, 0).unwrap();
-        let start_b = store.start_revocation(&owner_id, 0).unwrap();
+        let start_a = store.start_revocation(&owner_id, 0).await.unwrap();
+        let start_b = store.start_revocation(&owner_id, 0).await.unwrap();
         assert_eq!(start_a.next_seq, 1);
         assert_eq!(start_b.next_seq, 1);
 
         let ev_a = RevocationEvent::sign(&owner, 1, "dev_mac".into(), 110);
         let ev_b = RevocationEvent::sign(&owner, 1, "dev_phone".into(), 111);
-        store.finish_revocation(&owner_id, &ev_a).unwrap();
-        let conflict = store.finish_revocation(&owner_id, &ev_b).unwrap_err();
+        store.finish_revocation(&owner_id, &ev_a).await.unwrap();
+        let conflict = store.finish_revocation(&owner_id, &ev_b).await.unwrap_err();
         assert_eq!(conflict.next_seq, 2);
         assert_eq!(conflict.missing_events, vec![ev_a]);
 
@@ -890,27 +891,33 @@ mod tests {
         assert!(
             store
                 .enroll_device(&owner_id, "MacBook", &cert_v3, 120)
+                .await
                 .is_err()
         );
     }
 
-    #[test]
-    fn storage_rejects_same_cert_version_with_different_payload_but_allows_identical_replay() {
-        let store = SignalStorage::open_in_memory().unwrap();
+    #[tokio::test]
+    async fn storage_rejects_same_cert_version_with_different_payload_but_allows_identical_replay()
+    {
+        let db = crate::testsupport::TestDatabase::new().await;
+        let store = db.storage();
         let owner = MasterIdentity::generate();
         let owner_id = OwnerId::from_owner_pubkey(&owner.public_key_bytes());
         store
             .upsert_account(&owner_id, &owner.public_key_bytes(), "我的账户", 100)
+            .await
             .unwrap();
 
         let cert_v2 = make_mac_cert(&owner, "dev_mac", 2, Some([7u8; 32]));
         store
             .enroll_device(&owner_id, "MacBook", &cert_v2, 100)
+            .await
             .unwrap();
 
         // Identical byte-for-byte replay of cert_v2 is idempotent and allowed
         store
             .enroll_device(&owner_id, "MacBook", &cert_v2, 101)
+            .await
             .unwrap();
 
         // Different cert payload claiming the same cert_version=2 (downgrade attack) must be rejected
@@ -918,7 +925,246 @@ mod tests {
         assert!(
             store
                 .enroll_device(&owner_id, "MacBook", &cert_v2_downgraded, 102)
+                .await
                 .is_err()
         );
+    }
+
+    #[tokio::test]
+    async fn concurrent_owners_cannot_claim_same_device() {
+        let db = crate::testsupport::TestDatabase::new().await;
+        let store = db.storage();
+        let owner_a = MasterIdentity::generate();
+        let owner_b = MasterIdentity::generate();
+        let id_a = OwnerId::from_owner_pubkey(&owner_a.public_key_bytes());
+        let id_b = OwnerId::from_owner_pubkey(&owner_b.public_key_bytes());
+        store
+            .upsert_account(&id_a, &owner_a.public_key_bytes(), "A", 100)
+            .await
+            .unwrap();
+        store
+            .upsert_account(&id_b, &owner_b.public_key_bytes(), "B", 100)
+            .await
+            .unwrap();
+        let cert_a = make_mac_cert(&owner_a, "shared-device", 1, None);
+        let cert_b = make_mac_cert(&owner_b, "shared-device", 1, None);
+        let barrier = tokio::sync::Barrier::new(2);
+        let (a, b) = tokio::join!(
+            async {
+                barrier.wait().await;
+                store.enroll_device(&id_a, "A", &cert_a, 100).await
+            },
+            async {
+                barrier.wait().await;
+                store.enroll_device(&id_b, "B", &cert_b, 100).await
+            },
+        );
+        assert_ne!(a.is_ok(), b.is_ok());
+        let error = a.err().or_else(|| b.err()).unwrap();
+        assert!(
+            error
+                .to_string()
+                .contains("device_id belongs to another account")
+        );
+    }
+
+    #[tokio::test]
+    async fn revocation_timestamp_preserves_full_i64_range() {
+        let db = crate::testsupport::TestDatabase::new().await;
+        let store = db.storage();
+        let owner = MasterIdentity::generate();
+        let owner_id = OwnerId::from_owner_pubkey(&owner.public_key_bytes());
+        store
+            .upsert_account(&owner_id, &owner.public_key_bytes(), "account", 100)
+            .await
+            .unwrap();
+        let events = vec![
+            RevocationEvent::sign(&owner, 1, "first".into(), i64::MIN),
+            RevocationEvent::sign(&owner, 2, "second".into(), i64::MAX),
+        ];
+        for event in &events {
+            store.finish_revocation(&owner_id, event).await.unwrap();
+        }
+        assert_eq!(
+            store.list_revocations_since(&owner_id, 0).await.unwrap(),
+            events
+        );
+        assert!(
+            store
+                .list_revocations_since(&owner_id, u64::MAX)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            store
+                .start_revocation(&owner_id, u64::MAX)
+                .await
+                .unwrap()
+                .missing_events
+                .is_empty()
+        );
+    }
+
+    #[tokio::test]
+    async fn concurrent_passkey_counter_updates_have_one_winner() {
+        let db = crate::testsupport::TestDatabase::new().await;
+        let store = db.storage();
+        let owner = MasterIdentity::generate();
+        let owner_id = OwnerId::from_owner_pubkey(&owner.public_key_bytes());
+        store
+            .upsert_account(&owner_id, &owner.public_key_bytes(), "account", 100)
+            .await
+            .unwrap();
+        store
+            .insert_passkey(&PasskeyRecord {
+                cred_id_b64: "race-key".into(),
+                owner_id: owner_id.as_str().into(),
+                label: "passkey".into(),
+                public_key_cose: vec![1],
+                sign_count: 10,
+                supports_prf: false,
+                created_at: 100,
+                last_used_at: 100,
+            })
+            .await
+            .unwrap();
+
+        let mut tasks = Vec::new();
+        for _ in 0..8 {
+            let store = store.clone();
+            tasks.push(tokio::spawn(async move {
+                store
+                    .update_passkey_usage("race-key", 11, 101, None)
+                    .await
+                    .unwrap()
+            }));
+        }
+        let mut winners = 0;
+        for task in tasks {
+            winners += usize::from(task.await.unwrap());
+        }
+        assert_eq!(winners, 1);
+        assert!(
+            store
+                .update_passkey_usage("race-key", 0, 102, None)
+                .await
+                .unwrap()
+        );
+        assert_eq!(
+            store
+                .get_passkey("race-key")
+                .await
+                .unwrap()
+                .unwrap()
+                .sign_count,
+            11
+        );
+        assert!(
+            !store
+                .update_passkey_usage("race-key", 10, 103, None)
+                .await
+                .unwrap()
+        );
+    }
+
+    /// Concurrent revocation race: two clients both compute next_seq = 1 via
+    /// start_revocation, then race finish_revocation for two different devices.
+    /// Under the SQLite write lock the loser always observed the winner's seq=1
+    /// row and received a seq conflict. The PG port must preserve exactly that:
+    /// precisely one success, precisely one conflict carrying next_seq = 2 and
+    /// the winner's event in missing_events, and no duplicate or lost rows.
+    #[tokio::test]
+    async fn concurrent_revocation_race_exactly_one_winner_per_owner() {
+        const RACERS_PER_ROUND: usize = 8;
+        let db = crate::testsupport::TestDatabase::new().await;
+        let store = db.storage();
+        let owner = MasterIdentity::generate();
+        let owner_id = OwnerId::from_owner_pubkey(&owner.public_key_bytes());
+        store
+            .upsert_account(&owner_id, &owner.public_key_bytes(), "race account", 100)
+            .await
+            .unwrap();
+
+        // Enroll enough distinct devices so every racer revokes a different one.
+        for i in 0..RACERS_PER_ROUND * 2 {
+            let cert = make_mac_cert(&owner, &format!("dev_race_{i}"), 1, None);
+            store
+                .enroll_device(&owner_id, "Racer", &cert, 100)
+                .await
+                .unwrap();
+        }
+
+        // Two race rounds back to back: first at seq 1, then again at seq 2.
+        for round in 0..2u64 {
+            let base_seq = round;
+            assert_eq!(store.max_revocation_seq(&owner_id).await.unwrap(), base_seq);
+            let next = store.start_revocation(&owner_id, base_seq).await.unwrap();
+            assert_eq!(next.next_seq, base_seq + 1);
+
+            let mut handles = Vec::new();
+            for i in 0..RACERS_PER_ROUND {
+                let store = store.clone();
+                let owner = owner.clone();
+                let owner_id = owner_id.clone();
+                let idx = round as usize * RACERS_PER_ROUND + i;
+                handles.push(tokio::spawn(async move {
+                    let ev = RevocationEvent::sign(
+                        &owner,
+                        base_seq + 1,
+                        format!("dev_race_{idx}"),
+                        200 + idx as i64,
+                    );
+                    (ev.clone(), store.finish_revocation(&owner_id, &ev).await)
+                }));
+            }
+            let mut wins = Vec::new();
+            let mut conflicts = Vec::new();
+            for h in handles {
+                let (ev, res) = h.await.unwrap();
+                match res {
+                    Ok(()) => wins.push(ev),
+                    Err(c) => {
+                        assert_eq!(
+                            c.next_seq,
+                            base_seq + 2,
+                            "loser must be told the new next_seq"
+                        );
+                        assert!(
+                            c.message.contains("sequence conflict"),
+                            "unexpected error: {}",
+                            c.message
+                        );
+                        conflicts.push((ev, c));
+                    }
+                }
+            }
+            assert_eq!(
+                wins.len(),
+                1,
+                "round {round}: exactly one racer may win, got {}",
+                wins.len()
+            );
+            assert_eq!(conflicts.len(), RACERS_PER_ROUND - 1);
+            for (_, c) in &conflicts {
+                assert_eq!(
+                    c.missing_events.len(),
+                    1,
+                    "loser must receive exactly the winning event as missing"
+                );
+                assert_eq!(c.missing_events[0], wins[0]);
+            }
+            assert_eq!(
+                store.max_revocation_seq(&owner_id).await.unwrap(),
+                base_seq + 1
+            );
+            let logged = store.list_revocations_since(&owner_id, 0).await.unwrap();
+            assert_eq!(logged.len() as u64, base_seq + 1);
+        }
+
+        // Winner's device must be flagged revoked and reject re-enroll; losers must not.
+        let all = store.list_devices(&owner_id, true).await.unwrap();
+        let revoked_count = all.iter().filter(|d| d.revoked).count();
+        assert_eq!(revoked_count, 2, "one revoked device per round");
     }
 }

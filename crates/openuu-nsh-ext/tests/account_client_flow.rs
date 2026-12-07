@@ -7,30 +7,32 @@ use base64::engine::general_purpose::STANDARD;
 use openuu_core::account::{DeviceCertificate, RevocationEvent};
 use openuu_core::auth::MasterIdentity;
 use openuu_nsh_ext::account_client::{AccountClient, AccountDirectoryStream};
+use openuu_server::testsupport::TestDatabase;
 use openuu_server::webauthn::WebAuthnConfig;
 use openuu_server::{AppState, SignalConfig, build_router};
 use serde_json::{Value, json};
 use tokio::net::TcpListener;
 
-async fn spawn_account_signal() -> (SocketAddr, tokio::task::JoinHandle<()>) {
+async fn spawn_account_signal() -> (SocketAddr, tokio::task::JoinHandle<()>, TestDatabase) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
+    let test_db = TestDatabase::new().await;
     let cfg = SignalConfig {
         bind_addr: addr,
         stun_urls: vec!["stun:stun.openuu.test:3478".into()],
         turn_urls: Vec::new(),
         turn_shared_secret: None,
         turn_ttl_secs: 600,
-        data_dir: None,
+        database_url: test_db.database_url().to_string(),
         webauthn: WebAuthnConfig::default(),
         allow_legacy_mode: false,
         trust_proxy_headers: false,
     };
-    let app = build_router(AppState::new(cfg).unwrap());
+    let app = build_router(AppState::new(cfg).await.unwrap());
     let task = tokio::spawn(async move {
         axum::serve(listener, app).await.unwrap();
     });
-    (addr, task)
+    (addr, task, test_db)
 }
 
 fn fresh_test_dir(tag: &str) -> PathBuf {
@@ -49,7 +51,7 @@ fn fresh_test_dir(tag: &str) -> PathBuf {
 
 #[tokio::test]
 async fn account_client_registers_enrolls_renames_streams_presence_and_verifies_host_cert() {
-    let (addr, server_task) = spawn_account_signal().await;
+    let (addr, server_task, _test_db) = spawn_account_signal().await;
     let ws_url = format!("ws://{addr}/ws");
     let dir_a = fresh_test_dir("reg-a");
     let dir_b = fresh_test_dir("reg-b");
@@ -172,7 +174,7 @@ async fn account_client_registers_enrolls_renames_streams_presence_and_verifies_
 
 #[tokio::test]
 async fn account_client_revoke_retries_on_409_conflict_and_revoked_peer_wipes_local_state() {
-    let (addr, server_task) = spawn_account_signal().await;
+    let (addr, server_task, _test_db) = spawn_account_signal().await;
     let base = format!("http://{addr}");
     let ws_url = format!("ws://{addr}/ws");
     let dir_a = fresh_test_dir("rev-a");
@@ -289,7 +291,7 @@ async fn account_client_revoke_retries_on_409_conflict_and_revoked_peer_wipes_lo
 
 #[tokio::test]
 async fn qr_enrollment_transfers_master_identity_e2e_encrypted_and_enrolls_new_device() {
-    let (addr, server_task) = spawn_account_signal().await;
+    let (addr, server_task, _test_db) = spawn_account_signal().await;
     let ws_url = format!("ws://{addr}/ws");
     let dir_trusted = fresh_test_dir("qr-trusted");
     let dir_new = fresh_test_dir("qr-new");
@@ -338,7 +340,7 @@ async fn qr_enrollment_transfers_master_identity_e2e_encrypted_and_enrolls_new_d
 
 #[tokio::test]
 async fn account_client_enforces_biometric_gate_and_signs_passkey_admin_headers() {
-    let (addr, server_task) = spawn_account_signal().await;
+    let (addr, server_task, _test_db) = spawn_account_signal().await;
     let ws_url = format!("ws://{addr}/ws");
     let dir = fresh_test_dir("bio-gate");
 
@@ -404,7 +406,7 @@ async fn account_client_rejects_malformed_missing_events_on_revoke_409_conflict(
     use axum::http::StatusCode;
     use axum::routing::post;
 
-    let (real_addr, real_task) = spawn_account_signal().await;
+    let (real_addr, real_task, _real_db) = spawn_account_signal().await;
     let real_ws = format!("ws://{real_addr}/ws");
     let dir = fresh_test_dir("m5-bad-409");
     let client = AccountClient::new_for_test(dir.clone());
@@ -480,7 +482,7 @@ async fn account_client_rejects_malformed_missing_events_on_revoke_409_conflict(
 
 #[tokio::test]
 async fn concurrent_atomic_writes_and_immediate_stream_disconnect_do_not_corrupt_or_resurrect() {
-    let (addr, sig_task) = spawn_account_signal().await;
+    let (addr, sig_task, _test_db) = spawn_account_signal().await;
     let dir = fresh_test_dir("concurrent-atomic-stop");
     let client = AccountClient::new_for_test(dir.clone());
     client
@@ -527,7 +529,7 @@ async fn concurrent_atomic_writes_and_immediate_stream_disconnect_do_not_corrupt
 #[tokio::test]
 async fn sign_out_and_pause_sharing_fail_closed_when_hostd_unreachable_and_snapshot_never_trusts_unverified_seq()
  {
-    let (addr, sig_task) = spawn_account_signal().await;
+    let (addr, sig_task, _test_db) = spawn_account_signal().await;
     // Keep path short so Unix domain socket (<104 bytes on macOS) binds cleanly.
     let dir = PathBuf::from(format!("/tmp/rsd-hfc-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
@@ -708,7 +710,7 @@ async fn sign_out_and_pause_sharing_fail_closed_when_hostd_unreachable_and_snaps
 async fn stale_dead_hostd_sock_does_not_block_controller_only_sign_out_or_pause() {
     use std::os::unix::net::UnixListener;
 
-    let (addr, sig_task) = spawn_account_signal().await;
+    let (addr, sig_task, _test_db) = spawn_account_signal().await;
     let dir = PathBuf::from(format!("/tmp/rsd-stale-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();

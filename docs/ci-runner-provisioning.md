@@ -1,0 +1,71 @@
+# CI runner provisioning (self-hosted openuu runners)
+
+The Linux phase-A jobs in `.github/workflows/ci.yml` run on the self-hosted
+`[self-hosted, linux, x64, openuu]` runners (PVE VMs runner-1 / runner-2,
+reachable at 192.168.10.24 / 192.168.10.25 as the runner user, passwordless sudo).
+
+## What the runners must provide
+
+| Requirement | Needed by | How provisioned |
+| --- | --- | --- |
+| Rust toolchain (`$HOME/.cargo/bin`) | all Rust jobs | rustup, per runner |
+| Docker daemon | `signal-container` healthz probe, verify `--with-docker` | docker.io apt package |
+| Android SDK at `/opt/android-sdk` | `android-app` job | manual one-time provisioning |
+| JDK 17 | Android gradle build | `openjdk-17` apt package |
+| **PostgreSQL with loopback TCP trust** | `rust-core` and `ui-and-nsh-ext` tests | see below |
+| bindgen deps (`clang libclang-dev pkg-config`) | webrtc build in UI jobs | apt, re-verified per job |
+
+The `openuu-android` runner label is required by CI and release Android jobs;
+currently 192.168.10.25 has the SDK and JDK and carries this label. The
+`openuu-container` label is required by the CI container job; currently
+192.168.10.24 carries it and has more free disk space for image builds.
+When provisioning additional runners, assign these labels only after verifying
+those prerequisites and sufficient free disk space. Both machines continue to
+run the other Linux jobs through their common `openuu` label.
+
+## PostgreSQL provisioning (added 2026-12, PostgreSQL storage migration)
+
+`openuu-server` stores all server state in PostgreSQL since the SQLite removal.
+Each test fixture creates a scratch database
+(`openuu_test_<pid>_<n>_<rand>`) and drops it on teardown; the verify script
+creates `openuu_smoke_*` scratch databases for live smoke servers. The default
+connection URL everywhere is:
+
+    postgres://postgres@127.0.0.1/postgres
+
+(overridable via `OPENUU_TEST_DATABASE_URL`). For this to work the runner needs
+PostgreSQL listening on loopback with `trust` auth for `127.0.0.1/32` and
+`::1/128`. This is CI-only infrastructure on an isolated VM — trust on loopback
+is acceptable there and must never be copied to a shared/production host.
+
+Provisioned once per runner with (idempotent, safe to re-run):
+
+```bash
+sudo apt-get update -qq
+sudo DEBIAN_FRONTEND=noninteractive apt-get install -y postgresql
+sudo systemctl enable --now postgresql
+HBA=/etc/postgresql/16/main/pg_hba.conf   # version dir may differ
+sudo sed -i -E 's/^(host\s+all\s+all\s+127\.0\.0\.1\/32\s+).*/\1trust/' "$HBA"
+sudo sed -i -E 's/^(host\s+all\s+all\s+::1\/128\s+).*/\1trust/' "$HBA"
+sudo sed -i -E "s/^#?listen_addresses\s*=.*/listen_addresses = 'localhost'/" /etc/postgresql/16/main/postgresql.conf
+sudo systemctl restart postgresql
+# verify:
+pg_isready -h 127.0.0.1
+psql "postgres://postgres@127.0.0.1/postgres" -tAc 'select 1'
+```
+
+Both Linux jobs check PostgreSQL before compiling or testing. If the default
+local cluster is down, they start `postgresql@16-main` and then test connectivity.
+The hosted macOS CI and release jobs start their own isolated temporary instance
+with `scripts/start-test-postgres-macos.sh`.
+
+## Scratch database hygiene
+
+Databases are dropped on normal teardown, including panic unwinding. A killed
+process can leave `openuu_test_%` / `openuu_smoke_%` databases behind. Before
+removing one, confirm that its creating run has finished and no other run uses it:
+
+```sql
+SELECT datname FROM pg_database WHERE datname LIKE 'openuu\_test\_%' OR datname LIKE 'openuu\_smoke\_%';
+-- then DROP DATABASE "<name>" WITH (FORCE); for each
+```
