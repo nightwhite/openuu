@@ -4,6 +4,7 @@ members = [
     "crates/rsdesk-core",
     "crates/rsdesk-signal",
     "crates/rsdesk-hostd",
+    "crates/openuu-mesh",
 ]
 
 [workspace.package]
