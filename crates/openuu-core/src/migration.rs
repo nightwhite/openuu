@@ -183,19 +183,18 @@ mod tests {
         #[cfg(unix)]
         {
             // A Unix socket must be skipped without making the copy incomplete.
-            let _listener =
-                std::os::unix::net::UnixListener::bind(src.join("hostd.sock")).unwrap();
+            let sock = src.join("hostd.sock");
+            let _listener = std::os::unix::net::UnixListener::bind(sock).unwrap();
         }
         std::fs::create_dir_all(dst.join("sub")).unwrap();
         // Pre-existing entries win; missing ones are copied.
         std::fs::write(dst.join("sub/inner.txt"), b"existing").unwrap();
 
         assert!(copy_missing_entries(&src, &dst));
-        assert_eq!(
-            std::fs::read(dst.join("account_state.json")).unwrap(),
-            b"{}"
-        );
-        assert_eq!(std::fs::read(dst.join("sub/inner.txt")).unwrap(), b"existing");
+        let migrated_state = std::fs::read(dst.join("account_state.json")).unwrap();
+        assert_eq!(migrated_state, b"{}");
+        let kept_inner = std::fs::read(dst.join("sub/inner.txt")).unwrap();
+        assert_eq!(kept_inner, b"existing");
         assert!(!dst.join("hostd.sock").exists());
         let _ = std::fs::remove_dir_all(&tmp);
     }

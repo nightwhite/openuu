@@ -22,9 +22,9 @@ use uuid::Uuid;
 
 use crate::client::load_or_create_controller_identity;
 
-const ACCOUNT_STATE_FILE: &str = "account_state.json";
-const MASTER_SEED_FILE: &str = "master_identity.seed";
-const CONTROLLER_SEED_FILE: &str = "controller_ed25519.seed";
+// The canonical names live in openuu-core::migration so the wipe and the
+// migration cover exactly the same files.
+use openuu_core::migration::{ACCOUNT_STATE_FILE, MASTER_SEED_FILE};
 
 fn now_unix() -> i64 {
     SystemTime::now()
