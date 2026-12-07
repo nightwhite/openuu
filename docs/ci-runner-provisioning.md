@@ -15,6 +15,14 @@ reachable at 192.168.10.24 / 192.168.10.25 as the runner user, passwordless sudo
 | **PostgreSQL with loopback TCP trust** | `rust-core` and `ui-and-nsh-ext` tests | see below |
 | bindgen deps (`clang libclang-dev pkg-config`) | webrtc build in UI jobs | apt, re-verified per job |
 
+The `openuu-android` runner label is required by CI and release Android jobs;
+currently 192.168.10.25 has the SDK and JDK and carries this label. The
+`openuu-container` label is required by the CI container job; currently
+192.168.10.24 carries it and has more free disk space for image builds.
+When provisioning additional runners, assign these labels only after verifying
+those prerequisites and sufficient free disk space. Both machines continue to
+run the other Linux jobs through their common `openuu` label.
+
 ## PostgreSQL provisioning (added 2026-12, PostgreSQL storage migration)
 
 `rsdesk-signal` stores all server state in PostgreSQL since the SQLite removal.

@@ -278,7 +278,7 @@ jobs:
 
   android-app:
     needs: version
-    runs-on: [self-hosted, linux, x64, openuu]
+    runs-on: [self-hosted, linux, x64, openuu, openuu-android]
     timeout-minutes: 75
     env:
       RUSTFLAGS: "-C debuginfo=0"
