@@ -12,14 +12,14 @@ reachable at 192.168.10.24 / 192.168.10.25 as the runner user, passwordless sudo
 | Docker daemon | `signal-container` healthz probe, verify `--with-docker` | docker.io apt package |
 | Android SDK at `/opt/android-sdk` | `android-app` job | manual one-time provisioning |
 | JDK 17 | Android gradle build | `openjdk-17` apt package |
-| **PostgreSQL with loopback TCP trust** | `rust-core` job: rsdesk-signal tests + verify smoke | see below |
+| **PostgreSQL with loopback TCP trust** | `rust-core` and `ui-and-nsh-ext` tests | see below |
 | bindgen deps (`clang libclang-dev pkg-config`) | webrtc build in UI jobs | apt, re-verified per job |
 
 ## PostgreSQL provisioning (added 2026-12, PostgreSQL storage migration)
 
 `rsdesk-signal` stores all server state in PostgreSQL since the SQLite removal.
-Tests create one scratch database per test process
-(`rsdesk_test_<pid>_<n>_<rand>`) and drop it on teardown; the verify script
+Each test fixture creates a scratch database
+(`rsdesk_test_<pid>_<n>_<rand>`) and drops it on teardown; the verify script
 creates `rsdesk_smoke_*` scratch databases for live smoke servers. The default
 connection URL everywhere is:
 
@@ -46,14 +46,15 @@ pg_isready -h 127.0.0.1
 psql "postgres://postgres@127.0.0.1/postgres" -tAc 'select 1'
 ```
 
-The canonical copy of this script is also what CI asserts before running tests:
-the `rust-core` job runs `pg_isready` + a `psql` select as its first step, so a
-broken runner fails fast with a clear error instead of 21 flaky test failures.
+Both Linux jobs run a PostgreSQL connectivity check before compiling or testing.
+The hosted macOS CI and release jobs start their own isolated temporary instance
+with `scripts/start-test-postgres-macos.sh`.
 
 ## Scratch database hygiene
 
-Databases are dropped on clean test teardown. Panic/abort paths can leak them;
-they are all named `rsdesk_test_%` / `rsdesk_smoke_%` and safe to bulk-drop:
+Databases are dropped on normal teardown, including panic unwinding. A killed
+process can leave `rsdesk_test_%` / `rsdesk_smoke_%` databases behind. Before
+removing one, confirm that its creating run has finished and no other run uses it:
 
 ```sql
 SELECT datname FROM pg_database WHERE datname LIKE 'rsdesk\_test\_%' OR datname LIKE 'rsdesk\_smoke\_%';

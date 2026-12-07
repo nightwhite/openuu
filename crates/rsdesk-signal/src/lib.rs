@@ -251,7 +251,6 @@ impl AppState {
         let Ok(devices) = self.build_directory_summaries(owner_id).await else {
             return;
         };
-        let max_revocation_seq = self.storage.max_revocation_seq(owner_id).await.unwrap_or(0);
         let targets: Vec<(u64, mpsc::Sender<WsOut>, ForceCloseTx)> = {
             let peers = self.account_peers.read().await;
             peers
@@ -270,18 +269,13 @@ impl AppState {
                 .unwrap_or_default()
         };
         for (acked_seq, tx, force_close_tx) in targets {
-            let revocations = if acked_seq < max_revocation_seq {
-                self.storage
-                    .list_revocations_since(owner_id, acked_seq)
-                    .await
-                    .unwrap_or_default()
-            } else {
-                Vec::new()
+            let Ok(snapshot) = self.storage.start_revocation(owner_id, acked_seq).await else {
+                continue;
             };
             let msg = SignalMessage::DeviceDirectorySnapshot {
                 devices: devices.clone(),
-                revocations,
-                max_revocation_seq,
+                revocations: snapshot.missing_events,
+                max_revocation_seq: snapshot.next_seq - 1,
             };
             if let Ok(payload) = serde_json::to_string(&msg) {
                 deliver_or_evict_slow_peer(&tx, &force_close_tx, WsOut::Text(payload)).await;
@@ -876,6 +870,16 @@ async fn handle_ws_socket(state: AppState, mut socket: WebSocket) {
                             });
                             replaced
                         };
+                        // Register before checking again: a revocation committed before
+                        // registration is seen below; one committed afterwards finds this
+                        // peer in kick_and_broadcast_revocation.
+                        active_control_host = None;
+                        role = PeerRole::AccountPeer {
+                            conn_id,
+                            owner_id: owner_id.clone(),
+                            device_id: device_id.clone(),
+                            actor: *actor,
+                        };
                         if !replaced_peers.is_empty()
                             && let Ok(replaced_msg) = serde_json::to_string(&SignalMessage::Error {
                                 code: "connection_replaced".into(),
@@ -888,19 +892,33 @@ async fn handle_ws_socket(state: AppState, mut socket: WebSocket) {
                                 let _ = old_tx.send(Some(vec![replaced_msg.clone()]));
                             }
                         }
+                        match state.storage.get_device(device_id).await {
+                            Ok(Some(current)) if current.owner_id == owner_id.as_str() && !current.revoked => {}
+                            Ok(Some(current)) if current.revoked => {
+                                close_socket_with_error(&mut socket, "device_revoked", "device has been revoked").await;
+                                break;
+                            }
+                            _ => {
+                                close_socket_with_error(&mut socket, "unauthorized", "device could not be verified").await;
+                                break;
+                            }
+                        }
 
                         // Query revocations AFTER registering in account_peers so no concurrent
                         // revocation can slip between the snapshot read and peer registration.
-                        let max_revocation_seq = state
+                        let snapshot = match state
                             .storage
-                            .max_revocation_seq(&owner_id)
+                            .start_revocation(&owner_id, *last_revocation_seq)
                             .await
-                            .unwrap_or(0);
-                        let revocations = state
-                            .storage
-                            .list_revocations_since(&owner_id, *last_revocation_seq)
-                            .await
-                            .unwrap_or_default();
+                        {
+                            Ok(snapshot) => snapshot,
+                            Err(_) => {
+                                close_socket_with_error(&mut socket, "storage_error", "revocation status is unavailable").await;
+                                break;
+                            }
+                        };
+                        let max_revocation_seq = snapshot.next_seq - 1;
+                        let revocations = snapshot.missing_events;
                         {
                             let mut peers = state.account_peers.write().await;
                             if let Some(list) = peers.get_mut(owner_id.as_str())
@@ -910,14 +928,6 @@ async fn handle_ws_socket(state: AppState, mut socket: WebSocket) {
                                     entry.required_revocation_seq.max(max_revocation_seq);
                             }
                         }
-
-                        active_control_host = None;
-                        role = PeerRole::AccountPeer {
-                            conn_id,
-                            owner_id: owner_id.clone(),
-                            device_id: device_id.clone(),
-                            actor: *actor,
-                        };
 
                         let devices = state
                             .build_directory_summaries(&owner_id)

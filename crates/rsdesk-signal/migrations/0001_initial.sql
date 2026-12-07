@@ -1,7 +1,8 @@
 -- Initial rsdesk-signal schema, translated 1:1 from the former SQLite schema.
 -- Type mapping notes:
---   * SQLite INT timestamps were unix epoch seconds (i64). They become TIMESTAMPTZ;
---     the Rust layer converts at the boundary.
+--   * Server-generated timestamps become TIMESTAMPTZ. A signed revocation's
+--     revoked_at is an arbitrary i64 in the protocol, so it stays BIGINT to
+--     preserve values outside the TIMESTAMPTZ range.
 --   * SQLite INT booleans become BOOLEAN.
 --   * Remaining INT columns (sign_count, cert_version, vault version, revocation seq)
 --     become BIGINT: sign_count/cert_version are u32 in Rust and u32 max does not fit
@@ -61,7 +62,7 @@ CREATE TABLE revocations (
     owner_id TEXT NOT NULL REFERENCES accounts(owner_id),
     seq BIGINT NOT NULL,
     revoked_device_id TEXT NOT NULL,
-    revoked_at TIMESTAMPTZ NOT NULL,
+    revoked_at BIGINT NOT NULL,
     event_json TEXT NOT NULL,
     PRIMARY KEY (owner_id, seq)
 );

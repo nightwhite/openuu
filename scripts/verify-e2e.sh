@@ -77,6 +77,8 @@ ACTIVE_BG_PIDS=()
 ACTIVE_LOG_FILES=()
 ACTIVE_TMP_DIRS=()
 ACTIVE_DOCKER_NAMES=()
+ACTIVE_DOCKER_NETWORKS=()
+ACTIVE_PG_DBS=()
 SMOKE_DIR=""
 SIG_PID=""
 HOSTD_PID=""
@@ -105,12 +107,14 @@ cleanup() {
   for p in "${ACTIVE_BG_PIDS[@]+"${ACTIVE_BG_PIDS[@]}"}"; do
     stop_bg_clean "$p"
   done
-  if [[ -n "${SMOKE_PG_DB:-}" ]]; then
-    verify_pg_drop_scratch_db "$SMOKE_PG_DB"
-    SMOKE_PG_DB=""
-  fi
   for c in "${ACTIVE_DOCKER_NAMES[@]+"${ACTIVE_DOCKER_NAMES[@]}"}"; do
     docker rm -f "$c" >/dev/null 2>&1 || true
+  done
+  for c in "${ACTIVE_DOCKER_NETWORKS[@]+"${ACTIVE_DOCKER_NETWORKS[@]}"}"; do
+    docker network rm "$c" >/dev/null 2>&1 || true
+  done
+  for d in "${ACTIVE_PG_DBS[@]+"${ACTIVE_PG_DBS[@]}"}"; do
+    verify_pg_drop_scratch_db "$d"
   done
   for d in "${ACTIVE_TMP_DIRS[@]+"${ACTIVE_TMP_DIRS[@]}"}"; do
     rm -rf "$d"
@@ -284,7 +288,8 @@ step_signal_live_smoke() {
   ready_file="$tmp_dir/ws.ready"
   ACTIVE_LOG_FILES+=("$sig_log" "$ws_log")
 
-  pg_db="rsdesk_smoke_live_$$"
+  pg_db="rsdesk_smoke_live_$$_$(python3 -c 'import secrets; print(secrets.token_hex(6))')"
+  ACTIVE_PG_DBS+=("$pg_db")
   pg_url="$(verify_pg_create_scratch_db "$pg_db")"
   echo "signal-live-smoke using PostgreSQL scratch database $pg_db"
 
@@ -345,7 +350,6 @@ step_signal_live_smoke() {
 
   stop_bg_clean "$ws_pid"
   stop_bg_clean "$sig_pid"
-  verify_pg_drop_scratch_db "$pg_db"
 }
 
 step_bridge_ipc_contract() {
@@ -367,6 +371,7 @@ step_signal_docker_smoke() {
   docker build -f "$ROOT_DIR/deploy/coturn/Dockerfile.signal" -t rsdesk-signal:verify "$ROOT_DIR"
   ACTIVE_DOCKER_NAMES+=("$cname" "$pgname")
   docker network create "$netname" >/dev/null
+  ACTIVE_DOCKER_NETWORKS+=("$netname")
   # Scratch PostgreSQL sidecar: the signal server requires RSDESK_DATABASE_URL and
   # migrates its own schema on boot. POSTGRES_HOST_AUTH_METHOD=trust is confined to
   # this throwaway private network.
@@ -375,7 +380,7 @@ step_signal_docker_smoke() {
     postgres:16-alpine >/dev/null
   local pg_ready=0 i
   for i in $(seq 1 50); do
-    if docker exec "$pgname" pg_isready -U postgres -q >/dev/null 2>&1; then
+    if docker exec "$pgname" pg_isready -h 127.0.0.1 -U postgres -q >/dev/null 2>&1; then
       pg_ready=1
       break
     fi
@@ -479,7 +484,8 @@ _start_local_smoke_stack() {
   ACTIVE_TMP_DIRS+=("$SMOKE_DIR")
   ACTIVE_LOG_FILES+=("$SMOKE_DIR/signal.log" "$SMOKE_DIR/hostd.log" "$SMOKE_DIR/hostd-restart.log")
   SIGNAL_PORT="$(_ephemeral_port)"
-  SMOKE_PG_DB="rsdesk_smoke_stack_$$"
+  SMOKE_PG_DB="rsdesk_smoke_stack_$$_$(python3 -c 'import secrets; print(secrets.token_hex(6))')"
+  ACTIVE_PG_DBS+=("$SMOKE_PG_DB")
   SMOKE_PG_URL="$(verify_pg_create_scratch_db "$SMOKE_PG_DB")"
 
   start_supervised_bg SIG_PID "$SMOKE_DIR/signal.log" \

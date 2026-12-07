@@ -269,16 +269,33 @@ pub async fn authenticate_bearer(
             "session token expired",
         ));
     }
-    if let Some(ref dev_id) = session.device_id
-        && let Ok(Some(dev)) = state.storage.get_device(dev_id).await
-        && dev.revoked
-    {
-        state.sessions.write().await.remove(&token);
-        return Err(json_err(
-            StatusCode::FORBIDDEN,
-            "device_revoked",
-            "device has been revoked",
-        ));
+    if let Some(ref dev_id) = session.device_id {
+        match state.storage.get_device(dev_id).await {
+            Ok(Some(dev)) if dev.owner_id == session.owner_id.as_str() && !dev.revoked => {}
+            Ok(Some(dev)) if dev.revoked => {
+                state.sessions.write().await.remove(&token);
+                return Err(json_err(
+                    StatusCode::FORBIDDEN,
+                    "device_revoked",
+                    "device has been revoked",
+                ));
+            }
+            Ok(_) => {
+                state.sessions.write().await.remove(&token);
+                return Err(json_err(
+                    StatusCode::UNAUTHORIZED,
+                    "unauthorized",
+                    "device not found in account",
+                ));
+            }
+            Err(_) => {
+                return Err(json_err(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "storage_error",
+                    "device status is unavailable",
+                ));
+            }
+        }
     }
     Ok(session)
 }
@@ -1210,10 +1227,27 @@ pub async fn passkey_login_finish(
         }
     };
 
-    let _ = state
+    match state
         .storage
         .update_passkey_usage(&cred_id_b64, verified.sign_count, now, None)
-        .await;
+        .await
+    {
+        Ok(true) => {}
+        Ok(false) => {
+            return json_err(
+                StatusCode::UNAUTHORIZED,
+                "webauthn_assertion_failed",
+                "passkey counter is stale or credential was removed",
+            );
+        }
+        Err(_) => {
+            return json_err(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "storage_error",
+                "unable to update passkey usage",
+            );
+        }
+    }
 
     let owner_id = OwnerId::from_trusted_hex(passkey.owner_id.clone());
     let account = match state.storage.get_account(&owner_id).await {
@@ -1657,12 +1691,12 @@ pub async fn list_revocations(
         Ok(s) => s,
         Err(resp) => return resp,
     };
-    let revocations = match state
+    let snapshot = match state
         .storage
-        .list_revocations_since(&session.owner_id, query.since_seq)
+        .start_revocation(&session.owner_id, query.since_seq)
         .await
     {
-        Ok(list) => list,
+        Ok(snapshot) => snapshot,
         Err(e) => {
             return json_err(
                 StatusCode::INTERNAL_SERVER_ERROR,
@@ -1671,15 +1705,10 @@ pub async fn list_revocations(
             );
         }
     };
-    let max_revocation_seq = state
-        .storage
-        .max_revocation_seq(&session.owner_id)
-        .await
-        .unwrap_or(0);
     Json(json!({
         "owner_id": session.owner_id.as_str(),
-        "revocations": revocations,
-        "max_revocation_seq": max_revocation_seq,
+        "revocations": snapshot.missing_events,
+        "max_revocation_seq": snapshot.next_seq - 1,
     }))
     .into_response()
 }
@@ -1699,21 +1728,21 @@ pub async fn list_devices(State(state): State<AppState>, headers: HeaderMap) -> 
             );
         }
     };
-    let revocations = state
-        .storage
-        .list_revocations_since(&session.owner_id, 0)
-        .await
-        .unwrap_or_default();
-    let max_revocation_seq = state
-        .storage
-        .max_revocation_seq(&session.owner_id)
-        .await
-        .unwrap_or(0);
+    let snapshot = match state.storage.start_revocation(&session.owner_id, 0).await {
+        Ok(snapshot) => snapshot,
+        Err(e) => {
+            return json_err(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "storage_error",
+                e.to_string(),
+            );
+        }
+    };
     Json(json!({
         "owner_id": session.owner_id.as_str(),
         "devices": devices,
-        "revocations": revocations,
-        "max_revocation_seq": max_revocation_seq,
+        "revocations": snapshot.missing_events,
+        "max_revocation_seq": snapshot.next_seq - 1,
     }))
     .into_response()
 }

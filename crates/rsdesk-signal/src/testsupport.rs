@@ -10,9 +10,8 @@
 //! `RSDESK_TEST_DATABASE_URL` (default `postgres://postgres@127.0.0.1/postgres`,
 //! which matches both the shared dev container and the CI runner provisioning),
 //! runs the schema migrations in it, and hands out a storage handle.
-//! [`TestDatabase::drop`] removes the database again; on panic the database leaks
-//! harmlessly (cleanup: `psql -c "SELECT pg_terminate_backend(pid) ... "` or simply
-//! drop any database matching `rsdesk_test_%`).
+//! Dropping the handle waits for the cleanup worker to remove the database, including
+//! during panic unwinding. An abruptly killed test process cannot run destructors.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{OnceLock, mpsc};
@@ -24,17 +23,14 @@ use crate::storage::SignalStorage;
 
 static TEST_DB_COUNTER: AtomicU64 = AtomicU64::new(0);
 
-/// Channel to the cleanup worker: (admin_url, database_name).
-///
-/// Why not `tokio::spawn` from Drop: test runtimes (either flavor) stop driving
-/// tasks the moment the test body finishes, so a task spawned in Drop would never
-/// run. Instead a dedicated std::thread with its own current-thread runtime drains
-/// drop requests in the background for the whole lifetime of the test process.
-static CLEANUP_TX: OnceLock<mpsc::Sender<(String, String)>> = OnceLock::new();
+/// Drop cannot await on the test's runtime, so a separate thread runs the cleanup
+/// and acknowledges it before the test can exit.
+type CleanupRequest = (String, String, mpsc::Sender<Result<()>>);
+static CLEANUP_TX: OnceLock<mpsc::Sender<CleanupRequest>> = OnceLock::new();
 
-fn cleanup_sender() -> &'static mpsc::Sender<(String, String)> {
+fn cleanup_sender() -> &'static mpsc::Sender<CleanupRequest> {
     CLEANUP_TX.get_or_init(|| {
-        let (tx, rx) = mpsc::channel::<(String, String)>();
+        let (tx, rx) = mpsc::channel::<CleanupRequest>();
         std::thread::Builder::new()
             .name("rsdesk-testdb-cleanup".into())
             .spawn(move || {
@@ -46,15 +42,22 @@ fn cleanup_sender() -> &'static mpsc::Sender<(String, String)> {
                     Err(_) => return,
                 };
                 rt.block_on(async move {
-                    while let Ok((admin_url, name)) = rx.recv() {
-                        if let Ok(admin) = PgPool::connect(&admin_url).await {
-                            let _ = sqlx::query(&format!(
+                    while let Ok((admin_url, name, done)) = rx.recv() {
+                        let result = async {
+                            let admin = PgPool::connect(&admin_url)
+                                .await
+                                .context("reconnect to test database administrator")?;
+                            sqlx::query(&format!(
                                 "DROP DATABASE IF EXISTS \"{name}\" WITH (FORCE)"
                             ))
                             .execute(&admin)
-                            .await;
+                            .await
+                            .with_context(|| format!("drop test database {name}"))?;
                             admin.close().await;
+                            Ok(())
                         }
+                        .await;
+                        let _ = done.send(result);
                     }
                 });
             })
@@ -88,7 +91,7 @@ impl TestDatabase {
         let admin_url = admin_url();
         let admin = PgPool::connect(&admin_url).await.unwrap_or_else(|e| {
             panic!(
-                "cannot connect to test PostgreSQL at {admin_url}: {e}\n\
+                "cannot connect to test PostgreSQL: {e}\n\
                  set RSDESK_TEST_DATABASE_URL to a reachable postgres database, e.g.\n\
                  RSDESK_TEST_DATABASE_URL=postgres://postgres@127.0.0.1/postgres"
             )
@@ -100,14 +103,24 @@ impl TestDatabase {
             .execute(&admin)
             .await
             .unwrap_or_else(|e| panic!("failed to create test database {name}: {e}"));
-        admin.close().await;
 
         // sqlx database URLs use the last path segment as the database name; reuse
         // the admin URL's credentials/host/port and swap the database.
         let db_url = replace_db_name(&admin_url, &name);
-        let storage = SignalStorage::connect(&db_url)
-            .await
-            .unwrap_or_else(|e| panic!("failed to migrate/connect test database {name}: {e}"));
+        let storage = match SignalStorage::connect(&db_url).await {
+            Ok(storage) => storage,
+            Err(error) => {
+                if let Err(cleanup_error) =
+                    sqlx::query(&format!("DROP DATABASE IF EXISTS \"{name}\" WITH (FORCE)"))
+                        .execute(&admin)
+                        .await
+                {
+                    eprintln!("failed to clean up test database {name}: {cleanup_error}");
+                }
+                panic!("failed to migrate/connect test database {name}: {error}");
+            }
+        };
+        admin.close().await;
         Self {
             name,
             admin_url,
@@ -129,39 +142,28 @@ impl TestDatabase {
     pub fn name(&self) -> &str {
         &self.name
     }
-
-    /// Drop the test database. Consumes self; called automatically if you drop the
-    /// handle asynchronously, but explicit use is preferred so failures surface.
-    pub async fn cleanup(self) {
-        if let Err(e) = self.drop_database().await {
-            eprintln!("warning: failed to drop test database {}: {e}", self.name);
-        }
-    }
-
-    async fn drop_database(&self) -> Result<()> {
-        // Terminate leftover connections (pool clones may still be alive in spawned
-        // server tasks of integration tests) and drop. PG 13+ supports WITH (FORCE).
-        let admin = PgPool::connect(&self.admin_url)
-            .await
-            .context("reconnect to admin database")?;
-        sqlx::query(&format!(
-            "DROP DATABASE IF EXISTS \"{}\" WITH (FORCE)",
-            self.name
-        ))
-        .execute(&admin)
-        .await
-        .with_context(|| format!("drop database {}", self.name))?;
-        admin.close().await;
-        Ok(())
-    }
 }
 
 impl Drop for TestDatabase {
     fn drop(&mut self) {
-        // Hand the database to the cleanup worker thread. Best-effort: if the
-        // process exits before the worker finishes, the database leaks harmlessly
-        // (named rsdesk_test_* for easy bulk cleanup).
-        let _ = cleanup_sender().send((self.admin_url.clone(), self.name.clone()));
+        let (done, result) = mpsc::channel();
+        if cleanup_sender()
+            .send((self.admin_url.clone(), self.name.clone(), done))
+            .is_err()
+        {
+            eprintln!("test database cleanup worker is unavailable: {}", self.name);
+            return;
+        }
+        match result.recv() {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => {
+                eprintln!("failed to clean up test database {}: {error:#}", self.name)
+            }
+            Err(error) => eprintln!(
+                "test database cleanup worker failed for {}: {error}",
+                self.name
+            ),
+        }
     }
 }
 
@@ -192,7 +194,24 @@ fn replace_db_name(admin_url: &str, db_name: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::replace_db_name;
+    use super::{TestDatabase, admin_url, replace_db_name};
+    use sqlx::PgPool;
+
+    #[tokio::test]
+    async fn dropping_test_database_waits_for_cleanup() {
+        let db = TestDatabase::new().await;
+        let name = db.name().to_owned();
+        drop(db);
+
+        let admin = PgPool::connect(&admin_url()).await.unwrap();
+        let exists: bool =
+            sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM pg_database WHERE datname = $1)")
+                .bind(&name)
+                .fetch_one(&admin)
+                .await
+                .unwrap();
+        assert!(!exists, "test database was not dropped: {name}");
+    }
 
     #[test]
     fn replace_db_name_rewrites_path() {

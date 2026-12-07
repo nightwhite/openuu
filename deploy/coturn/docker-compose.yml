@@ -6,36 +6,13 @@ services:
     restart: unless-stopped
     environment:
       RSDESK_SIGNAL_BIND: "0.0.0.0:8443"
-      # Required since the PostgreSQL migration: accounts/devices/passkeys/revocations.
-      # Point at the bundled postgres service below, or at any external PostgreSQL —
-      # remove the bundled service if you bring your own.
-      RSDESK_DATABASE_URL: "${RSDESK_DATABASE_URL:-postgres://postgres@postgres:5432/rsdesk_signal}"
+      # PostgreSQL is supplied separately; use a reachable database URL.
+      RSDESK_DATABASE_URL: "${RSDESK_DATABASE_URL:?set RSDESK_DATABASE_URL in .env}"
       RSDESK_TURN_SECRET: "${RSDESK_TURN_SECRET:?set RSDESK_TURN_SECRET in .env}"
       RSDESK_STUN_URLS: "${RSDESK_STUN_URLS:-stun:stun.example.com:3478}"
       RSDESK_TURN_URLS: "${RSDESK_TURN_URLS:-turns:turn.example.com:5349?transport=tcp,turn:turn.example.com:3478?transport=udp}"
     ports:
       - "8443:8443"
-    depends_on:
-      postgres:
-        condition: service_healthy
-
-  # Bundled scratch PostgreSQL for self-contained evaluation only.
-  # POSTGRES_HOST_AUTH_METHOD=trust is acceptable here ONLY because the service is
-  # not published to the host/network — it is reachable solely through the internal
-  # compose network. For any real deployment use a credentialed database.
-  postgres:
-    image: postgres:16-alpine
-    restart: unless-stopped
-    environment:
-      POSTGRES_HOST_AUTH_METHOD: "trust"
-      POSTGRES_DB: "rsdesk_signal"
-    volumes:
-      - pgdata:/var/lib/postgresql/data
-    healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U postgres -d rsdesk_signal"]
-      interval: 5s
-      timeout: 3s
-      retries: 20
 
   coturn:
     image: coturn/coturn:4.6-alpine
@@ -53,6 +30,3 @@ services:
       - "3478:3478/tcp"
       - "5349:5349/tcp"
       - "49152-65535:49152-65535/udp"
-
-volumes:
-  pgdata:

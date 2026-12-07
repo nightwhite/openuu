@@ -25,12 +25,16 @@ verify_pg_admin_url() {
 # Locate a psql client binary; prefers PostgreSQL 18 (matches dev container server)
 # but accepts any modern client since CREATE/DROP DATABASE is version-tolerant.
 verify_psql_bin() {
+  if [[ -x /opt/homebrew/opt/postgresql@18/bin/psql ]]; then
+    printf '%s' /opt/homebrew/opt/postgresql@18/bin/psql
+    return 0
+  fi
   if command -v psql >/dev/null 2>&1; then
     command -v psql
     return 0
   fi
   local candidate
-  for candidate in /opt/homebrew/opt/postgresql@18/bin/psql /opt/homebrew/opt/postgresql@17/bin/psql /usr/lib/postgresql/*/bin/psql; do
+  for candidate in /opt/homebrew/opt/postgresql@17/bin/psql /usr/lib/postgresql/*/bin/psql; do
     if [[ -x "$candidate" ]]; then
       printf '%s' "$candidate"
       return 0
@@ -48,22 +52,32 @@ verify_psql_admin() {
   "$psql_bin" "$(verify_pg_admin_url)" -v ON_ERROR_STOP=1 -qAt "$@"
 }
 
+# Replace only the database path, preserving connection options and credentials.
+verify_pg_database_url() {
+  python3 - "$1" "$2" <<'PY'
+import sys
+from urllib.parse import urlsplit, urlunsplit
+
+url = urlsplit(sys.argv[1])
+if url.scheme not in ("postgres", "postgresql") or not url.netloc:
+    raise SystemExit("RSDESK_TEST_DATABASE_URL must be a PostgreSQL URL")
+print(urlunsplit((url.scheme, url.netloc, "/" + sys.argv[2], url.query, url.fragment)), end="")
+PY
+}
+
 # Create a scratch database for one smoke server run; prints the connection URL.
 verify_pg_create_scratch_db() {
-  local name="$1"
-  verify_psql_admin -c "CREATE DATABASE \"$name\";" >/dev/null
-  # Derive the scratch DB URL by replacing the admin URL's database path segment.
-  # (Admin URLs used here carry no query string; %/* strips the shortest trailing
-  #  /segment, which is the database name.)
-  local admin_url base
-  admin_url="$(verify_pg_admin_url)"
-  base="${admin_url%/*}"
-  printf '%s/%s' "$base" "$name"
+  local name="$1" url
+  url="$(verify_pg_database_url "$(verify_pg_admin_url)" "$name")" || return 1
+  verify_psql_admin -c "CREATE DATABASE \"$name\";" >/dev/null || return 1
+  printf '%s' "$url"
 }
 
 verify_pg_drop_scratch_db() {
   local name="$1"
-  verify_psql_admin -c "DROP DATABASE IF EXISTS \"$name\" WITH (FORCE);" >/dev/null 2>&1 || true
+  if ! verify_psql_admin -c "DROP DATABASE IF EXISTS \"$name\" WITH (FORCE);" >/dev/null; then
+    printf 'warning: failed to drop test database %s\n' "$name" >&2
+  fi
 }
 
 ws_debug_bin() {

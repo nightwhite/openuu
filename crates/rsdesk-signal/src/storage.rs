@@ -217,7 +217,7 @@ impl SignalStorage {
     pub async fn connect(database_url: &str) -> Result<Self> {
         let pool = PgPool::connect(database_url)
             .await
-            .with_context(|| format!("failed to connect to PostgreSQL ({database_url})"))?;
+            .context("failed to connect to PostgreSQL; check RSDESK_DATABASE_URL")?;
         sqlx::migrate!("./migrations")
             .run(&pool)
             .await
@@ -316,28 +316,23 @@ impl SignalStorage {
         sign_count: u32,
         last_used_at: i64,
         supports_prf: Option<bool>,
-    ) -> Result<()> {
-        if let Some(prf) = supports_prf {
-            sqlx::query(
-                "UPDATE passkey_credentials SET sign_count = $2, last_used_at = $3, supports_prf = $4 WHERE cred_id_b64 = $1",
-            )
-            .bind(cred_id_b64)
-            .bind(i64::from(sign_count))
-            .bind(unix_to_ts(last_used_at)?)
-            .bind(prf)
-            .execute(&self.pool)
-            .await?;
-        } else {
-            sqlx::query(
-                "UPDATE passkey_credentials SET sign_count = $2, last_used_at = $3 WHERE cred_id_b64 = $1",
-            )
-            .bind(cred_id_b64)
-            .bind(i64::from(sign_count))
-            .bind(unix_to_ts(last_used_at)?)
-            .execute(&self.pool)
-            .await?;
-        }
-        Ok(())
+    ) -> Result<bool> {
+        // Recheck the counter atomically: another login may have advanced it
+        // since the assertion was verified. Counterless authenticators return 0.
+        let result = sqlx::query(
+            "UPDATE passkey_credentials
+             SET sign_count = CASE WHEN $2 = 0 THEN sign_count ELSE $2 END,
+                 last_used_at = $3,
+                 supports_prf = COALESCE($4, supports_prf)
+             WHERE cred_id_b64 = $1 AND ($2 = 0 OR sign_count = 0 OR $2 > sign_count)",
+        )
+        .bind(cred_id_b64)
+        .bind(i64::from(sign_count))
+        .bind(unix_to_ts(last_used_at)?)
+        .bind(supports_prf)
+        .execute(&self.pool)
+        .await?;
+        Ok(result.rows_affected() == 1)
     }
 
     pub async fn delete_passkey(&self, owner_id: &OwnerId, cred_id_b64: &str) -> Result<bool> {
@@ -516,10 +511,11 @@ impl SignalStorage {
             .await?;
         } else {
             let initial_sharing = cert.capabilities.can_be_controlled;
-            sqlx::query(
+            let inserted = sqlx::query(
                 "INSERT INTO devices
                  (device_id, owner_id, display_name, platform, can_be_controlled, can_control, sharing_enabled, host_pubkey_b64, cert_version, device_cert_json, created_at, last_seen_at, revoked)
-                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $11, FALSE)",
+                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $11, FALSE)
+                 ON CONFLICT (device_id) DO NOTHING",
             )
             .bind(&cert.device_id)
             .bind(owner_id.as_str())
@@ -534,6 +530,9 @@ impl SignalStorage {
             .bind(unix_to_ts(now_unix)?)
             .execute(&mut *tx)
             .await?;
+            if inserted.rows_affected() == 0 {
+                bail!("device_id belongs to another account");
+            }
         }
 
         // Read the final row inside the same transaction so the returned record is
@@ -645,7 +644,7 @@ impl SignalStorage {
             "SELECT event_json FROM revocations WHERE owner_id = $1 AND seq > $2 ORDER BY seq ASC",
         )
         .bind(owner_id.as_str())
-        .bind(since_seq as i64)
+        .bind(i64::try_from(since_seq).unwrap_or(i64::MAX))
         .fetch_all(&self.pool)
         .await?;
         rows.iter()
@@ -658,10 +657,21 @@ impl SignalStorage {
         owner_id: &OwnerId,
         known_seq: u64,
     ) -> Result<RevocationStartInfo> {
-        let max_seq = self.max_revocation_seq(owner_id).await?;
-        let missing_events = self.list_revocations_since(owner_id, known_seq).await?;
+        let (max_seq, events): (i64, Vec<String>) = sqlx::query_as(
+            "SELECT COALESCE(MAX(seq), 0),
+                    COALESCE(array_agg(event_json ORDER BY seq) FILTER (WHERE seq > $2), ARRAY[]::text[])
+             FROM revocations WHERE owner_id = $1",
+        )
+        .bind(owner_id.as_str())
+        .bind(i64::try_from(known_seq).unwrap_or(i64::MAX))
+        .fetch_one(&self.pool)
+        .await?;
+        let missing_events = events
+            .iter()
+            .map(|event| serde_json::from_str(event).map_err(Into::into))
+            .collect::<Result<Vec<_>>>()?;
         Ok(RevocationStartInfo {
-            next_seq: max_seq + 1,
+            next_seq: max_seq.max(0) as u64 + 1,
             missing_events,
         })
     }
@@ -692,9 +702,14 @@ impl SignalStorage {
         let owner_pk = account
             .owner_pubkey_bytes()
             .map_err(|e| conflict(1, Vec::new(), e.to_string()))?;
-        event
-            .verify(&owner_pk)
-            .map_err(|e| conflict(1, Vec::new(), format!("invalid revocation signature: {e}")))?;
+        if let Err(error) = event.verify(&owner_pk) {
+            let next_seq = self.max_revocation_seq(owner_id).await.unwrap_or(0) + 1;
+            return Err(conflict(
+                next_seq,
+                Vec::new(),
+                format!("invalid revocation signature: {error}"),
+            ));
+        }
         let event_json =
             serde_json::to_string(event).map_err(|e| conflict(1, Vec::new(), e.to_string()))?;
 
@@ -729,7 +744,7 @@ impl SignalStorage {
                     "SELECT event_json FROM revocations WHERE owner_id = $1 AND seq > $2 ORDER BY seq ASC",
                 )
                 .bind(owner_id.as_str())
-                .bind(since as i64)
+                .bind(i64::try_from(since).unwrap_or(i64::MAX))
                 .fetch_all(&mut *tx)
                 .await
                 .map_err(|e| conflict(expected_seq, Vec::new(), e.to_string()))?;
@@ -747,14 +762,17 @@ impl SignalStorage {
                 ));
             }
 
+            let seq = i64::try_from(event.seq).map_err(|_| {
+                conflict(expected_seq, Vec::new(), "revocation sequence exceeds PostgreSQL BIGINT range")
+            })?;
             sqlx::query(
                 "INSERT INTO revocations (owner_id, seq, revoked_device_id, revoked_at, event_json)
                  VALUES ($1, $2, $3, $4, $5)",
             )
             .bind(owner_id.as_str())
-            .bind(event.seq as i64)
+            .bind(seq)
             .bind(&event.revoked_device_id)
-            .bind(unix_to_ts(event.revoked_at_unix).map_err(|e| conflict(expected_seq, Vec::new(), e.to_string()))?)
+            .bind(event.revoked_at_unix)
             .bind(&event_json)
             .execute(&mut *tx)
             .await
@@ -815,6 +833,17 @@ mod tests {
                 issued_at_unix: 1_733_280_000 + i64::from(cert_version),
             },
         )
+    }
+
+    #[tokio::test]
+    async fn connection_error_does_not_expose_database_url() {
+        let secret = ["never", "expose", "this"].join("-");
+        let database_url = format!("postgres://test:{secret}@127.0.0.1:invalid/test");
+        let error = match SignalStorage::connect(&database_url).await {
+            Ok(_) => panic!("invalid database URL unexpectedly succeeded"),
+            Err(error) => error,
+        };
+        assert!(!format!("{error:#}").contains(&secret));
     }
 
     #[tokio::test]
@@ -898,6 +927,144 @@ mod tests {
                 .enroll_device(&owner_id, "MacBook", &cert_v2_downgraded, 102)
                 .await
                 .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn concurrent_owners_cannot_claim_same_device() {
+        let db = crate::testsupport::TestDatabase::new().await;
+        let store = db.storage();
+        let owner_a = MasterIdentity::generate();
+        let owner_b = MasterIdentity::generate();
+        let id_a = OwnerId::from_owner_pubkey(&owner_a.public_key_bytes());
+        let id_b = OwnerId::from_owner_pubkey(&owner_b.public_key_bytes());
+        store
+            .upsert_account(&id_a, &owner_a.public_key_bytes(), "A", 100)
+            .await
+            .unwrap();
+        store
+            .upsert_account(&id_b, &owner_b.public_key_bytes(), "B", 100)
+            .await
+            .unwrap();
+        let cert_a = make_mac_cert(&owner_a, "shared-device", 1, None);
+        let cert_b = make_mac_cert(&owner_b, "shared-device", 1, None);
+        let barrier = tokio::sync::Barrier::new(2);
+        let (a, b) = tokio::join!(
+            async {
+                barrier.wait().await;
+                store.enroll_device(&id_a, "A", &cert_a, 100).await
+            },
+            async {
+                barrier.wait().await;
+                store.enroll_device(&id_b, "B", &cert_b, 100).await
+            },
+        );
+        assert_ne!(a.is_ok(), b.is_ok());
+        let error = a.err().or_else(|| b.err()).unwrap();
+        assert!(
+            error
+                .to_string()
+                .contains("device_id belongs to another account")
+        );
+    }
+
+    #[tokio::test]
+    async fn revocation_timestamp_preserves_full_i64_range() {
+        let db = crate::testsupport::TestDatabase::new().await;
+        let store = db.storage();
+        let owner = MasterIdentity::generate();
+        let owner_id = OwnerId::from_owner_pubkey(&owner.public_key_bytes());
+        store
+            .upsert_account(&owner_id, &owner.public_key_bytes(), "account", 100)
+            .await
+            .unwrap();
+        let events = vec![
+            RevocationEvent::sign(&owner, 1, "first".into(), i64::MIN),
+            RevocationEvent::sign(&owner, 2, "second".into(), i64::MAX),
+        ];
+        for event in &events {
+            store.finish_revocation(&owner_id, event).await.unwrap();
+        }
+        assert_eq!(
+            store.list_revocations_since(&owner_id, 0).await.unwrap(),
+            events
+        );
+        assert!(
+            store
+                .list_revocations_since(&owner_id, u64::MAX)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            store
+                .start_revocation(&owner_id, u64::MAX)
+                .await
+                .unwrap()
+                .missing_events
+                .is_empty()
+        );
+    }
+
+    #[tokio::test]
+    async fn concurrent_passkey_counter_updates_have_one_winner() {
+        let db = crate::testsupport::TestDatabase::new().await;
+        let store = db.storage();
+        let owner = MasterIdentity::generate();
+        let owner_id = OwnerId::from_owner_pubkey(&owner.public_key_bytes());
+        store
+            .upsert_account(&owner_id, &owner.public_key_bytes(), "account", 100)
+            .await
+            .unwrap();
+        store
+            .insert_passkey(&PasskeyRecord {
+                cred_id_b64: "race-key".into(),
+                owner_id: owner_id.as_str().into(),
+                label: "passkey".into(),
+                public_key_cose: vec![1],
+                sign_count: 10,
+                supports_prf: false,
+                created_at: 100,
+                last_used_at: 100,
+            })
+            .await
+            .unwrap();
+
+        let mut tasks = Vec::new();
+        for _ in 0..8 {
+            let store = store.clone();
+            tasks.push(tokio::spawn(async move {
+                store
+                    .update_passkey_usage("race-key", 11, 101, None)
+                    .await
+                    .unwrap()
+            }));
+        }
+        let mut winners = 0;
+        for task in tasks {
+            winners += usize::from(task.await.unwrap());
+        }
+        assert_eq!(winners, 1);
+        assert!(
+            store
+                .update_passkey_usage("race-key", 0, 102, None)
+                .await
+                .unwrap()
+        );
+        assert_eq!(
+            store
+                .get_passkey("race-key")
+                .await
+                .unwrap()
+                .unwrap()
+                .sign_count,
+            11
+        );
+        assert!(
+            !store
+                .update_passkey_usage("race-key", 10, 103, None)
+                .await
+                .unwrap()
         );
     }
 

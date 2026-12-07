@@ -72,6 +72,7 @@ def main() -> int:
     assert set(gate.get("needs", [])) == (phase_a | phase_b), gate.get("needs")
 
     assert "scripts/tests/verify_runner_test.sh" in job_scripts(jobs["rust-core"])
+    assert "scripts/start-test-postgres-macos.sh" in job_scripts(jobs["macos-app"])
 
     for lint_job in ("ui-and-nsh-ext", "macos-app"):
         steps = jobs[lint_job]["steps"]
@@ -193,6 +194,7 @@ def main() -> int:
     assert "ghcr.io/nightwhite/rsdesk-signal" in rel_text
     assert "/healthz" in rel_text
     rel_jobs = rel["jobs"]
+    assert "scripts/start-test-postgres-macos.sh" in job_scripts(rel_jobs["macos-app"])
     for name in ("version", "server", "macos-app", "ios-app", "android-app", "publish"):
         assert name in rel_jobs, f"Missing release job '{name}'"
     server_runs_on = rel_jobs["server"].get("runs-on", [])

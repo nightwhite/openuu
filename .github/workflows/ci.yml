@@ -39,8 +39,8 @@ jobs:
       # with Ubuntu postgresql + loopback trust — see docs/ci-runner-provisioning.md.
       - name: Verify runner PostgreSQL is reachable
         run: |
-          pg_isready -h 127.0.0.1 -t 5
-          psql "postgres://postgres@127.0.0.1/postgres" -tAc 'select 1' | grep -q 1
+          source scripts/lib/verify_common.sh
+          verify_psql_admin -c 'select 1' | grep -q 1
 
       - name: Verify test orchestrator, build scripts, and workflow contracts
         run: |
@@ -68,6 +68,11 @@ jobs:
 
       - name: Add cargo to PATH
         run: echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+
+      - name: Verify runner PostgreSQL is reachable
+        run: |
+          source scripts/lib/verify_common.sh
+          verify_psql_admin -c 'select 1' | grep -q 1
 
       - name: Install bindgen clang dependencies
         run: sudo apt-get update && sudo apt-get install -y clang libclang-dev pkg-config
@@ -137,7 +142,7 @@ jobs:
             postgres:16-alpine >/dev/null
           pg_ready=0
           for _ in $(seq 1 50); do
-            if docker exec "$pgname" pg_isready -U postgres -q >/dev/null 2>&1; then
+            if docker exec "$pgname" pg_isready -h 127.0.0.1 -U postgres -q >/dev/null 2>&1; then
               pg_ready=1
               break
             fi
@@ -148,15 +153,16 @@ jobs:
             docker logs "$pgname" || true
             exit 1
           fi
-          docker run -d --name "$cname" --network "$netname" -p 127.0.0.1:8443:8443 \
+          docker run -d --name "$cname" --network "$netname" -p 127.0.0.1::8443 \
             -e RSDESK_SIGNAL_BIND=0.0.0.0:8443 \
             -e RSDESK_DATABASE_URL="postgres://postgres@${pgname}:5432/postgres" \
             -e RSDESK_TURN_SECRET=smoke-turn-secret \
             -e RSDESK_STUN_URLS=stun:127.0.0.1:3478 \
             rsdesk-signal:ci
+          address="$(docker port "$cname" 8443/tcp)"
           ok=0
           for _ in $(seq 1 40); do
-            if curl -sf --connect-timeout 1 --max-time 2 http://127.0.0.1:8443/healthz | grep -q "ok"; then
+            if curl -sf --connect-timeout 1 --max-time 2 "http://$address/healthz" | grep -q "ok"; then
               ok=1
               break
             fi
@@ -217,6 +223,9 @@ jobs:
 
       - name: Install UI dependencies
         run: npm ci --prefix ui
+
+      - name: Start PostgreSQL for integration tests
+        run: bash scripts/start-test-postgres-macos.sh
 
       - name: Run macOS CI profile
         run: bash scripts/verify-e2e.sh --profile ci-macos
