@@ -69,7 +69,10 @@ class MainActivity : FragmentActivity() {
             pendingQrReply = null
             if (reply == null) return@registerForActivityResult
             val contents = result.contents
-            if (contents != null && contents.startsWith("openuu://")) {
+            // The URI scheme is an interchange format: the app generates the
+            // pre-rename spelling, and both spellings are registered with the
+            // OS, so a scanned QR must be accepted under either.
+            if (contents != null && (contents.startsWith("openuu://") || contents.startsWith("rsdesk://"))) {
                 reply.resolve(mapOf("uri" to contents))
             } else {
                 reply.reject("未识别到有效的 openuu 配对二维码")

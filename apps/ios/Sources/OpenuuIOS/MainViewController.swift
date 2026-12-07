@@ -1795,9 +1795,11 @@ private final class QrScannerViewController: UIViewController, AVCaptureMetadata
         didOutput metadataObjects: [AVMetadataObject],
         from connection: AVCaptureConnection
     ) {
+        // The URI scheme is an interchange format: the app generates the
+        // pre-rename spelling, so a scanned QR must be accepted under either.
         guard let obj = metadataObjects.first as? AVMetadataMachineReadableCodeObject,
               let val = obj.stringValue,
-              val.hasPrefix("openuu://") else {
+              val.hasPrefix("openuu://") || val.hasPrefix("rsdesk://") else {
             return
         }
         Task { @MainActor in
