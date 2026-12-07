@@ -18,6 +18,11 @@ public enum LaunchAgentError: Error, LocalizedError {
 public struct LaunchAgentManager: Sendable {
     public let label: String
 
+    /// Label used by pre-rename (rsdesk) installs. Its agent may still be
+    /// loaded with KeepAlive, which would run a second hostd that fights the
+    /// new one over the same device id — boot it out and drop the plist.
+    private static let legacyLabel = "dev.rsdesk.hostd"
+
     public init(label: String = "dev.openuu.hostd") {
         self.label = label
     }
@@ -45,6 +50,7 @@ public struct LaunchAgentManager: Sendable {
         try plist.write(to: plistURL, atomically: true, encoding: .utf8)
 
         let domain = "gui/\(getuid())"
+        cleanLegacyAgent(domain: domain)
         _ = runLaunchctl(["bootout", "\(domain)/\(label)"])
         let res = runLaunchctl(["bootstrap", domain, plistURL.path])
         if res.status != 0 {
@@ -54,6 +60,7 @@ public struct LaunchAgentManager: Sendable {
 
     public func stopAndUninstall() throws {
         let domain = "gui/\(getuid())"
+        cleanLegacyAgent(domain: domain)
         _ = runLaunchctl(["bootout", "\(domain)/\(label)"])
         let plistURL = LaunchAgentPathResolver.plistURL(label: label)
         if FileManager.default.fileExists(atPath: plistURL.path) {
@@ -65,6 +72,17 @@ public struct LaunchAgentManager: Sendable {
         let sockURL = appSupport.appendingPathComponent("hostd.sock")
         if FileManager.default.fileExists(atPath: sockURL.path) {
             try? FileManager.default.removeItem(at: sockURL)
+        }
+    }
+
+    /// Best-effort removal of the rsdesk-era agent. Never throws: a leftover
+    /// legacy plist must not block install/stop of the current agent.
+    private func cleanLegacyAgent(domain: String) {
+        guard label != Self.legacyLabel else { return }
+        _ = runLaunchctl(["bootout", "\(domain)/\(Self.legacyLabel)"])
+        let legacyPlist = LaunchAgentPathResolver.plistURL(label: Self.legacyLabel)
+        if FileManager.default.fileExists(atPath: legacyPlist.path) {
+            try? FileManager.default.removeItem(at: legacyPlist)
         }
     }
 

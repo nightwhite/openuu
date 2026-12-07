@@ -1,3 +1,19 @@
+
+fn copy_dir_recursive(src: &std::path::Path, dst: &std::path::Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(dst)?;
+    for entry in std::fs::read_dir(src)? {
+        let entry = entry?;
+        let ty = entry.file_type()?;
+        let target = dst.join(entry.file_name());
+        if ty.is_dir() {
+            copy_dir_recursive(&entry.path(), &target)?;
+        } else {
+            std::fs::copy(entry.path(), target)?;
+        }
+    }
+    Ok(())
+}
+
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
@@ -10,13 +26,35 @@ use openuu_hostd::{HostDaemon, HostDaemonConfig};
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
-    let data_dir = std::env::var_os("OPENUU_DATA_DIR")
+    let mut data_dir = std::env::var_os("OPENUU_DATA_DIR")
         .map(PathBuf::from)
         .unwrap_or_else(|| {
             std::env::var_os("HOME")
                 .map(|h| PathBuf::from(h).join("Library/Application Support/openuu"))
                 .unwrap_or_else(|| PathBuf::from("./openuu-data"))
         });
+    // One-time migration: pre-rename installs kept host identity, account
+    // binding and the daemon ledger under the RSDesk data directory. Move it
+    // over so upgrades do not silently reset the device to a fresh identity.
+    if std::env::var_os("OPENUU_DATA_DIR").is_none() {
+        if let Some(home) = std::env::var_os("HOME") {
+            let legacy_dir = PathBuf::from(&home).join("Library/Application Support/RSDesk");
+            if legacy_dir.is_dir() && !data_dir.exists() {
+                if let Err(e) = std::fs::rename(&legacy_dir, &data_dir) {
+                    eprintln!("openuu-hostd: could not migrate legacy data dir {legacy_dir:?}: {e}; copying instead");
+                    if copy_dir_recursive(&legacy_dir, &data_dir).is_ok() {
+                        // keep the legacy copy in place; removal is the user's call
+                    }
+                }
+            }
+        }
+    }
+    // migrate local sqlite ledger name if the directory was moved with the old file inside
+    let legacy_db = data_dir.join("rsdesk.sqlite");
+    let new_db = data_dir.join("openuu.sqlite");
+    if legacy_db.exists() && !new_db.exists() {
+        let _ = std::fs::rename(&legacy_db, &new_db);
+    }
     let exe_dir = std::env::current_exe()?
         .parent()
         .map(PathBuf::from)

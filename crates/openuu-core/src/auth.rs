@@ -12,6 +12,10 @@ use subtle::ConstantTimeEq as _;
 use thiserror::Error;
 
 const WALLET_PREFIX: &str = "openuu-rk1:";
+// Recovery secrets exported by pre-rename (rsdesk-era) builds carry this prefix.
+// They remain valid forever — a recovery key is the user's disaster-recovery
+// last resort and must never be invalidated by a rebrand.
+const LEGACY_WALLET_PREFIX: &str = "rsdesk-rk1:";
 const HOST_HANDSHAKE_DOMAIN: &[u8] = b"openuu-v1-host-handshake:";
 const DEVICE_AUTH_DOMAIN: &[u8] = b"openuu-v1-device-auth:";
 
@@ -97,9 +101,10 @@ impl MasterIdentity {
     }
 
     pub fn from_wallet_secret(secret: &str) -> Result<Self, AuthError> {
-        let encoded = secret
-            .trim()
+        let trimmed = secret.trim();
+        let encoded = trimmed
             .strip_prefix(WALLET_PREFIX)
+            .or_else(|| trimmed.strip_prefix(LEGACY_WALLET_PREFIX))
             .ok_or(AuthError::InvalidWalletSecret)?;
         let raw = URL_SAFE_NO_PAD
             .decode(encoded)
@@ -496,5 +501,18 @@ mod tests {
             verify_device_challenge(&device_key, &challenge, &nonce, true),
             Err(AuthError::DeviceRevoked)
         );
+    }
+
+    #[test]
+    fn legacy_wallet_secret_prefix_still_restores_identity() {
+        let master = MasterIdentity::generate();
+        let encoded = URL_SAFE_NO_PAD.encode(master.signing.to_bytes());
+        let legacy_secret = format!("{LEGACY_WALLET_PREFIX}{encoded}");
+        let restored = MasterIdentity::from_wallet_secret(&legacy_secret).unwrap();
+        assert_eq!(master.public_key_bytes(), restored.public_key_bytes());
+
+        // garbage with either prefix is still rejected
+        assert!(MasterIdentity::from_wallet_secret("rsdesk-rk1:!!!not-base64!!!").is_err());
+        assert!(MasterIdentity::from_wallet_secret("totally-unknown").is_err());
     }
 }

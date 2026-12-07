@@ -54,6 +54,13 @@ public enum MacKeychainVault {
     private static let deviceKeyAccount = "dev.openuu.account.device_seed"
     private static let sessionAccount = "dev.openuu.account.session"
 
+    // Pre-rename (rsdesk) keychain identifiers. Upgraded installs still have the
+    // master seed under these names; loadMasterSeed migrates it forward so an
+    // upgrade does not strand the account behind a recovery key that may itself
+    // predate the rebrand.
+    private static let legacyService = "dev.rsdesk.account"
+    private static let legacyMasterSeedAccount = "dev.rsdesk.account.master_seed"
+
     public static func saveMasterSeed(_ seed: Data, reason: String = "保存账户主密钥到钥匙串") throws {
         guard seed.count == 32 else { throw MacPasskeyError.invalidRequest }
 
@@ -102,10 +109,31 @@ public enum MacKeychainVault {
         ]
         var result: AnyObject?
         let status = SecItemCopyMatching(query as CFDictionary, &result)
-        guard status == errSecSuccess, let data = result as? Data, data.count == 32 else {
+        if status == errSecSuccess, let data = result as? Data, data.count == 32 {
+            return data
+        }
+        // Not found under the openuu identifier — try the rsdesk-era entry and
+        // migrate it forward. Only the not-found case falls through; any other
+        // failure (auth cancelled, access denied) is reported as-is.
+        guard status == errSecItemNotFound else {
             throw MacPasskeyError.keychainFailure(status)
         }
-        return data
+        let legacyQuery: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: legacyService,
+            kSecAttrAccount as String: legacyMasterSeedAccount,
+            kSecReturnData as String: true,
+            kSecUseAuthenticationContext as String: context,
+        ]
+        var legacyResult: AnyObject?
+        let legacyStatus = SecItemCopyMatching(legacyQuery as CFDictionary, &legacyResult)
+        guard legacyStatus == errSecSuccess,
+              let legacyData = legacyResult as? Data, legacyData.count == 32 else {
+            throw MacPasskeyError.keychainFailure(status)
+        }
+        // Best-effort forward migration: a failure here must not block unlock.
+        try? saveMasterSeed(legacyData, reason: "迁移账户主密钥")
+        return legacyData
     }
 
     public static func wipeAccount() {

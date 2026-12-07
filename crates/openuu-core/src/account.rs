@@ -22,6 +22,15 @@ pub const REVOKE_EVENT_DOMAIN: &[u8] = b"openuu-v2-revoke:";
 pub const PASSKEY_BIND_DOMAIN: &[u8] = b"openuu-v2-passkey-bind:";
 pub const PASSKEY_ADMIN_DOMAIN: &[u8] = b"openuu-v2-passkey-admin:";
 
+// Legacy rsdesk-era protocol domains. Data signed/encrypted before the openuu
+// rebrand used these; verifiers accept both so pre-rename accounts, device
+// certificates, revocations and vaults remain valid after upgrade.
+pub const LEGACY_OWNER_ID_DOMAIN: &[u8] = b"rsdesk-owner-v1:";
+pub const LEGACY_VAULT_HKDF_INFO: &[u8] = b"rsdesk-v2-vault-wrap";
+pub const LEGACY_VAULT_AAD_PREFIX: &[u8] = b"rsdesk-v2-vault-aad:";
+pub const LEGACY_DEVICE_CERT_DOMAIN: &[u8] = b"rsdesk-v2-device-cert:";
+pub const LEGACY_REVOKE_EVENT_DOMAIN: &[u8] = b"rsdesk-v2-revoke:";
+
 pub fn passkey_bind_transcript(challenge_id: &str, cred_id_b64url: &str) -> Vec<u8> {
     let mut out = Vec::with_capacity(
         PASSKEY_BIND_DOMAIN.len() + challenge_id.len() + 1 + cred_id_b64url.len(),
@@ -124,6 +133,16 @@ impl OwnerId {
         Self(hex::encode(&digest[..16]))
     }
 
+    /// Owner id as derived by pre-rename (rsdesk-era) builds. Needed so
+    /// upgraded servers can still look up accounts created before the rebrand.
+    pub fn legacy_from_owner_pubkey(pubkey: &[u8; 32]) -> Self {
+        let mut hasher = Sha256::new();
+        hasher.update(LEGACY_OWNER_ID_DOMAIN);
+        hasher.update(pubkey);
+        let digest = hasher.finalize();
+        Self(hex::encode(&digest[..16]))
+    }
+
     pub fn from_trusted_hex(raw: String) -> Self {
         Self(raw)
     }
@@ -190,8 +209,12 @@ fn platform_tag(p: DevicePlatform) -> &'static [u8] {
 
 impl DeviceCertificate {
     fn canonical_transcript(&self) -> Vec<u8> {
+        self.transcript_with_domain(DEVICE_CERT_DOMAIN)
+    }
+
+    fn transcript_with_domain(&self, domain: &[u8]) -> Vec<u8> {
         let mut buf = Vec::with_capacity(256);
-        buf.extend_from_slice(DEVICE_CERT_DOMAIN);
+        buf.extend_from_slice(domain);
         buf.push(self.version);
         buf.extend_from_slice(&self.cert_version.to_be_bytes());
         push_len_prefixed(&mut buf, self.owner_pubkey_b64.as_bytes());
@@ -281,7 +304,12 @@ impl DeviceCertificate {
             .decode(&self.owner_sig_b64)
             .map_err(|_| AccountError::InvalidSignature)?;
         let transcript = self.canonical_transcript();
-        MasterIdentity::verify_with_pubkey(expected_owner_pubkey, &transcript, &sig)
+        if MasterIdentity::verify_with_pubkey(expected_owner_pubkey, &transcript, &sig).is_ok() {
+            return Ok(());
+        }
+        // Pre-rename certificates were signed over the rsdesk domain.
+        let legacy_transcript = self.transcript_with_domain(LEGACY_DEVICE_CERT_DOMAIN);
+        MasterIdentity::verify_with_pubkey(expected_owner_pubkey, &legacy_transcript, &sig)
             .map_err(|_| AccountError::InvalidSignature)
     }
 }
@@ -298,8 +326,12 @@ pub struct RevocationEvent {
 
 impl RevocationEvent {
     fn canonical_transcript(&self) -> Vec<u8> {
+        self.transcript_with_domain(REVOKE_EVENT_DOMAIN)
+    }
+
+    fn transcript_with_domain(&self, domain: &[u8]) -> Vec<u8> {
         let mut buf = Vec::with_capacity(128);
-        buf.extend_from_slice(REVOKE_EVENT_DOMAIN);
+        buf.extend_from_slice(domain);
         buf.push(self.version);
         push_len_prefixed(&mut buf, self.owner_pubkey_b64.as_bytes());
         buf.extend_from_slice(&self.seq.to_be_bytes());
@@ -343,7 +375,12 @@ impl RevocationEvent {
             .decode(&self.owner_sig_b64)
             .map_err(|_| AccountError::InvalidSignature)?;
         let transcript = self.canonical_transcript();
-        MasterIdentity::verify_with_pubkey(expected_owner_pubkey, &transcript, &sig)
+        if MasterIdentity::verify_with_pubkey(expected_owner_pubkey, &transcript, &sig).is_ok() {
+            return Ok(());
+        }
+        // Pre-rename revocation events were signed over the rsdesk domain.
+        let legacy_transcript = self.transcript_with_domain(LEGACY_REVOKE_EVENT_DOMAIN);
+        MasterIdentity::verify_with_pubkey(expected_owner_pubkey, &legacy_transcript, &sig)
             .map_err(|_| AccountError::InvalidSignature)
     }
 }
@@ -357,8 +394,12 @@ pub struct EncryptedMasterVault {
 }
 
 fn vault_aad(owner_pubkey: &[u8; 32], cred_id: &[u8]) -> Vec<u8> {
-    let mut aad = Vec::with_capacity(VAULT_AAD_PREFIX.len() + 32 + cred_id.len());
-    aad.extend_from_slice(VAULT_AAD_PREFIX);
+    vault_aad_with_prefix(VAULT_AAD_PREFIX, owner_pubkey, cred_id)
+}
+
+fn vault_aad_with_prefix(prefix: &[u8], owner_pubkey: &[u8; 32], cred_id: &[u8]) -> Vec<u8> {
+    let mut aad = Vec::with_capacity(prefix.len() + 32 + cred_id.len());
+    aad.extend_from_slice(prefix);
     aad.extend_from_slice(owner_pubkey);
     aad.extend_from_slice(cred_id);
     aad
@@ -368,9 +409,17 @@ fn derive_vault_key(
     prf_output_first: &[u8; 32],
     hkdf_salt: &[u8; 32],
 ) -> Result<[u8; 32], AccountError> {
+    derive_vault_key_with_info(VAULT_HKDF_INFO, prf_output_first, hkdf_salt)
+}
+
+fn derive_vault_key_with_info(
+    info: &[u8],
+    prf_output_first: &[u8; 32],
+    hkdf_salt: &[u8; 32],
+) -> Result<[u8; 32], AccountError> {
     let hk = Hkdf::<Sha256>::new(Some(hkdf_salt), prf_output_first);
     let mut okm = [0u8; 32];
-    hk.expand(VAULT_HKDF_INFO, &mut okm)
+    hk.expand(info, &mut okm)
         .map_err(|_| AccountError::VaultDecryptFailed)?;
     Ok(okm)
 }
@@ -427,19 +476,32 @@ impl EncryptedMasterVault {
         let ct = STANDARD
             .decode(&self.ciphertext_b64)
             .map_err(|_| AccountError::VaultDecryptFailed)?;
+        let decrypt_with = |key: [u8; 32], aad: Vec<u8>| -> Result<Vec<u8>, AccountError> {
+            let cipher =
+                Aes256Gcm::new_from_slice(&key).map_err(|_| AccountError::VaultDecryptFailed)?;
+            cipher
+                .decrypt(
+                    (&nonce).into(),
+                    Payload {
+                        msg: ct.as_slice(),
+                        aad: aad.as_slice(),
+                    },
+                )
+                .map_err(|_| AccountError::VaultDecryptFailed)
+        };
         let key = derive_vault_key(prf_output_first, &hkdf_salt)?;
-        let cipher =
-            Aes256Gcm::new_from_slice(&key).map_err(|_| AccountError::VaultDecryptFailed)?;
         let aad = vault_aad(owner_pubkey, cred_id);
-        let pt = cipher
-            .decrypt(
-                (&nonce).into(),
-                Payload {
-                    msg: ct.as_slice(),
-                    aad: aad.as_slice(),
-                },
-            )
-            .map_err(|_| AccountError::VaultDecryptFailed)?;
+        let pt = match decrypt_with(key, aad) {
+            Ok(pt) => pt,
+            Err(_) => {
+                // Pre-rename vaults were sealed with rsdesk-era HKDF info and AAD prefix.
+                let legacy_key =
+                    derive_vault_key_with_info(LEGACY_VAULT_HKDF_INFO, prf_output_first, &hkdf_salt)?;
+                let legacy_aad =
+                    vault_aad_with_prefix(LEGACY_VAULT_AAD_PREFIX, owner_pubkey, cred_id);
+                decrypt_with(legacy_key, legacy_aad)?
+            }
+        };
         pt.try_into().map_err(|_| AccountError::VaultDecryptFailed)
     }
 }
@@ -728,6 +790,105 @@ mod tests {
                 &admin_sig
             ),
             Err(AccountError::InvalidSignature)
+        );
+    }
+
+    // ---- legacy (pre-rename rsdesk domain) compatibility ----
+
+    fn legacy_signed_cert(owner: &MasterIdentity) -> DeviceCertificate {
+        let mut cert = DeviceCertificate::sign(
+            owner,
+            DeviceCertParams {
+                cert_version: 1,
+                device_id: "legacy-device".into(),
+                device_pubkey: DeviceSubkeyVerifyingKey::Ed25519([7u8; 32]),
+                host_pubkey_b64: None,
+                platform: DevicePlatform::MacOs,
+                capabilities: DeviceCapabilities {
+                    can_be_controlled: false,
+                    can_control: true,
+                },
+                issued_at_unix: 1_733_280_000,
+            },
+        );
+        // re-sign over the rsdesk-era domain, exactly as a pre-rename build did
+        let transcript = cert.transcript_with_domain(LEGACY_DEVICE_CERT_DOMAIN);
+        cert.owner_sig_b64 = STANDARD.encode(owner.sign(&transcript));
+        cert
+    }
+
+    #[test]
+    fn legacy_domain_device_certificate_still_verifies() {
+        let owner = MasterIdentity::generate();
+        let cert = legacy_signed_cert(&owner);
+        assert!(cert.verify(&owner.public_key_bytes()).is_ok());
+        // and a forged legacy cert must still be rejected
+        let attacker = MasterIdentity::generate();
+        assert_eq!(
+            cert.verify(&attacker.public_key_bytes()),
+            Err(AccountError::OwnerKeyMismatch)
+        );
+    }
+
+    #[test]
+    fn legacy_domain_revocation_event_still_verifies() {
+        let owner = MasterIdentity::generate();
+        let mut ev = RevocationEvent::sign(&owner, 1, "legacy-device".into(), 1_733_280_000);
+        let transcript = ev.transcript_with_domain(LEGACY_REVOKE_EVENT_DOMAIN);
+        ev.owner_sig_b64 = STANDARD.encode(owner.sign(&transcript));
+        assert!(ev.verify(&owner.public_key_bytes()).is_ok());
+        let attacker = MasterIdentity::generate();
+        assert!(ev.verify(&attacker.public_key_bytes()).is_err());
+    }
+
+    #[test]
+    fn legacy_domain_vault_still_opens() {
+        let owner = MasterIdentity::generate();
+        let seed = owner.seed_bytes();
+        let owner_pk = owner.public_key_bytes();
+        let cred_id = b"cred-legacy";
+        let prf_out = [0x42u8; 32];
+        let hkdf_salt = [0x11u8; 32];
+        let nonce = [0x22u8; 12];
+
+        // seal exactly as a pre-rename build did: rsdesk HKDF info + rsdesk AAD prefix
+        let key = derive_vault_key_with_info(LEGACY_VAULT_HKDF_INFO, &prf_out, &hkdf_salt)
+            .unwrap();
+        let cipher = Aes256Gcm::new_from_slice(&key).unwrap();
+        let aad = vault_aad_with_prefix(LEGACY_VAULT_AAD_PREFIX, &owner_pk, cred_id);
+        let ct = cipher
+            .encrypt(
+                (&nonce).into(),
+                Payload {
+                    msg: seed.as_slice(),
+                    aad: aad.as_slice(),
+                },
+            )
+            .unwrap();
+        let vault = EncryptedMasterVault {
+            version: 1,
+            hkdf_salt_b64: STANDARD.encode(hkdf_salt),
+            nonce_b64: STANDARD.encode(nonce),
+            ciphertext_b64: STANDARD.encode(ct),
+        };
+
+        assert_eq!(vault.open(&owner_pk, cred_id, &prf_out).unwrap(), seed);
+        // wrong cred id must still fail on the legacy path
+        assert!(vault.open(&owner_pk, b"other-cred", &prf_out).is_err());
+    }
+
+    #[test]
+    fn legacy_owner_id_is_distinct_and_stable() {
+        let owner = MasterIdentity::generate();
+        let pk = owner.public_key_bytes();
+        let new_id = OwnerId::from_owner_pubkey(&pk);
+        let legacy_id = OwnerId::legacy_from_owner_pubkey(&pk);
+        assert_ne!(new_id.as_str(), legacy_id.as_str());
+        assert_eq!(legacy_id.as_str().len(), 32);
+        // deterministic
+        assert_eq!(
+            legacy_id.as_str(),
+            OwnerId::legacy_from_owner_pubkey(&pk).as_str()
         );
     }
 }

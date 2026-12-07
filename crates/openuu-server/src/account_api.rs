@@ -528,8 +528,19 @@ pub async fn recovery_verify(
     }
 
     let owner_id = OwnerId::from_owner_pubkey(&owner_pubkey);
-    let account = match state.storage.get_account(&owner_id) {
-        Ok(Some(acc)) => acc,
+    // Accounts created before the openuu rebrand were keyed by the rsdesk-era
+    // owner id; fall back to it before concluding the account does not exist.
+    let legacy_owner_id = OwnerId::legacy_from_owner_pubkey(&owner_pubkey);
+    let lookup = match state.storage.get_account(&owner_id) {
+        Ok(Some(acc)) => Ok(Some((acc, owner_id.clone()))),
+        Ok(None) => match state.storage.get_account(&legacy_owner_id) {
+            Ok(Some(acc)) => Ok(Some((acc, legacy_owner_id.clone()))),
+            other => other.map(|o| o.map(|a| (a, owner_id.clone()))),
+        },
+        Err(e) => Err(e),
+    };
+    let (account, owner_id) = match lookup {
+        Ok(Some(pair)) => pair,
         Ok(None) if req.create_if_missing => {
             let name = req
                 .display_name
@@ -541,7 +552,7 @@ pub async fn recovery_verify(
                 .storage
                 .upsert_account(&owner_id, &owner_pubkey, name, now)
             {
-                Ok(acc) => acc,
+                Ok(acc) => (acc, owner_id.clone()),
                 Err(e) => {
                     return json_err(
                         StatusCode::INTERNAL_SERVER_ERROR,
