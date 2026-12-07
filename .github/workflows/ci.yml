@@ -264,7 +264,8 @@ jobs:
     # below only verifies presence — missing pieces are a runner provisioning issue,
     # not something to redownload per-job.
     if: github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch'
-    runs-on: [self-hosted, linux, x64, openuu]
+    # The openuu-android label identifies runners with the pre-provisioned SDK and JDK.
+    runs-on: [self-hosted, linux, x64, openuu, openuu-android]
     timeout-minutes: 75
     env:
       RUSTFLAGS: "-C debuginfo=0"

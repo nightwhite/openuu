@@ -259,7 +259,8 @@ jobs:
 
   android-app:
     needs: version
-    runs-on: [self-hosted, linux, x64, openuu]
+    # The openuu-android label identifies runners with the pre-provisioned SDK and JDK.
+    runs-on: [self-hosted, linux, x64, openuu, openuu-android]
     timeout-minutes: 75
     env:
       RUSTFLAGS: "-C debuginfo=0"
