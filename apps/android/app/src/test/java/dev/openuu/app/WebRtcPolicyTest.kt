@@ -109,6 +109,11 @@ class WebRtcPolicyTest {
         assertEquals("123456", parsed.code6Digit)
         assertEquals(1999999999L, parsed.expiresAtUnix)
 
+        // The pre-rename spelling parses the same way.
+        val frozenParsed = AndroidAuthCore.parsePairingQr(uri.replaceFirst("openuu://", "rsdesk://"))
+        assertEquals("mac-studio", frozenParsed.hostId)
+        assertEquals("123456", frozenParsed.code6Digit)
+
         assertEquals(
             "https://s.example.com/v1/ice-config?user=android-1&host_id=mac-studio",
             AndroidAuthCore.signalHttpUrl(

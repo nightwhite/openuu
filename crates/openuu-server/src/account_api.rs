@@ -1605,7 +1605,7 @@ async fn authorize_passkey_admin(
         json_err(
             StatusCode::UNAUTHORIZED,
             "invalid_owner_timestamp",
-            "malformed X-openuu-Timestamp",
+            "malformed X-openuu-Timestamp / X-rsdesk-Timestamp",
         )
     })?;
     let now = now_unix();
@@ -1620,7 +1620,7 @@ async fn authorize_passkey_admin(
         json_err(
             StatusCode::UNAUTHORIZED,
             "invalid_owner_sig",
-            "malformed X-openuu-Owner-Sig",
+            "malformed X-openuu-Owner-Sig / X-rsdesk-Owner-Sig",
         )
     })?;
     let acc = state

@@ -91,4 +91,11 @@ import Testing
     #expect(parsed.hostName == "Mac Studio")
     #expect(parsed.signalUrl == "wss://s.example.com/ws")
     #expect(parsed.code6Digit == "123456")
+
+    // The pre-rename spelling parses the same way.
+    let frozenParsed = try OpenuuPairingUriParser.parse(
+        uri.replacingOccurrences(of: "openuu://", with: "rsdesk://")
+    )
+    #expect(frozenParsed.hostId == "mac-studio")
+    #expect(frozenParsed.code6Digit == "123456")
 }
