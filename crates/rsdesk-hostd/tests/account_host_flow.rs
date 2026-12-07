@@ -26,6 +26,7 @@ use rsdesk_hostd::webrtc_peer::run_signaling_loop;
 use rsdesk_hostd::{
     BridgePermissions, DaemonError, HostDaemon, HostDaemonConfig, SystemBridge, WindowSnapshot,
 };
+use rsdesk_signal::testsupport::TestDatabase;
 use rsdesk_signal::webauthn::WebAuthnConfig;
 use rsdesk_signal::{AppState, SignalConfig, build_router};
 use serde_json::{Value, json};
@@ -186,26 +187,52 @@ impl SystemBridge for MockBridge {
     }
 }
 
-async fn spawn_signal() -> (SocketAddr, AppState, tokio::task::JoinHandle<()>) {
+/// Poll an async condition until it holds or the timeout elapses.
+/// Storage-backed signal operations cross a real network boundary now (PostgreSQL),
+/// so fixed sleeps are not a reliable synchronization mechanism on a loaded machine.
+async fn wait_until<F, Fut>(timeout: Duration, mut cond: F) -> bool
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = bool>,
+{
+    let start = std::time::Instant::now();
+    loop {
+        if cond().await {
+            return true;
+        }
+        if start.elapsed() >= timeout {
+            return false;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+}
+
+async fn spawn_signal() -> (
+    SocketAddr,
+    AppState,
+    tokio::task::JoinHandle<()>,
+    TestDatabase,
+) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
+    let test_db = TestDatabase::new().await;
     let cfg = SignalConfig {
         bind_addr: addr,
         stun_urls: Vec::new(),
         turn_urls: Vec::new(),
         turn_shared_secret: None,
         turn_ttl_secs: 600,
-        data_dir: None,
+        database_url: test_db.database_url().to_string(),
         webauthn: WebAuthnConfig::default(),
         allow_legacy_mode: false,
         trust_proxy_headers: false,
     };
-    let state = AppState::new(cfg).unwrap();
+    let state = AppState::new(cfg).await.unwrap();
     let app = build_router(state.clone());
     let task = tokio::spawn(async move {
         axum::serve(listener, app).await.unwrap();
     });
-    (addr, state, task)
+    (addr, state, task, test_db)
 }
 
 async fn recovery_login(http: &reqwest::Client, base: &str, owner: &MasterIdentity) -> String {
@@ -297,10 +324,12 @@ struct TestRig {
     host_cfg: HostDaemonConfig,
     signal_state: AppState,
     signal_task: tokio::task::JoinHandle<()>,
+    #[allow(dead_code)]
+    test_db: TestDatabase,
 }
 
 async fn setup_rig(sharing_enabled: bool) -> TestRig {
-    let (addr, signal_state, signal_task) = spawn_signal().await;
+    let (addr, signal_state, signal_task, test_db) = spawn_signal().await;
     let base = format!("http://{addr}");
     let ws_url = format!("ws://{addr}/ws");
     let http = reqwest::Client::new();
@@ -379,6 +408,7 @@ async fn setup_rig(sharing_enabled: bool) -> TestRig {
         host_cfg,
         signal_state,
         signal_task,
+        test_db,
     }
 }
 
@@ -1194,6 +1224,7 @@ async fn host_catches_up_via_v2_revocations_even_after_host_token_expires() {
             &OwnerId::from_owner_pubkey(&rig.owner.public_key_bytes()),
             &rev_ev,
         )
+        .await
         .unwrap();
     rig.signal_state.sessions.write().await.clear();
 
@@ -1302,17 +1333,24 @@ async fn host_preserves_remote_rename_across_local_sharing_toggle() {
         .error_for_status()
         .unwrap();
 
-    // Give hostd time to receive DeviceRenamed and persist it to its ledger
-    tokio::time::sleep(Duration::from_millis(250)).await;
-    {
-        let d = rig.daemon.lock().unwrap();
-        let ledger = d.ledger.lock().unwrap();
-        let binding = ledger.get_host_account_binding().unwrap().unwrap();
-        assert_eq!(
-            binding.display_name, "Remote Renamed Studio",
-            "hostd must persist remote DeviceRenamed into local ledger"
-        );
-    }
+    // Wait until hostd receives DeviceRenamed and persists it to its ledger
+    let renamed = wait_until(Duration::from_secs(5), || {
+        let daemon = Arc::clone(&rig.daemon);
+        async move {
+            let d = daemon.lock().unwrap();
+            let ledger = d.ledger.lock().unwrap();
+            ledger
+                .get_host_account_binding()
+                .ok()
+                .flatten()
+                .is_some_and(|b| b.display_name == "Remote Renamed Studio")
+        }
+    })
+    .await;
+    assert!(
+        renamed,
+        "hostd must persist remote DeviceRenamed into local ledger"
+    );
 
     // Now toggle sharing locally (SetSharingEnabled -> account_reload_notify)
     {
@@ -1321,33 +1359,43 @@ async fn host_preserves_remote_rename_across_local_sharing_toggle() {
         ledger.set_host_sharing_enabled(false).unwrap();
         d.account_reload_notify.notify_waiters();
     }
-    tokio::time::sleep(Duration::from_millis(250)).await;
 
-    // Server must keep "Remote Renamed Studio" (NOT reverted to "Studio Mac") and sharing_enabled=false
-    let dir: Value = rig
-        .http
-        .get(format!("{}/v2/devices", rig.base))
-        .bearer_auth(&rig.owner_tok)
-        .send()
-        .await
-        .unwrap()
-        .error_for_status()
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
-    let host_entry = dir["devices"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|d| d["device_id"].as_str() == Some("dev_mac_host"))
-        .expect("host device present");
-    assert_eq!(
-        host_entry["display_name"].as_str(),
-        Some("Remote Renamed Studio"),
-        "local sharing toggle must NOT revert remote display_name"
+    // Server must end up with "Remote Renamed Studio" (NOT reverted to "Studio Mac")
+    // AND sharing_enabled=false once hostd's PATCH lands. Storage now lives behind a
+    // real PostgreSQL round trip, so poll instead of assuming a fixed propagation delay.
+    let final_state_ok = wait_until(Duration::from_secs(10), || {
+        let http = rig.http.clone();
+        let base = rig.base.clone();
+        let tok = rig.owner_tok.clone();
+        async move {
+            let dir: Value = http
+                .get(format!("{base}/v2/devices"))
+                .bearer_auth(&tok)
+                .send()
+                .await
+                .unwrap()
+                .error_for_status()
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            let entry = dir["devices"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|d| d["device_id"].as_str() == Some("dev_mac_host"))
+                .cloned();
+            entry.is_some_and(|e| {
+                e["display_name"].as_str() == Some("Remote Renamed Studio")
+                    && e["sharing_enabled"].as_bool() == Some(false)
+            })
+        }
+    })
+    .await;
+    assert!(
+        final_state_ok,
+        "local sharing toggle must reach the server without reverting the remote rename"
     );
-    assert_eq!(host_entry["sharing_enabled"].as_bool(), Some(false));
 
     loop_task.abort();
     rig.signal_task.abort();

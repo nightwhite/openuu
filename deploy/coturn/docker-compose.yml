@@ -6,6 +6,8 @@ services:
     restart: unless-stopped
     environment:
       RSDESK_SIGNAL_BIND: "0.0.0.0:8443"
+      # PostgreSQL is supplied separately; use a reachable database URL.
+      RSDESK_DATABASE_URL: "${RSDESK_DATABASE_URL:?set RSDESK_DATABASE_URL in .env}"
       RSDESK_TURN_SECRET: "${RSDESK_TURN_SECRET:?set RSDESK_TURN_SECRET in .env}"
       RSDESK_STUN_URLS: "${RSDESK_STUN_URLS:-stun:stun.example.com:3478}"
       RSDESK_TURN_URLS: "${RSDESK_TURN_URLS:-turns:turn.example.com:5349?transport=tcp,turn:turn.example.com:3478?transport=udp}"

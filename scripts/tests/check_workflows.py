@@ -55,6 +55,7 @@ def main() -> int:
         assert "self-hosted" in runs_on and "openuu" in runs_on, (
             f"{name} must run on [self-hosted, linux, x64, openuu], got {runs_on}"
         )
+    assert "openuu-container" in jobs["signal-container"].get("runs-on", [])
     assert "openuu-android" in jobs["android-app"].get("runs-on", [])
     for name in phase_b:
         cond = str(jobs[name].get("if", ""))
@@ -73,6 +74,7 @@ def main() -> int:
     assert set(gate.get("needs", [])) == (phase_a | phase_b), gate.get("needs")
 
     assert "scripts/tests/verify_runner_test.sh" in job_scripts(jobs["rust-core"])
+    assert "scripts/start-test-postgres-macos.sh" in job_scripts(jobs["macos-app"])
 
     for lint_job in ("ui-and-nsh-ext", "macos-app"):
         steps = jobs[lint_job]["steps"]
@@ -194,6 +196,7 @@ def main() -> int:
     assert "ghcr.io/nightwhite/rsdesk-signal" in rel_text
     assert "/healthz" in rel_text
     rel_jobs = rel["jobs"]
+    assert "scripts/start-test-postgres-macos.sh" in job_scripts(rel_jobs["macos-app"])
     for name in ("version", "server", "macos-app", "ios-app", "android-app", "publish"):
         assert name in rel_jobs, f"Missing release job '{name}'"
     assert "openuu-android" in rel_jobs["android-app"].get("runs-on", [])

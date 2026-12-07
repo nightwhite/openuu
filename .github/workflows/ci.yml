@@ -33,6 +33,19 @@ jobs:
       - name: Add cargo to PATH
         run: echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
 
+      # Runner dependency: rsdesk-signal tests create/drop scratch PostgreSQL
+      # databases per test process (RSDESK_TEST_DATABASE_URL, default
+      # postgres://postgres@127.0.0.1/postgres). The openuu runners are pre-provisioned
+      # with Ubuntu postgresql + loopback trust — see docs/ci-runner-provisioning.md.
+      - name: Verify runner PostgreSQL is reachable
+        run: |
+          # The provisioned local cluster may be down after a runner restart or crash.
+          if [[ -z "${RSDESK_TEST_DATABASE_URL:-}" ]] && ! pg_isready -h 127.0.0.1 -q; then
+            sudo systemctl start postgresql@16-main
+          fi
+          source scripts/lib/verify_common.sh
+          verify_psql_admin -c 'select 1' | grep -q 1
+
       - name: Verify test orchestrator, build scripts, and workflow contracts
         run: |
           bash scripts/tests/verify_runner_test.sh
@@ -59,6 +72,15 @@ jobs:
 
       - name: Add cargo to PATH
         run: echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+
+      - name: Verify runner PostgreSQL is reachable
+        run: |
+          # The provisioned local cluster may be down after a runner restart or crash.
+          if [[ -z "${RSDESK_TEST_DATABASE_URL:-}" ]] && ! pg_isready -h 127.0.0.1 -q; then
+            sudo systemctl start postgresql@16-main
+          fi
+          source scripts/lib/verify_common.sh
+          verify_psql_admin -c 'select 1' | grep -q 1
 
       - name: Install bindgen clang dependencies
         run: sudo apt-get update && sudo apt-get install -y clang libclang-dev pkg-config
@@ -95,7 +117,7 @@ jobs:
         run: bash scripts/verify-e2e.sh --profile ci-ui
 
   signal-container:
-    runs-on: [self-hosted, linux, x64, openuu]
+    runs-on: [self-hosted, linux, x64, openuu, openuu-container]
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
@@ -116,15 +138,39 @@ jobs:
         run: |
           set -euo pipefail
           cname="rsdesk-signal-ci-${GITHUB_RUN_ID}"
-          trap 'docker rm -f "$cname" >/dev/null 2>&1 || true' EXIT
-          docker run -d --name "$cname" -p 127.0.0.1:8443:8443 \
+          pgname="rsdesk-signal-pg-${GITHUB_RUN_ID}"
+          netname="rsdesk-signal-net-${GITHUB_RUN_ID}"
+          trap 'docker rm -f "$cname" "$pgname" >/dev/null 2>&1 || true; docker network rm "$netname" >/dev/null 2>&1 || true' EXIT
+          docker network create "$netname" >/dev/null
+          # PostgreSQL sidecar (trust auth, private throwaway network only):
+          # the signal server requires RSDESK_DATABASE_URL since the SQLite removal
+          # and migrates its own schema at boot.
+          docker run -d --name "$pgname" --network "$netname" \
+            -e POSTGRES_HOST_AUTH_METHOD=trust \
+            postgres:16-alpine >/dev/null
+          pg_ready=0
+          for _ in $(seq 1 50); do
+            if docker exec "$pgname" pg_isready -h 127.0.0.1 -U postgres -q >/dev/null 2>&1; then
+              pg_ready=1
+              break
+            fi
+            sleep 0.2
+          done
+          if [[ "$pg_ready" -ne 1 ]]; then
+            echo "PostgreSQL sidecar failed to become ready" >&2
+            docker logs "$pgname" || true
+            exit 1
+          fi
+          docker run -d --name "$cname" --network "$netname" -p 127.0.0.1::8443 \
             -e RSDESK_SIGNAL_BIND=0.0.0.0:8443 \
-            -e RSDESK_TURN_SECRET=ci-smoke-secret \
+            -e RSDESK_DATABASE_URL="postgres://postgres@${pgname}:5432/postgres" \
+            -e RSDESK_TURN_SECRET=smoke-turn-secret \
             -e RSDESK_STUN_URLS=stun:127.0.0.1:3478 \
             rsdesk-signal:ci
+          address="$(docker port "$cname" 8443/tcp)"
           ok=0
           for _ in $(seq 1 40); do
-            if curl -sf --connect-timeout 1 --max-time 2 http://127.0.0.1:8443/healthz | grep -q "ok"; then
+            if curl -sf --connect-timeout 1 --max-time 2 "http://$address/healthz" | grep -q "ok"; then
               ok=1
               break
             fi
@@ -185,6 +231,9 @@ jobs:
 
       - name: Install UI dependencies
         run: npm ci --prefix ui
+
+      - name: Start PostgreSQL for integration tests
+        run: bash scripts/start-test-postgres-macos.sh
 
       - name: Run macOS CI profile
         run: bash scripts/verify-e2e.sh --profile ci-macos

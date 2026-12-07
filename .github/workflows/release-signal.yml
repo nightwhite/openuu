@@ -103,15 +103,31 @@ jobs:
         run: |
           set -euo pipefail
           cname="rsdesk-signal-verify-${GITHUB_RUN_ID}"
-          trap 'docker rm -f "$cname" >/dev/null 2>&1 || true' EXIT
-          docker run -d --name "$cname" -p 127.0.0.1:8443:8443 \
+          pgname="rsdesk-signal-verify-pg-${GITHUB_RUN_ID}"
+          netname="rsdesk-signal-verify-net-${GITHUB_RUN_ID}"
+          trap 'docker rm -f "$cname" "$pgname" >/dev/null 2>&1 || true; docker network rm "$netname" >/dev/null 2>&1 || true' EXIT
+          docker network create "$netname" >/dev/null
+          # PostgreSQL sidecar: required since storage moved off embedded SQLite.
+          docker run -d --name "$pgname" --network "$netname"             -e POSTGRES_HOST_AUTH_METHOD=trust             postgres:16-alpine >/dev/null
+          pg_ready=0
+          for _ in $(seq 1 50); do
+            if docker exec "$pgname" pg_isready -h 127.0.0.1 -U postgres -q >/dev/null 2>&1; then
+              pg_ready=1
+              break
+            fi
+            sleep 0.2
+          done
+          [[ "$pg_ready" -eq 1 ]] || { echo "PostgreSQL sidecar not ready" >&2; exit 1; }
+          docker run -d --name "$cname" --network "$netname" -p 127.0.0.1::8443 \
             -e RSDESK_SIGNAL_BIND=0.0.0.0:8443 \
+            -e RSDESK_DATABASE_URL="postgres://postgres@${pgname}:5432/postgres" \
             -e RSDESK_TURN_SECRET={{SECRET_iqaus5dy}} \
             -e RSDESK_STUN_URLS=stun:127.0.0.1:3478 \
             rsdesk-signal:verify
+          address="$(docker port "$cname" 8443/tcp)"
           ok=0
           for _ in $(seq 1 40); do
-            if curl -sf --connect-timeout 1 --max-time 2 http://127.0.0.1:8443/healthz | grep -q "ok"; then
+            if curl -sf --connect-timeout 1 --max-time 2 "http://$address/healthz" | grep -q "ok"; then
               ok=1
               break
             fi
@@ -187,6 +203,9 @@ jobs:
 
       - name: Install UI dependencies
         run: npm ci --prefix ui
+
+      - name: Start PostgreSQL for integration tests
+        run: bash scripts/start-test-postgres-macos.sh
 
       - name: Run macOS CI profile
         run: bash scripts/verify-e2e.sh --profile ci-macos
