@@ -39,6 +39,10 @@ jobs:
       # with Ubuntu postgresql + loopback trust — see docs/ci-runner-provisioning.md.
       - name: Verify runner PostgreSQL is reachable
         run: |
+          # The provisioned local cluster may be down after a runner restart or crash.
+          if [[ -z "${RSDESK_TEST_DATABASE_URL:-}" ]] && ! pg_isready -h 127.0.0.1 -q; then
+            sudo systemctl start postgresql@16-main
+          fi
           source scripts/lib/verify_common.sh
           verify_psql_admin -c 'select 1' | grep -q 1
 
@@ -71,6 +75,10 @@ jobs:
 
       - name: Verify runner PostgreSQL is reachable
         run: |
+          # The provisioned local cluster may be down after a runner restart or crash.
+          if [[ -z "${RSDESK_TEST_DATABASE_URL:-}" ]] && ! pg_isready -h 127.0.0.1 -q; then
+            sudo systemctl start postgresql@16-main
+          fi
           source scripts/lib/verify_common.sh
           verify_psql_admin -c 'select 1' | grep -q 1
 

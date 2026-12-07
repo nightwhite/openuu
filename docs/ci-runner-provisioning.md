@@ -46,7 +46,8 @@ pg_isready -h 127.0.0.1
 psql "postgres://postgres@127.0.0.1/postgres" -tAc 'select 1'
 ```
 
-Both Linux jobs run a PostgreSQL connectivity check before compiling or testing.
+Both Linux jobs check PostgreSQL before compiling or testing. If the default
+local cluster is down, they start `postgresql@16-main` and then test connectivity.
 The hosted macOS CI and release jobs start their own isolated temporary instance
 with `scripts/start-test-postgres-macos.sh`.
 
