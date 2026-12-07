@@ -1,0 +1,32 @@
+[package]
+name = "openuu-mesh"
+description = "openuu mesh data plane: WireGuard sessions, routing table, zero-trust relay forwarding"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+# Pinned to the exact release whose index-allocation scheme (`index << 8`
+# peer prefix, low byte cycling per session rotation) the demultiplexer in
+# `session.rs` is validated against. Bump only after re-checking
+# `Handshake::inc_index` upstream. 0.7.1 uses stable x25519-dalek 2.0.1;
+# 0.6.0 pins an incompatible release candidate.
+boringtun = "=0.7.1"
+curve25519-dalek = "4"
+serde.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+zeroize = "1"
+# Optional: production UDP binding for `transport::DatagramTransport`. Off by
+# default so embedders that drive the state machine synchronously don't pay
+# for a runtime they don't use.
+tokio = { workspace = true, optional = true, features = ["net"] }
+
+[features]
+tokio-transport = ["dep:tokio"]
+
+[dev-dependencies]
+serde_json.workspace = true
