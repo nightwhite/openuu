@@ -91,39 +91,20 @@ data class ParsedPairingQr(
 )
 
 object AndroidAuthCore {
-    // The wallet prefix is a frozen wire value: secrets exported before the
-    // rebrand carry it, and a recovery key must never be invalidated by a
-    // rebrand.
-    private const val WALLET_PREFIX = "rsdesk-rk1:"
-    // The renamed prefix is also accepted, so a secret produced by a build
-    // between the rename and the wire-format freeze still imports.
-    private const val RENAMED_WALLET_PREFIX = "openuu-rk1:"
     private const val HOST_HANDSHAKE_DOMAIN = "rsdesk-v1-host-handshake:"
     private const val DEVICE_AUTH_DOMAIN = "rsdesk-v1-device-auth:"
 
-    fun createWalletSecret(): String {
-        val gen = Ed25519KeyPairGenerator()
-        gen.init(Ed25519KeyGenerationParameters(SecureRandom()))
-        val kp = gen.generateKeyPair()
-        val priv = kp.private as Ed25519PrivateKeyParameters
-        val encoded = Base64.getUrlEncoder().withoutPadding().encodeToString(priv.encoded)
-        return WALLET_PREFIX + encoded
-    }
+    fun createWalletSecret(): String = AndroidMasterIdentity.generate().walletSecret
 
     fun importWalletSecret(secret: String): String {
-        val trimmed = secret.trim()
-        val matched = when {
-            trimmed.startsWith(WALLET_PREFIX) -> WALLET_PREFIX
-            trimmed.startsWith(RENAMED_WALLET_PREFIX) -> RENAMED_WALLET_PREFIX
-            else -> throw IllegalArgumentException("恢复密钥格式无效")
+        // One parser for both spellings lives in AndroidMasterIdentity; this
+        // wrapper keeps the user-facing error message.
+        val identity = try {
+            AndroidMasterIdentity.fromWalletSecret(secret)
+        } catch (e: IllegalArgumentException) {
+            throw IllegalArgumentException("恢复密钥格式无效")
         }
-        val rawPart = trimmed.substring(matched.length)
-        val seed = runCatching { Base64.getUrlDecoder().decode(rawPart) }.getOrNull()
-            ?: throw IllegalArgumentException("恢复密钥格式无效")
-        require(seed.size == 32) { "恢复密钥长度无效" }
-        val priv = Ed25519PrivateKeyParameters(seed, 0)
-        val pub = priv.generatePublicKey()
-        return Base64.getEncoder().encodeToString(pub.encoded)
+        return identity.ownerPubkeyB64
     }
 
     fun deviceAuthPayload(deviceId: String, nonce: ByteArray): ByteArray {
@@ -134,8 +115,12 @@ object AndroidAuthCore {
         return out
     }
 
-    fun hostHandshakePayload(nonce: ByteArray, controllerId: String): ByteArray {
-        val prefix = "$HOST_HANDSHAKE_DOMAIN$controllerId:".toByteArray(StandardCharsets.UTF_8)
+    fun hostHandshakePayload(
+        nonce: ByteArray,
+        controllerId: String,
+        domain: String = HOST_HANDSHAKE_DOMAIN,
+    ): ByteArray {
+        val prefix = "$domain$controllerId:".toByteArray(StandardCharsets.UTF_8)
         val out = ByteArray(prefix.size + nonce.size)
         System.arraycopy(prefix, 0, out, 0, prefix.size)
         System.arraycopy(nonce, 0, out, prefix.size, nonce.size)
@@ -161,11 +146,20 @@ object AndroidAuthCore {
         }
         return runCatching {
             val pub = Ed25519PublicKeyParameters(pinnedPubkey, 0)
-            val verifier = Ed25519Signer()
-            verifier.init(false, pub)
-            val msg = hostHandshakePayload(nonce, controllerId)
-            verifier.update(msg, 0, msg.size)
-            verifier.verifySignature(signature)
+            // The transcript domain is a frozen wire value; hosts running a
+            // build between the rename and the freeze sign over the renamed
+            // variant, which is accepted on verification only.
+            val domains = listOf(
+                "rsdesk-v1-host-handshake:",
+                "openuu-v1-host-handshake:",
+            )
+            domains.any { domain ->
+                val verifier = Ed25519Signer()
+                verifier.init(false, pub)
+                val msg = hostHandshakePayload(nonce, controllerId, domain)
+                verifier.update(msg, 0, msg.size)
+                verifier.verifySignature(signature)
+            }
         }.getOrDefault(false)
     }
 
@@ -662,28 +656,27 @@ object AndroidDeviceCertVerifier {
 
         // The transcript domain is a frozen wire value; the renamed variant
         // is also accepted, so a certificate written by a build between the
-        // rename and the freeze still verifies.
+        // rename and the freeze still verifies. The fallback transcript is
+        // built lazily — the frozen domain succeeds on the common path.
         val domains = listOf("rsdesk-v2-device-cert:", "openuu-v2-device-cert:")
-        val transcripts = domains.map { domain ->
-            canonicalTranscript(
-                version = version,
-                certVersion = certVersion,
-                ownerPubkeyB64 = ownerPubkeyB64,
-                deviceId = deviceId,
-                deviceKeyAlg = deviceKeyAlg,
-                deviceKeyBytes = deviceKeyBytes,
-                hostPubkeyB64 = hostPubkeyB64,
-                platform = platform,
-                canBeControlled = canBeControlled,
-                canControl = canControl,
-                issuedAtUnix = issuedAtUnix,
-                domain = domain,
-            )
-        }
 
         return runCatching {
             val pub = Ed25519PublicKeyParameters(ownerPkRaw, 0)
-            transcripts.any { msg ->
+            domains.any { domain ->
+                val msg = canonicalTranscript(
+                    version = version,
+                    certVersion = certVersion,
+                    ownerPubkeyB64 = ownerPubkeyB64,
+                    deviceId = deviceId,
+                    deviceKeyAlg = deviceKeyAlg,
+                    deviceKeyBytes = deviceKeyBytes,
+                    hostPubkeyB64 = hostPubkeyB64,
+                    platform = platform,
+                    canBeControlled = canBeControlled,
+                    canControl = canControl,
+                    issuedAtUnix = issuedAtUnix,
+                    domain = domain,
+                )
                 val verifier = Ed25519Signer()
                 verifier.init(false, pub)
                 verifier.update(msg, 0, msg.size)
@@ -729,13 +722,12 @@ object AndroidRevocationEventVerifier {
         if (ownerPkRaw.size != 32 || sigRaw.size != 64) return false
         // The transcript domain is a frozen wire value; the renamed variant
         // is also accepted, so a revocation event written by a build between
-        // the rename and the freeze still verifies.
-        val transcripts = listOf("rsdesk-v2-revoke:", "openuu-v2-revoke:").map { domain ->
-            canonicalTranscript(version, seq, ownerPubkeyB64, revokedDeviceId, revokedAtUnix, domain)
-        }
+        // the rename and the freeze still verifies. The fallback transcript
+        // is built lazily — the frozen domain succeeds on the common path.
         return runCatching {
             val pub = Ed25519PublicKeyParameters(ownerPkRaw, 0)
-            transcripts.any { msg ->
+            listOf("rsdesk-v2-revoke:", "openuu-v2-revoke:").any { domain ->
+                val msg = canonicalTranscript(version, seq, ownerPubkeyB64, revokedDeviceId, revokedAtUnix, domain)
                 val verifier = Ed25519Signer()
                 verifier.init(false, pub)
                 verifier.update(msg, 0, msg.size)
@@ -865,6 +857,9 @@ data class ParsedQrEnrollmentUri(
 
 object AndroidQrEnrollmentCrypto {
     private val QR_HKDF_INFO = "rsdesk-v2-qr-enroll-v1".toByteArray(StandardCharsets.UTF_8)
+    // Envelopes sealed by a build between the rename and the freeze used the
+    // renamed HKDF info; it is accepted on open only.
+    private val RENAMED_QR_HKDF_INFO = "openuu-v2-qr-enroll-v1".toByteArray(StandardCharsets.UTF_8)
     private const val GCM_TAG_BITS = 128
 
     fun generateX25519Secret(): ByteArray =
@@ -925,12 +920,18 @@ object AndroidQrEnrollmentCrypto {
         val shared = ByteArray(32)
         localPriv.generateSecret(X25519PublicKeyParameters(senderPub, 0), shared, 0)
 
-        val key = hkdfSha256(shared, senderPub, QR_HKDF_INFO)
-        val cipher = Cipher.getInstance("AES/GCM/NoPadding").apply {
-            init(Cipher.DECRYPT_MODE, SecretKeySpec(key, "AES"), GCMParameterSpec(GCM_TAG_BITS, nonce))
-            updateAAD(localPub)
-        }
-        val plain = cipher.doFinal(ct)
+        // Envelopes sealed by a build between the rename and the freeze used
+        // the renamed HKDF info; try the frozen one first.
+        val plain = listOf(QR_HKDF_INFO, RENAMED_QR_HKDF_INFO).firstNotNullOfOrNull { info ->
+            runCatching {
+                val key = hkdfSha256(shared, senderPub, info)
+                val cipher = Cipher.getInstance("AES/GCM/NoPadding").apply {
+                    init(Cipher.DECRYPT_MODE, SecretKeySpec(key, "AES"), GCMParameterSpec(GCM_TAG_BITS, nonce))
+                    updateAAD(localPub)
+                }
+                cipher.doFinal(ct)
+            }.getOrNull()
+        } ?: throw IllegalArgumentException("invalidQrEnvelope")
         require(plain.size == 32) { "invalidQrEnvelope" }
         return plain
     }

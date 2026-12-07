@@ -8,15 +8,20 @@ use serde_json::Value;
 pub fn default_data_dir() -> PathBuf {
     // Fall back to the pre-rename variable so a deployment that has not updated
     // its configuration keeps using the same data directory.
-    let data_dir_env =
-        std::env::var_os("OPENUU_DATA_DIR").or_else(|| std::env::var_os("RSDESK_DATA_DIR"));
-    if let Some(dir) = data_dir_env {
-        return PathBuf::from(dir);
-    }
-    if let Some(home) = std::env::var_os("HOME") {
-        return PathBuf::from(home).join("Library/Application Support/openuu");
-    }
-    PathBuf::from("./openuu-data")
+    let dir = if let Some(dir) = openuu_core::env::env_var_os("OPENUU_DATA_DIR") {
+        PathBuf::from(dir)
+    } else if let Some(home) = std::env::var_os("HOME") {
+        openuu_core::migration::default_data_dir_in(&PathBuf::from(home))
+    } else {
+        PathBuf::from("./openuu-data")
+    };
+    // The nsh extension is the component that actually reads the controller's
+    // account_state.json and seeds, so it cannot wait for openuu-hostd to
+    // perform the migration — a controller-only install never runs the
+    // daemon. The migration is one-time behind a marker and idempotent, so
+    // running it here on every resolution is cheap.
+    openuu_core::migration::migrate_legacy_data_dir(&dir);
+    dir
 }
 
 #[cfg(unix)]

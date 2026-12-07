@@ -127,9 +127,13 @@ public enum MacKeychainVault {
         ]
         var legacyResult: AnyObject?
         let legacyStatus = SecItemCopyMatching(legacyQuery as CFDictionary, &legacyResult)
-        guard legacyStatus == errSecSuccess,
-              let legacyData = legacyResult as? Data, legacyData.count == 32 else {
-            throw MacPasskeyError.keychainFailure(status)
+        // Report the legacy query's own status: a cancelled or denied
+        // biometric prompt is not "item not found".
+        guard legacyStatus == errSecSuccess else {
+            throw MacPasskeyError.keychainFailure(legacyStatus)
+        }
+        guard let legacyData = legacyResult as? Data, legacyData.count == 32 else {
+            throw MacPasskeyError.keychainFailure(errSecDecode)
         }
         // Best-effort forward migration: a failure here must not block unlock.
         try? saveMasterSeed(legacyData, reason: "迁移账户主密钥")
@@ -178,6 +182,10 @@ public final class MacPasskeyBridge: NSObject, ASAuthorizationControllerDelegate
         }
         if let envDomain = ProcessInfo.processInfo.environment["OPENUU_PASSKEY_DOMAIN"], !envDomain.isEmpty {
             domains.append(envDomain)
+        } else if let legacyDomain = ProcessInfo.processInfo.environment["RSDESK_PASSKEY_DOMAIN"], !legacyDomain.isEmpty {
+            // Same fallback convention as the Rust binaries: a launch
+            // environment that still exports the pre-rename name keeps working.
+            domains.append(legacyDomain)
         }
         return domains
     }

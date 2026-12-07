@@ -260,16 +260,11 @@ pub fn load_master_identity(data_dir: &Path) -> Result<MasterIdentity, String> {
 
 pub fn wipe_local_account_files(data_dir: &Path) {
     let _guard = account_state_io_lock().lock().unwrap();
-    for name in [ACCOUNT_STATE_FILE, MASTER_SEED_FILE, CONTROLLER_SEED_FILE] {
-        let p = data_dir.join(name);
-        if p.exists() {
-            // Overwrite small secret seed files with zeros before unlinking.
-            if name.ends_with(".seed") {
-                let _ = std::fs::write(&p, [0u8; 32]);
-            }
-            let _ = std::fs::remove_file(&p);
-        }
-    }
+    // The migration copies rather than moves, so a migrated install can still
+    // hold the same account files under the pre-rename directory; signing out
+    // must wipe both, or the next start's migration retry would resurrect the
+    // account the user just removed.
+    openuu_core::migration::wipe_account_files_everywhere(data_dir);
 }
 
 fn percent_encode(input: &str) -> String {

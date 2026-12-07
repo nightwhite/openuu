@@ -1,3 +1,13 @@
+# UPGRADING FROM rsdesk-signal: the service was renamed `rsdesk-signal` →
+# `openuu-server` but keeps host port 8443. A plain `docker compose up -d`
+# leaves the old container running as an orphan on that port and the new one
+# fails with "port is already allocated". Once, after pulling the rename:
+#
+#     docker compose down
+#     docker compose up -d
+#
+# (or `docker compose up -d --remove-orphans`). The `.env` variables do NOT
+# need to change: the RSDESK_* names are still honoured.
 services:
   openuu-server:
     build:

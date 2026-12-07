@@ -546,21 +546,15 @@ pub async fn recovery_verify(
 
     let owner_id = OwnerId::from_owner_pubkey(&owner_pubkey);
     // The owner id is derived from a frozen domain, so this is the id every
-    // pre-rename account has; the renamed derivation is only needed for an
-    // account created by a build that ran between the rename and the freeze.
-    let lookup = match state.storage.get_account(&owner_id).await {
-        Ok(Some(acc)) => Ok(Some((acc, owner_id.clone()))),
-        Ok(None) => {
-            let renamed_owner_id = OwnerId::renamed_from_owner_pubkey(&owner_pubkey);
-            match state.storage.get_account(&renamed_owner_id).await {
-                Ok(Some(acc)) => Ok(Some((acc, renamed_owner_id.clone()))),
-                other => other.map(|o| o.map(|a| (a, owner_id.clone()))),
-            }
-        }
-        Err(e) => Err(e),
-    };
+    // pre-rename account has; an account created by a build between the rename
+    // and the freeze is keyed by the renamed derivation. The public key is
+    // spelling-independent, so one query covers both.
+    let lookup = state.storage.get_account_by_pubkey(&owner_pubkey).await;
     let (account, owner_id) = match lookup {
-        Ok(Some(pair)) => pair,
+        Ok(Some(acc)) => {
+            let resolved = OwnerId::from_trusted_hex(acc.owner_id.clone());
+            (acc, resolved)
+        }
         Ok(None) if req.create_if_missing => {
             let name = req
                 .display_name
@@ -688,11 +682,9 @@ pub async fn passkey_register_start(
         // freeze is keyed by the renamed owner id, and its session carries that
         // id: accept it, and keep using it as the WebAuthn user handle so the
         // credential lands on the existing row.
-        let renamed_owner_id = OwnerId::renamed_from_owner_pubkey(&pk);
         let session_owner_id = session_opt.as_ref().map(|s| &s.owner_id);
         if let Some(sid) = session_owner_id
-            && sid != &owner_id
-            && sid != &renamed_owner_id
+            && !sid.matches_owner_pubkey(&pk)
         {
             return json_err(
                 StatusCode::FORBIDDEN,
@@ -700,10 +692,8 @@ pub async fn passkey_register_start(
                 "owner_pubkey_b64 does not match authenticated account",
             );
         }
-        let effective_owner_id = session_owner_id
-            .filter(|sid| *sid == &owner_id || *sid == &renamed_owner_id)
-            .cloned()
-            .unwrap_or_else(|| owner_id.clone());
+        // The guard above already established the session matches this key.
+        let effective_owner_id = session_owner_id.cloned().unwrap_or(owner_id);
         (
             URL_SAFE_NO_PAD.encode(effective_owner_id.as_str().as_bytes()),
             effective_owner_id.short_display(),
@@ -860,8 +850,7 @@ pub async fn passkey_register_finish(
     // An account created by a build between the rename and the wire-format
     // freeze has a session carrying the renamed owner id, so accept either
     // derivation of the same public key.
-    let renamed_owner_id = OwnerId::renamed_from_owner_pubkey(&owner_pubkey);
-    let session_matches_owner = |sid: &OwnerId| sid == &owner_id || sid == &renamed_owner_id;
+    let session_matches_owner = |sid: &OwnerId| sid.matches_owner_pubkey(&owner_pubkey);
     let header_authed = if extract_bearer_token(&headers).is_some() {
         match authenticate_bearer(&state, &headers).await {
             Ok(s) if s.master_verified && session_matches_owner(&s.owner_id) => true,
@@ -927,48 +916,28 @@ pub async fn passkey_register_finish(
     }
 
     // An account created by a build between the rename and the wire-format
-    // freeze is keyed by the renamed owner id. Look those up under that id as
-    // well and keep using it for the passkey/vault rows: inserting them under
-    // the current id would collide with the existing row's unique owner public
-    // key.
-    let existing_account = match state.storage.get_account(&owner_id).await {
-        Ok(acc) => acc,
-        Err(e) => {
-            return json_err(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "storage_error",
-                e.to_string(),
-            );
+    // freeze is keyed by the renamed owner id. Resolve by public key — it is
+    // spelling-independent — and keep using the account's real id for the
+    // passkey/vault rows: inserting them under the frozen id would collide
+    // with the existing row's unique owner public key.
+    let (account, owner_id) = match state.storage.get_account_by_pubkey(&owner_pubkey).await {
+        Ok(Some(acc)) => {
+            let resolved = OwnerId::from_trusted_hex(acc.owner_id.clone());
+            (acc, resolved)
         }
-    };
-    let (account, owner_id) = match existing_account {
-        Some(acc) => (acc, owner_id.clone()),
-        None => {
-            let renamed_owner_id = OwnerId::renamed_from_owner_pubkey(&owner_pubkey);
-            match state.storage.get_account(&renamed_owner_id).await {
-                Ok(Some(acc)) => (acc, renamed_owner_id.clone()),
-                Ok(None) => {
-                    let name = req
-                        .display_name
-                        .as_deref()
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .unwrap_or("我的账户");
-                    match state
-                        .storage
-                        .upsert_account(&owner_id, &owner_pubkey, name, now)
-                        .await
-                    {
-                        Ok(acc) => (acc, owner_id.clone()),
-                        Err(e) => {
-                            return json_err(
-                                StatusCode::INTERNAL_SERVER_ERROR,
-                                "storage_error",
-                                e.to_string(),
-                            );
-                        }
-                    }
-                }
+        Ok(None) => {
+            let name = req
+                .display_name
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("我的账户");
+            match state
+                .storage
+                .upsert_account(&owner_id, &owner_pubkey, name, now)
+                .await
+            {
+                Ok(acc) => (acc, owner_id.clone()),
                 Err(e) => {
                     return json_err(
                         StatusCode::INTERNAL_SERVER_ERROR,
@@ -977,6 +946,13 @@ pub async fn passkey_register_finish(
                     );
                 }
             }
+        }
+        Err(e) => {
+            return json_err(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "storage_error",
+                e.to_string(),
+            );
         }
     };
 

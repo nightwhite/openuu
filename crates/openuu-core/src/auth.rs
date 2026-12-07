@@ -21,6 +21,11 @@ const WALLET_PREFIX: &str = "rsdesk-rk1:";
 const RENAMED_WALLET_PREFIX: &str = "openuu-rk1:";
 const HOST_HANDSHAKE_DOMAIN: &[u8] = b"rsdesk-v1-host-handshake:";
 const DEVICE_AUTH_DOMAIN: &[u8] = b"rsdesk-v1-device-auth:";
+// The renamed variants are accepted on verification only, so a handshake or
+// device authentication signed by a build that ran between the rename and the
+// wire-format freeze still verifies.
+const RENAMED_HOST_HANDSHAKE_DOMAIN: &[u8] = b"openuu-v1-host-handshake:";
+const RENAMED_DEVICE_AUTH_DOMAIN: &[u8] = b"openuu-v1-device-auth:";
 
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum AuthError {
@@ -143,18 +148,30 @@ impl MasterIdentity {
     }
 }
 
-fn host_handshake_transcript(nonce: &[u8; 32], controller_id: &str) -> Vec<u8> {
-    let mut buf = Vec::with_capacity(HOST_HANDSHAKE_DOMAIN.len() + controller_id.len() + 33);
-    buf.extend_from_slice(HOST_HANDSHAKE_DOMAIN);
+fn host_handshake_transcript_with_domain(
+    domain: &[u8],
+    nonce: &[u8; 32],
+    controller_id: &str,
+) -> Vec<u8> {
+    let mut buf = Vec::with_capacity(domain.len() + controller_id.len() + 33);
+    buf.extend_from_slice(domain);
     buf.extend_from_slice(controller_id.as_bytes());
     buf.push(b':');
     buf.extend_from_slice(nonce);
     buf
 }
 
+fn host_handshake_transcript(nonce: &[u8; 32], controller_id: &str) -> Vec<u8> {
+    host_handshake_transcript_with_domain(HOST_HANDSHAKE_DOMAIN, nonce, controller_id)
+}
+
 pub fn device_auth_transcript(device_id: &str, nonce: &[u8; 32]) -> Vec<u8> {
-    let mut buf = Vec::with_capacity(DEVICE_AUTH_DOMAIN.len() + device_id.len() + 32);
-    buf.extend_from_slice(DEVICE_AUTH_DOMAIN);
+    device_auth_transcript_with_domain(DEVICE_AUTH_DOMAIN, device_id, nonce)
+}
+
+fn device_auth_transcript_with_domain(domain: &[u8], device_id: &str, nonce: &[u8; 32]) -> Vec<u8> {
+    let mut buf = Vec::with_capacity(domain.len() + device_id.len() + 32);
+    buf.extend_from_slice(domain);
     buf.extend_from_slice(device_id.as_bytes());
     buf.extend_from_slice(nonce);
     buf
@@ -219,7 +236,14 @@ impl PinnedHost {
         let sig_bytes: [u8; 64] = sig.try_into().map_err(|_| AuthError::InvalidSignature)?;
         let signature = EdSignature::from_bytes(&sig_bytes);
         let msg = host_handshake_transcript(nonce, controller_id);
-        vk.verify(&msg, &signature)
+        if vk.verify(&msg, &signature).is_ok() {
+            return Ok(());
+        }
+        // Hosts running a build from between the rename and the freeze sign
+        // over the renamed domain.
+        let renamed =
+            host_handshake_transcript_with_domain(RENAMED_HOST_HANDSHAKE_DOMAIN, nonce, controller_id);
+        vk.verify(&renamed, &signature)
             .map_err(|_| AuthError::InvalidSignature)
     }
 }
@@ -381,25 +405,39 @@ pub fn verify_device_challenge(
         return Err(AuthError::InvalidSignature);
     }
     let transcript = device_auth_transcript(&challenge.device_id, &challenge.nonce);
-    match key {
-        DeviceSubkeyVerifyingKey::Ed25519(raw) => {
-            let vk = VerifyingKey::from_bytes(raw).map_err(|_| AuthError::InvalidPublicKey)?;
-            let sig_bytes: [u8; 64] = challenge
-                .signature
-                .as_slice()
-                .try_into()
-                .map_err(|_| AuthError::InvalidSignature)?;
-            let signature = EdSignature::from_bytes(&sig_bytes);
-            vk.verify(&transcript, &signature)
-                .map_err(|_| AuthError::InvalidSignature)
+    let renamed_transcript = device_auth_transcript_with_domain(
+        RENAMED_DEVICE_AUTH_DOMAIN,
+        &challenge.device_id,
+        &challenge.nonce,
+    );
+    let verify_ed25519 = |raw: &[u8; 32]| -> Result<(), AuthError> {
+        let vk = VerifyingKey::from_bytes(raw).map_err(|_| AuthError::InvalidPublicKey)?;
+        let sig_bytes: [u8; 64] = challenge
+            .signature
+            .as_slice()
+            .try_into()
+            .map_err(|_| AuthError::InvalidSignature)?;
+        let signature = EdSignature::from_bytes(&sig_bytes);
+        // Devices signed by a build between the rename and the freeze used
+        // the renamed domain; accept either.
+        if vk.verify(&transcript, &signature).is_ok() {
+            return Ok(());
         }
+        vk.verify(&renamed_transcript, &signature)
+            .map_err(|_| AuthError::InvalidSignature)
+    };
+    match key {
+        DeviceSubkeyVerifyingKey::Ed25519(raw) => verify_ed25519(raw),
         DeviceSubkeyVerifyingKey::P256SpkiDer(der) => {
             let vk = P256VerifyingKey::from_public_key_der(der)
                 .map_err(|_| AuthError::InvalidPublicKey)?;
             let sig = P256Signature::from_der(&challenge.signature)
                 .or_else(|_| P256Signature::from_slice(&challenge.signature))
                 .map_err(|_| AuthError::InvalidSignature)?;
-            vk.verify(&transcript, &sig)
+            if vk.verify(&transcript, &sig).is_ok() {
+                return Ok(());
+            }
+            vk.verify(&renamed_transcript, &sig)
                 .map_err(|_| AuthError::InvalidSignature)
         }
     }

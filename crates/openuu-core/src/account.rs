@@ -30,16 +30,25 @@ pub const RENAMED_VAULT_HKDF_INFO: &[u8] = b"openuu-v2-vault-wrap";
 pub const RENAMED_VAULT_AAD_PREFIX: &[u8] = b"openuu-v2-vault-aad:";
 pub const RENAMED_DEVICE_CERT_DOMAIN: &[u8] = b"openuu-v2-device-cert:";
 pub const RENAMED_REVOKE_EVENT_DOMAIN: &[u8] = b"openuu-v2-revoke:";
+pub const RENAMED_PASSKEY_BIND_DOMAIN: &[u8] = b"openuu-v2-passkey-bind:";
+pub const RENAMED_PASSKEY_ADMIN_DOMAIN: &[u8] = b"openuu-v2-passkey-admin:";
+pub const RENAMED_QR_ENROLL_HKDF_INFO: &[u8] = b"openuu-v2-qr-enroll-v1";
 
-pub fn passkey_bind_transcript(challenge_id: &str, cred_id_b64url: &str) -> Vec<u8> {
-    let mut out = Vec::with_capacity(
-        PASSKEY_BIND_DOMAIN.len() + challenge_id.len() + 1 + cred_id_b64url.len(),
-    );
-    out.extend_from_slice(PASSKEY_BIND_DOMAIN);
+fn passkey_bind_transcript_with_domain(
+    domain: &[u8],
+    challenge_id: &str,
+    cred_id_b64url: &str,
+) -> Vec<u8> {
+    let mut out = Vec::with_capacity(domain.len() + challenge_id.len() + 1 + cred_id_b64url.len());
+    out.extend_from_slice(domain);
     out.extend_from_slice(challenge_id.as_bytes());
     out.push(b':');
     out.extend_from_slice(cred_id_b64url.as_bytes());
     out
+}
+
+pub fn passkey_bind_transcript(challenge_id: &str, cred_id_b64url: &str) -> Vec<u8> {
+    passkey_bind_transcript_with_domain(PASSKEY_BIND_DOMAIN, challenge_id, cred_id_b64url)
 }
 
 pub fn sign_passkey_bind(
@@ -57,22 +66,36 @@ pub fn verify_passkey_bind(
     sig: &[u8],
 ) -> Result<(), AccountError> {
     let transcript = passkey_bind_transcript(challenge_id, cred_id_b64url);
-    MasterIdentity::verify_with_pubkey(owner_pubkey, &transcript, sig)
+    if MasterIdentity::verify_with_pubkey(owner_pubkey, &transcript, sig).is_ok() {
+        return Ok(());
+    }
+    // Builds between the rename and the freeze signed over the renamed domain.
+    let renamed =
+        passkey_bind_transcript_with_domain(RENAMED_PASSKEY_BIND_DOMAIN, challenge_id, cred_id_b64url);
+    MasterIdentity::verify_with_pubkey(owner_pubkey, &renamed, sig)
         .map_err(|_| AccountError::InvalidSignature)
 }
 
-pub fn passkey_admin_transcript(action: &str, target: &str, timestamp_unix: i64) -> Vec<u8> {
+fn passkey_admin_transcript_with_domain(
+    domain: &[u8],
+    action: &str,
+    target: &str,
+    timestamp_unix: i64,
+) -> Vec<u8> {
     let ts = timestamp_unix.to_string();
-    let mut out = Vec::with_capacity(
-        PASSKEY_ADMIN_DOMAIN.len() + action.len() + 1 + target.len() + 1 + ts.len(),
-    );
-    out.extend_from_slice(PASSKEY_ADMIN_DOMAIN);
+    let mut out =
+        Vec::with_capacity(domain.len() + action.len() + 1 + target.len() + 1 + ts.len());
+    out.extend_from_slice(domain);
     out.extend_from_slice(action.as_bytes());
     out.push(b':');
     out.extend_from_slice(target.as_bytes());
     out.push(b':');
     out.extend_from_slice(ts.as_bytes());
     out
+}
+
+pub fn passkey_admin_transcript(action: &str, target: &str, timestamp_unix: i64) -> Vec<u8> {
+    passkey_admin_transcript_with_domain(PASSKEY_ADMIN_DOMAIN, action, target, timestamp_unix)
 }
 
 pub fn sign_passkey_admin(
@@ -92,7 +115,17 @@ pub fn verify_passkey_admin(
     sig: &[u8],
 ) -> Result<(), AccountError> {
     let transcript = passkey_admin_transcript(action, target, timestamp_unix);
-    MasterIdentity::verify_with_pubkey(owner_pubkey, &transcript, sig)
+    if MasterIdentity::verify_with_pubkey(owner_pubkey, &transcript, sig).is_ok() {
+        return Ok(());
+    }
+    // Builds between the rename and the freeze signed over the renamed domain.
+    let renamed = passkey_admin_transcript_with_domain(
+        RENAMED_PASSKEY_ADMIN_DOMAIN,
+        action,
+        target,
+        timestamp_unix,
+    );
+    MasterIdentity::verify_with_pubkey(owner_pubkey, &renamed, sig)
         .map_err(|_| AccountError::InvalidSignature)
 }
 
@@ -134,6 +167,12 @@ impl OwnerId {
     /// still found.
     pub fn renamed_from_owner_pubkey(pubkey: &[u8; 32]) -> Self {
         Self::derive_with_domain(RENAMED_OWNER_ID_DOMAIN, pubkey)
+    }
+
+    /// Whether this id is a valid derivation of the given public key under
+    /// either the frozen or the renamed domain.
+    pub fn matches_owner_pubkey(&self, pubkey: &[u8; 32]) -> bool {
+        self == &Self::from_owner_pubkey(pubkey) || self == &Self::renamed_from_owner_pubkey(pubkey)
     }
 
     /// Owner id derivation shared by the current and the renamed domain, so the
@@ -581,22 +620,27 @@ impl QrEnrollmentEnvelope {
         let sender_pub = X25519PublicKey::from(sender_pub_bytes);
         let shared = local_secret.diffie_hellman(&sender_pub);
 
-        let hk = Hkdf::<Sha256>::new(Some(&sender_pub_bytes), shared.as_bytes());
-        let mut key = [0u8; 32];
-        hk.expand(QR_ENROLL_HKDF_INFO, &mut key)
-            .map_err(|_| AccountError::VaultDecryptFailed)?;
-
-        let cipher =
-            Aes256Gcm::new_from_slice(&key).map_err(|_| AccountError::VaultDecryptFailed)?;
-        let pt = cipher
-            .decrypt(
-                (&nonce).into(),
-                Payload {
-                    msg: ct.as_slice(),
-                    aad: local_pub.as_bytes().as_slice(),
-                },
-            )
-            .map_err(|_| AccountError::VaultDecryptFailed)?;
+        let decrypt_with = |info: &[u8]| -> Result<Vec<u8>, AccountError> {
+            let hk = Hkdf::<Sha256>::new(Some(&sender_pub_bytes), shared.as_bytes());
+            let mut key = [0u8; 32];
+            hk.expand(info, &mut key)
+                .map_err(|_| AccountError::VaultDecryptFailed)?;
+            let cipher =
+                Aes256Gcm::new_from_slice(&key).map_err(|_| AccountError::VaultDecryptFailed)?;
+            cipher
+                .decrypt(
+                    (&nonce).into(),
+                    Payload {
+                        msg: ct.as_slice(),
+                        aad: local_pub.as_bytes().as_slice(),
+                    },
+                )
+                .map_err(|_| AccountError::VaultDecryptFailed)
+        };
+        // Envelopes sealed by a build between the rename and the freeze used
+        // the renamed HKDF info.
+        let pt = decrypt_with(QR_ENROLL_HKDF_INFO)
+            .or_else(|_| decrypt_with(RENAMED_QR_ENROLL_HKDF_INFO))?;
         pt.try_into().map_err(|_| AccountError::VaultDecryptFailed)
     }
 }
@@ -902,5 +946,74 @@ mod tests {
             renamed_id.as_str(),
             OwnerId::renamed_from_owner_pubkey(&pk).as_str()
         );
+    }
+
+    #[test]
+    fn renamed_domain_passkey_proofs_still_verify() {
+        let owner = MasterIdentity::generate();
+        let other = MasterIdentity::generate();
+        // Sign over the renamed domains exactly as a build between the rename
+        // and the freeze did.
+        let bind_t =
+            passkey_bind_transcript_with_domain(RENAMED_PASSKEY_BIND_DOMAIN, "ch-1", "cred-1");
+        let bind_sig = owner.sign(&bind_t);
+        assert!(verify_passkey_bind(&owner.public_key_bytes(), "ch-1", "cred-1", &bind_sig).is_ok());
+        assert!(verify_passkey_bind(&other.public_key_bytes(), "ch-1", "cred-1", &bind_sig).is_err());
+
+        let admin_t = passkey_admin_transcript_with_domain(
+            RENAMED_PASSKEY_ADMIN_DOMAIN,
+            "delete",
+            "cred-1",
+            1_733_280_100,
+        );
+        let admin_sig = owner.sign(&admin_t);
+        assert!(
+            verify_passkey_admin(&owner.public_key_bytes(), "delete", "cred-1", 1_733_280_100, &admin_sig)
+                .is_ok()
+        );
+        assert!(
+            verify_passkey_admin(&owner.public_key_bytes(), "delete", "cred-2", 1_733_280_100, &admin_sig)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn renamed_domain_qr_envelope_still_opens() {
+        let secret = [0x55u8; 32];
+        let pub_key = x25519_public_from_secret(&secret);
+        let master = MasterIdentity::generate();
+        let seed = master.seed_bytes();
+
+        // Seal exactly as a build between the rename and the freeze did:
+        // openuu HKDF info.
+        let mut eph_secret_bytes = [0u8; 32];
+        rand::rngs::OsRng.fill_bytes(&mut eph_secret_bytes);
+        let eph_secret = X25519StaticSecret::from(eph_secret_bytes);
+        let eph_pub = X25519PublicKey::from(&eph_secret);
+        let peer_pub = X25519PublicKey::from(pub_key);
+        let shared = eph_secret.diffie_hellman(&peer_pub);
+        let hk = Hkdf::<Sha256>::new(Some(eph_pub.as_bytes()), shared.as_bytes());
+        let mut key = [0u8; 32];
+        hk.expand(RENAMED_QR_ENROLL_HKDF_INFO, &mut key).unwrap();
+        let nonce = [0x33u8; 12];
+        let cipher = Aes256Gcm::new_from_slice(&key).unwrap();
+        let ct = cipher
+            .encrypt(
+                (&nonce).into(),
+                Payload {
+                    msg: seed.as_slice(),
+                    aad: pub_key.as_slice(),
+                },
+            )
+            .unwrap();
+        let env = QrEnrollmentEnvelope {
+            version: 1,
+            sender_x25519_pub_b64: STANDARD.encode(eph_pub.as_bytes()),
+            nonce_b64: STANDARD.encode(nonce),
+            ciphertext_b64: STANDARD.encode(ct),
+        };
+        assert_eq!(env.open(&secret).unwrap(), seed);
+        // Wrong secret must still fail on either domain.
+        assert!(env.open(&[0x66u8; 32]).is_err());
     }
 }

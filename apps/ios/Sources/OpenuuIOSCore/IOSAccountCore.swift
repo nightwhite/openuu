@@ -515,19 +515,20 @@ public enum IOSRevocationEventVerifier {
         let ownerKey = try Curve25519.Signing.PublicKey(rawRepresentation: ownerPkRaw)
         // The transcript domain is a frozen wire value; the renamed variant
         // is also accepted, so a revocation event written by a build between
-        // the rename and the freeze still verifies.
-        let renamedTranscript = IOSRevocationEventVerifier.canonicalTranscript(
-            version: 1,
-            seq: seq,
-            ownerPubkeyB64: ownerPkB64,
-            revokedDeviceId: revokedDeviceId,
-            revokedAtUnix: revokedAt,
-            domain: IOSRevocationEventVerifier.renamedRevocationDomain
-        )
-        guard ownerKey.isValidSignature(sigRaw, for: transcript)
-            || ownerKey.isValidSignature(sigRaw, for: renamedTranscript)
-        else {
-            throw IOSMasterVaultCryptoError.decryptFailed
+        // the rename and the freeze still verifies. The fallback transcript
+        // is only built when the frozen one fails.
+        if !ownerKey.isValidSignature(sigRaw, for: transcript) {
+            let renamedTranscript = IOSRevocationEventVerifier.canonicalTranscript(
+                version: 1,
+                seq: seq,
+                ownerPubkeyB64: ownerPkB64,
+                revokedDeviceId: revokedDeviceId,
+                revokedAtUnix: revokedAt,
+                domain: IOSRevocationEventVerifier.renamedRevocationDomain
+            )
+            guard ownerKey.isValidSignature(sigRaw, for: renamedTranscript) else {
+                throw IOSMasterVaultCryptoError.decryptFailed
+            }
         }
         return IOSVerifiedRevocationEvent(
             seq: seq,
@@ -696,6 +697,9 @@ public struct IOSMasterIdentity: Sendable {
 
 public enum IOSQrEnrollmentCrypto {
     private static let hkdfInfo = Data("rsdesk-v2-qr-enroll-v1".utf8)
+    // Envelopes sealed by a build between the rename and the freeze used the
+    // renamed HKDF info; it is accepted on open only.
+    private static let renamedHkdfInfo = Data("openuu-v2-qr-enroll-v1".utf8)
 
     public static func seal(
         masterSeed: Data,
@@ -746,20 +750,28 @@ public enum IOSQrEnrollmentCrypto {
         let localPubRaw = localPriv.publicKey.rawRepresentation
         let senderPub = try Curve25519.KeyAgreement.PublicKey(rawRepresentation: senderPubRaw)
         let shared = try localPriv.sharedSecretFromKeyAgreement(with: senderPub)
-        let key = shared.hkdfDerivedSymmetricKey(
-            using: SHA256.self,
-            salt: senderPubRaw,
-            sharedInfo: hkdfInfo,
-            outputByteCount: 32
-        )
         let gcmNonce = try AES.GCM.Nonce(data: nonceRaw)
         let box = try AES.GCM.SealedBox(
             nonce: gcmNonce,
             ciphertext: combined.prefix(combined.count - 16),
             tag: combined.suffix(16)
         )
-        let plain = try AES.GCM.open(box, using: key, authenticating: localPubRaw)
-        guard plain.count == 32 else { throw IOSMasterVaultCryptoError.decryptFailed }
+        // Envelopes sealed by a build between the rename and the freeze used
+        // the renamed HKDF info; try the frozen one first.
+        var plain: Data?
+        for info in [hkdfInfo, renamedHkdfInfo] {
+            let key = shared.hkdfDerivedSymmetricKey(
+                using: SHA256.self,
+                salt: senderPubRaw,
+                sharedInfo: info,
+                outputByteCount: 32
+            )
+            if let opened = try? AES.GCM.open(box, using: key, authenticating: localPubRaw) {
+                plain = opened
+                break
+            }
+        }
+        guard let plain, plain.count == 32 else { throw IOSMasterVaultCryptoError.decryptFailed }
         return plain
     }
 

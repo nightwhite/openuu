@@ -271,6 +271,32 @@ impl SignalStorage {
         ))
     }
 
+    /// Look an account up by its owner public key. This is the correct way to
+    /// resolve accounts whose owner id may have been derived with either the
+    /// frozen or the renamed domain: the public key is spelling-independent
+    /// and carries a UNIQUE constraint, so one query covers both derivations.
+    pub async fn get_account_by_pubkey(
+        &self,
+        owner_pubkey: &[u8; 32],
+    ) -> Result<Option<AccountRecord>> {
+        let pubkey_b64 = STANDARD.encode(owner_pubkey);
+        let row: Option<(String, String, String, DateTime<Utc>)> = sqlx::query_as(
+            "SELECT owner_id, owner_pubkey_b64, display_name, created_at
+             FROM accounts WHERE owner_pubkey_b64 = $1",
+        )
+        .bind(&pubkey_b64)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(row.map(
+            |(owner_id, owner_pubkey_b64, display_name, created_at)| AccountRecord {
+                owner_id,
+                owner_pubkey_b64,
+                display_name,
+                created_at: ts_to_unix(created_at),
+            },
+        ))
+    }
+
     pub async fn insert_passkey(&self, rec: &PasskeyRecord) -> Result<()> {
         sqlx::query(
             "INSERT INTO passkey_credentials

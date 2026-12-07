@@ -305,7 +305,12 @@ pub async fn serve_control_socket(
                                 anyhow::anyhow!("owner_pubkey_b64 must be 32 bytes")
                             })?;
                             let derived = OwnerId::from_owner_pubkey(&owner_pk);
-                            if derived.as_str() != owner_id {
+                            // An account created by a build between the rename
+                            // and the wire-format freeze is keyed by the
+                            // renamed derivation; accept either spelling of
+                            // the same public key.
+                            let renamed = OwnerId::renamed_from_owner_pubkey(&owner_pk);
+                            if derived.as_str() != owner_id && renamed.as_str() != owner_id {
                                 bail!("owner_id mismatch");
                             }
                             let cert: DeviceCertificate = serde_json::from_str(&device_cert_json)?;

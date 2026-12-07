@@ -222,11 +222,12 @@ impl WebAuthnVerifier {
     }
 
     pub fn build_aasa_json(&self) -> JsonValue {
-        // A deployment that still carries the pre-rename app ids must also
-        // associate the rebranded app, otherwise native passkey association
-        // silently breaks for every client built after the rename. The TeamID
-        // is deployment-specific, so the renamed id is derived from the
-        // retained one rather than hardcoded.
+        // Native passkey association must cover BOTH the pre-rename and the
+        // rebranded app for the whole coexistence period, no matter which
+        // spelling the deployment configures: a retained legacy id must yield
+        // its rebranded twin, and a new-style id must keep the legacy one
+        // associated for not-yet-upgraded clients. The TeamID is
+        // deployment-specific, so the twin is derived rather than hardcoded.
         let mut apps: Vec<String> = Vec::new();
         for id in &self.config.apple_app_ids {
             let id = id.trim();
@@ -236,11 +237,19 @@ impl WebAuthnVerifier {
             if !apps.iter().any(|a| a == id) {
                 apps.push(id.to_string());
             }
-            if let Some(team) = id.strip_suffix(LEGACY_APPLE_BUNDLE_ID) {
-                let renamed = format!("{team}{APPLE_BUNDLE_ID}");
-                if !apps.contains(&renamed) {
-                    apps.push(renamed);
-                }
+            let twin = id
+                .strip_suffix(LEGACY_APPLE_BUNDLE_ID)
+                .filter(|team| !team.is_empty())
+                .map(|team| format!("{team}{APPLE_BUNDLE_ID}"))
+                .or_else(|| {
+                    id.strip_suffix(APPLE_BUNDLE_ID)
+                        .filter(|team| !team.is_empty())
+                        .map(|team| format!("{team}{LEGACY_APPLE_BUNDLE_ID}"))
+                });
+            if let Some(twin) = twin
+                && !apps.contains(&twin)
+            {
+                apps.push(twin);
             }
         }
         json!({
@@ -252,15 +261,23 @@ impl WebAuthnVerifier {
 
     pub fn build_assetlinks_json(&self) -> JsonValue {
         let configured = self.config.android_package_name.trim();
-        // Same as for the AASA: keep the configured package (so a not-yet
-        // upgraded build keeps working) and always add the rebranded one.
+        // Same aliasing rule as the AASA: the known pair of package names is
+        // always advertised together — whichever one is configured, or both
+        // when unconfigured (the pre-rename default used to be the legacy
+        // package, so unconfigured deployments must keep it).
         let mut packages: Vec<String> = Vec::new();
+        let push = |packages: &mut Vec<String>, p: &str| {
+            if !packages.iter().any(|x| x == p) {
+                packages.push(p.to_string());
+            }
+        };
         if configured.is_empty() {
-            // Unconfigured used to mean the pre-rename default package, so it
-            // stays associated next to the rebranded one.
-            packages.push(LEGACY_ANDROID_PACKAGE_NAME.to_string());
+            push(&mut packages, LEGACY_ANDROID_PACKAGE_NAME);
         } else {
-            packages.push(configured.to_string());
+            push(&mut packages, configured);
+            if configured == ANDROID_PACKAGE_NAME {
+                push(&mut packages, LEGACY_ANDROID_PACKAGE_NAME);
+            }
         }
         if !packages.iter().any(|p| p == ANDROID_PACKAGE_NAME) {
             packages.push(ANDROID_PACKAGE_NAME.to_string());
@@ -641,6 +658,58 @@ mod tests {
             .filter_map(|e| e["target"]["package_name"].as_str())
             .collect();
         assert!(packages.contains(&"dev.rsdesk.app"), "{packages:?}");
+        assert!(packages.contains(&"dev.openuu.app"), "{packages:?}");
+    }
+
+    #[test]
+    fn aasa_and_assetlinks_advertise_both_spellings_in_both_directions() {
+        // New-style configuration must keep the pre-rename ids associated for
+        // not-yet-upgraded clients, and an unconfigured Android package (the
+        // pre-rename default) must yield both spellings as well.
+        let cfg = WebAuthnConfig {
+            rp_id: Some("openuu.example.com".into()),
+            rp_origins: vec!["https://openuu.example.com".into()],
+            apple_app_ids: vec!["TEAM123456.dev.openuu.app".into()],
+            android_package_name: "dev.openuu.app".into(),
+            android_cert_sha256: vec!["AA:BB:CC".into()],
+        };
+        let verifier = WebAuthnVerifier::new(cfg);
+        let aasa = verifier.build_aasa_json();
+        let apps = aasa["webcredentials"]["apps"].as_array().unwrap();
+        assert!(
+            apps.iter().any(|a| a == "TEAM123456.dev.openuu.app"),
+            "the configured new id must be advertised: {apps:?}"
+        );
+        assert!(
+            apps.iter().any(|a| a == "TEAM123456.dev.rsdesk.app"),
+            "the legacy twin must be advertised too: {apps:?}"
+        );
+        let links = verifier.build_assetlinks_json();
+        let packages: Vec<&str> = links
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|e| e["target"]["package_name"].as_str())
+            .collect();
+        assert!(packages.contains(&"dev.openuu.app"), "{packages:?}");
+        assert!(packages.contains(&"dev.rsdesk.app"), "{packages:?}");
+
+        let unconfigured = WebAuthnVerifier::new(WebAuthnConfig {
+            rp_id: Some("openuu.example.com".into()),
+            android_package_name: String::new(),
+            ..WebAuthnConfig::default()
+        });
+        let links = unconfigured.build_assetlinks_json();
+        let packages: Vec<&str> = links
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|e| e["target"]["package_name"].as_str())
+            .collect();
+        assert!(
+            packages.contains(&"dev.rsdesk.app"),
+            "unconfigured must keep the pre-rename default associated: {packages:?}"
+        );
         assert!(packages.contains(&"dev.openuu.app"), "{packages:?}");
     }
 

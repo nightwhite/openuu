@@ -1,7 +1,9 @@
 pub mod account;
 pub mod auth;
+pub mod env;
 pub mod input;
 pub mod ledger;
+pub mod migration;
 pub mod protocol;
 pub mod session;
 pub mod virtual_display;

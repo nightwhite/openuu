@@ -89,7 +89,11 @@ public enum OpenuuCryptoTranscript {
     }
 
     public static func hostHandshakePayload(nonce: Data, controllerId: String) -> Data {
-        var buf = Data("rsdesk-v1-host-handshake:".utf8)
+        hostHandshakePayload(nonce: nonce, controllerId: controllerId, domain: "rsdesk-v1-host-handshake:")
+    }
+
+    static func hostHandshakePayload(nonce: Data, controllerId: String, domain: String) -> Data {
+        var buf = Data(domain.utf8)
         buf.append(Data(controllerId.utf8))
         buf.append(0x3A)
         buf.append(nonce)
@@ -112,8 +116,16 @@ public enum OpenuuCryptoTranscript {
         guard let key = try? Curve25519.Signing.PublicKey(rawRepresentation: pinnedPubkey) else {
             return false
         }
-        let msg = hostHandshakePayload(nonce: nonce, controllerId: controllerId)
-        return key.isValidSignature(signature, for: msg)
+        // The transcript domain is a frozen wire value; hosts running a build
+        // between the rename and the freeze sign over the renamed variant,
+        // which is accepted on verification only.
+        for domain in ["rsdesk-v1-host-handshake:", "openuu-v1-host-handshake:"] {
+            let msg = hostHandshakePayload(nonce: nonce, controllerId: controllerId, domain: domain)
+            if key.isValidSignature(signature, for: msg) {
+                return true
+            }
+        }
+        return false
     }
 
     public static func fingerprint(forHostPubkey pubkey: Data) -> String {
@@ -127,38 +139,20 @@ public enum OpenuuWalletError: Error, Equatable, Sendable {
 }
 
 public enum OpenuuWalletCodec {
-    // The wallet prefix is a frozen wire value: secrets exported before the
-    // rebrand carry it, and a recovery key must never be invalidated by a
-    // rebrand.
-    private static let prefix = "rsdesk-rk1:"
-    // The renamed prefix is also accepted, so a secret produced by a build
-    // between the rename and the wire-format freeze still imports.
-    private static let renamedPrefix = "openuu-rk1:"
-
+    // The wallet-secret format — both the frozen prefix and the renamed
+    // fallback — is owned by IOSMasterIdentity so the two cannot drift apart.
     public static func createSecret() -> String {
-        let priv = Curve25519.Signing.PrivateKey()
-        let raw = priv.rawRepresentation
-        let urlSafe = raw.base64EncodedString()
-            .replacingOccurrences(of: "+", with: "-")
-            .replacingOccurrences(of: "/", with: "_")
-            .replacingOccurrences(of: "=", with: "")
-        return prefix + urlSafe
+        // Key generation is infallible here; only the seed-length invariant
+        // inside the initializer can throw, and a fresh key always satisfies it.
+        // swiftlint:disable:next force_try
+        try! IOSMasterIdentity.generate().walletSecret
     }
 
     public static func importSecret(_ secret: String) throws -> String {
-        let trimmed = secret.trimmingCharacters(in: .whitespacesAndNewlines)
-        let matched = trimmed.hasPrefix(prefix) ? prefix
-            : (trimmed.hasPrefix(renamedPrefix) ? renamedPrefix : nil)
-        guard let matched else { throw OpenuuWalletError.invalidSecret }
-        var b64 = String(trimmed.dropFirst(matched.count))
-            .replacingOccurrences(of: "-", with: "+")
-            .replacingOccurrences(of: "_", with: "/")
-        while b64.count % 4 != 0 { b64.append("=") }
-        guard let seed = Data(base64Encoded: b64), seed.count == 32 else {
+        guard let identity = try? IOSMasterIdentity(walletSecret: secret) else {
             throw OpenuuWalletError.invalidSecret
         }
-        let priv = try Curve25519.Signing.PrivateKey(rawRepresentation: seed)
-        return priv.publicKey.rawRepresentation.base64EncodedString()
+        return identity.ownerPubkeyB64
     }
 }
 
