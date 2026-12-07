@@ -79,7 +79,7 @@ openuu v1 的远控链路已打通，但当前处于「无账户、每两台设�
 
 | 方案 | 核心思路 | 权衡与取舍 | 结论 |
 |---|---|---|---|
-| **方案 A** | `openuu-server` 内置 SQLite 零私钥设备目录 + 系统密码管理器自动填充主密钥（`openuu-rk1:...`）与扫码入网 | 跨平台 100% 通用、不绑死域名、单容器极简；但新设备首次接入仍需点一次密码自动填充或扫码，非纯刷脸 | 未单独选用（作为方案 B1 的显式恢复与无 Passkey 设备入口被完整吸收） |
+| **方案 A** | `openuu-server` 内置 SQLite 零私钥设备目录 + 系统密码管理器自动填充主密钥（`rsdesk-rk1:...`）与扫码入网 | 跨平台 100% 通用、不绑死域名、单容器极简；但新设备首次接入仍需点一次密码自动填充或扫码，非纯刷脸 | 未单独选用（作为方案 B1 的显式恢复与无 Passkey 设备入口被完整吸收） |
 | **方案 B（选定）** | 在方案 A 基础上，叠加三端原生系统 **Passkey（WebAuthn）** 刷脸/指纹登录，由服务端托管 `.well-known` 校验文件 | 固定 HTTPS 域名下实现原生刷脸即登录；代价是需配置域名与 Apple/Android 签名关联，开发与真机联调面更广 | **用户选定** |
 | **方案 C** | 服务端保持纯内存无状态，离线列表与吊销全靠各端本地同步 | 电脑离线即消失、离线 Mac 易漏收吊销指令，无法满足可靠的 UU 远程级设备管理体验 | 淘汰 |
 
@@ -100,19 +100,19 @@ openuu v1 的远控链路已打通，但当前处于「无账户、每两台设�
 
 1. **账户标识（`OwnerId`）**
    - `owner_pubkey: [u8; 32]`（`MasterIdentity` 公钥）
-   - `owner_id`: `hex(SHA-256("openuu-owner-v1:" || owner_pubkey))[0..32]`（32 字符十六进制，服务端按此隔离全部账户数据；UI 展示前 8 位缩写用于核对）
+   - `owner_id`: `hex(SHA-256("rsdesk-owner-v1:" || owner_pubkey))[0..32]`（32 字符十六进制，服务端按此隔离全部账户数据；UI 展示前 8 位缩写用于核对）
 
 2. **加密主密钥保险库（`EncryptedMasterVault`）与 WebAuthn PRF 精确契约** *(架构师拍板：修正无用户名登录的 eval 输入与 Android 断言期取 PRF 行为)*
    - **WebAuthn PRF 输入必须为协议级常量**（因为无用户名 discoverable Passkey 登录在系统选中凭据前还不知道 `cred_id`，无法使用按凭据变化的 eval 输入）：
-     - `WEBAUTHN_PRF_EVAL_FIRST = SHA-256("openuu-v2-webauthn-prf-eval-v1")`（32 字节固定常量，全平台一致）
+     - `WEBAUTHN_PRF_EVAL_FIRST = SHA-256("rsdesk-v2-webauthn-prf-eval-v1")`（32 字节固定常量，全平台一致）
    - **每凭据独立随机 HKDF 盐值与包裹密文**（存在服务端表 `account_vault_wraps`，按 `(owner_id, cred_id)` 索引，登录验签识别出 `cred_id` 后随响应下发）：
      - `version: u8`（`= 1`）
      - `hkdf_salt: [u8; 32]`（每次包裹随机生成，仅作 HKDF salt，不传给 WebAuthn eval）
-     - `wrap_key = HKDF-SHA256(ikm = prf_output_first, salt = hkdf_salt, info = "openuu-v2-vault-wrap")`
+     - `wrap_key = HKDF-SHA256(ikm = prf_output_first, salt = hkdf_salt, info = "rsdesk-v2-vault-wrap")`
      - `nonce: [u8; 12]`（随机）
-     - `aad = "openuu-v2-vault-aad:" || owner_pubkey || cred_id_bytes`
+     - `aad = "rsdesk-v2-vault-aad:" || owner_pubkey || cred_id_bytes`
      - `ciphertext = AES-256-GCM(key = wrap_key, nonce, plaintext = master_seed_32, aad)`
-   - **恢复密钥（Recovery Key）**：沿用既有 `openuu-rk1:<base64url(master_seed_32)>` 格式，存入 iCloud 密码 / Chrome 密码管理器 / 1Password，用于非 PRF 设备、无 Passkey 设备或迁移服务器域名时显式建号/解锁。
+   - **恢复密钥（Recovery Key）**：沿用既有 `rsdesk-rk1:<base64url(master_seed_32)>` 格式，存入 iCloud 密码 / Chrome 密码管理器 / 1Password，用于非 PRF 设备、无 Passkey 设备或迁移服务器域名时显式建号/解锁。
 
 3. **设备入网证书（`DeviceCertificate`）与 Mac 双进程归属** *(架构师拍板：一机一证双公钥 + `host_id === device_id` + 证书版本递增升级)*
    - 任何新设备解锁 `MasterIdentity` 后，用 `MasterIdentity` 签发一张设备证书：
@@ -130,7 +130,7 @@ openuu v1 的远控链路已打通，但当前处于「无账户、每两台设�
        "owner_sig_b64": "..."
      }
      ```
-   - **签名域分离**：签名原文采用定长规范编码 `openuu-v2-device-cert:` 前缀，覆盖上述全部字段。
+   - **签名域分离**：签名原文采用定长规范编码 `rsdesk-v2-device-cert:` 前缀，覆盖上述全部字段。
    - **Mac 一机一证与双进程独立认证**：
      - 对所有 Mac（`platform == mac_os`），信令与远控协议里的 **`host_id` 与账户里的 `device_id` 严格相同（1:1 一致）**，左侧「我的电脑」里只出现一条记录。
      - Mac 上存在两个独立进程：前台 **Mac GUI App**（主控端，持 `device_pubkey` 私钥）与后台 LaunchAgent **`openuu-hostd`**（被控端，持既有 `~/Library/Application Support/openuu/host_ed25519.seed` 的 `host_pubkey` 私钥）。
@@ -152,7 +152,7 @@ openuu v1 的远控链路已打通，但当前处于「无账户、每两台设�
           "owner_sig_b64": "..."
         }
         ```
-        （签名域分离前缀 `openuu-v2-revoke:`，覆盖全部字段）
+        （签名域分离前缀 `rsdesk-v2-revoke:`，覆盖全部字段）
      3. 提交 `POST /v2/devices/{device_id}/revoke/finish`。若期间另一端并发写先一步占用了 `next_seq`，服务端返回 `409 Conflict` 并附带最新 `missing_events` 与新的 `next_seq`，客户端校验增量后显式重签重试，**绝不静默丢弃、绝不假报成功**。
    - 目标 `device_id` 一旦进入吊销日志即永久作废（找回或重装后必须以新 `device_id` 重新入网）。
 
@@ -189,7 +189,7 @@ openuu v1 的远控链路已打通，但当前处于「无账户、每两台设�
          → 生成本机子密钥 + 签发 DeviceCertificate → /v2/devices/enroll → 秒进左侧设备列表直连 Mac
     → [显式非 PRF 路径：该设备无 PRF 输出或无对应 vault_wrap]
          界面明确说明原因，提供两个显式操作：
-         (1) 从密码管理器自动填充恢复密钥 openuu-rk1:... 解锁
+         (1) 从密码管理器自动填充恢复密钥 rsdesk-rk1:... 解锁
          (2) 扫描已登录旧设备的「授权新设备二维码」（端到端密文一次传递主私钥，服务端不可见）
   入口 B（纯恢复密钥 / 扫码直接登录，适用于无 Passkey 设备或更换服务器域名）：
     直接选择「使用恢复密钥登录」（调用 /v2/auth/recovery/challenge + /verify）或「扫码加入已有账户」
@@ -330,7 +330,7 @@ openuu v1 的远控链路已打通，但当前处于「无账户、每两台设�
   - 不支持通行密钥或域名未绑定：明确说明原因，主入口为 **「使用恢复密钥登录 / 创建账户」**（带标准密码管理器自动填充框）与 **「扫码加入已有账户」**。
 - **账户与安全页**：
   - 已绑定的通行密钥列表（支持「添加新通行密钥」与删除单枚通行密钥）；
-  - 查看/备份恢复密钥（经本机生物识别后显示 `openuu-rk1:...`，方便存入 Apple 密码 / Chrome 密码管理器）；
+  - 查看/备份恢复密钥（经本机生物识别后显示 `rsdesk-rk1:...`，方便存入 Apple 密码 / Chrome 密码管理器）；
   - 服务器地址与「退出此设备」。
 
 ---
@@ -357,7 +357,7 @@ openuu v1 的远控链路已打通，但当前处于「无账户、每两台设�
    - 机主在任意剩余设备上刷指纹/面容点击「移除设备」→ 两步 CAS 签发 `RevocationEvent` → 服务端立即断开丢失设备 WS 并广播给在线 Mac → 离线 Mac 重连先同步吊销再接单 → 丢失设备一旦收到 `device_revoked` 立即自动擦除本地缓存的主密钥、证书与子密钥。
    - *边界说明*：若极端情况下连机主的 Apple ID / Google 账号和解锁密码都一并失陷，需由机主在 Apple / Google 账户端删掉对应通行密钥并在 openuu 新建主密钥重建信任根（本设计不做全网强制主密钥轮换）。
 3. **更换服务器域名（Passkey RP ID 变更）**：
-   - 迁移到新域名时，用户通过密码管理器填充 `openuu-rk1:...` 恢复密钥解锁同一 `MasterIdentity` → 为新域名注册新 Passkey 并重新包裹 `EncryptedMasterVault` → 账户身份与设备互信链保持连续。
+   - 迁移到新域名时，用户通过密码管理器填充 `rsdesk-rk1:...` 恢复密钥解锁同一 `MasterIdentity` → 为新域名注册新 Passkey 并重新包裹 `EncryptedMasterVault` → 账户身份与设备互信链保持连续。
 4. **旧系统 / 无 GMS 安卓 / 域名未绑苹果签名**：
    - 原生层如实回传 `passkeySupported` 与 `prfSupported`，UI 明确提示原因并引导使用密码管理器恢复密钥或扫码接入，绝不静默降级。
 5. **并发移除设备**：

@@ -50,7 +50,7 @@
 - Consumes: `openuu_core::auth::{MasterIdentity, DeviceSubkeyVerifyingKey, AuthError}` and `openuu_core::protocol::DevicePlatform`.
 - Produces:
   - `openuu_core::account::{WEBAUTHN_PRF_EVAL_FIRST, OwnerId, DeviceCapabilities, DeviceCertificate, RevocationEvent, EncryptedMasterVault, QrEnrollmentEnvelope, AccountError}`
-  - `OwnerId::from_owner_pubkey(pubkey: &[u8; 32]) -> Self` (32-char lowercase hex of `SHA-256("openuu-owner-v1:" || pubkey)[..16]`; `short_display(&self) -> String` e.g. `8F3A·92C1`)
+  - `OwnerId::from_owner_pubkey(pubkey: &[u8; 32]) -> Self` (32-char lowercase hex of `SHA-256("rsdesk-owner-v1:" || pubkey)[..16]`; `short_display(&self) -> String` e.g. `8F3A·92C1`)
   - `DeviceCertificate::sign(master: &MasterIdentity, params: DeviceCertParams) -> Self` and `DeviceCertificate::verify(&self, expected_owner_pubkey: &[u8; 32]) -> Result<(), AccountError>`
   - `RevocationEvent::sign(master: &MasterIdentity, seq: u64, revoked_device_id: String, revoked_at_unix: i64) -> Self` and `RevocationEvent::verify(&self, expected_owner_pubkey: &[u8; 32]) -> Result<(), AccountError>`
   - `EncryptedMasterVault::seal(master_seed: &[u8; 32], owner_pubkey: &[u8; 32], cred_id: &[u8], prf_output_first: &[u8; 32], hkdf_salt: [u8; 32], nonce: [u8; 12]) -> Result<Self, AccountError>` and `EncryptedMasterVault::open(&self, owner_pubkey: &[u8; 32], cred_id: &[u8], prf_output_first: &[u8; 32]) -> Result<[u8; 32], AccountError>`
@@ -95,7 +95,7 @@
 
   #[test]
   fn encrypted_master_vault_uses_fixed_prf_eval_constant_and_binds_cred_id_aad() {
-      let expected_eval: [u8; 32] = Sha256::digest(b"openuu-v2-webauthn-prf-eval-v1").into();
+      let expected_eval: [u8; 32] = Sha256::digest(b"rsdesk-v2-webauthn-prf-eval-v1").into();
       assert_eq!(WEBAUTHN_PRF_EVAL_FIRST, expected_eval);
 
       let owner = MasterIdentity::generate();
@@ -134,7 +134,7 @@
 
 - [ ] **Step 4: Implement `crates/openuu-core/src/account.rs`, expose `pub mod account;` in `lib.rs`, add `MasterIdentity::seed_bytes(&self) -> [u8; 32]` in `auth.rs`, and extend `SignalMessage` in `protocol.rs`**
 
-  Use deterministic length-prefixed canonical byte transcripts for signing (`openuu-v2-device-cert:` and `openuu-v2-revoke:`), HKDF-SHA256 (`info = b"openuu-v2-vault-wrap"`) + AES-256-GCM (`aad = b"openuu-v2-vault-aad:" || owner_pubkey || cred_id`) for `EncryptedMasterVault`, and ephemeral X25519 + HKDF-SHA256 + AES-256-GCM for `QrEnrollmentEnvelope`. Keep `ConnectHello`'s new fields optional with `#[serde(default, skip_serializing_if = "Option::is_none")]` so existing tests remain wire-compatible.
+  Use deterministic length-prefixed canonical byte transcripts for signing (`rsdesk-v2-device-cert:` and `rsdesk-v2-revoke:`), HKDF-SHA256 (`info = b"rsdesk-v2-vault-wrap"`) + AES-256-GCM (`aad = b"rsdesk-v2-vault-aad:" || owner_pubkey || cred_id`) for `EncryptedMasterVault`, and ephemeral X25519 + HKDF-SHA256 + AES-256-GCM for `QrEnrollmentEnvelope`. Keep `ConnectHello`'s new fields optional with `#[serde(default, skip_serializing_if = "Option::is_none")]` so existing tests remain wire-compatible.
 
 - [ ] **Step 5: Run tests to verify GREEN**
 
@@ -594,7 +594,7 @@
 - Modify: `scripts/tests/build_scripts_test.sh`
 
 **Interfaces:**
-- Consumes: `WEBAUTHN_PRF_EVAL_FIRST` (`SHA-256("openuu-v2-webauthn-prf-eval-v1")`), server `GET /v2/server-info` (`rp_id`), build-time `OPENUU_PASSKEY_DOMAIN`.
+- Consumes: `WEBAUTHN_PRF_EVAL_FIRST` (`SHA-256("rsdesk-v2-webauthn-prf-eval-v1")`), server `GET /v2/server-info` (`rp_id`), build-time `OPENUU_PASSKEY_DOMAIN`.
 - Produces:
   - Pure testable Swift cores (`PasskeyBridgeCore` on macOS, `IOSAccountCore` on iOS):
     - `PasskeyDomainMatcher.matches(serverRpId: String, compiledDomains: [String]) -> Bool`

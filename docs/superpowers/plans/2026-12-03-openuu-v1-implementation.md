@@ -117,7 +117,7 @@ Expected: PASS (all tests green, 0 failures).
 **Interfaces:**
 - Consumes: `DevicePlatform` (`Task 1`)
 - Produces:
-  - `MasterIdentity` (Ed25519 keypair encodeable as password-wallet recovery secret `openuu-rk1:...` & public key)
+  - `MasterIdentity` (Ed25519 keypair encodeable as password-wallet recovery secret `rsdesk-rk1:...` & public key)
   - `HostIdentity` (Ed25519 host keypair + fingerprint `SHA-256` Base64 prefix)
   - `PinnedHost { pubkey: [u8; 32], fingerprint: String }`
   - `PairingToken { code_6digit: String, host_pubkey: [u8; 32], expires_at_unix: i64 }`
@@ -131,7 +131,7 @@ Expected: PASS (all tests green, 0 failures).
 - [ ] **Step 1: Write failing tests in `crates/openuu-core/src/auth.rs`**
 
 Include:
-- `master_recovery_key_roundtrips_for_password_wallet`: generates `MasterIdentity`, exports `to_wallet_secret()` (`openuu-rk1:...`), parses back with `from_wallet_secret(...)`, verifies signatures across roundtrip.
+- `master_recovery_key_roundtrips_for_password_wallet`: generates `MasterIdentity`, exports `to_wallet_secret()` (`rsdesk-rk1:...`), parses back with `from_wallet_secret(...)`, verifies signatures across roundtrip.
 - `pairing_code_and_qr_payload_validate_within_ttl`: generates 6-digit numeric code + QR payload carrying `host_pubkey`, rejects expired code (`now_unix > expires_at_unix`) and mismatched digits.
 - `rejects_mismatched_pinned_host_and_revoked_device` (Review Focus #4):
   - Pins `host_a.verifying_key()`, presents signature from `host_b` → `Err(AuthError::HostKeyMismatch)`.
@@ -144,7 +144,7 @@ Expected: FAIL.
 
 - [ ] **Step 3: Implement `crates/openuu-core/src/auth.rs`**
 
-Use `ed25519-dalek` for `MasterIdentity` and `HostIdentity`, `p256::ecdsa::{VerifyingKey, Signature}` alongside Ed25519 for hardware subkeys (supporting both Apple Secure Enclave P-256 and Android Keystore StrongBox/TEE P-256), canonical domain-separated transcript bytes (`b"openuu-v1-host-handshake"`, `b"openuu-v1-device-auth"`), constant-time code comparison (`subtle::ConstantTimeEq`), and `AuthError`.
+Use `ed25519-dalek` for `MasterIdentity` and `HostIdentity`, `p256::ecdsa::{VerifyingKey, Signature}` alongside Ed25519 for hardware subkeys (supporting both Apple Secure Enclave P-256 and Android Keystore StrongBox/TEE P-256), canonical domain-separated transcript bytes (`b"rsdesk-v1-host-handshake"`, `b"rsdesk-v1-device-auth"`), constant-time code comparison (`subtle::ConstantTimeEq`), and `AuthError`.
 
 - [ ] **Step 4: Run test to verify it passes**
 
