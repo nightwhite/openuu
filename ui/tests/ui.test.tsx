@@ -66,7 +66,7 @@ test("devices, pairing wallet, and host panel show clean end-user Chinese copy",
   await app.press("配对新 Mac");
   await app.waitFor("生成恢复密钥");
   await app.press("生成恢复密钥");
-  await app.waitFor("text:/^openuu-rk1:/");
+  await app.waitFor("text:/^rsdesk-rk1:/");
 
   await app.press("返回");
   await app.press("本机共享设置");
@@ -357,7 +357,7 @@ test("account security screen lists passkeys, allows adding/deleting, and never 
           return { deleted: true };
         },
         "openuu.account.exportRecoverySecret": () => ({
-          recoverySecret: "openuu-rk1:TESTRECOVERYSECRET123456",
+          recoverySecret: "rsdesk-rk1:TESTRECOVERYSECRET123456",
         }),
       },
     },
@@ -753,7 +753,7 @@ test("passkey registration with unsupported PRF still completes registration wit
         "openuu.account.completePasskeyRegister": (payload: any) => {
           completedPayload = payload;
           return {
-            recoverySecret: "openuu-rk1:TEST-RECOVERY-NO-PRF",
+            recoverySecret: "rsdesk-rk1:TEST-RECOVERY-NO-PRF",
             credIdB64: "cred-noprf",
             hasVaultWrap: false,
             state: {
@@ -782,7 +782,7 @@ test("passkey registration with unsupported PRF still completes registration wit
   await app.press("连接服务器");
   await app.waitFor("使用通行密钥创建账户");
   await app.press("使用通行密钥创建账户");
-  await app.waitFor("text:/openuu-rk1:TEST-RECOVERY-NO-PRF/");
+  await app.waitFor("text:/rsdesk-rk1:TEST-RECOVERY-NO-PRF/");
   expect(completedPayload).not.toBeNull();
   expect(completedPayload.supportsPrf).toBe(false);
   expect(completedPayload.challengeId).toBe("ch-noprf");
@@ -879,7 +879,7 @@ test("signing out clears previous account recovery secret banner before switchin
       handlers: {
         "openuu.account.loadLocalState": () => ({ signedIn: false, state: null }),
         "openuu.account.registerWithRecoveryKey": () => ({
-          recoverySecret: "openuu-rk1:ACCOUNT_A_SECRET_MUST_NOT_LEAK",
+          recoverySecret: "rsdesk-rk1:ACCOUNT_A_SECRET_MUST_NOT_LEAK",
           state: {
             ownerId: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
             ownerShortId: "AAAA·AAAA",
@@ -963,7 +963,7 @@ test("signing out clears previous account recovery secret banner before switchin
   await app.press("退出当前设备");
   await app.waitFor("登录或创建账户");
   await app.press("使用恢复密钥登录");
-  await app.type("text:openuu-rk1:...", "openuu-rk1:ACCOUNT_B_SECRET");
+  await app.type("text:rsdesk-rk1:...", "rsdesk-rk1:ACCOUNT_B_SECRET");
   await app.press("登录已有账户");
   await app.waitFor("账号B Mac");
   expect(accountStage).toBe("b");
@@ -1034,7 +1034,7 @@ test("account security add-passkey auto-probes server on relaunch and stays on s
             },
           ];
           return {
-            recoverySecret: "openuu-rk1:UNUSED",
+            recoverySecret: "rsdesk-rk1:UNUSED",
             credIdB64: "cred-added-1",
             hasVaultWrap: true,
             state: null,

@@ -162,7 +162,7 @@ export function PairingWalletScreen() {
             <View style={{ gap: 12 }}>
               <Input
                 onChange={(e) => walletSecret.set(e.value)}
-                placeholder="粘贴或生成 openuu-rk1:... 恢复密钥"
+                placeholder="粘贴或生成 rsdesk-rk1:... 恢复密钥"
               />
               <View style={{ flexDirection: "row", gap: 10 }}>
                 <Button onPress={() => void generateWallet()}>生成恢复密钥</Button>

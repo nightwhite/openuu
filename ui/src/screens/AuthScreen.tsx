@@ -244,7 +244,7 @@ export function AuthScreen() {
                     <Field>
                       <FieldLabel>恢复密钥（可从 Apple 密码、Chrome 或密码管理器填充）</FieldLabel>
                       <Input
-                        placeholder="openuu-rk1:..."
+                        placeholder="rsdesk-rk1:..."
                         value={recoverySecretInput()}
                         onChange={(e) => recoverySecretInput.set(e.value)}
                       />
