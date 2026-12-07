@@ -92,6 +92,8 @@ data class ParsedPairingQr(
 
 object AndroidAuthCore {
     private const val WALLET_PREFIX = "openuu-rk1:"
+    // Pre-rename wallet secrets carry this prefix and must still import.
+    private const val LEGACY_WALLET_PREFIX = "rsdesk-rk1:"
     private const val HOST_HANDSHAKE_DOMAIN = "openuu-v1-host-handshake:"
     private const val DEVICE_AUTH_DOMAIN = "openuu-v1-device-auth:"
 
@@ -106,8 +108,12 @@ object AndroidAuthCore {
 
     fun importWalletSecret(secret: String): String {
         val trimmed = secret.trim()
-        require(trimmed.startsWith(WALLET_PREFIX)) { "恢复密钥格式无效" }
-        val rawPart = trimmed.substring(WALLET_PREFIX.length)
+        val matched = when {
+            trimmed.startsWith(WALLET_PREFIX) -> WALLET_PREFIX
+            trimmed.startsWith(LEGACY_WALLET_PREFIX) -> LEGACY_WALLET_PREFIX
+            else -> throw IllegalArgumentException("恢复密钥格式无效")
+        }
+        val rawPart = trimmed.substring(matched.length)
         val seed = runCatching { Base64.getUrlDecoder().decode(rawPart) }.getOrNull()
             ?: throw IllegalArgumentException("恢复密钥格式无效")
         require(seed.size == 32) { "恢复密钥长度无效" }
@@ -311,16 +317,20 @@ object AndroidVaultCrypto {
     const val PRF_EVAL_INPUT_LABEL = "openuu-v2-webauthn-prf-eval-v1"
     private val VAULT_HKDF_INFO = "openuu-v2-vault-wrap".toByteArray(StandardCharsets.UTF_8)
     private val VAULT_AAD_PREFIX = "openuu-v2-vault-aad:".toByteArray(StandardCharsets.UTF_8)
+    // Pre-rename labels: vaults sealed before the rebrand use these.
+    const val LEGACY_PRF_EVAL_INPUT_LABEL = "rsdesk-v2-webauthn-prf-eval-v1"
+    private val LEGACY_VAULT_HKDF_INFO = "rsdesk-v2-vault-wrap".toByteArray(StandardCharsets.UTF_8)
+    private val LEGACY_VAULT_AAD_PREFIX = "rsdesk-v2-vault-aad:".toByteArray(StandardCharsets.UTF_8)
     private const val GCM_TAG_BITS = 128
 
     val WEBAUTHN_PRF_EVAL_FIRST: ByteArray =
         MessageDigest.getInstance("SHA-256").digest(PRF_EVAL_INPUT_LABEL.toByteArray(StandardCharsets.UTF_8))
 
-    private fun buildAad(ownerPubkey: ByteArray, credId: ByteArray): ByteArray {
-        val aad = ByteArray(VAULT_AAD_PREFIX.size + ownerPubkey.size + credId.size)
-        System.arraycopy(VAULT_AAD_PREFIX, 0, aad, 0, VAULT_AAD_PREFIX.size)
-        System.arraycopy(ownerPubkey, 0, aad, VAULT_AAD_PREFIX.size, ownerPubkey.size)
-        System.arraycopy(credId, 0, aad, VAULT_AAD_PREFIX.size + ownerPubkey.size, credId.size)
+    private fun buildAad(ownerPubkey: ByteArray, credId: ByteArray, prefix: ByteArray = VAULT_AAD_PREFIX): ByteArray {
+        val aad = ByteArray(prefix.size + ownerPubkey.size + credId.size)
+        System.arraycopy(prefix, 0, aad, 0, prefix.size)
+        System.arraycopy(ownerPubkey, 0, aad, prefix.size, ownerPubkey.size)
+        System.arraycopy(credId, 0, aad, prefix.size + ownerPubkey.size, credId.size)
         return aad
     }
 
@@ -387,19 +397,26 @@ object AndroidVaultCrypto {
             "vaultDecryptFailed"
         }
 
-        val key = hkdfSha256Derive32(prfOutputFirst, saltBytes, VAULT_HKDF_INFO)
-        val aad = buildAad(ownerPubkey, credId)
-        return try {
-            val cipher = Cipher.getInstance("AES/GCM/NoPadding").apply {
-                init(Cipher.DECRYPT_MODE, SecretKeySpec(key, "AES"), GCMParameterSpec(GCM_TAG_BITS, nonceBytes))
-                updateAAD(aad)
+        // Vaults sealed before the rebrand use the legacy HKDF/AAD labels;
+        // try the current format first, then the legacy one.
+        val labelSets = listOf(VAULT_HKDF_INFO to VAULT_AAD_PREFIX, LEGACY_VAULT_HKDF_INFO to LEGACY_VAULT_AAD_PREFIX)
+        for ((hkdfInfo, aadPrefix) in labelSets) {
+            val key = hkdfSha256Derive32(prfOutputFirst, saltBytes, hkdfInfo)
+            val aad = buildAad(ownerPubkey, credId, aadPrefix)
+            val opened = try {
+                val cipher = Cipher.getInstance("AES/GCM/NoPadding").apply {
+                    init(Cipher.DECRYPT_MODE, SecretKeySpec(key, "AES"), GCMParameterSpec(GCM_TAG_BITS, nonceBytes))
+                    updateAAD(aad)
+                }
+                val plaintext = cipher.doFinal(ciphertext)
+                require(plaintext.size == 32) { "vaultDecryptFailed" }
+                plaintext
+            } catch (e: Exception) {
+                null
             }
-            val plaintext = cipher.doFinal(ciphertext)
-            require(plaintext.size == 32) { "vaultDecryptFailed" }
-            plaintext
-        } catch (_: Exception) {
-            throw IllegalArgumentException("vaultDecryptFailed")
+            if (opened != null) return opened
         }
+        throw IllegalArgumentException("vaultDecryptFailed")
     }
 }
 
@@ -574,9 +591,10 @@ object AndroidDeviceCertVerifier {
         canBeControlled: Boolean,
         canControl: Boolean,
         issuedAtUnix: Long,
+        domain: String = "openuu-v2-device-cert:",
     ): ByteArray {
         val transcript = ByteArrayOutputStream(256)
-        transcript.write("openuu-v2-device-cert:".toByteArray(StandardCharsets.UTF_8))
+        transcript.write(domain.toByteArray(StandardCharsets.UTF_8))
         transcript.write(version and 0xFF)
         writeBe32(transcript, certVersion)
         writeLenPrefixed(transcript, ownerPubkeyB64.toByteArray(StandardCharsets.UTF_8))
@@ -630,26 +648,34 @@ object AndroidDeviceCertVerifier {
         val sigRaw = runCatching { Base64.getDecoder().decode(ownerSigB64) }.getOrNull() ?: return false
         if (ownerPkRaw.size != 32 || sigRaw.size != 64) return false
 
-        val msg = canonicalTranscript(
-            version = version,
-            certVersion = certVersion,
-            ownerPubkeyB64 = ownerPubkeyB64,
-            deviceId = deviceId,
-            deviceKeyAlg = deviceKeyAlg,
-            deviceKeyBytes = deviceKeyBytes,
-            hostPubkeyB64 = hostPubkeyB64,
-            platform = platform,
-            canBeControlled = canBeControlled,
-            canControl = canControl,
-            issuedAtUnix = issuedAtUnix,
-        )
+        // Certificates signed before the rebrand use the legacy transcript
+        // domain; accept both so upgraded clients still trust known hosts.
+        val domains = listOf("openuu-v2-device-cert:", "rsdesk-v2-device-cert:")
+        val transcripts = domains.map { domain ->
+            canonicalTranscript(
+                version = version,
+                certVersion = certVersion,
+                ownerPubkeyB64 = ownerPubkeyB64,
+                deviceId = deviceId,
+                deviceKeyAlg = deviceKeyAlg,
+                deviceKeyBytes = deviceKeyBytes,
+                hostPubkeyB64 = hostPubkeyB64,
+                platform = platform,
+                canBeControlled = canBeControlled,
+                canControl = canControl,
+                issuedAtUnix = issuedAtUnix,
+                domain = domain,
+            )
+        }
 
         return runCatching {
             val pub = Ed25519PublicKeyParameters(ownerPkRaw, 0)
-            val verifier = Ed25519Signer()
-            verifier.init(false, pub)
-            verifier.update(msg, 0, msg.size)
-            verifier.verifySignature(sigRaw)
+            transcripts.any { msg ->
+                val verifier = Ed25519Signer()
+                verifier.init(false, pub)
+                verifier.update(msg, 0, msg.size)
+                verifier.verifySignature(sigRaw)
+            }
         }.getOrDefault(false)
     }
 }
@@ -661,9 +687,10 @@ object AndroidRevocationEventVerifier {
         ownerPubkeyB64: String,
         revokedDeviceId: String,
         revokedAtUnix: Long,
+        domain: String = "openuu-v2-revoke:",
     ): ByteArray {
         val out = ByteArrayOutputStream(160)
-        out.write("openuu-v2-revoke:".toByteArray(StandardCharsets.UTF_8))
+        out.write(domain.toByteArray(StandardCharsets.UTF_8))
         out.write(version and 0xFF)
         AndroidDeviceCertVerifier.writeLenPrefixed(out, ownerPubkeyB64.toByteArray(StandardCharsets.UTF_8))
         AndroidDeviceCertVerifier.writeBe64(out, seq)
@@ -687,13 +714,19 @@ object AndroidRevocationEventVerifier {
         val ownerPkRaw = runCatching { Base64.getDecoder().decode(ownerPubkeyB64) }.getOrNull() ?: return false
         val sigRaw = runCatching { Base64.getDecoder().decode(ownerSigB64) }.getOrNull() ?: return false
         if (ownerPkRaw.size != 32 || sigRaw.size != 64) return false
-        val msg = canonicalTranscript(version, seq, ownerPubkeyB64, revokedDeviceId, revokedAtUnix)
+        // Revocation events signed before the rebrand use the legacy transcript
+        // domain; accept both so upgraded clients still process them.
+        val transcripts = listOf("openuu-v2-revoke:", "rsdesk-v2-revoke:").map { domain ->
+            canonicalTranscript(version, seq, ownerPubkeyB64, revokedDeviceId, revokedAtUnix, domain)
+        }
         return runCatching {
             val pub = Ed25519PublicKeyParameters(ownerPkRaw, 0)
-            val verifier = Ed25519Signer()
-            verifier.init(false, pub)
-            verifier.update(msg, 0, msg.size)
-            verifier.verifySignature(sigRaw)
+            transcripts.any { msg ->
+                val verifier = Ed25519Signer()
+                verifier.init(false, pub)
+                verifier.update(msg, 0, msg.size)
+                verifier.verifySignature(sigRaw)
+            }
         }.getOrDefault(false)
     }
 }
@@ -774,6 +807,8 @@ class AndroidMasterIdentity private constructor(val seed: ByteArray) {
 
     companion object {
         const val WALLET_PREFIX = "openuu-rk1:"
+        /** Pre-rename wallet secrets carry this prefix and must still import. */
+        const val LEGACY_WALLET_PREFIX = "rsdesk-rk1:"
 
         fun generate(): AndroidMasterIdentity {
             val seed = ByteArray(32).also { SecureRandom().nextBytes(it) }
@@ -787,8 +822,12 @@ class AndroidMasterIdentity private constructor(val seed: ByteArray) {
 
         fun fromWalletSecret(secret: String): AndroidMasterIdentity {
             val trimmed = secret.trim()
-            require(trimmed.startsWith(WALLET_PREFIX)) { "invalidWalletSecret" }
-            val body = trimmed.substring(WALLET_PREFIX.length)
+            val matched = when {
+                trimmed.startsWith(WALLET_PREFIX) -> WALLET_PREFIX
+                trimmed.startsWith(LEGACY_WALLET_PREFIX) -> LEGACY_WALLET_PREFIX
+                else -> throw IllegalArgumentException("invalidWalletSecret")
+            }
+            val body = trimmed.substring(matched.length)
             val raw = PasskeyJsonCodec.decodeBase64Flexible(body)
             require(raw.size == 32) { "invalidWalletSecret" }
             return AndroidMasterIdentity(raw)

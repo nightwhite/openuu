@@ -128,6 +128,8 @@ public enum OpenuuWalletError: Error, Equatable, Sendable {
 
 public enum OpenuuWalletCodec {
     private static let prefix = "openuu-rk1:"
+    // Pre-rename wallet secrets carry this prefix and must still import.
+    private static let legacyPrefix = "rsdesk-rk1:"
 
     public static func createSecret() -> String {
         let priv = Curve25519.Signing.PrivateKey()
@@ -141,8 +143,10 @@ public enum OpenuuWalletCodec {
 
     public static func importSecret(_ secret: String) throws -> String {
         let trimmed = secret.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard trimmed.hasPrefix(prefix) else { throw OpenuuWalletError.invalidSecret }
-        var b64 = String(trimmed.dropFirst(prefix.count))
+        let matched = trimmed.hasPrefix(prefix) ? prefix
+            : (trimmed.hasPrefix(legacyPrefix) ? legacyPrefix : nil)
+        guard let matched else { throw OpenuuWalletError.invalidSecret }
+        var b64 = String(trimmed.dropFirst(matched.count))
             .replacingOccurrences(of: "-", with: "+")
             .replacingOccurrences(of: "_", with: "/")
         while b64.count % 4 != 0 { b64.append("=") }

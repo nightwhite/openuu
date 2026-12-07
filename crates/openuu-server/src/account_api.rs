@@ -12,7 +12,7 @@ use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
 use ed25519_dalek::{Signature as EdSignature, Verifier as _, VerifyingKey as EdVerifyingKey};
 use openuu_core::account::{
     DeviceCertificate, EncryptedMasterVault, OwnerId, RevocationEvent, verify_passkey_admin,
-    verify_passkey_bind, webauthn_prf_eval_first,
+    verify_passkey_bind, webauthn_prf_eval_first, webauthn_prf_eval_first_legacy,
 };
 use openuu_core::auth::{DeviceSubkeyVerifyingKey, MasterIdentity};
 use openuu_core::protocol::{DeviceActor, DirectoryDeviceSummary, SignalMessage};
@@ -397,6 +397,9 @@ pub async fn server_info(State(state): State<AppState>) -> Json<Value> {
         "passkey_enabled": state.webauthn.is_enabled(),
         "rp_id": state.webauthn.config().rp_id,
         "prf_eval_first_b64": STANDARD.encode(webauthn_prf_eval_first()),
+        // Pre-rename PRF evaluation input: a client holding a vault that was
+        // sealed before the rebrand needs it to run the matching ceremony.
+        "legacy_prf_eval_first_b64": STANDARD.encode(webauthn_prf_eval_first_legacy()),
         "allow_legacy_mode": state.config.allow_legacy_mode,
     }))
 }
@@ -547,13 +550,15 @@ pub async fn recovery_verify(
     let owner_id = OwnerId::from_owner_pubkey(&owner_pubkey);
     // Accounts created before the openuu rebrand were keyed by the rsdesk-era
     // owner id; fall back to it before concluding the account does not exist.
-    let legacy_owner_id = OwnerId::legacy_from_owner_pubkey(&owner_pubkey);
     let lookup = match state.storage.get_account(&owner_id).await {
         Ok(Some(acc)) => Ok(Some((acc, owner_id.clone()))),
-        Ok(None) => match state.storage.get_account(&legacy_owner_id).await {
-            Ok(Some(acc)) => Ok(Some((acc, legacy_owner_id.clone()))),
-            other => other.map(|o| o.map(|a| (a, owner_id.clone()))),
-        },
+        Ok(None) => {
+            let legacy_owner_id = OwnerId::legacy_from_owner_pubkey(&owner_pubkey);
+            match state.storage.get_account(&legacy_owner_id).await {
+                Ok(Some(acc)) => Ok(Some((acc, legacy_owner_id.clone()))),
+                other => other.map(|o| o.map(|a| (a, owner_id.clone()))),
+            }
+        }
         Err(e) => Err(e),
     };
     let (account, owner_id) = match lookup {
@@ -906,6 +911,11 @@ pub async fn passkey_register_finish(
         );
     }
 
+    // Accounts created before the openuu rebrand are keyed by the rsdesk-era
+    // owner id. Look them up under that id as well and keep using it for the
+    // passkey/vault rows: inserting them under the current id would collide
+    // with the existing row's unique owner public key.
+    let legacy_owner_id = OwnerId::legacy_from_owner_pubkey(&owner_pubkey);
     let existing_account = match state.storage.get_account(&owner_id).await {
         Ok(acc) => acc,
         Err(e) => {
@@ -916,31 +926,40 @@ pub async fn passkey_register_finish(
             );
         }
     };
-
-    let account = match existing_account {
-        Some(acc) => acc,
-        None => {
-            let name = req
-                .display_name
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .unwrap_or("我的账户");
-            match state
-                .storage
-                .upsert_account(&owner_id, &owner_pubkey, name, now)
-                .await
-            {
-                Ok(acc) => acc,
-                Err(e) => {
-                    return json_err(
-                        StatusCode::INTERNAL_SERVER_ERROR,
-                        "storage_error",
-                        e.to_string(),
-                    );
+    let (account, owner_id) = match existing_account {
+        Some(acc) => (acc, owner_id.clone()),
+        None => match state.storage.get_account(&legacy_owner_id).await {
+            Ok(Some(acc)) => (acc, legacy_owner_id.clone()),
+            Ok(None) => {
+                let name = req
+                    .display_name
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("我的账户");
+                match state
+                    .storage
+                    .upsert_account(&owner_id, &owner_pubkey, name, now)
+                    .await
+                {
+                    Ok(acc) => (acc, owner_id.clone()),
+                    Err(e) => {
+                        return json_err(
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            "storage_error",
+                            e.to_string(),
+                        );
+                    }
                 }
             }
-        }
+            Err(e) => {
+                return json_err(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "storage_error",
+                    e.to_string(),
+                );
+            }
+        },
     };
 
     let label = req

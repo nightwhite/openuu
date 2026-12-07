@@ -13,6 +13,36 @@ fn copy_dir_recursive(src: &std::path::Path, dst: &std::path::Path) -> std::io::
     Ok(())
 }
 
+/// Copy only the entries `src` has and `dst` lacks, leaving existing files in
+/// `dst` untouched. Used when the destination directory already exists but was
+/// created empty (or partially populated) before the migration ran.
+fn copy_missing_entries(src: &std::path::Path, dst: &std::path::Path) {
+    let entries = match std::fs::read_dir(src) {
+        Ok(entries) => entries,
+        Err(e) => {
+            eprintln!("openuu-hostd: could not read legacy data dir {src:?}: {e}");
+            return;
+        }
+    };
+    for entry in entries.flatten() {
+        let target = dst.join(entry.file_name());
+        if target.exists() {
+            continue;
+        }
+        let ty = match entry.file_type() {
+            Ok(ty) => ty,
+            Err(_) => continue,
+        };
+        if ty.is_dir() {
+            if let Err(e) = copy_dir_recursive(&entry.path(), &target) {
+                eprintln!("openuu-hostd: could not copy legacy dir {target:?}: {e}");
+            }
+        } else if let Err(e) = std::fs::copy(entry.path(), &target) {
+            eprintln!("openuu-hostd: could not copy legacy file {target:?}: {e}");
+        }
+    }
+}
+
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
@@ -35,26 +65,40 @@ async fn main() -> anyhow::Result<()> {
     // One-time migration: pre-rename installs kept host identity, account
     // binding and the daemon ledger under the RSDesk data directory. Move it
     // over so upgrades do not silently reset the device to a fresh identity.
-    if std::env::var_os("OPENUU_DATA_DIR").is_none()
-        && let Some(home) = std::env::var_os("HOME")
-    {
-        let legacy_dir = PathBuf::from(&home).join("Library/Application Support/RSDesk");
-        if legacy_dir.is_dir()
-            && !data_dir.exists()
-            && let Err(e) = std::fs::rename(&legacy_dir, &data_dir)
-        {
-            eprintln!(
-                "openuu-hostd: could not migrate legacy data dir {legacy_dir:?}: {e}; copying instead"
-            );
-            // keep the legacy copy in place; removal is the user's call
-            let _ = copy_dir_recursive(&legacy_dir, &data_dir);
+    //
+    // The macOS LaunchAgent always exports OPENUU_DATA_DIR pointing at the
+    // standard openuu location, so the migration must not be gated on that
+    // variable being unset; it is gated on the target being the standard
+    // location, so an explicitly relocated data dir is never written to.
+    if let Some(home) = std::env::var_os("HOME") {
+        let home = PathBuf::from(&home);
+        let legacy_dir = home.join("Library/Application Support/RSDesk");
+        let default_dir = home.join("Library/Application Support/openuu");
+        if legacy_dir.is_dir() && data_dir == default_dir {
+            if !data_dir.exists() {
+                if let Err(e) = std::fs::rename(&legacy_dir, &data_dir) {
+                    eprintln!(
+                        "openuu-hostd: could not migrate legacy data dir {legacy_dir:?}: {e}; copying instead"
+                    );
+                    // keep the legacy copy in place; removal is the user's call
+                    let _ = copy_dir_recursive(&legacy_dir, &data_dir);
+                }
+            } else {
+                // The target already exists (the app creates it before hostd
+                // starts), so carry over only the entries it is missing.
+                copy_missing_entries(&legacy_dir, &data_dir);
+            }
         }
     }
-    // migrate local sqlite ledger name if the directory was moved with the old file inside
-    let legacy_db = data_dir.join("rsdesk.sqlite");
-    let new_db = data_dir.join("openuu.sqlite");
-    if legacy_db.exists() && !new_db.exists() {
-        let _ = std::fs::rename(&legacy_db, &new_db);
+    // migrate local sqlite ledger name if the directory was moved with the old file inside;
+    // the -wal/-shm sidecars must move with it or pages committed to the old
+    // write-ahead log are lost.
+    for suffix in ["", "-wal", "-shm"] {
+        let legacy_db = data_dir.join(format!("rsdesk.sqlite{suffix}"));
+        let new_db = data_dir.join(format!("openuu.sqlite{suffix}"));
+        if legacy_db.exists() && !new_db.exists() {
+            let _ = std::fs::rename(&legacy_db, &new_db);
+        }
     }
     let exe_dir = std::env::current_exe()?
         .parent()

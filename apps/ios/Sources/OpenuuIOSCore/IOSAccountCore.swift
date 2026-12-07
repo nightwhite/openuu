@@ -136,25 +136,33 @@ public enum IOSMasterVaultCrypto {
     public static let prfEvalInputLabel = "openuu-v2-webauthn-prf-eval-v1"
     public static let vaultHkdfInfo = Data("openuu-v2-vault-wrap".utf8)
     public static let vaultAadPrefix = Data("openuu-v2-vault-aad:".utf8)
+    // Pre-rename labels: vaults sealed before the rebrand use these.
+    public static let legacyPrfEvalInputLabel = "rsdesk-v2-webauthn-prf-eval-v1"
+    public static let legacyVaultHkdfInfo = Data("rsdesk-v2-vault-wrap".utf8)
+    public static let legacyVaultAadPrefix = Data("rsdesk-v2-vault-aad:".utf8)
 
     public static var webauthnPrfEvalFirst: Data {
         Data(SHA256.hash(data: Data(prfEvalInputLabel.utf8)))
     }
 
-    private static func buildAad(ownerPubkey: Data, credId: Data) -> Data {
+    private static func buildAad(ownerPubkey: Data, credId: Data, prefix: Data = vaultAadPrefix) -> Data {
         var aad = Data()
-        aad.reserveCapacity(vaultAadPrefix.count + ownerPubkey.count + credId.count)
-        aad.append(vaultAadPrefix)
+        aad.reserveCapacity(prefix.count + ownerPubkey.count + credId.count)
+        aad.append(prefix)
         aad.append(ownerPubkey)
         aad.append(credId)
         return aad
     }
 
-    private static func deriveKey(prfOutputFirst: Data, hkdfSalt: Data) -> SymmetricKey {
+    private static func deriveKey(
+        prfOutputFirst: Data,
+        hkdfSalt: Data,
+        info: Data = vaultHkdfInfo
+    ) -> SymmetricKey {
         HKDF<SHA256>.deriveKey(
             inputKeyMaterial: SymmetricKey(data: prfOutputFirst),
             salt: hkdfSalt,
-            info: vaultHkdfInfo,
+            info: info,
             outputByteCount: 32
         )
     }
@@ -223,15 +231,25 @@ public enum IOSMasterVaultCrypto {
         }
         let ciphertext = combined.prefix(combined.count - 16)
         let tag = combined.suffix(16)
-        let key = deriveKey(prfOutputFirst: prfOutputFirst, hkdfSalt: saltBytes)
-        let aad = buildAad(ownerPubkey: ownerPubkey, credId: credId)
+        // Vaults sealed before the rebrand use the legacy HKDF/AAD labels;
+        // try the current format first, then the legacy one.
+        let labelSets: [(info: Data, aadPrefix: Data)] = [
+            (vaultHkdfInfo, vaultAadPrefix),
+            (legacyVaultHkdfInfo, legacyVaultAadPrefix),
+        ]
         guard let gcmNonce = try? AES.GCM.Nonce(data: nonceBytes),
-              let box = try? AES.GCM.SealedBox(nonce: gcmNonce, ciphertext: ciphertext, tag: tag),
-              let plaintext = try? AES.GCM.open(box, using: key, authenticating: aad),
-              plaintext.count == 32 else {
+              let box = try? AES.GCM.SealedBox(nonce: gcmNonce, ciphertext: ciphertext, tag: tag) else {
             throw IOSMasterVaultCryptoError.decryptFailed
         }
-        return plaintext
+        for labels in labelSets {
+            let key = deriveKey(prfOutputFirst: prfOutputFirst, hkdfSalt: saltBytes, info: labels.info)
+            let aad = buildAad(ownerPubkey: ownerPubkey, credId: credId, prefix: labels.aadPrefix)
+            if let plaintext = try? AES.GCM.open(box, using: key, authenticating: aad),
+               plaintext.count == 32 {
+                return plaintext
+            }
+        }
+        throw IOSMasterVaultCryptoError.decryptFailed
     }
 }
 
@@ -404,24 +422,30 @@ public enum IOSDeviceCertVerifier {
         let issuedAt = issuedAtNum.int64Value
         let keyBytes = Data(rawArr.map { UInt8(clamping: $0) })
 
-        var transcript = Data("openuu-v2-device-cert:".utf8)
-        transcript.append(UInt8(version))
-        var cvBe = UInt32(certVersion).bigEndian
-        transcript.append(Data(bytes: &cvBe, count: 4))
-        appendLenPrefixed(&transcript, Data(ownerPkB64.utf8))
-        appendLenPrefixed(&transcript, Data(deviceId.utf8))
-        appendLenPrefixed(&transcript, Data(alg.utf8))
-        appendLenPrefixed(&transcript, keyBytes)
-        transcript.append(1)
-        appendLenPrefixed(&transcript, Data(hostPkB64.utf8))
-        appendLenPrefixed(&transcript, Data(platform.utf8))
-        transcript.append(canBeControlled ? 1 : 0)
-        transcript.append(canControl ? 1 : 0)
-        var issuedBe = issuedAt.bigEndian
-        transcript.append(Data(bytes: &issuedBe, count: 8))
+        func transcript(domain: String) -> Data {
+            var transcript = Data(domain.utf8)
+            transcript.append(UInt8(version))
+            var cvBe = UInt32(certVersion).bigEndian
+            transcript.append(Data(bytes: &cvBe, count: 4))
+            appendLenPrefixed(&transcript, Data(ownerPkB64.utf8))
+            appendLenPrefixed(&transcript, Data(deviceId.utf8))
+            appendLenPrefixed(&transcript, Data(alg.utf8))
+            appendLenPrefixed(&transcript, keyBytes)
+            transcript.append(1)
+            appendLenPrefixed(&transcript, Data(hostPkB64.utf8))
+            appendLenPrefixed(&transcript, Data(platform.utf8))
+            transcript.append(canBeControlled ? 1 : 0)
+            transcript.append(canControl ? 1 : 0)
+            var issuedBe = issuedAt.bigEndian
+            transcript.append(Data(bytes: &issuedBe, count: 8))
+            return transcript
+        }
 
         let ownerKey = try Curve25519.Signing.PublicKey(rawRepresentation: ownerPkRaw)
-        guard ownerKey.isValidSignature(sigRaw, for: transcript) else {
+        // Certificates signed before the rebrand use the legacy transcript
+        // domain; accept both so upgraded clients still trust known hosts.
+        let domains = ["openuu-v2-device-cert:", "rsdesk-v2-device-cert:"]
+        guard domains.contains(where: { ownerKey.isValidSignature(sigRaw, for: transcript(domain: $0)) }) else {
             throw IOSMasterVaultCryptoError.decryptFailed
         }
         return hostPkB64
@@ -435,14 +459,18 @@ public struct IOSVerifiedRevocationEvent: Equatable, Sendable {
 }
 
 public enum IOSRevocationEventVerifier {
+    /// Pre-rename revocation events were signed over the legacy domain.
+    public static let legacyRevocationDomain = "rsdesk-v2-revoke:"
+
     public static func canonicalTranscript(
         version: UInt8,
         seq: UInt64,
         ownerPubkeyB64: String,
         revokedDeviceId: String,
-        revokedAtUnix: Int64
+        revokedAtUnix: Int64,
+        domain: String = "openuu-v2-revoke:"
     ) -> Data {
-        var transcript = Data("openuu-v2-revoke:".utf8)
+        var transcript = Data(domain.utf8)
         transcript.append(version)
         IOSDeviceCertVerifier.appendLenPrefixed(&transcript, Data(ownerPubkeyB64.utf8))
         var seqBe = seq.bigEndian
@@ -481,7 +509,19 @@ public enum IOSRevocationEventVerifier {
             revokedAtUnix: revokedAt
         )
         let ownerKey = try Curve25519.Signing.PublicKey(rawRepresentation: ownerPkRaw)
-        guard ownerKey.isValidSignature(sigRaw, for: transcript) else {
+        // Revocation events signed before the rebrand use the legacy transcript
+        // domain; accept both so upgraded clients still process them.
+        let legacyTranscript = IOSRevocationEventVerifier.canonicalTranscript(
+            version: 1,
+            seq: seq,
+            ownerPubkeyB64: ownerPkB64,
+            revokedDeviceId: revokedDeviceId,
+            revokedAtUnix: revokedAt,
+            domain: IOSRevocationEventVerifier.legacyRevocationDomain
+        )
+        guard ownerKey.isValidSignature(sigRaw, for: transcript)
+            || ownerKey.isValidSignature(sigRaw, for: legacyTranscript)
+        else {
             throw IOSMasterVaultCryptoError.decryptFailed
         }
         return IOSVerifiedRevocationEvent(
@@ -494,6 +534,8 @@ public enum IOSRevocationEventVerifier {
 
 public struct IOSMasterIdentity: Sendable {
     public static let walletSecretPrefix = "openuu-rk1:"
+    /// Pre-rename wallet secrets carry this prefix and must still import.
+    public static let legacyWalletSecretPrefix = "rsdesk-rk1:"
     public let seed: Data
     private let signingKey: Curve25519.Signing.PrivateKey
 
@@ -510,10 +552,12 @@ public struct IOSMasterIdentity: Sendable {
 
     public init(walletSecret: String) throws {
         let trimmed = walletSecret.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard trimmed.hasPrefix(Self.walletSecretPrefix) else {
+        let matched = trimmed.hasPrefix(Self.walletSecretPrefix) ? Self.walletSecretPrefix
+            : (trimmed.hasPrefix(Self.legacyWalletSecretPrefix) ? Self.legacyWalletSecretPrefix : nil)
+        guard let matched else {
             throw IOSMasterVaultCryptoError.invalidInputLength
         }
-        let body = String(trimmed.dropFirst(Self.walletSecretPrefix.count))
+        let body = String(trimmed.dropFirst(matched.count))
         guard let decoded = IOSBase64UrlCodec.decode(body), decoded.count == 32 else {
             throw IOSMasterVaultCryptoError.invalidInputLength
         }

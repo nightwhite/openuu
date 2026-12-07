@@ -7,10 +7,12 @@ services:
     environment:
       OPENUU_SERVER_BIND: "0.0.0.0:8443"
       # PostgreSQL is supplied separately; use a reachable database URL.
-      OPENUU_DATABASE_URL: "${OPENUU_DATABASE_URL:?set OPENUU_DATABASE_URL in .env}"
-      OPENUU_TURN_SECRET: "${OPENUU_TURN_SECRET:?set OPENUU_TURN_SECRET in .env}"
-      OPENUU_STUN_URLS: "${OPENUU_STUN_URLS:-stun:stun.example.com:3478}"
-      OPENUU_TURN_URLS: "${OPENUU_TURN_URLS:-turns:turn.example.com:5349?transport=tcp,turn:turn.example.com:3478?transport=udp}"
+      # The legacy RSDESK_* names are still honoured so an existing .env keeps
+      # working after the rename.
+      OPENUU_DATABASE_URL: "${OPENUU_DATABASE_URL:-${RSDESK_DATABASE_URL:-}}"
+      OPENUU_TURN_SECRET: "${OPENUU_TURN_SECRET:-${RSDESK_TURN_SECRET:-}}"
+      OPENUU_STUN_URLS: "${OPENUU_STUN_URLS:-${RSDESK_STUN_URLS:-stun:stun.example.com:3478}}"
+      OPENUU_TURN_URLS: "${OPENUU_TURN_URLS:-${RSDESK_TURN_URLS:-turns:turn.example.com:5349?transport=tcp,turn:turn.example.com:3478?transport=udp}}"
     ports:
       - "8443:8443"
 
@@ -20,7 +22,7 @@ services:
     command:
       - "-c"
       - "/etc/coturn/turnserver.conf"
-      - "--static-auth-secret=${OPENUU_TURN_SECRET:?set OPENUU_TURN_SECRET in .env}"
+      - "--static-auth-secret=${OPENUU_TURN_SECRET:-${RSDESK_TURN_SECRET:-}}"
       - "--realm=${OPENUU_TURN_REALM:-turn.example.com}"
     volumes:
       - ./turnserver.conf:/etc/coturn/turnserver.conf:ro

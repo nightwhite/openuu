@@ -136,25 +136,33 @@ public enum MasterVaultCrypto {
     public static let prfEvalInputLabel = "openuu-v2-webauthn-prf-eval-v1"
     public static let vaultHkdfInfo = Data("openuu-v2-vault-wrap".utf8)
     public static let vaultAadPrefix = Data("openuu-v2-vault-aad:".utf8)
+    // Pre-rename labels: vaults sealed before the rebrand use these.
+    public static let legacyPrfEvalInputLabel = "rsdesk-v2-webauthn-prf-eval-v1"
+    public static let legacyVaultHkdfInfo = Data("rsdesk-v2-vault-wrap".utf8)
+    public static let legacyVaultAadPrefix = Data("rsdesk-v2-vault-aad:".utf8)
 
     public static var webauthnPrfEvalFirst: Data {
         Data(SHA256.hash(data: Data(prfEvalInputLabel.utf8)))
     }
 
-    private static func buildAad(ownerPubkey: Data, credId: Data) -> Data {
+    private static func buildAad(ownerPubkey: Data, credId: Data, prefix: Data = vaultAadPrefix) -> Data {
         var aad = Data()
-        aad.reserveCapacity(vaultAadPrefix.count + ownerPubkey.count + credId.count)
-        aad.append(vaultAadPrefix)
+        aad.reserveCapacity(prefix.count + ownerPubkey.count + credId.count)
+        aad.append(prefix)
         aad.append(ownerPubkey)
         aad.append(credId)
         return aad
     }
 
-    private static func deriveKey(prfOutputFirst: Data, hkdfSalt: Data) -> SymmetricKey {
+    private static func deriveKey(
+        prfOutputFirst: Data,
+        hkdfSalt: Data,
+        info: Data = vaultHkdfInfo
+    ) -> SymmetricKey {
         HKDF<SHA256>.deriveKey(
             inputKeyMaterial: SymmetricKey(data: prfOutputFirst),
             salt: hkdfSalt,
-            info: vaultHkdfInfo,
+            info: info,
             outputByteCount: 32
         )
     }
@@ -223,15 +231,25 @@ public enum MasterVaultCrypto {
         }
         let ciphertext = combined.prefix(combined.count - 16)
         let tag = combined.suffix(16)
-        let key = deriveKey(prfOutputFirst: prfOutputFirst, hkdfSalt: saltBytes)
-        let aad = buildAad(ownerPubkey: ownerPubkey, credId: credId)
+        // Vaults sealed before the rebrand use the legacy HKDF/AAD labels;
+        // try the current format first, then the legacy one.
+        let labelSets: [(info: Data, aadPrefix: Data)] = [
+            (vaultHkdfInfo, vaultAadPrefix),
+            (legacyVaultHkdfInfo, legacyVaultAadPrefix),
+        ]
         guard let gcmNonce = try? AES.GCM.Nonce(data: nonceBytes),
-              let box = try? AES.GCM.SealedBox(nonce: gcmNonce, ciphertext: ciphertext, tag: tag),
-              let plaintext = try? AES.GCM.open(box, using: key, authenticating: aad),
-              plaintext.count == 32 else {
+              let box = try? AES.GCM.SealedBox(nonce: gcmNonce, ciphertext: ciphertext, tag: tag) else {
             throw MasterVaultCryptoError.decryptFailed
         }
-        return plaintext
+        for labels in labelSets {
+            let key = deriveKey(prfOutputFirst: prfOutputFirst, hkdfSalt: saltBytes, info: labels.info)
+            let aad = buildAad(ownerPubkey: ownerPubkey, credId: credId, prefix: labels.aadPrefix)
+            if let plaintext = try? AES.GCM.open(box, using: key, authenticating: aad),
+               plaintext.count == 32 {
+                return plaintext
+            }
+        }
+        throw MasterVaultCryptoError.decryptFailed
     }
 }
 

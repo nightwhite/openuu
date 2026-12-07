@@ -14,6 +14,11 @@ use crate::protocol::DevicePlatform;
 
 pub const OWNER_ID_DOMAIN: &[u8] = b"openuu-owner-v1:";
 pub const WEBAUTHN_PRF_EVAL_INPUT_LABEL: &[u8] = b"openuu-v2-webauthn-prf-eval-v1";
+// Pre-rename (rsdesk-era) PRF evaluation input. The WebAuthn PRF output
+// derived from this label is the key material legacy master vaults were
+// sealed with; exposing it lets a client run the legacy ceremony and open
+// a vault that was wrapped before the rebrand.
+pub const LEGACY_WEBAUTHN_PRF_EVAL_INPUT_LABEL: &[u8] = b"rsdesk-v2-webauthn-prf-eval-v1";
 pub const VAULT_HKDF_INFO: &[u8] = b"openuu-v2-vault-wrap";
 pub const VAULT_AAD_PREFIX: &[u8] = b"openuu-v2-vault-aad:";
 pub const QR_ENROLL_HKDF_INFO: &[u8] = b"openuu-v2-qr-enroll-v1";
@@ -98,6 +103,13 @@ pub fn verify_passkey_admin(
 
 pub fn webauthn_prf_eval_first() -> [u8; 32] {
     Sha256::digest(WEBAUTHN_PRF_EVAL_INPUT_LABEL).into()
+}
+
+/// PRF evaluation input used by pre-rename builds. A vault sealed before the
+/// rebrand is keyed by the PRF output of this label, so a client that still
+/// holds such a vault needs this value to run the matching ceremony.
+pub fn webauthn_prf_eval_first_legacy() -> [u8; 32] {
+    Sha256::digest(LEGACY_WEBAUTHN_PRF_EVAL_INPUT_LABEL).into()
 }
 
 pub fn x25519_public_from_secret(secret: &[u8; 32]) -> [u8; 32] {

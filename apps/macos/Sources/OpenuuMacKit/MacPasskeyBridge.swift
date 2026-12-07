@@ -140,9 +140,17 @@ public enum MacKeychainVault {
         for account in [masterSeedAccount, deviceKeyAccount, sessionAccount] {
             deleteItem(account: account)
         }
+        // The pre-rename keychain entries must go too: loadMasterSeed falls back
+        // to them, so leaving them behind would resurrect the wiped master seed
+        // on the next load.
+        deleteItem(service: legacyService, account: legacyMasterSeedAccount)
     }
 
     private static func deleteItem(account: String) {
+        deleteItem(service: service, account: account)
+    }
+
+    private static func deleteItem(service: String, account: String) {
         let query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: service,
