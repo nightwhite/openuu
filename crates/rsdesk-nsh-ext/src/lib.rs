@@ -1,8 +1,10 @@
 pub mod account_client;
 mod client;
 mod host_ipc;
+pub mod jbuf;
 #[cfg(target_os = "macos")]
 pub mod mac_ffi;
+pub mod video_receiver;
 #[cfg(target_os = "macos")]
 mod video_view;
 
