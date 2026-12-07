@@ -121,8 +121,15 @@ async fn main() -> anyhow::Result<()> {
                         "openuu-hostd: could not migrate legacy data dir {legacy_dir:?}: {e}; copying instead"
                     );
                     // keep the legacy copy in place; removal is the user's call
-                    let _ = copy_dir_recursive(&legacy_dir, &data_dir);
-                    let _ = std::fs::write(&migrated_marker, b"migrated\n");
+                    // The marker is written only when the copy completed, so a
+                    // partial copy is retried on the next start.
+                    if copy_missing_entries(&legacy_dir, &data_dir)
+                        && std::fs::write(&migrated_marker, b"migrated\n").is_err()
+                    {
+                        eprintln!(
+                            "openuu-hostd: could not write the migration marker {migrated_marker:?}"
+                        );
+                    }
                 }
             } else {
                 // The target already exists (the app creates it before hostd

@@ -1275,11 +1275,14 @@ async fn passkey_list_and_delete_reject_ordinary_device_and_host_tokens_and_requ
         .unwrap()
         .as_secs() as i64;
     let list_sig = sign_passkey_admin(&owner, "list", "", ts);
+    // The clients send the pre-rename header spelling (it is the frozen wire
+    // name); the server accepts both, so the delete below uses the renamed
+    // spelling to cover the other branch.
     let list_ok = http
         .get(format!("{base}/v2/account/passkeys"))
         .bearer_auth(&ctrl_tok)
-        .header("X-openuu-Timestamp", ts.to_string())
-        .header("X-openuu-Owner-Sig", STANDARD.encode(&list_sig))
+        .header("X-rsdesk-Timestamp", ts.to_string())
+        .header("X-rsdesk-Owner-Sig", STANDARD.encode(&list_sig))
         .send()
         .await
         .unwrap();
@@ -1289,6 +1292,8 @@ async fn passkey_list_and_delete_reject_ordinary_device_and_host_tokens_and_requ
     let del_ok = http
         .delete(format!("{base}/v2/account/passkeys/{cred_id_b64}"))
         .bearer_auth(&ctrl_tok)
+        // The renamed spelling is accepted too, for clients built after the
+        // rename that were not switched to the frozen one.
         .header("X-openuu-Timestamp", ts.to_string())
         .header("X-openuu-Owner-Sig", STANDARD.encode(&del_sig))
         .send()

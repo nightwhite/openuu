@@ -1138,8 +1138,11 @@ class MainActivity : FragmentActivity() {
                             .url(url)
                             .get()
                             .header("Authorization", "Bearer $token")
-                            .header("X-openuu-Timestamp", ts.toString())
-                            .header("X-openuu-Owner-Sig", ownerSig)
+                            // The header names are wire identifiers: they keep their
+                            // pre-rename spelling so a pre-rename server can read them
+                            // (the server accepts both spellings).
+                            .header("X-rsdesk-Timestamp", ts.toString())
+                            .header("X-rsdesk-Owner-Sig", ownerSig)
                             .build()
                     }
                     if (code !in 200..299) {
@@ -1175,8 +1178,11 @@ class MainActivity : FragmentActivity() {
                             .url(url)
                             .delete()
                             .header("Authorization", "Bearer $token")
-                            .header("X-openuu-Timestamp", ts.toString())
-                            .header("X-openuu-Owner-Sig", ownerSig)
+                            // The header names are wire identifiers: they keep their
+                            // pre-rename spelling so a pre-rename server can read them
+                            // (the server accepts both spellings).
+                            .header("X-rsdesk-Timestamp", ts.toString())
+                            .header("X-rsdesk-Owner-Sig", ownerSig)
                             .build()
                     }
                     code in 200..299

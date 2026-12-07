@@ -912,8 +912,11 @@ public final class MainViewController: UIViewController {
                 let ownerSig = try master.signPasskeyAdmin(action: "list", target: "", timestampUnix: ts)
                 var req = URLRequest(url: url)
                 req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
-                req.setValue(String(ts), forHTTPHeaderField: "X-openuu-Timestamp")
-                req.setValue(ownerSig, forHTTPHeaderField: "X-openuu-Owner-Sig")
+                // The header names are wire identifiers: they keep their
+                // pre-rename spelling so a pre-rename server can read them
+                // (the server accepts both spellings).
+                req.setValue(String(ts), forHTTPHeaderField: "X-rsdesk-Timestamp")
+                req.setValue(ownerSig, forHTTPHeaderField: "X-rsdesk-Owner-Sig")
                 return req
             }
             guard (200..<300).contains(http.statusCode),
@@ -940,8 +943,11 @@ public final class MainViewController: UIViewController {
                 var req = URLRequest(url: url)
                 req.httpMethod = "DELETE"
                 req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
-                req.setValue(String(ts), forHTTPHeaderField: "X-openuu-Timestamp")
-                req.setValue(ownerSig, forHTTPHeaderField: "X-openuu-Owner-Sig")
+                // The header names are wire identifiers: they keep their
+                // pre-rename spelling so a pre-rename server can read them
+                // (the server accepts both spellings).
+                req.setValue(String(ts), forHTTPHeaderField: "X-rsdesk-Timestamp")
+                req.setValue(ownerSig, forHTTPHeaderField: "X-rsdesk-Owner-Sig")
                 return req
             }
             let ok = (200..<300).contains(http.statusCode)

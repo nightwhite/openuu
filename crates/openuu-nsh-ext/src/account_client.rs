@@ -1440,8 +1440,11 @@ impl AccountClient {
             .http
             .get(url)
             .bearer_auth(&token)
-            .header("X-openuu-Timestamp", ts.to_string())
-            .header("X-openuu-Owner-Sig", sig_b64)
+            // The header names are wire identifiers: they keep their pre-rename
+            // spelling so a pre-rename server can read them (the server accepts
+            // both spellings).
+            .header("X-rsdesk-Timestamp", ts.to_string())
+            .header("X-rsdesk-Owner-Sig", sig_b64)
             .send()
             .await
             .map_err(|e| format!("获取通行密钥列表失败: {e}"))?
@@ -1470,8 +1473,11 @@ impl AccountClient {
             .http
             .delete(url)
             .bearer_auth(&token)
-            .header("X-openuu-Timestamp", ts.to_string())
-            .header("X-openuu-Owner-Sig", sig_b64)
+            // The header names are wire identifiers: they keep their pre-rename
+            // spelling so a pre-rename server can read them (the server accepts
+            // both spellings).
+            .header("X-rsdesk-Timestamp", ts.to_string())
+            .header("X-rsdesk-Owner-Sig", sig_b64)
             .send()
             .await
             .map_err(|e| format!("删除通行密钥失败: {e}"))?;
