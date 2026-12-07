@@ -15,15 +15,18 @@ fn copy_dir_recursive(src: &std::path::Path, dst: &std::path::Path) -> std::io::
 
 /// Copy only the entries `src` has and `dst` lacks, leaving existing files in
 /// `dst` untouched. Used when the destination directory already exists but was
-/// created empty (or partially populated) before the migration ran.
-fn copy_missing_entries(src: &std::path::Path, dst: &std::path::Path) {
+/// created empty (or partially populated) before the migration ran. Returns
+/// false when anything could not be copied, so the caller does not mark the
+/// migration as done and the next start retries it.
+fn copy_missing_entries(src: &std::path::Path, dst: &std::path::Path) -> bool {
     let entries = match std::fs::read_dir(src) {
         Ok(entries) => entries,
         Err(e) => {
             eprintln!("openuu-hostd: could not read legacy data dir {src:?}: {e}");
-            return;
+            return false;
         }
     };
+    let mut complete = true;
     for entry in entries.flatten() {
         let target = dst.join(entry.file_name());
         if target.exists() {
@@ -31,16 +34,22 @@ fn copy_missing_entries(src: &std::path::Path, dst: &std::path::Path) {
         }
         let ty = match entry.file_type() {
             Ok(ty) => ty,
-            Err(_) => continue,
+            Err(_) => {
+                complete = false;
+                continue;
+            }
         };
         if ty.is_dir() {
             if let Err(e) = copy_dir_recursive(&entry.path(), &target) {
                 eprintln!("openuu-hostd: could not copy legacy dir {target:?}: {e}");
+                complete = false;
             }
         } else if let Err(e) = std::fs::copy(entry.path(), &target) {
             eprintln!("openuu-hostd: could not copy legacy file {target:?}: {e}");
+            complete = false;
         }
     }
+    complete
 }
 
 use std::path::PathBuf;
@@ -57,9 +66,32 @@ use openuu_hostd::runtime::{
 use openuu_hostd::webrtc_peer::run_signaling_loop;
 use openuu_hostd::{HostDaemon, HostDaemonConfig};
 
+/// Read an OPENUU_* variable, falling back to the pre-rename RSDESK_* name so
+/// deployments that have not updated their configuration keep working.
+/// OPENUU_SERVER_* additionally maps to RSDESK_SIGNAL_* — that was the
+/// pre-rename signal server's env namespace, and hostd's server URL lived
+/// there (`RSDESK_SIGNAL_URL`).
+fn env_var_os(name: &str) -> Option<std::ffi::OsString> {
+    if let Some(v) = std::env::var_os(name) {
+        return Some(v);
+    }
+    let legacy = name
+        .strip_prefix("OPENUU_SERVER_")
+        .map(|rest| format!("RSDESK_SIGNAL_{rest}"))
+        .or_else(|| {
+            name.strip_prefix("OPENUU_")
+                .map(|rest| format!("RSDESK_{rest}"))
+        })?;
+    std::env::var_os(legacy)
+}
+
+fn env_var(name: &str) -> Option<String> {
+    env_var_os(name).and_then(|v| v.into_string().ok())
+}
+
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
-    let data_dir = std::env::var_os("OPENUU_DATA_DIR")
+    let data_dir = env_var_os("OPENUU_DATA_DIR")
         .map(PathBuf::from)
         .unwrap_or_else(|| {
             std::env::var_os("HOME")
@@ -95,8 +127,15 @@ async fn main() -> anyhow::Result<()> {
             } else {
                 // The target already exists (the app creates it before hostd
                 // starts), so carry over only the entries it is missing.
-                copy_missing_entries(&legacy_dir, &data_dir);
-                let _ = std::fs::write(&migrated_marker, b"migrated\n");
+                // The marker is written only when the copy completed, so a
+                // partial copy is retried on the next start.
+                if copy_missing_entries(&legacy_dir, &data_dir)
+                    && std::fs::write(&migrated_marker, b"migrated\n").is_err()
+                {
+                    eprintln!(
+                        "openuu-hostd: could not write the migration marker {migrated_marker:?}"
+                    );
+                }
             }
         }
     }
@@ -114,10 +153,10 @@ async fn main() -> anyhow::Result<()> {
         .parent()
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("."));
-    let bridge_bin = std::env::var_os("OPENUU_BRIDGE_BIN")
+    let bridge_bin = env_var_os("OPENUU_BRIDGE_BIN")
         .map(PathBuf::from)
         .unwrap_or_else(|| exe_dir.join("openuu-bridge-host"));
-    let helper_bin = std::env::var_os("OPENUU_HELPER_BIN")
+    let helper_bin = env_var_os("OPENUU_HELPER_BIN")
         .map(PathBuf::from)
         .unwrap_or_else(|| exe_dir.join("openuu-helper"));
 
@@ -125,7 +164,7 @@ async fn main() -> anyhow::Result<()> {
     let identity = load_or_create_host_identity(&data_dir)?;
 
     let force_legacy_env = matches!(
-        std::env::var("OPENUU_FORCE_LEGACY_ENV")
+        env_var("OPENUU_FORCE_LEGACY_ENV")
             .unwrap_or_default()
             .trim()
             .to_ascii_lowercase()
@@ -134,10 +173,9 @@ async fn main() -> anyhow::Result<()> {
     );
     let mut config = HostDaemonConfig {
         data_dir: data_dir.clone(),
-        signal_url: std::env::var("OPENUU_SERVER_URL")
-            .unwrap_or_else(|_| "ws://127.0.0.1:8443/ws".into()),
-        host_id: std::env::var("OPENUU_HOST_ID").unwrap_or_else(|_| "mac-local".into()),
-        host_name: std::env::var("OPENUU_HOST_NAME").unwrap_or_else(|_| "My Mac".into()),
+        signal_url: env_var("OPENUU_SERVER_URL").unwrap_or_else(|| "ws://127.0.0.1:8443/ws".into()),
+        host_id: env_var("OPENUU_HOST_ID").unwrap_or_else(|| "mac-local".into()),
+        host_name: env_var("OPENUU_HOST_NAME").unwrap_or_else(|| "My Mac".into()),
         bridge_bin: bridge_bin.clone(),
         helper_bin: helper_bin.clone(),
     };

@@ -6,7 +6,11 @@ use std::path::{Path, PathBuf};
 use serde_json::Value;
 
 pub fn default_data_dir() -> PathBuf {
-    if let Some(dir) = std::env::var_os("OPENUU_DATA_DIR") {
+    // Fall back to the pre-rename variable so a deployment that has not updated
+    // its configuration keeps using the same data directory.
+    let data_dir_env =
+        std::env::var_os("OPENUU_DATA_DIR").or_else(|| std::env::var_os("RSDESK_DATA_DIR"));
+    if let Some(dir) = data_dir_env {
         return PathBuf::from(dir);
     }
     if let Some(home) = std::env::var_os("HOME") {

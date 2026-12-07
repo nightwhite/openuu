@@ -133,12 +133,14 @@ public enum MasterVaultCryptoError: Error, Equatable, Sendable {
 }
 
 public enum MasterVaultCrypto {
-    public static let prfEvalInputLabel = "openuu-v2-webauthn-prf-eval-v1"
-    public static let vaultHkdfInfo = Data("openuu-v2-vault-wrap".utf8)
-    public static let vaultAadPrefix = Data("openuu-v2-vault-aad:".utf8)
-    // Pre-rename labels: vaults sealed before the rebrand use these.
-    public static let legacyVaultHkdfInfo = Data("rsdesk-v2-vault-wrap".utf8)
-    public static let legacyVaultAadPrefix = Data("rsdesk-v2-vault-aad:".utf8)
+    // Frozen wire labels: vaults sealed before the rebrand use these.
+    public static let prfEvalInputLabel = "rsdesk-v2-webauthn-prf-eval-v1"
+    public static let vaultHkdfInfo = Data("rsdesk-v2-vault-wrap".utf8)
+    public static let vaultAadPrefix = Data("rsdesk-v2-vault-aad:".utf8)
+    // Renamed labels: vaults sealed by a build between the rename and the
+    // wire-format freeze use these.
+    public static let renamedVaultHkdfInfo = Data("openuu-v2-vault-wrap".utf8)
+    public static let renamedVaultAadPrefix = Data("openuu-v2-vault-aad:".utf8)
 
     public static var webauthnPrfEvalFirst: Data {
         Data(SHA256.hash(data: Data(prfEvalInputLabel.utf8)))
@@ -230,11 +232,12 @@ public enum MasterVaultCrypto {
         }
         let ciphertext = combined.prefix(combined.count - 16)
         let tag = combined.suffix(16)
-        // Vaults sealed before the rebrand use the legacy HKDF/AAD labels;
-        // try the current format first, then the legacy one.
+        // The vault labels are frozen wire values; the renamed variant is
+        // also accepted, so a vault written by a build between the rename
+        // and the freeze still opens.
         let labelSets: [(info: Data, aadPrefix: Data)] = [
             (vaultHkdfInfo, vaultAadPrefix),
-            (legacyVaultHkdfInfo, legacyVaultAadPrefix),
+            (renamedVaultHkdfInfo, renamedVaultAadPrefix),
         ]
         guard let gcmNonce = try? AES.GCM.Nonce(data: nonceBytes),
               let box = try? AES.GCM.SealedBox(nonce: gcmNonce, ciphertext: ciphertext, tag: tag) else {

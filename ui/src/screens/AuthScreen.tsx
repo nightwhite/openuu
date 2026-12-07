@@ -270,7 +270,7 @@ export function AuthScreen() {
                     <Field>
                       <FieldLabel>加入链接</FieldLabel>
                       <Input
-                        placeholder="openuu://enroll?..."
+                        placeholder="rsdesk://enroll?..."
                         value={qrUriInput()}
                         onChange={(e) => qrUriInput.set(e.value)}
                       />

@@ -21,7 +21,7 @@ import Testing
 }
 
 @Test func iosMasterVaultCryptoDecryptsRustCoreGoldenVectorAndRejectsWrongCredId() throws {
-    let expectedEvalB64 = "rcMeHO8lBgMurVejpaFrjhE+gQW3Y8qFr3eP5a9MMvg="
+    let expectedEvalB64 = "Jzvty2FeNjyXR0wzI2GTgvVg9oUds++snebcg+DBIck="
     #expect(IOSMasterVaultCrypto.webauthnPrfEvalFirst.base64EncodedString() == expectedEvalB64)
 
     let ownerPubkey = try #require(Data(base64Encoded: "iojj3XQJ8ZX9UtstPLpdcspnCb8dlBIb83SIAbQPb1w="))
@@ -33,7 +33,7 @@ import Testing
         version: 1,
         hkdfSaltB64: "ERERERERERERERERERERERERERERERERERERERERERE=",
         nonceB64: "IiIiIiIiIiIiIiIi",
-        ciphertextB64: "j96T309KDh9ksTCLBK3S6zBWwDb9aoJH5EU1zybuPPJhgyGzbOanyc+Lsgm307a7"
+        ciphertextB64: "kc6rvP1yJ3JLd5yFpI8Iz2p6FjeCXvheIMYNbbxpLgqH+uPT3bKSlw1joStBJHcP"
     )
 
     let opened = try IOSMasterVaultCrypto.open(
@@ -140,7 +140,7 @@ import Testing
     let ownerPkB64 = "iojj3XQJ8ZX9UtstPLpdcspnCb8dlBIb83SIAbQPb1w="
     let hostPkB64 = "BAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQ="
     let rustCertJson = """
-    {"version":1,"cert_version":2,"owner_pubkey_b64":"\(ownerPkB64)","device_id":"dev_mac_golden","device_pubkey":{"alg":"ed25519","spki_or_raw":[3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3]},"host_pubkey_b64":"\(hostPkB64)","platform":"mac_os","capabilities":{"can_be_controlled":true,"can_control":true},"issued_at_unix":1733280000,"owner_sig_b64":"CXIGPPIMpQGcHvCqQKb3GQx3X/i9UJqT4yORUA2pnlqeIBksf1WBEgA0dLBYPHYjI+Ypioh/96lgJDTZECHLCw=="}
+    {"version":1,"cert_version":2,"owner_pubkey_b64":"\(ownerPkB64)","device_id":"dev_mac_golden","device_pubkey":{"alg":"ed25519","spki_or_raw":[3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3]},"host_pubkey_b64":"\(hostPkB64)","platform":"mac_os","capabilities":{"can_be_controlled":true,"can_control":true},"issued_at_unix":1733280000,"owner_sig_b64":"X6gEhvw++z9H01Fl2jNsfzvZZn1//SAr+a0B2ND/C3ghjJ/+tNBNMKII0j+zh/nzcw3DWFCfWR98QA6ygVSWBw=="}
     """
 
     let extracted = try IOSDeviceCertVerifier.verifyAndExtractHostPubkey(
@@ -168,7 +168,7 @@ import Testing
         "seq": 4,
         "revoked_device_id": "dev_revoked_golden",
         "revoked_at_unix": 1_733_280_500,
-        "owner_sig_b64": "/X04rSP0OIqI6T4u+gVkTVXJbWNi8p7A4Uu7tcqrXdoVxBOaqyV+lwYGVJ8/7z9mkTH2uUKd90r0w0zY7kH6BQ==",
+        "owner_sig_b64": "9s/AM/BQFs/N3asYlfNO/bzBApSu/eifF+Bk0yJycnude/7qaf9zAHtJyVqpKVlcaN7PxNT/x6T+gAEn4lIMBQ==",
     ]
     let verified = try IOSRevocationEventVerifier.verify(
         eventDict: validEvent,
@@ -192,7 +192,7 @@ import Testing
     let seed = Data(repeating: 0x01, count: 32)
     let master = try IOSMasterIdentity(seed: seed)
     #expect(master.ownerPubkeyB64 == "iojj3XQJ8ZX9UtstPLpdcspnCb8dlBIb83SIAbQPb1w=")
-    #expect(master.walletSecret.hasPrefix("openuu-rk1:"))
+    #expect(master.walletSecret.hasPrefix("rsdesk-rk1:"))
     let reparsed = try IOSMasterIdentity(walletSecret: master.walletSecret)
     #expect(reparsed.seed == seed)
 
@@ -269,7 +269,7 @@ import Testing
         out.append(d)
         return out
     }
-    var transcript = Data("openuu-v2-device-cert:".utf8)
+    var transcript = Data("rsdesk-v2-device-cert:".utf8)
     transcript.append(1)
     var cvBe = certVersion.bigEndian
     transcript.append(Data(bytes: &cvBe, count: 4))

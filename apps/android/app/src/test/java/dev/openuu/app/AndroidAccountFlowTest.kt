@@ -42,7 +42,7 @@ class AndroidAccountFlowTest {
 
     @Test
     fun androidVaultCryptoDecryptsRustCoreGoldenVectorAndRejectsWrongCredId() {
-        val expectedEvalB64 = "rcMeHO8lBgMurVejpaFrjhE+gQW3Y8qFr3eP5a9MMvg="
+        val expectedEvalB64 = "Jzvty2FeNjyXR0wzI2GTgvVg9oUds++snebcg+DBIck="
         assertEquals(
             expectedEvalB64,
             Base64.getEncoder().encodeToString(AndroidVaultCrypto.WEBAUTHN_PRF_EVAL_FIRST),
@@ -57,7 +57,7 @@ class AndroidAccountFlowTest {
             version = 1,
             hkdfSaltB64 = "ERERERERERERERERERERERERERERERERERERERERERE=",
             nonceB64 = "IiIiIiIiIiIiIiIi",
-            ciphertextB64 = "j96T309KDh9ksTCLBK3S6zBWwDb9aoJH5EU1zybuPPJhgyGzbOanyc+Lsgm307a7",
+            ciphertextB64 = "kc6rvP1yJ3JLd5yFpI8Iz2p6FjeCXvheIMYNbbxpLgqH+uPT3bKSlw1joStBJHcP",
         )
 
         val opened = AndroidVaultCrypto.open(
@@ -91,7 +91,7 @@ class AndroidAccountFlowTest {
     @Test
     fun passkeyJsonCodecEmbedsFixedPrfEvalFirstBase64Url() {
         val expectedEvalB64Url = PasskeyJsonCodec.base64UrlNoPad(AndroidVaultCrypto.WEBAUTHN_PRF_EVAL_FIRST)
-        assertEquals("rcMeHO8lBgMurVejpaFrjhE-gQW3Y8qFr3eP5a9MMvg", expectedEvalB64Url)
+        assertEquals("Jzvty2FeNjyXR0wzI2GTgvVg9oUds--snebcg-DBIck", expectedEvalB64Url)
 
         val regJson = PasskeyJsonCodec.buildRegistrationRequestJson(
             rpId = "openuu.example.com",
@@ -149,7 +149,7 @@ class AndroidAccountFlowTest {
                 canBeControlled = true,
                 canControl = true,
                 issuedAtUnix = 1733280000L,
-                ownerSigB64 = "CXIGPPIMpQGcHvCqQKb3GQx3X/i9UJqT4yORUA2pnlqeIBksf1WBEgA0dLBYPHYjI+Ypioh/96lgJDTZECHLCw==",
+                ownerSigB64 = "X6gEhvw++z9H01Fl2jNsfzvZZn1//SAr+a0B2ND/C3ghjJ/+tNBNMKII0j+zh/nzcw3DWFCfWR98QA6ygVSWBw==",
             )
         )
         // Mismatched expectedDeviceId MUST fail (M7)
@@ -168,7 +168,7 @@ class AndroidAccountFlowTest {
                 canBeControlled = true,
                 canControl = true,
                 issuedAtUnix = 1733280000L,
-                ownerSigB64 = "CXIGPPIMpQGcHvCqQKb3GQx3X/i9UJqT4yORUA2pnlqeIBksf1WBEgA0dLBYPHYjI+Ypioh/96lgJDTZECHLCw==",
+                ownerSigB64 = "X6gEhvw++z9H01Fl2jNsfzvZZn1//SAr+a0B2ND/C3ghjJ/+tNBNMKII0j+zh/nzcw3DWFCfWR98QA6ygVSWBw==",
             )
         )
 
@@ -181,7 +181,7 @@ class AndroidAccountFlowTest {
                 expectedOwnerPubkeyB64 = ownerPkB64,
                 revokedDeviceId = "dev_revoked_golden",
                 revokedAtUnix = 1733280500L,
-                ownerSigB64 = "/X04rSP0OIqI6T4u+gVkTVXJbWNi8p7A4Uu7tcqrXdoVxBOaqyV+lwYGVJ8/7z9mkTH2uUKd90r0w0zY7kH6BQ==",
+                ownerSigB64 = "9s/AM/BQFs/N3asYlfNO/bzBApSu/eifF+Bk0yJycnude/7qaf9zAHtJyVqpKVlcaN7PxNT/x6T+gAEn4lIMBQ==",
             )
         )
         assertTrue(
@@ -192,7 +192,7 @@ class AndroidAccountFlowTest {
                 expectedOwnerPubkeyB64 = ownerPkB64,
                 revokedDeviceId = "dev_victim_android",
                 revokedAtUnix = 1733280500L,
-                ownerSigB64 = "/X04rSP0OIqI6T4u+gVkTVXJbWNi8p7A4Uu7tcqrXdoVxBOaqyV+lwYGVJ8/7z9mkTH2uUKd90r0w0zY7kH6BQ==",
+                ownerSigB64 = "9s/AM/BQFs/N3asYlfNO/bzBApSu/eifF+Bk0yJycnude/7qaf9zAHtJyVqpKVlcaN7PxNT/x6T+gAEn4lIMBQ==",
             )
         )
 
@@ -200,7 +200,7 @@ class AndroidAccountFlowTest {
         val seed = ByteArray(32) { 0x01 }
         val master = AndroidMasterIdentity.fromSeed(seed)
         assertEquals(ownerPkB64, master.ownerPubkeyB64)
-        assertTrue(master.walletSecret.startsWith("openuu-rk1:"))
+        assertTrue(master.walletSecret.startsWith("rsdesk-rk1:"))
         assertArrayEquals(seed, AndroidMasterIdentity.fromWalletSecret(master.walletSecret).seed)
         val revSig = master.signRevocationEvent(seq = 1L, revokedDeviceId = "dev_old", revokedAtUnix = 1733280999L)
         assertTrue(

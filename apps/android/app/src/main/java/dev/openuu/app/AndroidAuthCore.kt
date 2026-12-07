@@ -91,11 +91,15 @@ data class ParsedPairingQr(
 )
 
 object AndroidAuthCore {
-    private const val WALLET_PREFIX = "openuu-rk1:"
-    // Pre-rename wallet secrets carry this prefix and must still import.
-    private const val LEGACY_WALLET_PREFIX = "rsdesk-rk1:"
-    private const val HOST_HANDSHAKE_DOMAIN = "openuu-v1-host-handshake:"
-    private const val DEVICE_AUTH_DOMAIN = "openuu-v1-device-auth:"
+    // The wallet prefix is a frozen wire value: secrets exported before the
+    // rebrand carry it, and a recovery key must never be invalidated by a
+    // rebrand.
+    private const val WALLET_PREFIX = "rsdesk-rk1:"
+    // The renamed prefix is also accepted, so a secret produced by a build
+    // between the rename and the wire-format freeze still imports.
+    private const val RENAMED_WALLET_PREFIX = "openuu-rk1:"
+    private const val HOST_HANDSHAKE_DOMAIN = "rsdesk-v1-host-handshake:"
+    private const val DEVICE_AUTH_DOMAIN = "rsdesk-v1-device-auth:"
 
     fun createWalletSecret(): String {
         val gen = Ed25519KeyPairGenerator()
@@ -110,7 +114,7 @@ object AndroidAuthCore {
         val trimmed = secret.trim()
         val matched = when {
             trimmed.startsWith(WALLET_PREFIX) -> WALLET_PREFIX
-            trimmed.startsWith(LEGACY_WALLET_PREFIX) -> LEGACY_WALLET_PREFIX
+            trimmed.startsWith(RENAMED_WALLET_PREFIX) -> RENAMED_WALLET_PREFIX
             else -> throw IllegalArgumentException("恢复密钥格式无效")
         }
         val rawPart = trimmed.substring(matched.length)
@@ -172,8 +176,14 @@ object AndroidAuthCore {
 
     fun parsePairingQr(uri: String): ParsedPairingQr {
         val trimmed = uri.trim()
-        require(trimmed.startsWith("openuu://pair?")) { "配对二维码格式无效" }
-        val query = trimmed.substring("openuu://pair?".length)
+        // The URI scheme is an interchange format: both the pre-rename and
+        // the current spelling are accepted.
+        val scheme = when {
+            trimmed.startsWith("openuu://pair?") -> "openuu://pair?"
+            trimmed.startsWith("rsdesk://pair?") -> "rsdesk://pair?"
+            else -> throw IllegalArgumentException("配对二维码格式无效")
+        }
+        val query = trimmed.substring(scheme.length)
         val params = LinkedHashMap<String, String>()
         for (pair in query.split('&')) {
             val eq = pair.indexOf('=')
@@ -314,12 +324,14 @@ data class AndroidEncryptedMasterVault(
 )
 
 object AndroidVaultCrypto {
-    const val PRF_EVAL_INPUT_LABEL = "openuu-v2-webauthn-prf-eval-v1"
-    private val VAULT_HKDF_INFO = "openuu-v2-vault-wrap".toByteArray(StandardCharsets.UTF_8)
-    private val VAULT_AAD_PREFIX = "openuu-v2-vault-aad:".toByteArray(StandardCharsets.UTF_8)
-    // Pre-rename labels: vaults sealed before the rebrand use these.
-    private val LEGACY_VAULT_HKDF_INFO = "rsdesk-v2-vault-wrap".toByteArray(StandardCharsets.UTF_8)
-    private val LEGACY_VAULT_AAD_PREFIX = "rsdesk-v2-vault-aad:".toByteArray(StandardCharsets.UTF_8)
+    // Frozen wire labels: vaults sealed before the rebrand use these.
+    const val PRF_EVAL_INPUT_LABEL = "rsdesk-v2-webauthn-prf-eval-v1"
+    private val VAULT_HKDF_INFO = "rsdesk-v2-vault-wrap".toByteArray(StandardCharsets.UTF_8)
+    private val VAULT_AAD_PREFIX = "rsdesk-v2-vault-aad:".toByteArray(StandardCharsets.UTF_8)
+    // Renamed labels: vaults sealed by a build between the rename and the
+    // wire-format freeze use these.
+    private val RENAMED_VAULT_HKDF_INFO = "openuu-v2-vault-wrap".toByteArray(StandardCharsets.UTF_8)
+    private val RENAMED_VAULT_AAD_PREFIX = "openuu-v2-vault-aad:".toByteArray(StandardCharsets.UTF_8)
     private const val GCM_TAG_BITS = 128
 
     val WEBAUTHN_PRF_EVAL_FIRST: ByteArray =
@@ -396,9 +408,10 @@ object AndroidVaultCrypto {
             "vaultDecryptFailed"
         }
 
-        // Vaults sealed before the rebrand use the legacy HKDF/AAD labels;
-        // try the current format first, then the legacy one.
-        val labelSets = listOf(VAULT_HKDF_INFO to VAULT_AAD_PREFIX, LEGACY_VAULT_HKDF_INFO to LEGACY_VAULT_AAD_PREFIX)
+        // The vault labels are frozen wire values; the renamed variant is
+        // also accepted, so a vault written by a build between the rename
+        // and the freeze still opens.
+        val labelSets = listOf(VAULT_HKDF_INFO to VAULT_AAD_PREFIX, RENAMED_VAULT_HKDF_INFO to RENAMED_VAULT_AAD_PREFIX)
         for ((hkdfInfo, aadPrefix) in labelSets) {
             val key = hkdfSha256Derive32(prfOutputFirst, saltBytes, hkdfInfo)
             val aad = buildAad(ownerPubkey, credId, aadPrefix)
@@ -590,7 +603,7 @@ object AndroidDeviceCertVerifier {
         canBeControlled: Boolean,
         canControl: Boolean,
         issuedAtUnix: Long,
-        domain: String = "openuu-v2-device-cert:",
+        domain: String = "rsdesk-v2-device-cert:",
     ): ByteArray {
         val transcript = ByteArrayOutputStream(256)
         transcript.write(domain.toByteArray(StandardCharsets.UTF_8))
@@ -647,9 +660,10 @@ object AndroidDeviceCertVerifier {
         val sigRaw = runCatching { Base64.getDecoder().decode(ownerSigB64) }.getOrNull() ?: return false
         if (ownerPkRaw.size != 32 || sigRaw.size != 64) return false
 
-        // Certificates signed before the rebrand use the legacy transcript
-        // domain; accept both so upgraded clients still trust known hosts.
-        val domains = listOf("openuu-v2-device-cert:", "rsdesk-v2-device-cert:")
+        // The transcript domain is a frozen wire value; the renamed variant
+        // is also accepted, so a certificate written by a build between the
+        // rename and the freeze still verifies.
+        val domains = listOf("rsdesk-v2-device-cert:", "openuu-v2-device-cert:")
         val transcripts = domains.map { domain ->
             canonicalTranscript(
                 version = version,
@@ -686,7 +700,7 @@ object AndroidRevocationEventVerifier {
         ownerPubkeyB64: String,
         revokedDeviceId: String,
         revokedAtUnix: Long,
-        domain: String = "openuu-v2-revoke:",
+        domain: String = "rsdesk-v2-revoke:",
     ): ByteArray {
         val out = ByteArrayOutputStream(160)
         out.write(domain.toByteArray(StandardCharsets.UTF_8))
@@ -713,9 +727,10 @@ object AndroidRevocationEventVerifier {
         val ownerPkRaw = runCatching { Base64.getDecoder().decode(ownerPubkeyB64) }.getOrNull() ?: return false
         val sigRaw = runCatching { Base64.getDecoder().decode(ownerSigB64) }.getOrNull() ?: return false
         if (ownerPkRaw.size != 32 || sigRaw.size != 64) return false
-        // Revocation events signed before the rebrand use the legacy transcript
-        // domain; accept both so upgraded clients still process them.
-        val transcripts = listOf("openuu-v2-revoke:", "rsdesk-v2-revoke:").map { domain ->
+        // The transcript domain is a frozen wire value; the renamed variant
+        // is also accepted, so a revocation event written by a build between
+        // the rename and the freeze still verifies.
+        val transcripts = listOf("rsdesk-v2-revoke:", "openuu-v2-revoke:").map { domain ->
             canonicalTranscript(version, seq, ownerPubkeyB64, revokedDeviceId, revokedAtUnix, domain)
         }
         return runCatching {
@@ -738,7 +753,7 @@ class AndroidMasterIdentity private constructor(val seed: ByteArray) {
 
     val ownerId: String by lazy {
         val md = MessageDigest.getInstance("SHA-256")
-        md.update("openuu-owner-v1:".toByteArray(StandardCharsets.UTF_8))
+        md.update("rsdesk-owner-v1:".toByteArray(StandardCharsets.UTF_8))
         md.update(publicKeyRaw)
         val digest = md.digest()
         val sb = StringBuilder(32)
@@ -761,12 +776,12 @@ class AndroidMasterIdentity private constructor(val seed: ByteArray) {
     }
 
     fun signPasskeyBind(challengeId: String, credIdB64Url: String): String {
-        val msg = "openuu-v2-passkey-bind:$challengeId:$credIdB64Url".toByteArray(StandardCharsets.UTF_8)
+        val msg = "rsdesk-v2-passkey-bind:$challengeId:$credIdB64Url".toByteArray(StandardCharsets.UTF_8)
         return Base64.getEncoder().encodeToString(sign(msg))
     }
 
     fun signPasskeyAdmin(action: String, target: String, timestampUnix: Long): String {
-        val msg = "openuu-v2-passkey-admin:$action:$target:$timestampUnix".toByteArray(StandardCharsets.UTF_8)
+        val msg = "rsdesk-v2-passkey-admin:$action:$target:$timestampUnix".toByteArray(StandardCharsets.UTF_8)
         return Base64.getEncoder().encodeToString(sign(msg))
     }
 
@@ -805,9 +820,10 @@ class AndroidMasterIdentity private constructor(val seed: ByteArray) {
     }
 
     companion object {
-        const val WALLET_PREFIX = "openuu-rk1:"
-        /** Pre-rename wallet secrets carry this prefix and must still import. */
-        const val LEGACY_WALLET_PREFIX = "rsdesk-rk1:"
+        /** The wallet prefix is a frozen wire value: secrets exported before the rebrand carry it. */
+        const val WALLET_PREFIX = "rsdesk-rk1:"
+        /** The renamed prefix is also accepted, so a secret produced by a build between the rename and the freeze still imports. */
+        const val RENAMED_WALLET_PREFIX = "openuu-rk1:"
 
         fun generate(): AndroidMasterIdentity {
             val seed = ByteArray(32).also { SecureRandom().nextBytes(it) }
@@ -823,7 +839,7 @@ class AndroidMasterIdentity private constructor(val seed: ByteArray) {
             val trimmed = secret.trim()
             val matched = when {
                 trimmed.startsWith(WALLET_PREFIX) -> WALLET_PREFIX
-                trimmed.startsWith(LEGACY_WALLET_PREFIX) -> LEGACY_WALLET_PREFIX
+                trimmed.startsWith(RENAMED_WALLET_PREFIX) -> RENAMED_WALLET_PREFIX
                 else -> throw IllegalArgumentException("invalidWalletSecret")
             }
             val body = trimmed.substring(matched.length)
@@ -848,7 +864,7 @@ data class ParsedQrEnrollmentUri(
 )
 
 object AndroidQrEnrollmentCrypto {
-    private val QR_HKDF_INFO = "openuu-v2-qr-enroll-v1".toByteArray(StandardCharsets.UTF_8)
+    private val QR_HKDF_INFO = "rsdesk-v2-qr-enroll-v1".toByteArray(StandardCharsets.UTF_8)
     private const val GCM_TAG_BITS = 128
 
     fun generateX25519Secret(): ByteArray =
@@ -922,13 +938,19 @@ object AndroidQrEnrollmentCrypto {
     fun buildUri(signalUrl: String, slotId: String, ephemeralSecret: ByteArray): String {
         val sigEnc = URLEncoder.encode(signalUrl, StandardCharsets.UTF_8.name())
         val slotEnc = URLEncoder.encode(slotId, StandardCharsets.UTF_8.name())
-        return "openuu://enroll?sig=$sigEnc&slot=$slotEnc&k=${PasskeyJsonCodec.base64UrlNoPad(ephemeralSecret)}"
+        return "rsdesk://enroll?sig=$sigEnc&slot=$slotEnc&k=${PasskeyJsonCodec.base64UrlNoPad(ephemeralSecret)}"
     }
 
     fun parseUri(uri: String): ParsedQrEnrollmentUri {
         val trimmed = uri.trim()
-        require(trimmed.startsWith("openuu://enroll?")) { "无效的加入二维码" }
-        val query = trimmed.substring("openuu://enroll?".length)
+        // The URI scheme is an interchange format: it keeps the pre-rename
+        // spelling so a pre-rename peer can scan it, and both spellings parse.
+        val scheme = when {
+            trimmed.startsWith("openuu://enroll?") -> "openuu://enroll?"
+            trimmed.startsWith("rsdesk://enroll?") -> "rsdesk://enroll?"
+            else -> throw IllegalArgumentException("无效的加入二维码")
+        }
+        val query = trimmed.substring(scheme.length)
         val params = LinkedHashMap<String, String>()
         for (pair in query.split('&')) {
             val eq = pair.indexOf('=')

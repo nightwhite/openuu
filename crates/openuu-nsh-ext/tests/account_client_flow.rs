@@ -63,7 +63,7 @@ async fn account_client_registers_enrolls_renames_streams_presence_and_verifies_
         .unwrap();
     let reg_json: Value = serde_json::from_str(&reg).unwrap();
     let recovery_secret = reg_json["recoverySecret"].as_str().unwrap().to_string();
-    assert!(recovery_secret.starts_with("openuu-rk1:"));
+    assert!(recovery_secret.starts_with("rsdesk-rk1:"));
     let dev_a_id = reg_json["state"]["deviceId"].as_str().unwrap().to_string();
 
     // Second device joins with the same recovery key
@@ -310,7 +310,8 @@ async fn qr_enrollment_transfers_master_identity_e2e_encrypted_and_enrolls_new_d
     let qr_raw = trusted.create_qr_enrollment_session().await.unwrap();
     let qr_json: Value = serde_json::from_str(&qr_raw).unwrap();
     let qr_uri = qr_json["qrUri"].as_str().unwrap().to_string();
-    assert!(qr_uri.starts_with("openuu://enroll?"));
+    // The scheme keeps its pre-rename spelling so a pre-rename peer can scan it.
+    assert!(qr_uri.starts_with("rsdesk://enroll?"));
 
     // Brand-new device scans/pastes QR URI -> decrypts E2E envelope -> enrolls itself under same owner_id!
     let new_dev = AccountClient::new_for_test(dir_new.clone());

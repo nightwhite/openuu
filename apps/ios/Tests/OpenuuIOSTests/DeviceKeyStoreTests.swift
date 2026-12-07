@@ -46,8 +46,8 @@ import Testing
 @Test func deviceAuthTranscriptAndHostHandshakeVerificationMatchRustCore() throws {
     let nonce = Data(repeating: 0x42, count: 32)
     let payload = OpenuuCryptoTranscript.deviceAuthPayload(deviceId: "iphone-1", nonce: nonce)
-    #expect(payload.starts(with: Data("openuu-v1-device-auth:iphone-1".utf8)))
-    #expect(payload.count == "openuu-v1-device-auth:iphone-1".utf8.count + 32)
+    #expect(payload.starts(with: Data("rsdesk-v1-device-auth:iphone-1".utf8)))
+    #expect(payload.count == "rsdesk-v1-device-auth:iphone-1".utf8.count + 32)
 
     let hostKey = Curve25519.Signing.PrivateKey()
     let hsTranscript = OpenuuCryptoTranscript.hostHandshakePayload(nonce: nonce, controllerId: "iphone-1")
@@ -76,7 +76,7 @@ import Testing
 
 @Test func pairingUriAndWalletSecretRoundtrip() throws {
     let secret = OpenuuWalletCodec.createSecret()
-    #expect(secret.hasPrefix("openuu-rk1:"))
+    #expect(secret.hasPrefix("rsdesk-rk1:"))
     let pubB64 = try OpenuuWalletCodec.importSecret(secret)
     #expect(Data(base64Encoded: pubB64)?.count == 32)
 

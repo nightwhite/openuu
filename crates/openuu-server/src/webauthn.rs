@@ -17,6 +17,8 @@ const APPLE_BUNDLE_ID: &str = ".dev.openuu.app";
 const LEGACY_APPLE_BUNDLE_ID: &str = ".dev.rsdesk.app";
 /// Current Android application id.
 const ANDROID_PACKAGE_NAME: &str = "dev.openuu.app";
+/// Pre-rename Android application id (the default when none is configured).
+const LEGACY_ANDROID_PACKAGE_NAME: &str = "dev.rsdesk.app";
 
 #[derive(Debug, Clone, Default)]
 pub struct WebAuthnConfig {
@@ -253,7 +255,11 @@ impl WebAuthnVerifier {
         // Same as for the AASA: keep the configured package (so a not-yet
         // upgraded build keeps working) and always add the rebranded one.
         let mut packages: Vec<String> = Vec::new();
-        if !configured.is_empty() {
+        if configured.is_empty() {
+            // Unconfigured used to mean the pre-rename default package, so it
+            // stays associated next to the rebranded one.
+            packages.push(LEGACY_ANDROID_PACKAGE_NAME.to_string());
+        } else {
             packages.push(configured.to_string());
         }
         if !packages.iter().any(|p| p == ANDROID_PACKAGE_NAME) {

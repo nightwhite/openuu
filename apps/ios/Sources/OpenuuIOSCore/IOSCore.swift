@@ -82,14 +82,14 @@ public enum P256SpkiCodec {
 
 public enum OpenuuCryptoTranscript {
     public static func deviceAuthPayload(deviceId: String, nonce: Data) -> Data {
-        var buf = Data("openuu-v1-device-auth:".utf8)
+        var buf = Data("rsdesk-v1-device-auth:".utf8)
         buf.append(Data(deviceId.utf8))
         buf.append(nonce)
         return buf
     }
 
     public static func hostHandshakePayload(nonce: Data, controllerId: String) -> Data {
-        var buf = Data("openuu-v1-host-handshake:".utf8)
+        var buf = Data("rsdesk-v1-host-handshake:".utf8)
         buf.append(Data(controllerId.utf8))
         buf.append(0x3A)
         buf.append(nonce)
@@ -127,9 +127,13 @@ public enum OpenuuWalletError: Error, Equatable, Sendable {
 }
 
 public enum OpenuuWalletCodec {
-    private static let prefix = "openuu-rk1:"
-    // Pre-rename wallet secrets carry this prefix and must still import.
-    private static let legacyPrefix = "rsdesk-rk1:"
+    // The wallet prefix is a frozen wire value: secrets exported before the
+    // rebrand carry it, and a recovery key must never be invalidated by a
+    // rebrand.
+    private static let prefix = "rsdesk-rk1:"
+    // The renamed prefix is also accepted, so a secret produced by a build
+    // between the rename and the wire-format freeze still imports.
+    private static let renamedPrefix = "openuu-rk1:"
 
     public static func createSecret() -> String {
         let priv = Curve25519.Signing.PrivateKey()
@@ -144,7 +148,7 @@ public enum OpenuuWalletCodec {
     public static func importSecret(_ secret: String) throws -> String {
         let trimmed = secret.trimmingCharacters(in: .whitespacesAndNewlines)
         let matched = trimmed.hasPrefix(prefix) ? prefix
-            : (trimmed.hasPrefix(legacyPrefix) ? legacyPrefix : nil)
+            : (trimmed.hasPrefix(renamedPrefix) ? renamedPrefix : nil)
         guard let matched else { throw OpenuuWalletError.invalidSecret }
         var b64 = String(trimmed.dropFirst(matched.count))
             .replacingOccurrences(of: "-", with: "+")
@@ -175,7 +179,9 @@ public enum OpenuuPairingUriError: Error, Equatable, Sendable {
 public enum OpenuuPairingUriParser {
     public static func parse(_ uri: String) throws -> OpenuuParsedPairing {
         let trimmed = uri.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard trimmed.hasPrefix("openuu://pair?"),
+        // The URI scheme is an interchange format: both the pre-rename and
+        // the current spelling are accepted.
+        guard trimmed.hasPrefix("openuu://pair?") || trimmed.hasPrefix("rsdesk://pair?"),
               let comps = URLComponents(string: trimmed),
               let items = comps.queryItems else {
             throw OpenuuPairingUriError.invalidUri

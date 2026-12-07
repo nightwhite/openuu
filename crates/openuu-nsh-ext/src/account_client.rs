@@ -1057,7 +1057,7 @@ impl AccountClient {
             .ok_or_else(|| "missing slot_id".to_string())?;
         let expires_at = resp["expires_at"].as_i64().unwrap_or(now_unix() + 120);
         let qr_uri = format!(
-            "openuu://enroll?sig={}&slot={}&k={}",
+            "rsdesk://enroll?sig={}&slot={}&k={}",
             percent_encode(&state.signal_url),
             percent_encode(slot_id),
             URL_SAFE_NO_PAD.encode(ephemeral_secret),
@@ -1075,9 +1075,12 @@ impl AccountClient {
         qr_uri: &str,
         device_name: &str,
     ) -> Result<String, String> {
-        let query = qr_uri
-            .trim()
+        // The URI scheme is an interchange format: it keeps the pre-rename
+        // spelling so a pre-rename peer can scan it, and both spellings parse.
+        let trimmed = qr_uri.trim();
+        let query = trimmed
             .strip_prefix("openuu://enroll?")
+            .or_else(|| trimmed.strip_prefix("rsdesk://enroll?"))
             .ok_or_else(|| "无效的加入二维码".to_string())?;
         let mut sig_url = None;
         let mut slot_id = None;

@@ -28,6 +28,10 @@
                 <category android:name="android.intent.category.DEFAULT" />
                 <category android:name="android.intent.category.BROWSABLE" />
                 <data android:scheme="openuu" />
+                <!-- The pre-rename scheme stays registered so links and
+                     pairing QRs produced by a not-yet-upgraded build still
+                     open the app. -->
+                <data android:scheme="rsdesk" />
             </intent-filter>
         </activity>
     </application>

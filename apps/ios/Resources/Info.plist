@@ -26,6 +26,9 @@
       <key>CFBundleURLSchemes</key>
       <array>
         <string>openuu</string>
+        <!-- The pre-rename scheme stays registered so links and pairing
+             QRs produced by a not-yet-upgraded build still open the app. -->
+        <string>rsdesk</string>
       </array>
     </dict>
   </array>

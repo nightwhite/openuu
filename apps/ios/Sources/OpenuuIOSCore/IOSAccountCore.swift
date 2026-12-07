@@ -133,12 +133,14 @@ public enum IOSMasterVaultCryptoError: Error, Equatable, Sendable {
 }
 
 public enum IOSMasterVaultCrypto {
-    public static let prfEvalInputLabel = "openuu-v2-webauthn-prf-eval-v1"
-    public static let vaultHkdfInfo = Data("openuu-v2-vault-wrap".utf8)
-    public static let vaultAadPrefix = Data("openuu-v2-vault-aad:".utf8)
-    // Pre-rename labels: vaults sealed before the rebrand use these.
-    public static let legacyVaultHkdfInfo = Data("rsdesk-v2-vault-wrap".utf8)
-    public static let legacyVaultAadPrefix = Data("rsdesk-v2-vault-aad:".utf8)
+    // Frozen wire labels: vaults sealed before the rebrand use these.
+    public static let prfEvalInputLabel = "rsdesk-v2-webauthn-prf-eval-v1"
+    public static let vaultHkdfInfo = Data("rsdesk-v2-vault-wrap".utf8)
+    public static let vaultAadPrefix = Data("rsdesk-v2-vault-aad:".utf8)
+    // Renamed labels: vaults sealed by a build between the rename and the
+    // wire-format freeze use these.
+    public static let renamedVaultHkdfInfo = Data("openuu-v2-vault-wrap".utf8)
+    public static let renamedVaultAadPrefix = Data("openuu-v2-vault-aad:".utf8)
 
     public static var webauthnPrfEvalFirst: Data {
         Data(SHA256.hash(data: Data(prfEvalInputLabel.utf8)))
@@ -230,11 +232,12 @@ public enum IOSMasterVaultCrypto {
         }
         let ciphertext = combined.prefix(combined.count - 16)
         let tag = combined.suffix(16)
-        // Vaults sealed before the rebrand use the legacy HKDF/AAD labels;
-        // try the current format first, then the legacy one.
+        // The vault labels are frozen wire values; the renamed variant is
+        // also accepted, so a vault written by a build between the rename
+        // and the freeze still opens.
         let labelSets: [(info: Data, aadPrefix: Data)] = [
             (vaultHkdfInfo, vaultAadPrefix),
-            (legacyVaultHkdfInfo, legacyVaultAadPrefix),
+            (renamedVaultHkdfInfo, renamedVaultAadPrefix),
         ]
         guard let gcmNonce = try? AES.GCM.Nonce(data: nonceBytes),
               let box = try? AES.GCM.SealedBox(nonce: gcmNonce, ciphertext: ciphertext, tag: tag) else {
@@ -441,9 +444,10 @@ public enum IOSDeviceCertVerifier {
         }
 
         let ownerKey = try Curve25519.Signing.PublicKey(rawRepresentation: ownerPkRaw)
-        // Certificates signed before the rebrand use the legacy transcript
-        // domain; accept both so upgraded clients still trust known hosts.
-        let domains = ["openuu-v2-device-cert:", "rsdesk-v2-device-cert:"]
+        // The transcript domain is a frozen wire value; the renamed variant
+        // is also accepted, so a certificate written by a build between the
+        // rename and the freeze still verifies.
+        let domains = ["rsdesk-v2-device-cert:", "openuu-v2-device-cert:"]
         guard domains.contains(where: { ownerKey.isValidSignature(sigRaw, for: transcript(domain: $0)) }) else {
             throw IOSMasterVaultCryptoError.decryptFailed
         }
@@ -458,8 +462,9 @@ public struct IOSVerifiedRevocationEvent: Equatable, Sendable {
 }
 
 public enum IOSRevocationEventVerifier {
-    /// Pre-rename revocation events were signed over the legacy domain.
-    public static let legacyRevocationDomain = "rsdesk-v2-revoke:"
+    /// The renamed transcript domain, accepted for events written by a build
+    /// between the rename and the wire-format freeze.
+    public static let renamedRevocationDomain = "openuu-v2-revoke:"
 
     public static func canonicalTranscript(
         version: UInt8,
@@ -467,7 +472,7 @@ public enum IOSRevocationEventVerifier {
         ownerPubkeyB64: String,
         revokedDeviceId: String,
         revokedAtUnix: Int64,
-        domain: String = "openuu-v2-revoke:"
+        domain: String = "rsdesk-v2-revoke:"
     ) -> Data {
         var transcript = Data(domain.utf8)
         transcript.append(version)
@@ -508,18 +513,19 @@ public enum IOSRevocationEventVerifier {
             revokedAtUnix: revokedAt
         )
         let ownerKey = try Curve25519.Signing.PublicKey(rawRepresentation: ownerPkRaw)
-        // Revocation events signed before the rebrand use the legacy transcript
-        // domain; accept both so upgraded clients still process them.
-        let legacyTranscript = IOSRevocationEventVerifier.canonicalTranscript(
+        // The transcript domain is a frozen wire value; the renamed variant
+        // is also accepted, so a revocation event written by a build between
+        // the rename and the freeze still verifies.
+        let renamedTranscript = IOSRevocationEventVerifier.canonicalTranscript(
             version: 1,
             seq: seq,
             ownerPubkeyB64: ownerPkB64,
             revokedDeviceId: revokedDeviceId,
             revokedAtUnix: revokedAt,
-            domain: IOSRevocationEventVerifier.legacyRevocationDomain
+            domain: IOSRevocationEventVerifier.renamedRevocationDomain
         )
         guard ownerKey.isValidSignature(sigRaw, for: transcript)
-            || ownerKey.isValidSignature(sigRaw, for: legacyTranscript)
+            || ownerKey.isValidSignature(sigRaw, for: renamedTranscript)
         else {
             throw IOSMasterVaultCryptoError.decryptFailed
         }
@@ -532,9 +538,13 @@ public enum IOSRevocationEventVerifier {
 }
 
 public struct IOSMasterIdentity: Sendable {
-    public static let walletSecretPrefix = "openuu-rk1:"
-    /// Pre-rename wallet secrets carry this prefix and must still import.
-    public static let legacyWalletSecretPrefix = "rsdesk-rk1:"
+    /// The wallet prefix is a frozen wire value: secrets exported before the
+    /// rebrand carry it, and a recovery key must never be invalidated by a
+    /// rebrand.
+    public static let walletSecretPrefix = "rsdesk-rk1:"
+    /// The renamed prefix is also accepted, so a secret produced by a build
+    /// between the rename and the wire-format freeze still imports.
+    public static let renamedWalletSecretPrefix = "openuu-rk1:"
     public let seed: Data
     private let signingKey: Curve25519.Signing.PrivateKey
 
@@ -552,7 +562,7 @@ public struct IOSMasterIdentity: Sendable {
     public init(walletSecret: String) throws {
         let trimmed = walletSecret.trimmingCharacters(in: .whitespacesAndNewlines)
         let matched = trimmed.hasPrefix(Self.walletSecretPrefix) ? Self.walletSecretPrefix
-            : (trimmed.hasPrefix(Self.legacyWalletSecretPrefix) ? Self.legacyWalletSecretPrefix : nil)
+            : (trimmed.hasPrefix(Self.renamedWalletSecretPrefix) ? Self.renamedWalletSecretPrefix : nil)
         guard let matched else {
             throw IOSMasterVaultCryptoError.invalidInputLength
         }
@@ -568,7 +578,7 @@ public struct IOSMasterIdentity: Sendable {
     public var walletSecret: String { Self.walletSecretPrefix + IOSBase64UrlCodec.encodeNoPad(seed) }
 
     public var ownerId: String {
-        var msg = Data("openuu-owner-v1:".utf8)
+        var msg = Data("rsdesk-owner-v1:".utf8)
         msg.append(publicKeyRaw)
         let digest = Data(SHA256.hash(data: msg))
         return digest.prefix(16).map { String(format: "%02x", $0) }.joined()
@@ -587,12 +597,12 @@ public struct IOSMasterIdentity: Sendable {
     }
 
     public func signPasskeyBind(challengeId: String, credIdB64Url: String) throws -> String {
-        let msg = Data("openuu-v2-passkey-bind:\(challengeId):\(credIdB64Url)".utf8)
+        let msg = Data("rsdesk-v2-passkey-bind:\(challengeId):\(credIdB64Url)".utf8)
         return try sign(msg).base64EncodedString()
     }
 
     public func signPasskeyAdmin(action: String, target: String, timestampUnix: Int64) throws -> String {
-        let msg = Data("openuu-v2-passkey-admin:\(action):\(target):\(timestampUnix)".utf8)
+        let msg = Data("rsdesk-v2-passkey-admin:\(action):\(target):\(timestampUnix)".utf8)
         return try sign(msg).base64EncodedString()
     }
 
@@ -603,7 +613,7 @@ public struct IOSMasterIdentity: Sendable {
         platform: String,
         issuedAtUnix: Int64
     ) throws -> [String: Any] {
-        var transcript = Data("openuu-v2-device-cert:".utf8)
+        var transcript = Data("rsdesk-v2-device-cert:".utf8)
         transcript.append(1)
         var cvBe = certVersion.bigEndian
         transcript.append(Data(bytes: &cvBe, count: 4))
@@ -685,7 +695,7 @@ public struct IOSMasterIdentity: Sendable {
 }
 
 public enum IOSQrEnrollmentCrypto {
-    private static let hkdfInfo = Data("openuu-v2-qr-enroll-v1".utf8)
+    private static let hkdfInfo = Data("rsdesk-v2-qr-enroll-v1".utf8)
 
     public static func seal(
         masterSeed: Data,
@@ -758,15 +768,19 @@ public enum IOSQrEnrollmentCrypto {
         allowed.insert(charactersIn: "-_.~")
         let sigEnc = signalUrl.addingPercentEncoding(withAllowedCharacters: allowed) ?? signalUrl
         let slotEnc = slotId.addingPercentEncoding(withAllowedCharacters: allowed) ?? slotId
-        return "openuu://enroll?sig=\(sigEnc)&slot=\(slotEnc)&k=\(IOSBase64UrlCodec.encodeNoPad(ephemeralSecret))"
+        return "rsdesk://enroll?sig=\(sigEnc)&slot=\(slotEnc)&k=\(IOSBase64UrlCodec.encodeNoPad(ephemeralSecret))"
     }
 
     public static func parseUri(_ uri: String) throws -> (signalUrl: String, slotId: String, ephemeralSecret: Data) {
         let trimmed = uri.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard trimmed.hasPrefix("openuu://enroll?") else {
+        // The URI scheme is an interchange format: it keeps the pre-rename
+        // spelling so a pre-rename peer can scan it, and both spellings parse.
+        let scheme = trimmed.hasPrefix("openuu://enroll?") ? "openuu://enroll?"
+            : (trimmed.hasPrefix("rsdesk://enroll?") ? "rsdesk://enroll?" : nil)
+        guard let scheme else {
             throw IOSMasterVaultCryptoError.invalidInputLength
         }
-        let query = String(trimmed.dropFirst("openuu://enroll?".count))
+        let query = String(trimmed.dropFirst(scheme.count))
         var params: [String: String] = [:]
         for pair in query.split(separator: "&") {
             let parts = pair.split(separator: "=", maxSplits: 1)

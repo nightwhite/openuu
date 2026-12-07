@@ -63,7 +63,8 @@ impl OpenuuAuth {
         Ok(STANDARD.encode(master.public_key_bytes()))
     }
 
-    /// Parses an `openuu://pair?...` QR code URI into JSON pairing details.
+    /// Parses a pairing QR code URI (`openuu://pair?...` or the pre-rename
+    /// `rsdesk://pair?...`) into JSON pairing details.
     pub fn parse_pairing_qr(uri: String) -> Result<String, String> {
         let token = PairingToken::parse_qr_uri(&uri).map_err(|e| e.to_string())?;
         let pinned = PinnedHost::from_pubkey(token.host_pubkey);

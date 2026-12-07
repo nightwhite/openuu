@@ -12,24 +12,24 @@ use x25519_dalek::{PublicKey as X25519PublicKey, StaticSecret as X25519StaticSec
 use crate::auth::{DeviceSubkeyVerifyingKey, MasterIdentity};
 use crate::protocol::DevicePlatform;
 
-pub const OWNER_ID_DOMAIN: &[u8] = b"openuu-owner-v1:";
-pub const WEBAUTHN_PRF_EVAL_INPUT_LABEL: &[u8] = b"openuu-v2-webauthn-prf-eval-v1";
-pub const VAULT_HKDF_INFO: &[u8] = b"openuu-v2-vault-wrap";
-pub const VAULT_AAD_PREFIX: &[u8] = b"openuu-v2-vault-aad:";
-pub const QR_ENROLL_HKDF_INFO: &[u8] = b"openuu-v2-qr-enroll-v1";
-pub const DEVICE_CERT_DOMAIN: &[u8] = b"openuu-v2-device-cert:";
-pub const REVOKE_EVENT_DOMAIN: &[u8] = b"openuu-v2-revoke:";
-pub const PASSKEY_BIND_DOMAIN: &[u8] = b"openuu-v2-passkey-bind:";
-pub const PASSKEY_ADMIN_DOMAIN: &[u8] = b"openuu-v2-passkey-admin:";
+pub const OWNER_ID_DOMAIN: &[u8] = b"rsdesk-owner-v1:";
+pub const WEBAUTHN_PRF_EVAL_INPUT_LABEL: &[u8] = b"rsdesk-v2-webauthn-prf-eval-v1";
+pub const VAULT_HKDF_INFO: &[u8] = b"rsdesk-v2-vault-wrap";
+pub const VAULT_AAD_PREFIX: &[u8] = b"rsdesk-v2-vault-aad:";
+pub const QR_ENROLL_HKDF_INFO: &[u8] = b"rsdesk-v2-qr-enroll-v1";
+pub const DEVICE_CERT_DOMAIN: &[u8] = b"rsdesk-v2-device-cert:";
+pub const REVOKE_EVENT_DOMAIN: &[u8] = b"rsdesk-v2-revoke:";
+pub const PASSKEY_BIND_DOMAIN: &[u8] = b"rsdesk-v2-passkey-bind:";
+pub const PASSKEY_ADMIN_DOMAIN: &[u8] = b"rsdesk-v2-passkey-admin:";
 
-// Legacy rsdesk-era protocol domains. Data signed/encrypted before the openuu
-// rebrand used these; verifiers accept both so pre-rename accounts, device
-// certificates, revocations and vaults remain valid after upgrade.
-pub const LEGACY_OWNER_ID_DOMAIN: &[u8] = b"rsdesk-owner-v1:";
-pub const LEGACY_VAULT_HKDF_INFO: &[u8] = b"rsdesk-v2-vault-wrap";
-pub const LEGACY_VAULT_AAD_PREFIX: &[u8] = b"rsdesk-v2-vault-aad:";
-pub const LEGACY_DEVICE_CERT_DOMAIN: &[u8] = b"rsdesk-v2-device-cert:";
-pub const LEGACY_REVOKE_EVENT_DOMAIN: &[u8] = b"rsdesk-v2-revoke:";
+// The protocol domains are frozen wire values: the pre-rename labels are what
+// the code signs with, and the renamed variants below are still accepted so
+// data written by a build between the rename and the freeze stays valid.
+pub const RENAMED_OWNER_ID_DOMAIN: &[u8] = b"openuu-owner-v1:";
+pub const RENAMED_VAULT_HKDF_INFO: &[u8] = b"openuu-v2-vault-wrap";
+pub const RENAMED_VAULT_AAD_PREFIX: &[u8] = b"openuu-v2-vault-aad:";
+pub const RENAMED_DEVICE_CERT_DOMAIN: &[u8] = b"openuu-v2-device-cert:";
+pub const RENAMED_REVOKE_EVENT_DOMAIN: &[u8] = b"openuu-v2-revoke:";
 
 pub fn passkey_bind_transcript(challenge_id: &str, cred_id_b64url: &str) -> Vec<u8> {
     let mut out = Vec::with_capacity(
@@ -129,13 +129,14 @@ impl OwnerId {
         Self::derive_with_domain(OWNER_ID_DOMAIN, pubkey)
     }
 
-    /// Owner id as derived by pre-rename (rsdesk-era) builds. Needed so
-    /// upgraded servers can still look up accounts created before the rebrand.
-    pub fn legacy_from_owner_pubkey(pubkey: &[u8; 32]) -> Self {
-        Self::derive_with_domain(LEGACY_OWNER_ID_DOMAIN, pubkey)
+    /// Owner id as derived by builds that used the renamed domain. Accepted so
+    /// an account written between the rename and the wire-format freeze is
+    /// still found.
+    pub fn renamed_from_owner_pubkey(pubkey: &[u8; 32]) -> Self {
+        Self::derive_with_domain(RENAMED_OWNER_ID_DOMAIN, pubkey)
     }
 
-    /// Owner id derivation shared by the current and the legacy domain, so the
+    /// Owner id derivation shared by the current and the renamed domain, so the
     /// two cannot drift apart.
     fn derive_with_domain(domain: &[u8], pubkey: &[u8; 32]) -> Self {
         let mut hasher = Sha256::new();
@@ -309,9 +310,10 @@ impl DeviceCertificate {
         if MasterIdentity::verify_with_pubkey(expected_owner_pubkey, &transcript, &sig).is_ok() {
             return Ok(());
         }
-        // Pre-rename certificates were signed over the rsdesk domain.
-        let legacy_transcript = self.transcript_with_domain(LEGACY_DEVICE_CERT_DOMAIN);
-        MasterIdentity::verify_with_pubkey(expected_owner_pubkey, &legacy_transcript, &sig)
+        // Fall back to the renamed domain for certificates signed by a build
+        // that ran between the rename and the wire-format freeze.
+        let renamed_transcript = self.transcript_with_domain(RENAMED_DEVICE_CERT_DOMAIN);
+        MasterIdentity::verify_with_pubkey(expected_owner_pubkey, &renamed_transcript, &sig)
             .map_err(|_| AccountError::InvalidSignature)
     }
 }
@@ -380,9 +382,10 @@ impl RevocationEvent {
         if MasterIdentity::verify_with_pubkey(expected_owner_pubkey, &transcript, &sig).is_ok() {
             return Ok(());
         }
-        // Pre-rename revocation events were signed over the rsdesk domain.
-        let legacy_transcript = self.transcript_with_domain(LEGACY_REVOKE_EVENT_DOMAIN);
-        MasterIdentity::verify_with_pubkey(expected_owner_pubkey, &legacy_transcript, &sig)
+        // Fall back to the renamed domain for revocation events signed by a
+        // build that ran between the rename and the wire-format freeze.
+        let renamed_transcript = self.transcript_with_domain(RENAMED_REVOKE_EVENT_DOMAIN);
+        MasterIdentity::verify_with_pubkey(expected_owner_pubkey, &renamed_transcript, &sig)
             .map_err(|_| AccountError::InvalidSignature)
     }
 }
@@ -497,14 +500,14 @@ impl EncryptedMasterVault {
             Ok(pt) => pt,
             Err(_) => {
                 // Pre-rename vaults were sealed with rsdesk-era HKDF info and AAD prefix.
-                let legacy_key = derive_vault_key_with_info(
-                    LEGACY_VAULT_HKDF_INFO,
+                let renamed_key = derive_vault_key_with_info(
+                    RENAMED_VAULT_HKDF_INFO,
                     prf_output_first,
                     &hkdf_salt,
                 )?;
-                let legacy_aad =
-                    vault_aad_with_prefix(LEGACY_VAULT_AAD_PREFIX, owner_pubkey, cred_id);
-                decrypt_with(legacy_key, legacy_aad)?
+                let renamed_aad =
+                    vault_aad_with_prefix(RENAMED_VAULT_AAD_PREFIX, owner_pubkey, cred_id);
+                decrypt_with(renamed_key, renamed_aad)?
             }
         };
         pt.try_into().map_err(|_| AccountError::VaultDecryptFailed)
@@ -647,7 +650,7 @@ mod tests {
 
     #[test]
     fn encrypted_master_vault_uses_fixed_prf_eval_constant_and_binds_cred_id_aad() {
-        let expected_eval: [u8; 32] = Sha256::digest(b"openuu-v2-webauthn-prf-eval-v1").into();
+        let expected_eval: [u8; 32] = Sha256::digest(b"rsdesk-v2-webauthn-prf-eval-v1").into();
         assert_eq!(webauthn_prf_eval_first(), expected_eval);
 
         let owner = MasterIdentity::generate();
@@ -688,7 +691,7 @@ mod tests {
             EncryptedMasterVault::seal(&seed, &owner_pk, cred_id, &prf_out, salt, nonce).unwrap();
         assert_eq!(
             STANDARD.encode(webauthn_prf_eval_first()),
-            "rcMeHO8lBgMurVejpaFrjhE+gQW3Y8qFr3eP5a9MMvg="
+            "Jzvty2FeNjyXR0wzI2GTgvVg9oUds++snebcg+DBIck="
         );
         assert_eq!(
             STANDARD.encode(owner_pk),
@@ -701,7 +704,7 @@ mod tests {
         assert_eq!(vault.nonce_b64, "IiIiIiIiIiIiIiIi");
         assert_eq!(
             vault.ciphertext_b64,
-            "j96T309KDh9ksTCLBK3S6zBWwDb9aoJH5EU1zybuPPJhgyGzbOanyc+Lsgm307a7"
+            "kc6rvP1yJ3JLd5yFpI8Iz2p6FjeCXvheIMYNbbxpLgqH+uPT3bKSlw1joStBJHcP"
         );
         assert_eq!(vault.open(&owner_pk, cred_id, &prf_out).unwrap(), seed);
 
@@ -723,7 +726,7 @@ mod tests {
         );
         assert_eq!(
             golden_cert.owner_sig_b64,
-            "CXIGPPIMpQGcHvCqQKb3GQx3X/i9UJqT4yORUA2pnlqeIBksf1WBEgA0dLBYPHYjI+Ypioh/96lgJDTZECHLCw=="
+            "X6gEhvw++z9H01Fl2jNsfzvZZn1//SAr+a0B2ND/C3ghjJ/+tNBNMKII0j+zh/nzcw3DWFCfWR98QA6ygVSWBw=="
         );
         golden_cert.verify(&owner_pk).unwrap();
         let cert_json = serde_json::to_string(&golden_cert).unwrap();
@@ -734,7 +737,7 @@ mod tests {
             RevocationEvent::sign(&owner, 4, "dev_revoked_golden".into(), 1_733_280_500);
         assert_eq!(
             golden_rev.owner_sig_b64,
-            "/X04rSP0OIqI6T4u+gVkTVXJbWNi8p7A4Uu7tcqrXdoVxBOaqyV+lwYGVJ8/7z9mkTH2uUKd90r0w0zY7kH6BQ=="
+            "9s/AM/BQFs/N3asYlfNO/bzBApSu/eifF+Bk0yJycnude/7qaf9zAHtJyVqpKVlcaN7PxNT/x6T+gAEn4lIMBQ=="
         );
         golden_rev.verify(&owner_pk).unwrap();
     }
@@ -798,14 +801,15 @@ mod tests {
         );
     }
 
-    // ---- legacy (pre-rename rsdesk domain) compatibility ----
+    // ---- renamed-domain compatibility (builds between the rename and the
+    // wire-format freeze) ----
 
-    fn legacy_signed_cert(owner: &MasterIdentity) -> DeviceCertificate {
+    fn renamed_signed_cert(owner: &MasterIdentity) -> DeviceCertificate {
         let mut cert = DeviceCertificate::sign(
             owner,
             DeviceCertParams {
                 cert_version: 1,
-                device_id: "legacy-device".into(),
+                device_id: "renamed-device".into(),
                 device_pubkey: DeviceSubkeyVerifyingKey::Ed25519([7u8; 32]),
                 host_pubkey_b64: None,
                 platform: DevicePlatform::MacOs,
@@ -816,18 +820,19 @@ mod tests {
                 issued_at_unix: 1_733_280_000,
             },
         );
-        // re-sign over the rsdesk-era domain, exactly as a pre-rename build did
-        let transcript = cert.transcript_with_domain(LEGACY_DEVICE_CERT_DOMAIN);
+        // re-sign over the renamed domain, exactly as a build between the
+        // rename and the wire-format freeze did
+        let transcript = cert.transcript_with_domain(RENAMED_DEVICE_CERT_DOMAIN);
         cert.owner_sig_b64 = STANDARD.encode(owner.sign(&transcript));
         cert
     }
 
     #[test]
-    fn legacy_domain_device_certificate_still_verifies() {
+    fn renamed_domain_device_certificate_still_verifies() {
         let owner = MasterIdentity::generate();
-        let cert = legacy_signed_cert(&owner);
+        let cert = renamed_signed_cert(&owner);
         assert!(cert.verify(&owner.public_key_bytes()).is_ok());
-        // and a forged legacy cert must still be rejected
+        // and a forged cert must still be rejected
         let attacker = MasterIdentity::generate();
         assert_eq!(
             cert.verify(&attacker.public_key_bytes()),
@@ -836,10 +841,10 @@ mod tests {
     }
 
     #[test]
-    fn legacy_domain_revocation_event_still_verifies() {
+    fn renamed_domain_revocation_event_still_verifies() {
         let owner = MasterIdentity::generate();
-        let mut ev = RevocationEvent::sign(&owner, 1, "legacy-device".into(), 1_733_280_000);
-        let transcript = ev.transcript_with_domain(LEGACY_REVOKE_EVENT_DOMAIN);
+        let mut ev = RevocationEvent::sign(&owner, 1, "renamed-device".into(), 1_733_280_000);
+        let transcript = ev.transcript_with_domain(RENAMED_REVOKE_EVENT_DOMAIN);
         ev.owner_sig_b64 = STANDARD.encode(owner.sign(&transcript));
         assert!(ev.verify(&owner.public_key_bytes()).is_ok());
         let attacker = MasterIdentity::generate();
@@ -847,19 +852,21 @@ mod tests {
     }
 
     #[test]
-    fn legacy_domain_vault_still_opens() {
+    fn renamed_domain_vault_still_opens() {
         let owner = MasterIdentity::generate();
         let seed = owner.seed_bytes();
         let owner_pk = owner.public_key_bytes();
-        let cred_id = b"cred-legacy";
+        let cred_id = b"cred-renamed";
         let prf_out = [0x42u8; 32];
         let hkdf_salt = [0x11u8; 32];
         let nonce = [0x22u8; 12];
 
-        // seal exactly as a pre-rename build did: rsdesk HKDF info + rsdesk AAD prefix
-        let key = derive_vault_key_with_info(LEGACY_VAULT_HKDF_INFO, &prf_out, &hkdf_salt).unwrap();
+        // seal exactly as a build between the rename and the freeze did:
+        // openuu HKDF info + openuu AAD prefix
+        let key =
+            derive_vault_key_with_info(RENAMED_VAULT_HKDF_INFO, &prf_out, &hkdf_salt).unwrap();
         let cipher = Aes256Gcm::new_from_slice(&key).unwrap();
-        let aad = vault_aad_with_prefix(LEGACY_VAULT_AAD_PREFIX, &owner_pk, cred_id);
+        let aad = vault_aad_with_prefix(RENAMED_VAULT_AAD_PREFIX, &owner_pk, cred_id);
         let ct = cipher
             .encrypt(
                 (&nonce).into(),
@@ -877,22 +884,22 @@ mod tests {
         };
 
         assert_eq!(vault.open(&owner_pk, cred_id, &prf_out).unwrap(), seed);
-        // wrong cred id must still fail on the legacy path
+        // wrong cred id must still fail on the renamed path
         assert!(vault.open(&owner_pk, b"other-cred", &prf_out).is_err());
     }
 
     #[test]
-    fn legacy_owner_id_is_distinct_and_stable() {
+    fn renamed_owner_id_is_distinct_and_stable() {
         let owner = MasterIdentity::generate();
         let pk = owner.public_key_bytes();
         let new_id = OwnerId::from_owner_pubkey(&pk);
-        let legacy_id = OwnerId::legacy_from_owner_pubkey(&pk);
-        assert_ne!(new_id.as_str(), legacy_id.as_str());
-        assert_eq!(legacy_id.as_str().len(), 32);
+        let renamed_id = OwnerId::renamed_from_owner_pubkey(&pk);
+        assert_ne!(new_id.as_str(), renamed_id.as_str());
+        assert_eq!(renamed_id.as_str().len(), 32);
         // deterministic
         assert_eq!(
-            legacy_id.as_str(),
-            OwnerId::legacy_from_owner_pubkey(&pk).as_str()
+            renamed_id.as_str(),
+            OwnerId::renamed_from_owner_pubkey(&pk).as_str()
         );
     }
 }

@@ -11,13 +11,16 @@ use sha2::{Digest as _, Sha256};
 use subtle::ConstantTimeEq as _;
 use thiserror::Error;
 
-const WALLET_PREFIX: &str = "openuu-rk1:";
-// Recovery secrets exported by pre-rename (rsdesk-era) builds carry this prefix.
-// They remain valid forever — a recovery key is the user's disaster-recovery
-// last resort and must never be invalidated by a rebrand.
-const LEGACY_WALLET_PREFIX: &str = "rsdesk-rk1:";
-const HOST_HANDSHAKE_DOMAIN: &[u8] = b"openuu-v1-host-handshake:";
-const DEVICE_AUTH_DOMAIN: &[u8] = b"openuu-v1-device-auth:";
+// The wallet prefix is a frozen wire value: recovery secrets exported by
+// pre-rename builds carry this prefix. They remain valid forever — a recovery
+// key is the user's disaster-recovery last resort and must never be invalidated
+// by a rebrand.
+const WALLET_PREFIX: &str = "rsdesk-rk1:";
+// The renamed prefix is still accepted, so a secret exported by a build that
+// ran between the rename and the wire-format freeze still restores an identity.
+const RENAMED_WALLET_PREFIX: &str = "openuu-rk1:";
+const HOST_HANDSHAKE_DOMAIN: &[u8] = b"rsdesk-v1-host-handshake:";
+const DEVICE_AUTH_DOMAIN: &[u8] = b"rsdesk-v1-device-auth:";
 
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum AuthError {
@@ -104,7 +107,7 @@ impl MasterIdentity {
         let trimmed = secret.trim();
         let encoded = trimmed
             .strip_prefix(WALLET_PREFIX)
-            .or_else(|| trimmed.strip_prefix(LEGACY_WALLET_PREFIX))
+            .or_else(|| trimmed.strip_prefix(RENAMED_WALLET_PREFIX))
             .ok_or(AuthError::InvalidWalletSecret)?;
         let raw = URL_SAFE_NO_PAD
             .decode(encoded)
@@ -290,7 +293,7 @@ impl PairingToken {
 
     pub fn to_qr_uri(&self) -> String {
         format!(
-            "openuu://pair?hid={}&name={}&sig={}&code={}&pk={}&exp={}",
+            "rsdesk://pair?hid={}&name={}&sig={}&code={}&pk={}&exp={}",
             percent_encode(&self.host_id),
             percent_encode(&self.host_name),
             percent_encode(&self.signal_url),
@@ -301,9 +304,12 @@ impl PairingToken {
     }
 
     pub fn parse_qr_uri(uri: &str) -> Result<Self, AuthError> {
-        let query = uri
-            .trim()
+        // The URI scheme is an interchange format: it keeps the pre-rename
+        // spelling so a pre-rename peer can scan it, and both spellings parse.
+        let trimmed = uri.trim();
+        let query = trimmed
             .strip_prefix("openuu://pair?")
+            .or_else(|| trimmed.strip_prefix("rsdesk://pair?"))
             .ok_or(AuthError::InvalidPairingUri)?;
         let mut host_id = None;
         let mut host_name = None;
@@ -485,7 +491,7 @@ mod tests {
             .to_vec();
         let device_key = DeviceSubkeyVerifyingKey::P256SpkiDer(p256_vk_der);
 
-        let mut transcript = Vec::from(b"openuu-v1-device-auth:".as_slice());
+        let mut transcript = Vec::from(b"rsdesk-v1-device-auth:".as_slice());
         transcript.extend_from_slice(b"iphone-17");
         transcript.extend_from_slice(&nonce);
         let sig: P256Signature = p256_sk.sign(&transcript);
@@ -504,11 +510,11 @@ mod tests {
     }
 
     #[test]
-    fn legacy_wallet_secret_prefix_still_restores_identity() {
+    fn renamed_wallet_secret_prefix_still_restores_identity() {
         let master = MasterIdentity::generate();
         let encoded = URL_SAFE_NO_PAD.encode(master.signing.to_bytes());
-        let legacy_secret = format!("{LEGACY_WALLET_PREFIX}{encoded}");
-        let restored = MasterIdentity::from_wallet_secret(&legacy_secret).unwrap();
+        let renamed_secret = format!("{RENAMED_WALLET_PREFIX}{encoded}");
+        let restored = MasterIdentity::from_wallet_secret(&renamed_secret).unwrap();
         assert_eq!(master.public_key_bytes(), restored.public_key_bytes());
 
         // garbage with either prefix is still rejected

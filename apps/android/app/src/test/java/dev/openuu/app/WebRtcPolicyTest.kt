@@ -53,7 +53,7 @@ class WebRtcPolicyTest {
     fun deviceAuthTranscriptAndHostHandshakeVerificationMatchRustCore() {
         val nonce = ByteArray(32) { 0x42 }
         val payload = AndroidAuthCore.deviceAuthPayload("android-1", nonce)
-        val expectedPrefix = "openuu-v1-device-auth:android-1".toByteArray(StandardCharsets.UTF_8)
+        val expectedPrefix = "rsdesk-v1-device-auth:android-1".toByteArray(StandardCharsets.UTF_8)
         assertEquals(expectedPrefix.size + 32, payload.size)
         assertTrue(payload.copyOfRange(0, expectedPrefix.size).contentEquals(expectedPrefix))
 
@@ -95,7 +95,7 @@ class WebRtcPolicyTest {
     @Test
     fun walletSecretPairingQrAndSignalUrlRoundtrip() {
         val secret = AndroidAuthCore.createWalletSecret()
-        assertTrue(secret.startsWith("openuu-rk1:"))
+        assertTrue(secret.startsWith("rsdesk-rk1:"))
         val pubB64 = AndroidAuthCore.importWalletSecret(secret)
         assertEquals(32, Base64.getDecoder().decode(pubB64).size)
 

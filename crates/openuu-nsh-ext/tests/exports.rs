@@ -50,7 +50,7 @@ fn declarations_include_openuu_exports_and_exclude_video_buffers() {
 #[test]
 fn auth_and_session_validation_enforce_wallet_and_text_limits() {
     let secret = OpenuuAuth::create_wallet_secret();
-    assert!(secret.starts_with("openuu-rk1:"));
+    assert!(secret.starts_with("rsdesk-rk1:"));
     let pubkey = OpenuuAuth::import_wallet_secret(secret).unwrap();
     assert!(!pubkey.is_empty());
 

@@ -27,7 +27,7 @@ import Testing
 }
 
 @Test func masterVaultCryptoDecryptsRustCoreGoldenVectorAndRejectsWrongCredId() throws {
-    let expectedEvalB64 = "rcMeHO8lBgMurVejpaFrjhE+gQW3Y8qFr3eP5a9MMvg="
+    let expectedEvalB64 = "Jzvty2FeNjyXR0wzI2GTgvVg9oUds++snebcg+DBIck="
     #expect(MasterVaultCrypto.webauthnPrfEvalFirst.base64EncodedString() == expectedEvalB64)
 
     let ownerPubkey = try #require(Data(base64Encoded: "iojj3XQJ8ZX9UtstPLpdcspnCb8dlBIb83SIAbQPb1w="))
@@ -39,7 +39,7 @@ import Testing
         version: 1,
         hkdfSaltB64: "ERERERERERERERERERERERERERERERERERERERERERE=",
         nonceB64: "IiIiIiIiIiIiIiIi",
-        ciphertextB64: "j96T309KDh9ksTCLBK3S6zBWwDb9aoJH5EU1zybuPPJhgyGzbOanyc+Lsgm307a7"
+        ciphertextB64: "kc6rvP1yJ3JLd5yFpI8Iz2p6FjeCXvheIMYNbbxpLgqH+uPT3bKSlw1joStBJHcP"
     )
 
     let opened = try MasterVaultCrypto.open(
@@ -128,7 +128,7 @@ import Testing
       "rp_name": "openuu",
       "user_id_b64url": "dXNlci1oYW5kbGUtLTE",
       "user_name": "openuu 账户",
-      "prf_eval_first_b64": "rcMeHO8lBgMurVejpaFrjhE+gQW3Y8qFr3eP5a9MMvg=",
+      "prf_eval_first_b64": "Jzvty2FeNjyXR0wzI2GTgvVg9oUds++snebcg+DBIck=",
       "expires_at": 1733280120
     }
     """
@@ -145,7 +145,7 @@ import Testing
       "challenge_id": "ch-login-777",
       "challenge_b64url": "-_8AAQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0",
       "rp_id": "openuu.example.com",
-      "prf_eval_first_b64": "rcMeHO8lBgMurVejpaFrjhE+gQW3Y8qFr3eP5a9MMvg=",
+      "prf_eval_first_b64": "Jzvty2FeNjyXR0wzI2GTgvVg9oUds++snebcg+DBIck=",
       "expires_at": 1733280120
     }
     """

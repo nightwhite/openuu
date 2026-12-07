@@ -1,4 +1,4 @@
--- Initial openuu-server schema, translated 1:1 from the former SQLite schema.
+-- Initial rsdesk-signal schema, translated 1:1 from the former SQLite schema.
 -- Type mapping notes:
 --   * Server-generated timestamps become TIMESTAMPTZ. A signed revocation's
 --     revoked_at is an arbitrary i64 in the protocol, so it stays BIGINT to

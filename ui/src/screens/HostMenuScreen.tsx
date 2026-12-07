@@ -57,7 +57,7 @@ export function HostMenuScreen() {
       if (tok.code_6digit) pairingCode.set(tok.code_6digit);
       if (tok.host_id && tok.signal_url && tok.code_6digit) {
         pairingUri.set(
-          `openuu://pair?hid=${encodeURIComponent(tok.host_id)}&name=${encodeURIComponent(tok.host_name ?? tok.host_id)}&sig=${encodeURIComponent(tok.signal_url)}&code=${tok.code_6digit}`,
+          `rsdesk://pair?hid=${encodeURIComponent(tok.host_id)}&name=${encodeURIComponent(tok.host_name ?? tok.host_id)}&sig=${encodeURIComponent(tok.signal_url)}&code=${tok.code_6digit}`,
         );
       }
     } catch {

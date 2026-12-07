@@ -545,14 +545,15 @@ pub async fn recovery_verify(
     }
 
     let owner_id = OwnerId::from_owner_pubkey(&owner_pubkey);
-    // Accounts created before the openuu rebrand were keyed by the rsdesk-era
-    // owner id; fall back to it before concluding the account does not exist.
+    // The owner id is derived from a frozen domain, so this is the id every
+    // pre-rename account has; the renamed derivation is only needed for an
+    // account created by a build that ran between the rename and the freeze.
     let lookup = match state.storage.get_account(&owner_id).await {
         Ok(Some(acc)) => Ok(Some((acc, owner_id.clone()))),
         Ok(None) => {
-            let legacy_owner_id = OwnerId::legacy_from_owner_pubkey(&owner_pubkey);
-            match state.storage.get_account(&legacy_owner_id).await {
-                Ok(Some(acc)) => Ok(Some((acc, legacy_owner_id.clone()))),
+            let renamed_owner_id = OwnerId::renamed_from_owner_pubkey(&owner_pubkey);
+            match state.storage.get_account(&renamed_owner_id).await {
+                Ok(Some(acc)) => Ok(Some((acc, renamed_owner_id.clone()))),
                 other => other.map(|o| o.map(|a| (a, owner_id.clone()))),
             }
         }
@@ -683,14 +684,15 @@ pub async fn passkey_register_start(
 
     let (user_id_b64url, user_name) = if let Some(pk) = owner_pubkey {
         let owner_id = OwnerId::from_owner_pubkey(&pk);
-        // A pre-rename account is keyed by the legacy owner id, and its
-        // session carries that id: accept it, and keep using it as the
-        // WebAuthn user handle so the credential lands on the existing row.
-        let legacy_owner_id = OwnerId::legacy_from_owner_pubkey(&pk);
+        // An account created by a build between the rename and the wire-format
+        // freeze is keyed by the renamed owner id, and its session carries that
+        // id: accept it, and keep using it as the WebAuthn user handle so the
+        // credential lands on the existing row.
+        let renamed_owner_id = OwnerId::renamed_from_owner_pubkey(&pk);
         let session_owner_id = session_opt.as_ref().map(|s| &s.owner_id);
         if let Some(sid) = session_owner_id
             && sid != &owner_id
-            && sid != &legacy_owner_id
+            && sid != &renamed_owner_id
         {
             return json_err(
                 StatusCode::FORBIDDEN,
@@ -699,7 +701,7 @@ pub async fn passkey_register_start(
             );
         }
         let effective_owner_id = session_owner_id
-            .filter(|sid| *sid == &owner_id || *sid == &legacy_owner_id)
+            .filter(|sid| *sid == &owner_id || *sid == &renamed_owner_id)
             .cloned()
             .unwrap_or_else(|| owner_id.clone());
         (
@@ -855,10 +857,11 @@ pub async fn passkey_register_finish(
     };
 
     let owner_id = OwnerId::from_owner_pubkey(&owner_pubkey);
-    // A pre-rename account's session carries the legacy owner id, so accept
-    // either derivation of the same public key.
-    let legacy_owner_id = OwnerId::legacy_from_owner_pubkey(&owner_pubkey);
-    let session_matches_owner = |sid: &OwnerId| sid == &owner_id || sid == &legacy_owner_id;
+    // An account created by a build between the rename and the wire-format
+    // freeze has a session carrying the renamed owner id, so accept either
+    // derivation of the same public key.
+    let renamed_owner_id = OwnerId::renamed_from_owner_pubkey(&owner_pubkey);
+    let session_matches_owner = |sid: &OwnerId| sid == &owner_id || sid == &renamed_owner_id;
     let header_authed = if extract_bearer_token(&headers).is_some() {
         match authenticate_bearer(&state, &headers).await {
             Ok(s) if s.master_verified && session_matches_owner(&s.owner_id) => true,
@@ -940,9 +943,9 @@ pub async fn passkey_register_finish(
     let (account, owner_id) = match existing_account {
         Some(acc) => (acc, owner_id.clone()),
         None => {
-            let legacy_owner_id = OwnerId::legacy_from_owner_pubkey(&owner_pubkey);
-            match state.storage.get_account(&legacy_owner_id).await {
-                Ok(Some(acc)) => (acc, legacy_owner_id.clone()),
+            let renamed_owner_id = OwnerId::renamed_from_owner_pubkey(&owner_pubkey);
+            match state.storage.get_account(&renamed_owner_id).await {
+                Ok(Some(acc)) => (acc, renamed_owner_id.clone()),
                 Ok(None) => {
                     let name = req
                         .display_name
@@ -1580,11 +1583,15 @@ async fn authorize_passkey_admin(
     if session.master_verified {
         return Ok(());
     }
+    // The header names are wire identifiers: a pre-rename client signs with the
+    // pre-rename header names, so both spellings are accepted.
     let ts_raw = headers
         .get("x-openuu-timestamp")
+        .or_else(|| headers.get("x-rsdesk-timestamp"))
         .and_then(|v| v.to_str().ok());
     let sig_raw = headers
         .get("x-openuu-owner-sig")
+        .or_else(|| headers.get("x-rsdesk-owner-sig"))
         .and_then(|v| v.to_str().ok());
     let (Some(ts_str), Some(sig_b64)) = (ts_raw, sig_raw) else {
         return Err(json_err(
