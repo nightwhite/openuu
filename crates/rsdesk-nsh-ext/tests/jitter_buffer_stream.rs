@@ -15,7 +15,13 @@ fn time(start: Instant, ms: u64) -> Instant {
 
 fn frame(id: u8, key: bool, size: usize) -> Vec<u8> {
     let mut bytes = vec![0, 0, 0, 1, if key { 0x65 } else { 0x61 }];
-    bytes.extend(std::iter::repeat_n(id + 16, size));
+    if key {
+        // A valid minimal IDR slice header: first_mb_in_slice=0, I-slice,
+        // pps_id=0 — required for self-contained validation of unanchored IDR.
+        bytes.extend(std::iter::repeat_n(0xb8, size));
+    } else {
+        bytes.extend(std::iter::repeat_n(id + 16, size));
+    }
     bytes
 }
 
@@ -127,6 +133,23 @@ fn presentation_times_follow_rtp_clock_and_wrap() {
 }
 
 #[test]
+fn clean_cold_start_decodes_the_first_idr() {
+    let now = Instant::now();
+    let mut encoder = Encoder::new(100);
+    let mut receiver = Harness::new();
+    let key = keyframe_with_parameters(1);
+    let inter = frame(2, false, 300);
+    receiver.feed(encoder.encode(&key), now);
+    receiver.feed(encoder.encode(&inter), time(now, 40));
+    receiver.poll(time(now, 100));
+    assert_eq!(
+        receiver.decoded.iter().map(|(_, b)| b).collect::<Vec<_>>(),
+        vec![&key, &inter]
+    );
+    assert_eq!(receiver.plis, 0);
+}
+
+#[test]
 fn reordered_frames_roundtrip_and_wrap_sequence_numbers() {
     let now = Instant::now();
     let mut encoder = Encoder::new(65532);
@@ -175,6 +198,32 @@ fn damaged_frame_and_following_inter_frames_are_never_decoded() {
         receiver.decoded.iter().map(|(_, b)| b).collect::<Vec<_>>(),
         vec![&key, &recovery, &following]
     );
+}
+
+#[test]
+fn unsynced_frames_wait_for_a_valid_idr() {
+    let now = Instant::now();
+    let mut encoder = Encoder::new(1);
+    let mut receiver = Harness::new();
+    bootstrap(&mut receiver, &mut encoder, now);
+
+    receiver.feed(encoder.encode(&frame(1, false, 30)), time(now, 600));
+    receiver.poll(time(now, 650));
+    assert!(receiver.decoded.is_empty());
+    assert_eq!(receiver.plis, 2);
+
+    let mut malformed = encoder.encode(&frame(2, false, 30));
+    malformed[0].payload = Bytes::from_static(&[0x78, 0]);
+    receiver.feed(malformed, time(now, 660));
+    receiver.poll(time(now, 710));
+    assert!(receiver.decoded.is_empty());
+    assert_eq!(receiver.plis, 2);
+
+    let recovery = keyframe_with_parameters(3);
+    receiver.feed(encoder.encode(&recovery), time(now, 720));
+    receiver.poll(time(now, 770));
+    assert_eq!(receiver.decoded.len(), 1);
+    assert_eq!(receiver.decoded[0].1, recovery);
 }
 
 #[test]
@@ -243,14 +292,33 @@ fn long_silence_sends_rate_limited_keyframe_probes() {
     receiver.feed(encoder.encode(&frame(1, true, 30)), time(now, 60));
     receiver.poll(time(now, 110));
     let initial = receiver.plis;
-    receiver.poll(time(now, 5059));
+    receiver.poll(time(now, 5109));
     assert_eq!(receiver.plis, initial);
-    receiver.poll(time(now, 5060));
+    receiver.poll(time(now, 5110));
     assert_eq!(receiver.plis, initial + 1);
     receiver.poll(time(now, 6000));
     assert_eq!(receiver.plis, initial + 1);
-    receiver.poll(time(now, 10060));
+    receiver.poll(time(now, 10110));
     assert_eq!(receiver.plis, initial + 2);
+}
+
+#[test]
+fn duplicate_packets_do_not_hide_a_frame_freeze() {
+    let now = Instant::now();
+    let mut encoder = Encoder::new(1);
+    let mut receiver = Harness::new();
+    bootstrap(&mut receiver, &mut encoder, now);
+    let key = encoder.encode(&frame(1, true, 30));
+    let duplicate = key[0].clone();
+    receiver.feed(key, time(now, 60));
+    receiver.poll(time(now, 110));
+    let initial = receiver.plis;
+
+    for at in [1000, 2000, 3000, 4000, 5000] {
+        receiver.push(duplicate.clone(), time(now, at));
+    }
+    receiver.poll(time(now, 5110));
+    assert_eq!(receiver.plis, initial + 1);
 }
 
 #[test]
@@ -261,17 +329,17 @@ fn idle_probe_and_loss_share_pli_rate_limit() {
     bootstrap(&mut receiver, &mut encoder, now);
     receiver.feed(encoder.encode(&frame(1, true, 30)), time(now, 60));
     receiver.poll(time(now, 110));
-    receiver.poll(time(now, 5060));
+    receiver.poll(time(now, 5110));
     let count = receiver.plis;
     let mut damaged = encoder.encode(&frame(2, false, 3000));
     damaged.pop();
-    receiver.feed(damaged, time(now, 5061));
-    receiver.poll(time(now, 5111));
+    receiver.feed(damaged, time(now, 5111));
+    receiver.poll(time(now, 5161));
     assert_eq!(
         receiver.plis, count,
         "loss must respect the preceding idle PLI"
     );
-    receiver.poll(time(now, 5560));
+    receiver.poll(time(now, 5610));
     assert_eq!(receiver.plis, count + 1);
 }
 

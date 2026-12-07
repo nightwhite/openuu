@@ -10,8 +10,8 @@
 //! While closed, the gate asks upstream for a fresh keyframe (RTCP PLI in
 //! practice) — rate-limited, since PLI itself travels over lossy UDP and the
 //! first one may never arrive. The host must also consume PLI and request an
-//! IDR; the current host does not read PLI, so recovery depends on its
-//! periodic keyframes until that separate sender-side work is implemented.
+//! IDR; the current host does not read PLI, so recovery is not guaranteed
+//! until that separate sender-side work is implemented.
 //!
 //! The gate is codec-agnostic: callers supply `is_keyframe` per frame, so
 //! H.265/AV1 depayloaders plug in the same way later. Open-with-keyframe is
@@ -73,14 +73,10 @@ impl KeyframeGate {
     /// Feed a completed frame. `is_keyframe` must be true iff the frame is a
     /// self-contained decoder entry point (H.264: contains an IDR slice).
     pub fn on_frame(&mut self, is_keyframe: bool, now: Instant) -> GateDecision {
-        if self.synced {
-            return GateDecision {
-                action: GateAction::Decode,
-                request_keyframe: false,
-            };
-        }
         if is_keyframe {
             self.synced = true;
+        }
+        if self.synced {
             return GateDecision {
                 action: GateAction::Decode,
                 request_keyframe: false,

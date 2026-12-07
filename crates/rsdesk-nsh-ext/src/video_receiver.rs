@@ -2,7 +2,7 @@
 
 use std::time::{Duration, Instant};
 
-use crate::jbuf::h264::assemble_annexb;
+use crate::jbuf::h264::ValidatedAccessUnit;
 use crate::jbuf::keygate::{GateAction, KeyframeGate};
 use crate::jbuf::{FrameVerdict, JitterBuffer, JitterConfig, RtpIn};
 
@@ -49,8 +49,8 @@ const IDLE_PLI_INTERVAL: Duration = Duration::from_secs(5);
 pub struct VideoReceiver {
     buffer: JitterBuffer,
     gate: KeyframeGate,
-    last_packet: Option<Instant>,
-    last_idle_pli: Option<Instant>,
+    last_activity: Option<Instant>,
+    annex_b_scratch: Vec<u8>,
 }
 
 impl VideoReceiver {
@@ -58,26 +58,45 @@ impl VideoReceiver {
         Self {
             buffer: JitterBuffer::new(config),
             gate: KeyframeGate::default(),
-            last_packet: None,
-            last_idle_pli: None,
+            last_activity: None,
+            annex_b_scratch: Vec::new(),
         }
     }
 
+    pub(crate) fn recycle_frame(&mut self, mut annex_b: Vec<u8>) {
+        annex_b.clear();
+        if annex_b.capacity() > self.annex_b_scratch.capacity()
+            && annex_b.capacity() <= self.buffer.max_bytes()
+        {
+            self.annex_b_scratch = annex_b;
+        }
+    }
+
+    fn observe_activity(&mut self, now: Instant) {
+        self.last_activity = Some(self.last_activity.map_or(now, |last| last.max(now)));
+    }
+
     pub fn push(&mut self, packet: RtpIn, now: Instant) -> Vec<VideoEvent> {
-        self.last_packet = Some(now);
+        let progress = self.buffer.last_progress();
         let verdicts = self.buffer.push(packet, now);
+        if self.buffer.last_progress() != progress || !verdicts.is_empty() {
+            self.observe_activity(now);
+        }
         self.handle(verdicts, now)
     }
 
     pub fn poll(&mut self, now: Instant) -> Vec<VideoEvent> {
         let verdicts = self.buffer.poll(now);
+        if !verdicts.is_empty() {
+            self.observe_activity(now);
+        }
         let mut events = self.handle(verdicts, now);
         if self.gate.poll(now) {
             events.push(VideoEvent::RequestKeyframe);
         } else if self.idle_deadline().is_some_and(|deadline| now >= deadline) {
             // A completely lost last frame leaves no sequence gap to see.
-            // During long silence, probe for an IDR even when synchronized.
-            self.last_idle_pli = Some(now);
+            // Probe even if stale packets keep arriving without new frames.
+            self.observe_activity(now);
             if self.gate.request(now) {
                 events.push(VideoEvent::RequestKeyframe);
             }
@@ -89,8 +108,8 @@ impl VideoReceiver {
         if !self.gate.is_synced() {
             return None;
         }
-        let last = self.last_packet?;
-        Some(self.last_idle_pli.map_or(last, |pli| last.max(pli)) + IDLE_PLI_INTERVAL)
+        let last = self.last_activity?;
+        Some(last + IDLE_PLI_INTERVAL)
     }
 
     pub fn next_deadline(&self, now: Instant) -> Option<Instant> {
@@ -108,25 +127,56 @@ impl VideoReceiver {
         let mut events = Vec::new();
         for verdict in verdicts {
             match verdict {
-                FrameVerdict::Complete(frame) => match assemble_annexb(&frame.packets) {
-                    Ok((annex_b, idr)) => {
-                        let decision = self.gate.on_frame(idr, now);
-                        if decision.request_keyframe {
-                            events.push(VideoEvent::RequestKeyframe);
+                FrameVerdict::Complete(frame) => {
+                    match ValidatedAccessUnit::parse(&frame.packets) {
+                        Ok(access_unit)
+                            if !frame.head_anchored && !access_unit.self_contained_idr() =>
+                        {
+                            // An unanchored frame may be a fragment whose head
+                            // never arrived: treating it as loss is the only
+                            // safe response, regardless of its NAL content.
+                            if self.gate.on_loss(now).request_keyframe {
+                                events.push(VideoEvent::RequestKeyframe);
+                            }
                         }
-                        if decision.action == GateAction::Decode {
-                            events.push(VideoEvent::Frame {
-                                timestamp: frame.timestamp,
-                                annex_b,
-                            });
+                        Ok(access_unit) if !self.gate.is_synced() && !access_unit.is_idr() => {
+                            if self.gate.on_frame(false, now).request_keyframe {
+                                events.push(VideoEvent::RequestKeyframe);
+                            }
+                        }
+                        Ok(access_unit) => {
+                            let mut annex_b = std::mem::take(&mut self.annex_b_scratch);
+                            match access_unit.write_annexb(&mut annex_b) {
+                                Ok(()) => {
+                                    let decision = self.gate.on_frame(access_unit.is_idr(), now);
+                                    if decision.request_keyframe {
+                                        events.push(VideoEvent::RequestKeyframe);
+                                    }
+                                    if decision.action == GateAction::Decode {
+                                        events.push(VideoEvent::Frame {
+                                            timestamp: frame.timestamp,
+                                            annex_b,
+                                        });
+                                    } else {
+                                        self.recycle_frame(annex_b);
+                                    }
+                                }
+                                Err(_) => {
+                                    self.recycle_frame(annex_b);
+                                    if self.gate.on_loss(now).request_keyframe {
+                                        events.push(VideoEvent::RequestKeyframe);
+                                    }
+                                }
+                            }
+                        }
+                        Err(_) => {
+                            if self.gate.on_loss(now).request_keyframe {
+                                events.push(VideoEvent::RequestKeyframe);
+                            }
                         }
                     }
-                    Err(_) => {
-                        if self.gate.on_loss(now).request_keyframe {
-                            events.push(VideoEvent::RequestKeyframe);
-                        }
-                    }
-                },
+                    self.buffer.recycle_packets(frame.packets);
+                }
                 FrameVerdict::Dropped { .. } => {
                     // A predictive H.264 decoder must not receive further
                     // inter frames after any loss until an IDR restores its
@@ -138,5 +188,95 @@ impl VideoReceiver {
             }
         }
         events
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use bytes::Bytes;
+
+    use super::*;
+
+    fn take_frame(events: Vec<VideoEvent>) -> Vec<u8> {
+        events
+            .into_iter()
+            .find_map(|event| match event {
+                VideoEvent::Frame { annex_b, .. } => Some(annex_b),
+                VideoEvent::RequestKeyframe => None,
+            })
+            .expect("expected a decoded frame")
+    }
+
+    #[test]
+    fn frame_storage_is_reused_without_changing_output() {
+        let now = Instant::now();
+        let mut receiver = VideoReceiver::new(JitterConfig::default());
+        let packet = |sequence_number, timestamp, payload: &'static [u8]| RtpIn {
+            sequence_number,
+            timestamp,
+            marker: true,
+            payload: Bytes::from_static(payload),
+        };
+        receiver.push(packet(100, 100, &[0x61, 1, 2]), now);
+        receiver.poll(now + Duration::from_millis(50));
+        receiver.push(
+            packet(101, 200, &[0x65, 1, 2]),
+            now + Duration::from_millis(60),
+        );
+        let first = take_frame(receiver.poll(now + Duration::from_millis(110)));
+        assert_eq!(first, [0, 0, 0, 1, 0x65, 1, 2]);
+        let storage = first.as_ptr();
+        receiver.recycle_frame(first);
+
+        receiver.push(
+            packet(102, 300, &[0x61, 3, 4]),
+            now + Duration::from_millis(120),
+        );
+        let second = take_frame(receiver.poll(now + Duration::from_millis(170)));
+        assert_eq!(second, [0, 0, 0, 1, 0x61, 3, 4]);
+        assert_eq!(second.as_ptr(), storage);
+    }
+
+    #[test]
+    fn oversized_frame_buffers_are_dropped_when_recycled() {
+        let now = Instant::now();
+        let config = JitterConfig {
+            max_bytes: 128,
+            ..JitterConfig::default()
+        };
+        let mut receiver = VideoReceiver::new(config);
+        let packet = |sequence_number, timestamp, payload: Bytes| RtpIn {
+            sequence_number,
+            timestamp,
+            marker: true,
+            payload,
+        };
+        receiver.push(packet(100, 100, Bytes::from_static(&[0x61, 1, 2])), now);
+        receiver.poll(now + Duration::from_millis(50));
+        // A STAP-A of many IDR NALs expands to Annex-B output larger than
+        // the input cap: the scratch buffer must not be retained at that size.
+        let mut stap = vec![0x78];
+        for index in 0..30u8 {
+            stap.extend_from_slice(&[0, 2, 0x65, index]);
+        }
+        let stap_len = stap.len();
+        receiver.push(
+            packet(101, 200, Bytes::copy_from_slice(&stap)),
+            now + Duration::from_millis(60),
+        );
+        let first = take_frame(receiver.poll(now + Duration::from_millis(110)));
+        assert_eq!(first.len(), 30 * (4 + 2));
+        assert!(first.capacity() > 128);
+        assert!(stap_len <= 128);
+        let storage = first.as_ptr();
+        receiver.recycle_frame(first);
+
+        receiver.push(
+            packet(102, 300, Bytes::from_static(&[0x61, 3, 4])),
+            now + Duration::from_millis(120),
+        );
+        let second = take_frame(receiver.poll(now + Duration::from_millis(170)));
+        assert_eq!(second, [0, 0, 0, 1, 0x61, 3, 4]);
+        assert_ne!(second.as_ptr(), storage);
     }
 }
