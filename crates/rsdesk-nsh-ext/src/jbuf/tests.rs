@@ -128,6 +128,19 @@ fn timestamp_transition_can_close_a_frame_without_marker() {
 }
 
 #[test]
+fn missing_marker_with_cross_frame_reordering_uses_adjacent_timestamp() {
+    let now = Instant::now();
+    let mut buffer = anchored(99, now);
+    buffer.push(packet(102, 300, true, b"b"), ms(now, 60));
+    buffer.push(packet(101, 200, false, b"y"), ms(now, 65));
+    buffer.push(packet(100, 200, false, b"x"), ms(now, 70));
+    assert_eq!(
+        complete(buffer.poll(ms(now, 115))),
+        vec![(200, b"xy".to_vec()), (300, b"b".to_vec())]
+    );
+}
+
+#[test]
 fn timeout_drops_missing_tail_even_in_silence() {
     let now = Instant::now();
     let mut buffer = anchored(99, now);

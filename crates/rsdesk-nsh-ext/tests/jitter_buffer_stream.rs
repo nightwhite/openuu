@@ -220,6 +220,18 @@ fn tail_loss_during_silence_retries_pli_until_recovery() {
     receiver.poll(time(now, 1250));
     assert_eq!(receiver.plis, count + 1);
     assert!(receiver.receiver.next_deadline(time(now, 1250)).is_some());
+
+    // The missing tail makes the next IDR's head unprovable. Discard that
+    // IDR, retry the PLI, and decode the following anchored IDR.
+    receiver.feed(encoder.encode(&frame(3, true, 300)), time(now, 1300));
+    receiver.poll(time(now, 1350));
+    assert_eq!(receiver.decoded.len(), 1);
+    receiver.poll(time(now, 1750));
+    assert_eq!(receiver.plis, count + 2);
+    let recovered = frame(4, true, 300);
+    receiver.feed(encoder.encode(&recovered), time(now, 1760));
+    receiver.poll(time(now, 1810));
+    assert_eq!(receiver.decoded[1].1, recovered);
 }
 
 #[test]
