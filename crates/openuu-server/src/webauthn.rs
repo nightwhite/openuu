@@ -11,6 +11,13 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value as JsonValue, json};
 use sha2::{Digest as _, Sha256};
 
+/// Current Apple bundle id suffix (the TeamID is deployment-specific).
+const APPLE_BUNDLE_ID: &str = ".dev.openuu.app";
+/// Pre-rename Apple bundle id suffix, kept so retained app ids can be mapped.
+const LEGACY_APPLE_BUNDLE_ID: &str = ".dev.rsdesk.app";
+/// Current Android application id.
+const ANDROID_PACKAGE_NAME: &str = "dev.openuu.app";
+
 #[derive(Debug, Clone, Default)]
 pub struct WebAuthnConfig {
     pub rp_id: Option<String>,
@@ -213,32 +220,63 @@ impl WebAuthnVerifier {
     }
 
     pub fn build_aasa_json(&self) -> JsonValue {
+        // A deployment that still carries the pre-rename app ids must also
+        // associate the rebranded app, otherwise native passkey association
+        // silently breaks for every client built after the rename. The TeamID
+        // is deployment-specific, so the renamed id is derived from the
+        // retained one rather than hardcoded.
+        let mut apps: Vec<String> = Vec::new();
+        for id in &self.config.apple_app_ids {
+            let id = id.trim();
+            if id.is_empty() {
+                continue;
+            }
+            if !apps.iter().any(|a| a == id) {
+                apps.push(id.to_string());
+            }
+            if let Some(team) = id.strip_suffix(LEGACY_APPLE_BUNDLE_ID) {
+                let renamed = format!("{team}{APPLE_BUNDLE_ID}");
+                if !apps.contains(&renamed) {
+                    apps.push(renamed);
+                }
+            }
+        }
         json!({
             "webcredentials": {
-                "apps": self.config.apple_app_ids,
+                "apps": apps,
             }
         })
     }
 
     pub fn build_assetlinks_json(&self) -> JsonValue {
-        let pkg = if self.config.android_package_name.trim().is_empty() {
-            "dev.openuu.app"
-        } else {
-            self.config.android_package_name.trim()
-        };
-        json!([
-            {
-                "relation": [
-                    "delegate_permission/common.get_login_creds",
-                    "delegate_permission/common.handle_all_urls"
-                ],
-                "target": {
-                    "namespace": "android_app",
-                    "package_name": pkg,
-                    "sha256_cert_fingerprints": self.config.android_cert_sha256,
-                }
-            }
-        ])
+        let configured = self.config.android_package_name.trim();
+        // Same as for the AASA: keep the configured package (so a not-yet
+        // upgraded build keeps working) and always add the rebranded one.
+        let mut packages: Vec<String> = Vec::new();
+        if !configured.is_empty() {
+            packages.push(configured.to_string());
+        }
+        if !packages.iter().any(|p| p == ANDROID_PACKAGE_NAME) {
+            packages.push(ANDROID_PACKAGE_NAME.to_string());
+        }
+        let relations = json!([
+            "delegate_permission/common.get_login_creds",
+            "delegate_permission/common.handle_all_urls"
+        ]);
+        let entries: Vec<JsonValue> = packages
+            .iter()
+            .map(|pkg| {
+                json!({
+                    "relation": relations,
+                    "target": {
+                        "namespace": "android_app",
+                        "package_name": pkg,
+                        "sha256_cert_fingerprints": self.config.android_cert_sha256,
+                    }
+                })
+            })
+            .collect();
+        JsonValue::Array(entries)
     }
 
     fn verify_client_data(
@@ -565,6 +603,39 @@ mod tests {
                 })
                 .is_err()
         );
+    }
+
+    #[test]
+    fn aasa_and_assetlinks_also_advertise_the_rebranded_app() {
+        // A deployment whose configuration still carries the pre-rename ids
+        // must still associate the rebranded app.
+        let cfg = WebAuthnConfig {
+            rp_id: Some("openuu.example.com".into()),
+            rp_origins: vec!["https://openuu.example.com".into()],
+            apple_app_ids: vec!["TEAM123456.dev.rsdesk.app".into()],
+            android_package_name: "dev.rsdesk.app".into(),
+            android_cert_sha256: vec!["AA:BB:CC".into()],
+        };
+        let verifier = WebAuthnVerifier::new(cfg);
+        let aasa = verifier.build_aasa_json();
+        let apps = aasa["webcredentials"]["apps"].as_array().unwrap();
+        assert!(
+            apps.iter().any(|a| a == "TEAM123456.dev.rsdesk.app"),
+            "the retained pre-rename app id must stay advertised: {apps:?}"
+        );
+        assert!(
+            apps.iter().any(|a| a == "TEAM123456.dev.openuu.app"),
+            "the rebranded app id must be advertised too: {apps:?}"
+        );
+        let links = verifier.build_assetlinks_json();
+        let packages: Vec<&str> = links
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|e| e["target"]["package_name"].as_str())
+            .collect();
+        assert!(packages.contains(&"dev.rsdesk.app"), "{packages:?}");
+        assert!(packages.contains(&"dev.openuu.app"), "{packages:?}");
     }
 
     #[test]
