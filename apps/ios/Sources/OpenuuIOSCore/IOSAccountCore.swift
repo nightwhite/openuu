@@ -137,7 +137,6 @@ public enum IOSMasterVaultCrypto {
     public static let vaultHkdfInfo = Data("openuu-v2-vault-wrap".utf8)
     public static let vaultAadPrefix = Data("openuu-v2-vault-aad:".utf8)
     // Pre-rename labels: vaults sealed before the rebrand use these.
-    public static let legacyPrfEvalInputLabel = "rsdesk-v2-webauthn-prf-eval-v1"
     public static let legacyVaultHkdfInfo = Data("rsdesk-v2-vault-wrap".utf8)
     public static let legacyVaultAadPrefix = Data("rsdesk-v2-vault-aad:".utf8)
 

@@ -318,7 +318,6 @@ object AndroidVaultCrypto {
     private val VAULT_HKDF_INFO = "openuu-v2-vault-wrap".toByteArray(StandardCharsets.UTF_8)
     private val VAULT_AAD_PREFIX = "openuu-v2-vault-aad:".toByteArray(StandardCharsets.UTF_8)
     // Pre-rename labels: vaults sealed before the rebrand use these.
-    const val LEGACY_PRF_EVAL_INPUT_LABEL = "rsdesk-v2-webauthn-prf-eval-v1"
     private val LEGACY_VAULT_HKDF_INFO = "rsdesk-v2-vault-wrap".toByteArray(StandardCharsets.UTF_8)
     private val LEGACY_VAULT_AAD_PREFIX = "rsdesk-v2-vault-aad:".toByteArray(StandardCharsets.UTF_8)
     private const val GCM_TAG_BITS = 128

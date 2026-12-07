@@ -46,6 +46,10 @@ fn copy_missing_entries(src: &std::path::Path, dst: &std::path::Path) {
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
+/// Marker file dropped into the pre-rename data directory once its contents
+/// have been migrated, so the migration never runs twice.
+const MIGRATION_MARKER: &str = ".openuu-migrated";
+
 use openuu_hostd::bridge_ipc::SubprocessSystemBridge;
 use openuu_hostd::runtime::{
     load_or_create_host_identity, open_daemon_ledger, serve_control_socket,
@@ -74,7 +78,11 @@ async fn main() -> anyhow::Result<()> {
         let home = PathBuf::from(&home);
         let legacy_dir = home.join("Library/Application Support/RSDesk");
         let default_dir = home.join("Library/Application Support/openuu");
-        if legacy_dir.is_dir() && data_dir == default_dir {
+        // The marker makes this genuinely one-time: without it every start
+        // would re-copy the legacy files, resurrecting account material the
+        // user deleted by signing out.
+        let migrated_marker = legacy_dir.join(MIGRATION_MARKER);
+        if legacy_dir.is_dir() && data_dir == default_dir && !migrated_marker.exists() {
             if !data_dir.exists() {
                 if let Err(e) = std::fs::rename(&legacy_dir, &data_dir) {
                     eprintln!(
@@ -82,11 +90,13 @@ async fn main() -> anyhow::Result<()> {
                     );
                     // keep the legacy copy in place; removal is the user's call
                     let _ = copy_dir_recursive(&legacy_dir, &data_dir);
+                    let _ = std::fs::write(&migrated_marker, b"migrated\n");
                 }
             } else {
                 // The target already exists (the app creates it before hostd
                 // starts), so carry over only the entries it is missing.
                 copy_missing_entries(&legacy_dir, &data_dir);
+                let _ = std::fs::write(&migrated_marker, b"migrated\n");
             }
         }
     }
