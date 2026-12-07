@@ -1,10 +1,11 @@
 pub mod account_api;
 pub mod storage;
+#[doc(hidden)]
+pub mod testsupport;
 pub mod webauthn;
 
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
-use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -38,7 +39,7 @@ pub struct SignalConfig {
     pub turn_urls: Vec<String>,
     pub turn_shared_secret: Option<String>,
     pub turn_ttl_secs: u64,
-    pub data_dir: Option<PathBuf>,
+    pub database_url: String,
     pub webauthn: WebAuthnConfig,
     pub allow_legacy_mode: bool,
     pub trust_proxy_headers: bool,
@@ -197,11 +198,8 @@ pub struct AppState {
 }
 
 impl AppState {
-    pub fn new(config: SignalConfig) -> Result<Self> {
-        let storage = match &config.data_dir {
-            Some(dir) => SignalStorage::open(&dir.join("signal.sqlite"))?,
-            None => SignalStorage::open_in_memory()?,
-        };
+    pub async fn new(config: SignalConfig) -> Result<Self> {
+        let storage = SignalStorage::connect(&config.database_url).await?;
         let webauthn = Arc::new(WebAuthnVerifier::new(config.webauthn.clone()));
         Ok(Self {
             config: Arc::new(config),
@@ -237,7 +235,7 @@ impl AppState {
         &self,
         owner_id: &OwnerId,
     ) -> Result<Vec<DirectoryDeviceSummary>> {
-        let records = self.storage.list_devices(owner_id, false)?;
+        let records = self.storage.list_devices(owner_id, false).await?;
         let peers = self.account_peers.read().await;
         let owner_peers = peers
             .get(owner_id.as_str())
@@ -253,7 +251,6 @@ impl AppState {
         let Ok(devices) = self.build_directory_summaries(owner_id).await else {
             return;
         };
-        let max_revocation_seq = self.storage.max_revocation_seq(owner_id).unwrap_or(0);
         let targets: Vec<(u64, mpsc::Sender<WsOut>, ForceCloseTx)> = {
             let peers = self.account_peers.read().await;
             peers
@@ -272,17 +269,13 @@ impl AppState {
                 .unwrap_or_default()
         };
         for (acked_seq, tx, force_close_tx) in targets {
-            let revocations = if acked_seq < max_revocation_seq {
-                self.storage
-                    .list_revocations_since(owner_id, acked_seq)
-                    .unwrap_or_default()
-            } else {
-                Vec::new()
+            let Ok(snapshot) = self.storage.start_revocation(owner_id, acked_seq).await else {
+                continue;
             };
             let msg = SignalMessage::DeviceDirectorySnapshot {
                 devices: devices.clone(),
-                revocations,
-                max_revocation_seq,
+                revocations: snapshot.missing_events,
+                max_revocation_seq: snapshot.next_seq - 1,
             };
             if let Ok(payload) = serde_json::to_string(&msg) {
                 deliver_or_evict_slow_peer(&tx, &force_close_tx, WsOut::Text(payload)).await;
@@ -789,7 +782,7 @@ async fn handle_ws_socket(state: AppState, mut socket: WebSocket) {
                             close_socket_with_error(&mut socket, "unauthorized", "session actor mismatch").await;
                             break;
                         }
-                        let device = match state.storage.get_device(device_id) {
+                        let device = match state.storage.get_device(device_id).await {
                             Ok(Some(d)) if d.owner_id == session.owner_id.as_str() => d,
                             _ => {
                                 close_socket_with_error(&mut socket, "unauthorized", "device not found in account").await;
@@ -821,7 +814,7 @@ async fn handle_ws_socket(state: AppState, mut socket: WebSocket) {
                             }
                         }
 
-                        let _ = state.storage.touch_device_seen(device_id, now);
+                        let _ = state.storage.touch_device_seen(device_id, now).await;
                         let owner_id = session.owner_id.clone();
                         let conn_id = state.alloc_conn_id();
                         let replaced_peers: Vec<ForceCloseTx> = {
@@ -877,6 +870,16 @@ async fn handle_ws_socket(state: AppState, mut socket: WebSocket) {
                             });
                             replaced
                         };
+                        // Register before checking again: a revocation committed before
+                        // registration is seen below; one committed afterwards finds this
+                        // peer in kick_and_broadcast_revocation.
+                        active_control_host = None;
+                        role = PeerRole::AccountPeer {
+                            conn_id,
+                            owner_id: owner_id.clone(),
+                            device_id: device_id.clone(),
+                            actor: *actor,
+                        };
                         if !replaced_peers.is_empty()
                             && let Ok(replaced_msg) = serde_json::to_string(&SignalMessage::Error {
                                 code: "connection_replaced".into(),
@@ -889,17 +892,33 @@ async fn handle_ws_socket(state: AppState, mut socket: WebSocket) {
                                 let _ = old_tx.send(Some(vec![replaced_msg.clone()]));
                             }
                         }
+                        match state.storage.get_device(device_id).await {
+                            Ok(Some(current)) if current.owner_id == owner_id.as_str() && !current.revoked => {}
+                            Ok(Some(current)) if current.revoked => {
+                                close_socket_with_error(&mut socket, "device_revoked", "device has been revoked").await;
+                                break;
+                            }
+                            _ => {
+                                close_socket_with_error(&mut socket, "unauthorized", "device could not be verified").await;
+                                break;
+                            }
+                        }
 
                         // Query revocations AFTER registering in account_peers so no concurrent
                         // revocation can slip between the snapshot read and peer registration.
-                        let max_revocation_seq = state
+                        let snapshot = match state
                             .storage
-                            .max_revocation_seq(&owner_id)
-                            .unwrap_or(0);
-                        let revocations = state
-                            .storage
-                            .list_revocations_since(&owner_id, *last_revocation_seq)
-                            .unwrap_or_default();
+                            .start_revocation(&owner_id, *last_revocation_seq)
+                            .await
+                        {
+                            Ok(snapshot) => snapshot,
+                            Err(_) => {
+                                close_socket_with_error(&mut socket, "storage_error", "revocation status is unavailable").await;
+                                break;
+                            }
+                        };
+                        let max_revocation_seq = snapshot.next_seq - 1;
+                        let revocations = snapshot.missing_events;
                         {
                             let mut peers = state.account_peers.write().await;
                             if let Some(list) = peers.get_mut(owner_id.as_str())
@@ -909,14 +928,6 @@ async fn handle_ws_socket(state: AppState, mut socket: WebSocket) {
                                     entry.required_revocation_seq.max(max_revocation_seq);
                             }
                         }
-
-                        active_control_host = None;
-                        role = PeerRole::AccountPeer {
-                            conn_id,
-                            owner_id: owner_id.clone(),
-                            device_id: device_id.clone(),
-                            actor: *actor,
-                        };
 
                         let devices = state
                             .build_directory_summaries(&owner_id)
@@ -1219,8 +1230,8 @@ async fn handle_ws_socket(state: AppState, mut socket: WebSocket) {
                     }
                 }
             }
-            let _ = state.storage.touch_device_seen(&device_id, now);
-            if let Ok(Some(rec)) = state.storage.get_device(&device_id)
+            let _ = state.storage.touch_device_seen(&device_id, now).await;
+            if let Ok(Some(rec)) = state.storage.get_device(&device_id).await
                 && !rec.revoked
             {
                 let online = state.is_device_online_for_owner(&owner_id, &rec).await;

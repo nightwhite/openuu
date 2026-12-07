@@ -6,9 +6,8 @@ RUN cargo build --release --locked -p rsdesk-signal
 
 FROM debian:bookworm-slim
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates && rm -rf /var/lib/apt/lists/*
-RUN mkdir -p /data
 COPY --from=builder /src/target/release/rsdesk-signal /usr/local/bin/rsdesk-signal
-ENV RSDESK_DATA_DIR=/data
-VOLUME ["/data"]
+# Server state lives in PostgreSQL (RSDESK_DATABASE_URL, required at runtime);
+# the container itself is stateless.
 EXPOSE 8443
 ENTRYPOINT ["/usr/local/bin/rsdesk-signal"]

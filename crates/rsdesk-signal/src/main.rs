@@ -1,5 +1,4 @@
 use std::net::SocketAddr;
-use std::path::PathBuf;
 
 use rsdesk_signal::webauthn::WebAuthnConfig;
 use rsdesk_signal::{AppState, SignalConfig, build_router};
@@ -34,11 +33,22 @@ async fn main() -> anyhow::Result<()> {
         .and_then(|s| s.parse().ok())
         .unwrap_or(3600);
 
-    let data_dir = std::env::var("RSDESK_DATA_DIR")
-        .ok()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .map(PathBuf::from);
+    let database_url = match std::env::var("RSDESK_DATABASE_URL") {
+        Ok(url) if !url.trim().is_empty() => url.trim().to_string(),
+        _ => {
+            eprintln!(
+                "FATAL: RSDESK_DATABASE_URL is not set.\n\
+                 rsdesk-signal requires PostgreSQL (embedded SQLite storage was removed).\n\
+                 Example: RSDESK_DATABASE_URL=postgres://USER@db-host:5432/rsdesk_signal"
+            );
+            std::process::exit(2);
+        }
+    };
+    if std::env::var_os("RSDESK_DATA_DIR").is_some() {
+        eprintln!(
+            "warning: RSDESK_DATA_DIR is ignored by rsdesk-signal (server state now lives in PostgreSQL)"
+        );
+    }
     let rp_id = std::env::var("RSDESK_RP_ID")
         .ok()
         .map(|s| s.trim().to_string())
@@ -71,7 +81,7 @@ async fn main() -> anyhow::Result<()> {
         turn_urls,
         turn_shared_secret,
         turn_ttl_secs,
-        data_dir,
+        database_url,
         webauthn: WebAuthnConfig {
             rp_id,
             rp_origins,
@@ -81,7 +91,8 @@ async fn main() -> anyhow::Result<()> {
         },
         allow_legacy_mode,
         trust_proxy_headers,
-    })?;
+    })
+    .await?;
     let listener = tokio::net::TcpListener::bind(bind_addr).await?;
     axum::serve(
         listener,

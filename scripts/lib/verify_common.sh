@@ -7,6 +7,79 @@ VERIFY_SUMMARY_ROWS=()
 # (self-hosted CI runners redirect output for persistent caching; the workspace
 # target/ tree stays empty there). Falls back to the conventional path so
 # builds without the redirect behave exactly as before.
+
+# PostgreSQL helpers for rsdesk-signal verification (server storage migrated from
+# SQLite to PostgreSQL; the signal binary refuses to start without RSDESK_DATABASE_URL).
+# Resolution order for an admin/maintenance connection URL:
+#   1. $RSDESK_TEST_DATABASE_URL (explicit override, e.g. remote/cluster PG)
+#   2. postgres://postgres@127.0.0.1/postgres — matches the shared dev container and the
+#      self-hosted CI runner provisioning (Ubuntu postgresql + loopback trust).
+verify_pg_admin_url() {
+  if [[ -n "${RSDESK_TEST_DATABASE_URL:-}" ]]; then
+    printf '%s' "$RSDESK_TEST_DATABASE_URL"
+  else
+    printf '%s' "postgres://postgres@127.0.0.1/postgres"
+  fi
+}
+
+# Locate a psql client binary; prefers PostgreSQL 18 (matches dev container server)
+# but accepts any modern client since CREATE/DROP DATABASE is version-tolerant.
+verify_psql_bin() {
+  if [[ -x /opt/homebrew/opt/postgresql@18/bin/psql ]]; then
+    printf '%s' /opt/homebrew/opt/postgresql@18/bin/psql
+    return 0
+  fi
+  if command -v psql >/dev/null 2>&1; then
+    command -v psql
+    return 0
+  fi
+  local candidate
+  for candidate in /opt/homebrew/opt/postgresql@17/bin/psql /usr/lib/postgresql/*/bin/psql; do
+    if [[ -x "$candidate" ]]; then
+      printf '%s' "$candidate"
+      return 0
+    fi
+  done
+  return 1
+}
+
+verify_psql_admin() {
+  local psql_bin
+  psql_bin="$(verify_psql_bin)" || {
+    echo "Missing psql client binary (install postgresql client)" >&2
+    return 1
+  }
+  "$psql_bin" "$(verify_pg_admin_url)" -v ON_ERROR_STOP=1 -qAt "$@"
+}
+
+# Replace only the database path, preserving connection options and credentials.
+verify_pg_database_url() {
+  python3 - "$1" "$2" <<'PY'
+import sys
+from urllib.parse import urlsplit, urlunsplit
+
+url = urlsplit(sys.argv[1])
+if url.scheme not in ("postgres", "postgresql") or not url.netloc:
+    raise SystemExit("RSDESK_TEST_DATABASE_URL must be a PostgreSQL URL")
+print(urlunsplit((url.scheme, url.netloc, "/" + sys.argv[2], url.query, url.fragment)), end="")
+PY
+}
+
+# Create a scratch database for one smoke server run; prints the connection URL.
+verify_pg_create_scratch_db() {
+  local name="$1" url
+  url="$(verify_pg_database_url "$(verify_pg_admin_url)" "$name")" || return 1
+  verify_psql_admin -c "CREATE DATABASE \"$name\";" >/dev/null || return 1
+  printf '%s' "$url"
+}
+
+verify_pg_drop_scratch_db() {
+  local name="$1"
+  if ! verify_psql_admin -c "DROP DATABASE IF EXISTS \"$name\" WITH (FORCE);" >/dev/null; then
+    printf 'warning: failed to drop test database %s\n' "$name" >&2
+  fi
+}
+
 ws_debug_bin() {
   local root_dir="$1" name="$2"
   if [[ -n "${CARGO_TARGET_DIR:-}" && -x "$CARGO_TARGET_DIR/debug/$name" ]]; then

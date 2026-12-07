@@ -177,20 +177,21 @@ async fn mac_controller_pairs_authenticates_and_connects_over_webrtc() {
     let _ = std::fs::remove_dir_all(&dir);
     let dev_pub = RsdeskAuth::ensure_controller_pubkey(dir.to_string_lossy().into_owned()).unwrap();
 
+    let test_db = rsdesk_signal::testsupport::TestDatabase::new().await;
     let cfg = SignalConfig {
         bind_addr: "127.0.0.1:0".parse().unwrap(),
         stun_urls: Vec::new(),
         turn_urls: Vec::new(),
         turn_shared_secret: None,
         turn_ttl_secs: 600,
-        data_dir: None,
+        database_url: test_db.database_url().to_string(),
         webauthn: rsdesk_signal::webauthn::WebAuthnConfig::default(),
         allow_legacy_mode: true,
         trust_proxy_headers: false,
     };
     let listener = tokio::net::TcpListener::bind(cfg.bind_addr).await.unwrap();
     let addr = listener.local_addr().unwrap();
-    let app = build_router(AppState::new(cfg).unwrap());
+    let app = build_router(AppState::new(cfg).await.unwrap());
     let signal_task = tokio::spawn(async move {
         axum::serve(listener, app).await.unwrap();
     });
