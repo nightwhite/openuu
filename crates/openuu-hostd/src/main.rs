@@ -25,7 +25,7 @@ use openuu_hostd::{HostDaemon, HostDaemonConfig};
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
-    let mut data_dir = std::env::var_os("OPENUU_DATA_DIR")
+    let data_dir = std::env::var_os("OPENUU_DATA_DIR")
         .map(PathBuf::from)
         .unwrap_or_else(|| {
             std::env::var_os("HOME")
@@ -35,19 +35,19 @@ async fn main() -> anyhow::Result<()> {
     // One-time migration: pre-rename installs kept host identity, account
     // binding and the daemon ledger under the RSDesk data directory. Move it
     // over so upgrades do not silently reset the device to a fresh identity.
-    if std::env::var_os("OPENUU_DATA_DIR").is_none() {
-        if let Some(home) = std::env::var_os("HOME") {
-            let legacy_dir = PathBuf::from(&home).join("Library/Application Support/RSDesk");
-            if legacy_dir.is_dir() && !data_dir.exists() {
-                if let Err(e) = std::fs::rename(&legacy_dir, &data_dir) {
-                    eprintln!(
-                        "openuu-hostd: could not migrate legacy data dir {legacy_dir:?}: {e}; copying instead"
-                    );
-                    if copy_dir_recursive(&legacy_dir, &data_dir).is_ok() {
-                        // keep the legacy copy in place; removal is the user's call
-                    }
-                }
-            }
+    if std::env::var_os("OPENUU_DATA_DIR").is_none()
+        && let Some(home) = std::env::var_os("HOME")
+    {
+        let legacy_dir = PathBuf::from(&home).join("Library/Application Support/RSDesk");
+        if legacy_dir.is_dir()
+            && !data_dir.exists()
+            && let Err(e) = std::fs::rename(&legacy_dir, &data_dir)
+        {
+            eprintln!(
+                "openuu-hostd: could not migrate legacy data dir {legacy_dir:?}: {e}; copying instead"
+            );
+            // keep the legacy copy in place; removal is the user's call
+            let _ = copy_dir_recursive(&legacy_dir, &data_dir);
         }
     }
     // migrate local sqlite ledger name if the directory was moved with the old file inside

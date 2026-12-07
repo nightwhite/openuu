@@ -4,16 +4,6 @@ use std::path::PathBuf;
 use openuu_server::webauthn::WebAuthnConfig;
 use openuu_server::{AppState, SignalConfig, build_router};
 
-fn split_csv_env(name: &str) -> Vec<String> {
-    std::env::var(name)
-        .unwrap_or_default()
-        .split(',')
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(ToString::to_string)
-        .collect()
-}
-
 /// Read an OPENUU_* env var, falling back to the pre-rename RSDESK_* name so
 /// deployments that have not updated their configuration keep working after
 /// upgrade. The new name wins when both are set.
