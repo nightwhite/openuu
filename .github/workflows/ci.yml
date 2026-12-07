@@ -259,12 +259,9 @@ jobs:
 
   android-app:
     needs: [rust-core, ui-and-nsh-ext]
-    # self-hosted runner-1 carries a pre-provisioned Android SDK at /opt/android-sdk
-    # (platforms;android-35 + build-tools;35.0.0 + ndk;27.2.12479018); the ensure step
-    # below only verifies presence — missing pieces are a runner provisioning issue,
-    # not something to redownload per-job.
+    # The openuu-android label identifies runners with the pre-provisioned SDK and JDK.
     if: github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch'
-    runs-on: [self-hosted, linux, x64, openuu]
+    runs-on: [self-hosted, linux, x64, openuu, openuu-android]
     timeout-minutes: 75
     env:
       RUSTFLAGS: "-C debuginfo=0"

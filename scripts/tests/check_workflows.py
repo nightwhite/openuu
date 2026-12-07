@@ -55,6 +55,7 @@ def main() -> int:
         assert "self-hosted" in runs_on and "openuu" in runs_on, (
             f"{name} must run on [self-hosted, linux, x64, openuu], got {runs_on}"
         )
+    assert "openuu-android" in jobs["android-app"].get("runs-on", [])
     for name in phase_b:
         cond = str(jobs[name].get("if", ""))
         assert "pull_request" in cond, (
@@ -195,6 +196,7 @@ def main() -> int:
     rel_jobs = rel["jobs"]
     for name in ("version", "server", "macos-app", "ios-app", "android-app", "publish"):
         assert name in rel_jobs, f"Missing release job '{name}'"
+    assert "openuu-android" in rel_jobs["android-app"].get("runs-on", [])
     server_runs_on = rel_jobs["server"].get("runs-on", [])
     assert "self-hosted" in server_runs_on and "openuu" in server_runs_on, (
         f"release server job must run on the self-hosted openuu runner, got {server_runs_on}"
