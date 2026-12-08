@@ -56,6 +56,9 @@ def main() -> int:
             f"{name} must run on [self-hosted, linux, x64, openuu], got {runs_on}"
         )
     assert "openuu-container" in jobs["signal-container"].get("runs-on", [])
+    assert jobs["signal-container"].get("timeout-minutes", 0) >= 45, (
+        "signal-container timeout-minutes is too low for a cold image build"
+    )
     assert "openuu-android" in jobs["android-app"].get("runs-on", [])
     for name in phase_b:
         cond = str(jobs[name].get("if", ""))
@@ -190,12 +193,23 @@ def main() -> int:
     assert isinstance(rel_on, dict), rel_on
     assert set(rel_on.keys()) == {"push", "workflow_dispatch"}, rel_on
     assert rel_on["push"].get("tags") == ["v*"], rel_on["push"]
-    assert rel.get("permissions", {}).get("packages") == "write", rel.get("permissions")
-    assert rel.get("permissions", {}).get("contents") == "write", rel.get("permissions")
+    assert rel.get("permissions") == {"contents": "read"}, rel.get("permissions")
     rel_text = json.dumps(rel)
     assert "ghcr.io/nightwhite/openuu-server" in rel_text
     assert "/healthz" in rel_text
     rel_jobs = rel["jobs"]
+    assert rel_jobs["server"].get("permissions", {}).get("packages") == "write", (
+        rel_jobs["server"].get("permissions")
+    )
+    assert rel_jobs["publish"].get("permissions", {}).get("contents") == "write", (
+        rel_jobs["publish"].get("permissions")
+    )
+    for name, job in rel_jobs.items():
+        for step in job.get("steps", []):
+            run = str(step.get("run", ""))
+            assert "${{ inputs." not in run and "${{ github.event.inputs." not in run, (
+                f"release job '{name}' interpolates a dispatch input into a run block; pass it through env"
+            )
     assert "scripts/start-test-postgres-macos.sh" in job_scripts(rel_jobs["macos-app"])
     for name in ("version", "server", "macos-app", "ios-app", "android-app", "publish"):
         assert name in rel_jobs, f"Missing release job '{name}'"

@@ -118,7 +118,7 @@ jobs:
 
   signal-container:
     runs-on: [self-hosted, linux, x64, openuu, openuu-container]
-    timeout-minutes: 20
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
 
