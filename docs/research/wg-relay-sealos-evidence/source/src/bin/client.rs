@@ -141,18 +141,43 @@ async fn run_echo(args: &Args) -> Result<()> {
         let t0 = Instant::now();
         sock.send_to(&dgram, relay).await?;
         sent += 1;
-        match tokio::time::timeout(Duration::from_secs(2), sock.recv_from(&mut buf)).await {
-            Ok(Ok((len, src))) => {
-                recv += 1;
-                log(jevent("echo_rx", &[
-                    ("seq", (seq as u64).into()),
-                    ("rtt_ms", (t0.elapsed().as_secs_f64() * 1000.0).into()),
-                    ("src", src.to_string().into()),
-                    ("len", len.into()),
-                ]));
-            }
-            _ => {
+        // Wait for THIS seq's echo within the window; a stray datagram (late or
+        // foreign) is logged but never counted as this round's success.
+        let deadline = t0 + Duration::from_secs(2);
+        loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
                 log(jevent("echo_timeout", &[("seq", (seq as u64).into())]));
+                break;
+            }
+            match tokio::time::timeout(left, sock.recv_from(&mut buf)).await {
+                Ok(Ok((len, src))) => {
+                    let data = &buf[..len];
+                    let echo_ok = len == dgram.len()
+                        && data.len() >= 12
+                        && &data[..4] == ECHO_MAGIC
+                        && u32::from_be_bytes(data[4..8].try_into().unwrap()) == seq as u32
+                        && src == relay;
+                    if echo_ok {
+                        recv += 1;
+                        log(jevent("echo_rx", &[
+                            ("seq", (seq as u64).into()),
+                            ("rtt_ms", (t0.elapsed().as_secs_f64() * 1000.0).into()),
+                            ("src", src.to_string().into()),
+                            ("len", len.into()),
+                        ]));
+                        break;
+                    }
+                    log(jevent("echo_stray", &[
+                        ("seq", (seq as u64).into()),
+                        ("src", src.to_string().into()),
+                        ("len", len.into()),
+                    ]));
+                }
+                _ => {
+                    log(jevent("echo_timeout", &[("seq", (seq as u64).into())]));
+                    break;
+                }
             }
         }
     }
@@ -368,7 +393,7 @@ async fn run_handshake(args: &Args) -> Result<()> {
                     ("rtt_ms", (t0.elapsed().as_secs_f64() * 1000.0).into()),
                     ("src", src.to_string().into()),
                     ("relay", relay.to_string().into()),
-                    ("type", (dgram[0] as u64).into()),
+                    ("type", (dgram.first().copied().unwrap_or(0) as u64).into()),
                     ("len", len.into()),
                 ]));
             }

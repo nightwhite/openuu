@@ -137,10 +137,17 @@ async fn main() -> Result<()> {
                     }
                 }
                 jobs = keep;
-                // wg timers: retransmit / respond-keepalive
+                // wg timers: retransmit / respond-keepalive — every autonomous
+                // outbound datagram is logged so relay-side gaps stay auditable.
                 for slot in 0..peers.len() {
                     if let Some(ep) = peers[slot].endpoint {
                         if let TunnResult::WriteToNetwork(pkt) = peers[slot].tunn.update_timers(&mut enc_buf) {
+                            log(jevent("timer_tx", &[
+                                ("peer", peers[slot].id.into()),
+                                ("len", pkt.len().into()),
+                                ("wgt", pkt.first().copied().unwrap_or(0).into()),
+                                ("ep", ep.to_string().into()),
+                            ]));
                             let _ = socket.send_to(pkt, ep).await;
                         }
                     }
@@ -231,13 +238,26 @@ async fn handle_udp(
     let slot = peers.iter().position(|p| u32::from(p.id) == (wgi >> 8));
 
     if let Some(slot) = slot {
-        note_endpoint(peers, slot, src);
-        match peers[slot].tunn.decapsulate(Some(src.ip()), datagram, dec_buf) {
+        let result = peers[slot].tunn.decapsulate(Some(src.ip()), datagram, dec_buf);
+        let authenticated = !matches!(&result, TunnResult::Err(_));
+        if authenticated {
+            // Endpoint updates happen only after the datagram authenticates —
+            // a forged datagram with a matching index must not redirect the peer.
+            note_endpoint(peers, slot, src);
+        }
+        match result {
             TunnResult::WriteToNetwork(pkt) => {
-                let _ = socket.send_to(pkt, src).await;
                 if is_init {
                     log(jevent("handshake_init_reply", &[("peer", peers[slot].id.into()), ("src", src.to_string().into())]));
+                } else {
+                    log(jevent("proto_tx", &[
+                        ("peer", peers[slot].id.into()),
+                        ("len", pkt.len().into()),
+                        ("wgt", pkt.first().copied().unwrap_or(0).into()),
+                        ("src", src.to_string().into()),
+                    ]));
                 }
+                let _ = socket.send_to(pkt, src).await;
             }
             TunnResult::WriteToTunnelV4(pkt, _) | TunnResult::WriteToTunnelV6(pkt, _) => {
                 handle_inner(socket, peers, slot, pkt, enc_buf).await;
@@ -301,6 +321,15 @@ async fn handle_inner(
         log(jevent("inner_bad", &[("peer", peers[src_slot].id.into())]));
         return;
     };
+    // The inner source vip must belong to the peer the datagram authenticated
+    // under — otherwise a peer could spoof another client's identity.
+    if src_vip != client_vip(peers[src_slot].id) {
+        log(jevent(
+            "inner_drop_bad_src",
+            &[("peer", peers[src_slot].id.into()), ("src_vip", format!("{src_vip:?}").into())],
+        ));
+        return;
+    }
 
     if dst_vip == RELAY_VIP {
         if let Some((kind, id, ns)) = parse_pingpong(payload) {
@@ -390,11 +419,38 @@ async fn handle_cmd(
             // Fire raw probe datagrams at an ARBITRARY address — used for the
             // coturn-death replication (client discovered its NAT mapping via
             // STUN; nothing was ever sent to the relay from that tuple).
-            let ip = parts.next().unwrap_or("").to_string();
-            let port: u16 = parts.next().and_then(|s| s.parse().ok()).unwrap_or(0);
-            let count: u32 = parts.next().and_then(|s| s.parse().ok()).unwrap_or(4);
-            let interval_ms: u64 = parts.next().and_then(|s| s.parse().ok()).unwrap_or(400);
-            let size: usize = parts.next().and_then(|s| s.parse().ok()).unwrap_or(32);
+            // Malformed arguments are a hard error: a mistyped command must
+            // never masquerade as a valid trial.
+            fn strict<'a>(mut it: impl Iterator<Item = &'a str>) -> Result<(&'a str, u64, u64, u64, u64), String> {
+                let ip = it.next().filter(|s| !s.is_empty()).ok_or("err missing ip")?;
+                let mut num = |what: &str| -> Result<u64, String> {
+                    it.next()
+                        .ok_or_else(|| format!("err missing {what}"))
+                        .and_then(|s| s.parse::<u64>().map_err(|_| format!("err bad {what}")))
+                };
+                let port = num("port")?;
+                let count = num("count")?;
+                let interval_ms = num("interval_ms")?;
+                let size = it.next().and_then(|s| s.parse::<u64>().ok()).unwrap_or(32);
+                if it.next().is_some() {
+                    return Err("err too many arguments".into());
+                }
+                Ok((ip, port, count, interval_ms, size))
+            }
+            let (ip, port_u, count_u, interval_ms_u, size_u) = match strict(parts.clone()) {
+                Ok(v) => v,
+                Err(e) => {
+                    let v = reply(e);
+                    let _ = socket.send_to(&v, src).await;
+                    return;
+                }
+            };
+            let Ok(port) = u16::try_from(port_u) else {
+                let v = reply("err bad port".to_string());
+                let _ = socket.send_to(&v, src).await;
+                return;
+            };
+            let (count, interval_ms, size) = (count_u as u32, interval_ms_u, size_u as usize);
             let target = format!("{ip}:{port}");
             let Ok(target_addr) = target.parse::<SocketAddr>() else {
                 let v = reply(format!("err bad addr {target}"));
@@ -423,10 +479,37 @@ async fn handle_cmd(
             });
         }
         "rawprobe" | "wgprobe" => {
-            let peer_id: u8 = parts.next().and_then(|s| s.parse().ok()).unwrap_or(0);
-            let count: u32 = parts.next().and_then(|s| s.parse().ok()).unwrap_or(4);
-            let interval_ms: u64 = parts.next().and_then(|s| s.parse().ok()).unwrap_or(500);
-            let size: usize = parts.next().and_then(|s| s.parse().ok()).unwrap_or(32);
+            // Same strict parsing as rawfire: malformed arguments must error out.
+            let parsed = (|| -> Result<(u8, u32, u64, usize), String> {
+                let peer_id = parts
+                    .next()
+                    .ok_or("err missing peer")?
+                    .parse::<u8>()
+                    .map_err(|_| "err bad peer".to_string())?;
+                let count = parts
+                    .next()
+                    .ok_or("err missing count")?
+                    .parse::<u32>()
+                    .map_err(|_| "err bad count".to_string())?;
+                let interval_ms = parts
+                    .next()
+                    .ok_or("err missing interval_ms")?
+                    .parse::<u64>()
+                    .map_err(|_| "err bad interval_ms".to_string())?;
+                let size = parts.next().and_then(|s| s.parse::<usize>().ok()).unwrap_or(32);
+                if parts.next().is_some() {
+                    return Err("err too many arguments".into());
+                }
+                Ok((peer_id, count, interval_ms, size))
+            })();
+            let (peer_id, count, interval_ms, size) = match parsed {
+                Ok(v) => v,
+                Err(e) => {
+                    let v = reply(e);
+                    let _ = socket.send_to(&v, src).await;
+                    return;
+                }
+            };
             let Some(slot) = peers.iter().position(|p| p.id == peer_id) else {
                 let v = reply(format!("err no peer {peer_id}"));
                 let _ = socket.send_to(&v, src).await;
