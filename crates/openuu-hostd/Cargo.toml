@@ -1,0 +1,30 @@
+[package]
+name = "openuu-hostd"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+base64.workspace = true
+ed25519-dalek.workspace = true
+futures-util = "0.3"
+rand.workspace = true
+reqwest.workspace = true
+openuu-core = { path = "../openuu-core" }
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tokio-tungstenite.workspace = true
+url.workspace = true
+webrtc.workspace = true
+
+[dev-dependencies]
+axum.workspace = true
+base64.workspace = true
+futures-util = "0.3"
+openuu-server = { path = "../openuu-server" }
+

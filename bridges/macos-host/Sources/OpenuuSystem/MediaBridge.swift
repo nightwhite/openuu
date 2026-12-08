@@ -1,0 +1,872 @@
+@preconcurrency import AVFoundation
+@preconcurrency import CoreMedia
+import Foundation
+import os
+@preconcurrency import ScreenCaptureKit
+@preconcurrency import VideoToolbox
+
+public enum MediaBridgeError: Error {
+    case osStatus(String, OSStatus)
+    case missingHardwareEncoder
+    case displayNotFound(CGDirectDisplayID)
+}
+
+private func checkOSStatus(_ status: OSStatus, _ label: String) throws {
+    guard status == noErr else { throw MediaBridgeError.osStatus(label, status) }
+}
+
+private final class OnceGate: @unchecked Sendable {
+    private let state = OSAllocatedUnfairLock(initialState: false)
+    private let sem: DispatchSemaphore
+
+    init(_ sem: DispatchSemaphore) {
+        self.sem = sem
+    }
+
+    func release() {
+        let shouldSignal = state.withLock { released -> Bool in
+            if released { return false }
+            released = true
+            return true
+        }
+        if shouldSignal { sem.signal() }
+    }
+}
+
+/// AVCC → Annex-B conversion with exactly ONE copy of the frame payload.
+///
+/// Copy accounting (zero-copy audit, see PR):
+///   * `CMBlockBufferGetDataPointer` exposes the encoder's AVCC bytes in place —
+///     no copy. Non-contiguous block buffers fall back to
+///     `CMBlockBufferCreateContiguous` (one extra copy, counted in metrics;
+///     VideoToolbox H.264 output is contiguous in practice).
+///   * The output must be one contiguous buffer because (a) the IPC schema
+///     carries a single base64 blob and (b) IDR frames need SPS/PPS prepended
+///     ahead of the slice data, which does not exist contiguously anywhere.
+///     One copy is therefore the floor imposed by the current IPC schema.
+///   * In-place rewriting of the length prefixes to start codes inside VT's
+///     own block buffer was considered and rejected: the mutation is not
+///     contractually safe (the block buffer is shared with the encoder) and it
+///     still cannot satisfy the IDR contiguity requirement.
+///   * Exact output size is known up front: annexB = totalAVCCBytes +
+///     (IDR ? 4 + sps + 4 + pps : 0). The 4-byte length prefix is replaced
+///     1:1 by the 4-byte start code, so no length scan is needed for sizing.
+///
+/// `usedContiguousCopy` is set true when the block buffer was not contiguous
+/// and the rare extra copy path was taken (for metrics).
+func convertSampleToAnnexB(
+    _ sample: CMSampleBuffer,
+    usedContiguousCopy: UnsafeMutablePointer<Bool>? = nil
+) throws -> Data {
+    usedContiguousCopy?.pointee = false
+    guard let format = sample.formatDescription, let block = sample.dataBuffer else {
+        throw MediaBridgeError.osStatus("Missing H.264 sample", -1)
+    }
+    var nalHeaderLength: Int32 = 0
+    var parameterCount = 0
+    try checkOSStatus(
+        CMVideoFormatDescriptionGetH264ParameterSetAtIndex(
+            format,
+            parameterSetIndex: 0,
+            parameterSetPointerOut: nil,
+            parameterSetSizeOut: nil,
+            parameterSetCountOut: &parameterCount,
+            nalUnitHeaderLengthOut: &nalHeaderLength
+        ),
+        "H.264 format config"
+    )
+    guard nalHeaderLength == 4 else {
+        throw MediaBridgeError.osStatus("Unexpected H.264 NAL length", -1)
+    }
+
+    let attachments = CMSampleBufferGetSampleAttachmentsArray(sample, createIfNecessary: false)
+        as? [[String: Any]]
+    let isSync = attachments?.first?[kCMSampleAttachmentKey_NotSync as String] as? Bool != true
+
+    // Gather parameter sets for IDR frames without copying them yet.
+    var paramSets: [(ptr: UnsafePointer<UInt8>, size: Int)] = []
+    var paramBytes = 0
+    if isSync {
+        for idx in 0..<parameterCount {
+            var ptr: UnsafePointer<UInt8>?
+            var size = 0
+            try checkOSStatus(
+                CMVideoFormatDescriptionGetH264ParameterSetAtIndex(
+                    format,
+                    parameterSetIndex: idx,
+                    parameterSetPointerOut: &ptr,
+                    parameterSetSizeOut: &size,
+                    parameterSetCountOut: nil,
+                    nalUnitHeaderLengthOut: nil
+                ),
+                "H.264 parameter set"
+            )
+            if let ptr, size > 0 {
+                paramSets.append((ptr, size))
+                paramBytes += 4 + size
+            }
+        }
+    }
+
+    // Zero-copy access to the encoder's AVCC bytes when the block buffer is
+    // contiguous (the common case); contiguous copy otherwise.
+    let totalLen = CMBlockBufferGetDataLength(block)
+    var contiguousBlock: CMBlockBuffer?
+    var dataPtr: UnsafeMutablePointer<Int8>?
+    var lengthAtOffset = 0
+    var status = CMBlockBufferGetDataPointer(block, atOffset: 0, lengthAtOffsetOut: &lengthAtOffset, totalLengthOut: nil, dataPointerOut: &dataPtr)
+    if status != kCMBlockBufferNoErr || lengthAtOffset < totalLen {
+        var created: CMBlockBuffer?
+        guard CMBlockBufferCreateContiguous(
+            allocator: nil,
+            sourceBuffer: block,
+            blockAllocator: nil,
+            customBlockSource: nil,
+            offsetToData: 0,
+            dataLength: 0,
+            flags: 0,
+            blockBufferOut: &created
+        ) == kCMBlockBufferNoErr, let created else {
+            throw MediaBridgeError.osStatus("CMBlockBufferCreateContiguous", -2)
+        }
+        contiguousBlock = created
+        usedContiguousCopy?.pointee = true
+        lengthAtOffset = 0
+        status = CMBlockBufferGetDataPointer(created, atOffset: 0, lengthAtOffsetOut: &lengthAtOffset, totalLengthOut: nil, dataPointerOut: &dataPtr)
+        guard status == kCMBlockBufferNoErr, lengthAtOffset >= totalLen else {
+            throw MediaBridgeError.osStatus("CMBlockBufferGetDataPointer", status)
+        }
+    }
+    guard let src = dataPtr else {
+        throw MediaBridgeError.osStatus("CMBlockBufferGetDataPointer", -3)
+    }
+
+    // Single allocation, exact size: one copy of the payload plus the tiny
+    // parameter-set preamble on IDR frames. Allocated per frame — reusing
+    // scratch across frames would silently corrupt data in the hands of any
+    // consumer that reads it after the next frame converts, and malloc of a
+    // few tens of KB is nanoseconds against a millisecond-scale encode.
+    let outSize = paramBytes + totalLen
+    guard let backing = NSMutableData(length: outSize) else {
+        throw MediaBridgeError.osStatus("AnnexB allocation", -4)
+    }
+    let dstBase = backing.mutableBytes.assumingMemoryBound(to: UInt8.self)
+
+    src.withMemoryRebound(to: UInt8.self, capacity: totalLen) { srcBytes in
+        var dst = 0
+        for ps in paramSets {
+            dstBase[dst] = 0; dstBase[dst + 1] = 0; dstBase[dst + 2] = 0; dstBase[dst + 3] = 1
+            dst += 4
+            memcpy(dstBase.advanced(by: dst), ps.ptr, ps.size)
+            dst += ps.size
+        }
+        memcpy(dstBase.advanced(by: dst), srcBytes, totalLen)
+        // Rewrite each 4-byte NAL length prefix in place to the Annex-B start
+        // code — same length, so no further copying — while validating lengths.
+        var offset = dst
+        let end = dst + totalLen
+        while offset + 4 <= end {
+            let len = (Int(dstBase[offset]) << 24) | (Int(dstBase[offset + 1]) << 16)
+                | (Int(dstBase[offset + 2]) << 8) | Int(dstBase[offset + 3])
+            dstBase[offset] = 0; dstBase[offset + 1] = 0; dstBase[offset + 2] = 0; dstBase[offset + 3] = 1
+            offset += 4
+            guard len > 0, len <= end - offset else {
+                // Malformed length: mark the frame unusable by zeroing the
+                // output length; the caller treats empty output as an error.
+                backing.length = 0
+                return
+            }
+            offset += len
+        }
+        if offset != end {
+            backing.length = 0
+        }
+    }
+    if backing.length == 0 {
+        throw MediaBridgeError.osStatus("Invalid H.264 NAL size", -5)
+    }
+    // Read keeps the contiguous fallback buffer alive until after the copy —
+    // ARC may otherwise release it early, invalidating the source memory.
+    _ = contiguousBlock
+    return backing as Data
+}
+
+/// Real-time H.264 hardware encoder for interactive remote desktop.
+///
+/// Parameter rationale (each choice documented; sources: Apple
+/// VTCompressionProperties.h header recommendations for "ultra-low-latency
+/// conferencing and cloud gaming", and reference/Sunshine
+/// src/platform/macos/vt_encoder.mm):
+///
+///  * EnableLowLatencyRateControl — Apple's header (VTCompressionProperties.h
+///    ~L62) lists it first for conferencing/cloud gaming "where every
+///    millisecond counts". It enforces infinite GOP, no reordering, High
+///    profile, temporal layers (VTCompressionProperties.h ~L1191). Sunshine
+///    tries it first and falls back if the session cannot be created
+///    (vt_encoder.mm:64-72). Sunshine additionally omits DataRateLimits under
+///    LLRC because a hard byte window makes VT drop complex frames
+///    (vt_encoder.mm:99-106) — a drop costs far more latency than a byte
+///    overshoot does.
+///  * RealTime — required for live capture per Apple; already set before.
+///  * AllowFrameReordering=false — B frames add a full reorder buffer of
+///    latency; also enforced by LLRC. Already set before.
+///  * PrioritizeEncodingSpeedOverQuality — recommended by Apple for
+///    ultra-low-latency (VTCompressionProperties.h ~L65).
+///  * ProfileLevel High_AutoLevel — better compression than Constrained
+///    Baseline at equal bitrate (CABAC, 8x8 transform). LLRC forces High
+///    anyway (header ~L1194); Sunshine uses High for H.264
+///    (vt_encoder.mm:90). NOTE: the hostd SDP currently advertises
+///    profile-level-id=42e01f (constrained baseline) — see PR follow-ups.
+///  * EnableLTR=false — low-latency sessions otherwise mark frames as
+///    long-term references by default and some hardware decoders freeze on
+///    them (vt_encoder.mm:78-80). We also never implement the LTR
+///    acknowledgement protocol the API contract expects.
+///  * MaxKeyFrameInterval=INT_MAX — LLRC implies infinite GOP; mirrored for
+///    the fallback path per Sunshine (vt_encoder.mm:114). Recovery instead
+///    comes from explicit ForceKeyFrame requests (stream start, client PLI —
+///    hostd wiring is a documented follow-up).
+///  * ExpectedFrameRate — frame-pacing hint for rate control; capped to the
+///    H.264 level 5.2 macroblock rate (Sunshine vt_encoder.mm:540-550).
+///  * Colorspace tagging (709 primaries/transfer/matrix) — without tags the
+///    decoder guesses; wrong guesses cost either quality or an extra
+///    conversion pass downstream (Sunshine apply_colorspace vt_encoder.mm:299).
+///  * MaximizePowerEfficiency — deliberately unset (==false): Apple's header
+///    scopes it to background offline transcode; interactive sessions are
+///    latency-first. Static-frame skipping is the power lever instead.
+public final class VideoToolboxH264Encoder: @unchecked Sendable {
+    private let session: VTCompressionSession
+    private let fps: Int32
+    private let onFrame: @Sendable (Data, Int64) -> Void
+    private let onError: @Sendable (Error) -> Void
+    private let slot = DispatchSemaphore(value: 1)
+    private let lowLatencyRateControl: Bool
+    /// Pipeline counters for this encoder. Shared with MediaBridge in
+    /// production; standalone in benchmarks. Read-only snapshot access.
+    public let metrics: MediaPipelineMetrics
+    /// Keyframe requests live inside the encoder so a busy-drop does not
+    /// consume them (previously MediaBridge's flag was cleared before the
+    /// submission attempt, losing the request).
+    private let keyframeState = OSAllocatedUnfairLock(initialState: true)
+    /// Frames submitted minus frames completed — the real encoder queue depth.
+    private let pendingCount = OSAllocatedUnfairLock(initialState: 0)
+    /// Tracks parameter-set changes on non-keyframe output: clients only ever
+    /// receive SPS/PPS prepended to IDR frames, so a mid-stream format change
+    /// must trigger a forced keyframe or the new parameter sets never arrive
+    /// (Sunshine vt_encoder.mm:220-227).
+    private let lastFormat = OSAllocatedUnfairLock<CMFormatDescription?>(initialState: nil)
+
+    public static func cappedFrameRate(width: Int, height: Int, fps: Int32) -> Int32 {
+        // H.264 level 5.2 MaxMBPS, ITU-T H.264 Table A-1: 2,073,600
+        // macroblocks/second (Sunshine vt_encoder.mm:545-549).
+        let maxMBPS = 2_073_600
+        let mbPerFrame = max(1, ((width + 15) / 16) * ((height + 15) / 16))
+        let levelLimit = max(1, maxMBPS / mbPerFrame)
+        return min(fps, Int32(levelLimit))
+    }
+
+    public init(
+        width: Int32,
+        height: Int32,
+        fps: Int32 = 60,
+        bitrateBps: Int = 4_000_000,
+        legacy: Bool = false,
+        metrics: MediaPipelineMetrics? = nil,
+        onFrame: @escaping @Sendable (Data, Int64) -> Void,
+        onError: @escaping @Sendable (Error) -> Void
+    ) throws {
+        self.fps = fps
+        self.onFrame = onFrame
+        self.onError = onError
+        let resolvedMetrics = metrics ?? MediaPipelineMetrics()
+        self.metrics = resolvedMetrics
+
+        // Sunshine probes a low-latency-rate-control session first and falls
+        // back to standard rate control when unsupported (vt_encoder.mm:64-72).
+        // `legacy` skips LLRC entirely: it exists to reproduce the pre-change
+        // configuration in the A/B benchmark harness.
+        var session: VTCompressionSession?
+        var usedLowLatency = false
+        if !legacy {
+            if let llSession = VideoToolboxH264Encoder.createSession(
+                width: width, height: height, lowLatency: true
+            ) {
+                session = llSession
+                usedLowLatency = true
+            }
+        }
+        if session == nil {
+            session = VideoToolboxH264Encoder.createSession(width: width, height: height, lowLatency: false)
+        }
+        guard let session else { throw MediaBridgeError.missingHardwareEncoder }
+        self.lowLatencyRateControl = usedLowLatency
+
+        if legacy {
+            // Exact pre-change property set, for benchmark comparison only.
+            let legacyProps: [(CFString, CFTypeRef)] = [
+                (kVTCompressionPropertyKey_RealTime, kCFBooleanTrue),
+                (kVTCompressionPropertyKey_AllowFrameReordering, kCFBooleanFalse),
+                (kVTCompressionPropertyKey_PrioritizeEncodingSpeedOverQuality, kCFBooleanTrue),
+                (kVTCompressionPropertyKey_ProfileLevel, kVTProfileLevel_H264_ConstrainedBaseline_AutoLevel),
+                (kVTCompressionPropertyKey_ExpectedFrameRate, NSNumber(value: fps)),
+                (kVTCompressionPropertyKey_AverageBitRate, NSNumber(value: bitrateBps)),
+                (kVTCompressionPropertyKey_MaxKeyFrameInterval, NSNumber(value: fps * 2)),
+                (kVTCompressionPropertyKey_MaxKeyFrameIntervalDuration, NSNumber(value: 2)),
+            ]
+            for (k, v) in legacyProps {
+                _ = VTSessionSetProperty(session, key: k, value: v)
+            }
+        } else {
+            // Correctness-critical properties: a silent failure here would
+            // break the latency model or the stream, so failures throw.
+            let mandatory: [(CFString, CFTypeRef)] = [
+                // Apple's ultra-low-latency conferencing/cloud-gaming set
+                // (VTCompressionProperties.h recommendations).
+                (kVTCompressionPropertyKey_RealTime, kCFBooleanTrue),
+                // B frames add a full reorder buffer of latency; also enforced
+                // by LLRC (header ~L1192).
+                (kVTCompressionPropertyKey_AllowFrameReordering, kCFBooleanFalse),
+                // Infinite GOP: keyframes only on demand (Sunshine
+                // vt_encoder.mm:114; LLRC enforces this regardless).
+                (kVTCompressionPropertyKey_MaxKeyFrameInterval, NSNumber(value: Int32.max)),
+                // Frame-rate hint for rate control, capped at the H.264 level
+                // 5.2 macroblock rate (Sunshine vt_encoder.mm:540-550).
+                (kVTCompressionPropertyKey_ExpectedFrameRate, NSNumber(value: Self.cappedFrameRate(width: Int(width), height: Int(height), fps: fps))),
+                (kVTCompressionPropertyKey_AverageBitRate, NSNumber(value: bitrateBps)),
+            ]
+            for (k, v) in mandatory {
+                try checkOSStatus(VTSessionSetProperty(session, key: k, value: v), "VTSessionSetProperty \(k)")
+            }
+            // Best-effort properties: valuable but optional; individual
+            // encoders/session modes reject some of them. Notably
+            // PrioritizeEncodingSpeedOverQuality — which Apple's header lists
+            // for ultra-low-latency — is REJECTED (-12900) on LLRC sessions
+            // (measured on this machine; consistent with Sunshine not setting
+            // it at all), so it is only attempted on the fallback path.
+            var bestEffort: [(CFString, CFTypeRef)] = [
+                // No LTR: client never acknowledges LTR frames and some hw
+                // decoders freeze on them (Sunshine vt_encoder.mm:78-80).
+                // Best-effort rather than mandatory: encoders that do not know
+                // the key would otherwise fail the whole session init, and
+                // Sunshine treats it as non-fatal too (vt_encoder.mm:80).
+                (kVTCompressionPropertyKey_EnableLTR, kCFBooleanFalse),
+                // High profile: better bitrate efficiency than constrained
+                // baseline; forced by LLRC anyway (Sunshine vt_encoder.mm:90).
+                (kVTCompressionPropertyKey_ProfileLevel, kVTProfileLevel_H264_High_AutoLevel),
+                // Tag colorspace so the decoder doesn't guess wrong and pay a
+                // conversion pass (Sunshine apply_colorspace, vt_encoder.mm:299-328).
+                (kVTCompressionPropertyKey_ColorPrimaries, kCVImageBufferColorPrimaries_ITU_R_709_2),
+                (kVTCompressionPropertyKey_TransferFunction, kCVImageBufferTransferFunction_ITU_R_709_2),
+                (kVTCompressionPropertyKey_YCbCrMatrix, kCVImageBufferYCbCrMatrix_ITU_R_709_2),
+            ]
+            if !usedLowLatency {
+                bestEffort.append((kVTCompressionPropertyKey_PrioritizeEncodingSpeedOverQuality, kCFBooleanTrue))
+                // Standard rate control treats AverageBitRate as a long-term
+                // target only; bound each second to the bitrate so bursts
+                // don't queue network delay (Sunshine vt_encoder.mm:103-107).
+                // Under LLRC this is deliberately omitted — a hard window
+                // makes VT drop complex frames, which costs more latency
+                // than an overshoot (vt_encoder.mm:99-102).
+                bestEffort.append((
+                    kVTCompressionPropertyKey_DataRateLimits,
+                    [NSNumber(value: bitrateBps / 8), NSNumber(value: 1)] as CFArray
+                ))
+            }
+            for (k, v) in bestEffort {
+                _ = VTSessionSetProperty(session, key: k, value: v)
+            }
+        }
+        try checkOSStatus(VTCompressionSessionPrepareToEncodeFrames(session), "PrepareToEncodeFrames")
+        self.session = session
+    }
+
+    private static func createSession(width: Int32, height: Int32, lowLatency: Bool) -> VTCompressionSession? {
+        var spec: [CFString: Any] = [
+            kVTVideoEncoderSpecification_RequireHardwareAcceleratedVideoEncoder: true,
+        ]
+        if lowLatency {
+            spec[kVTVideoEncoderSpecification_EnableLowLatencyRateControl] = true
+        }
+        var session: VTCompressionSession?
+        let status = VTCompressionSessionCreate(
+            allocator: nil,
+            width: width,
+            height: height,
+            codecType: kCMVideoCodecType_H264,
+            encoderSpecification: spec as CFDictionary,
+            imageBufferAttributes: nil,
+            compressedDataAllocator: nil,
+            outputCallback: nil,
+            refcon: nil,
+            compressionSessionOut: &session
+        )
+        guard status == noErr else { return nil }
+        return session
+    }
+
+    deinit {
+        VTCompressionSessionInvalidate(session)
+    }
+
+    public var usesLowLatencyRateControl: Bool { lowLatencyRateControl }
+
+    public func requestKeyframe() {
+        keyframeState.withLock { $0 = true }
+    }
+
+    /// True while a keyframe request is waiting for its frame. Capture-side
+    /// static gating must let frames through while this holds, otherwise a
+    /// request arriving during a static screen would never be served.
+    public var hasPendingKeyframeRequest: Bool {
+        keyframeState.withLock { $0 }
+    }
+
+    /// Submit one frame. Latency-first policy: at most one frame in flight —
+    /// if the encoder is still busy the frame is dropped here, at the cheapest
+    /// point, instead of queueing behind it and arriving stale (a queued frame
+    /// costs a full frame interval of extra glass-to-glass latency; a dropped
+    /// frame costs nothing when the next capture is already fresher).
+    /// Returns true when the frame was actually submitted.
+    @discardableResult
+    public func encode(pixelBuffer: CVPixelBuffer, pts: CMTime, forceKeyframe: Bool) -> Bool {
+        guard slot.wait(timeout: .now()) == .success else {
+            metrics.recordDropBusy()
+            return false
+        }
+        let gate = OnceGate(slot)
+
+        // Consume the keyframe request only now that the frame will really be
+        // submitted — a busy-drop above must not lose it.
+        let wantKeyframe = forceKeyframe || keyframeState.withLock { requested -> Bool in
+            let was = requested
+            if was { requested = false }
+            return was
+        }
+
+        var infoFlags = VTEncodeInfoFlags()
+        let frameProps = wantKeyframe ? ([kVTEncodeFrameOptionKey_ForceKeyFrame: true] as CFDictionary) : nil
+        pendingCount.withLock { $0 += 1 }
+        let submitTimeUs = MediaPipelineMetrics.nowUs()
+        let status = VTCompressionSessionEncodeFrame(
+            session,
+            imageBuffer: pixelBuffer,
+            presentationTimeStamp: pts,
+            // Duration invalid: static-frame gating makes the input cadence
+            // variable, and VT accepts kCMTimeInvalid (Sunshine passes it too,
+            // vt_encoder.mm:159).
+            duration: .invalid,
+            frameProperties: frameProps,
+            infoFlagsOut: &infoFlags
+        ) { [self] cbStatus, flags, sample in
+            defer { gate.release() }
+            let doneUs = MediaPipelineMetrics.nowUs()
+            pendingCount.withLock { $0 -= 1 }
+            metrics.recordQueueDepth(pendingCount.withLock { $0 })
+            // If this frame carried the keyframe request and no encoded output
+            // will be produced for it, restore the request — exactly one frame
+            // is ever in flight, so the drop is unambiguously this one.
+            let restoreKeyframeIfNeeded = {
+                if wantKeyframe { self.keyframeState.withLock { $0 = true } }
+            }
+            guard cbStatus == noErr, let sample else {
+                restoreKeyframeIfNeeded()
+                return
+            }
+            if flags.contains(.frameDropped) {
+                metrics.recordDropVideoToolbox()
+                restoreKeyframeIfNeeded()
+                return
+            }
+            do {
+                let attachments = CMSampleBufferGetSampleAttachmentsArray(sample, createIfNecessary: false)
+                    as? [[String: Any]]
+                let sync = attachments?.first?[kCMSampleAttachmentKey_NotSync as String] as? Bool != true
+
+                // Parameter-set changes on non-keyframe output must force an
+                // IDR — clients only receive SPS/PPS on keyframes
+                // (Sunshine vt_encoder.mm:220-227).
+                let formatChanged = lastFormat.withLock { last -> Bool in
+                    defer { last = sample.formatDescription }
+                    guard !sync, let prev = last, let cur = sample.formatDescription else { return false }
+                    return !CFEqual(prev, cur)
+                }
+                if formatChanged {
+                    keyframeState.withLock { $0 = true }
+                }
+
+                var usedContiguous = false
+                let annexB = try convertSampleToAnnexB(sample, usedContiguousCopy: &usedContiguous)
+                if usedContiguous {
+                    metrics.recordNonContiguous()
+                }
+                let micros = CMTimeConvertScale(sample.presentationTimeStamp, timescale: 1_000_000, method: .default).value
+                metrics.recordEncoded(
+                    bytes: annexB.count,
+                    encodeLatencyUs: doneUs &- submitTimeUs,
+                    keyframe: sync
+                )
+                onFrame(annexB, micros)
+            } catch {
+                metrics.recordAnnexBError()
+                onError(error)
+            }
+        }
+        if status != noErr {
+            pendingCount.withLock { $0 -= 1 }
+            gate.release()
+            // Submission failed: the keyframe request must not be lost.
+            if wantKeyframe { keyframeState.withLock { $0 = true } }
+            onError(MediaBridgeError.osStatus("VTCompressionSessionEncodeFrame", status))
+            return false
+        }
+        if infoFlags.contains(.frameDropped) {
+            // Dropped synchronously: no output callback will arrive.
+            pendingCount.withLock { $0 -= 1 }
+            metrics.recordDropVideoToolbox()
+            if wantKeyframe { keyframeState.withLock { $0 = true } }
+            gate.release()
+            return false
+        }
+        return true
+    }
+
+    public func flush() throws {
+        try checkOSStatus(
+            VTCompressionSessionCompleteFrames(session, untilPresentationTimeStamp: .invalid),
+            "VTCompressionSessionCompleteFrames"
+        )
+    }
+
+    public static func runHardwareSelfTest() throws -> Int {
+        let result = OSAllocatedUnfairLock<(Int, Error?)>(initialState: (0, nil))
+        let enc = try VideoToolboxH264Encoder(
+            width: 960,
+            height: 540,
+            onFrame: { data, _ in result.withLock { $0.0 = data.count } },
+            onError: { err in result.withLock { $0.1 = err } }
+        )
+        var buffer: CVPixelBuffer?
+        try checkOSStatus(
+            CVPixelBufferCreate(
+                nil,
+                960,
+                540,
+                kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
+                [kCVPixelBufferIOSurfacePropertiesKey: [:]] as CFDictionary,
+                &buffer
+            ),
+            "CVPixelBufferCreate"
+        )
+        if let buffer {
+            enc.encode(pixelBuffer: buffer, pts: .zero, forceKeyframe: true)
+            try enc.flush()
+        }
+        let (bytes, failure) = result.withLock { $0 }
+        if let failure { throw failure }
+        return bytes
+    }
+}
+
+public final class MediaBridge: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked Sendable {
+    private struct MutableState {
+        var stream: SCStream?
+        var encoder: VideoToolboxH264Encoder?
+        var opusConverter: AVAudioConverter?
+        var opusInFormat: AVAudioFormat?
+        var opusOutFormat: AVAudioFormat?
+    }
+
+    public let metrics = MediaPipelineMetrics()
+    private let state = OSAllocatedUnfairLock(initialState: MutableState())
+    private let videoQueue = DispatchQueue(label: "dev.openuu.capture.video", qos: .userInteractive)
+    private let audioQueue = DispatchQueue(label: "dev.openuu.capture.audio", qos: .userInteractive)
+    private let onVideoFrame: @Sendable (Data, Int64) -> Void
+    private let onAudioPcm: @Sendable (Data, Int64) -> Void
+    private let onError: @Sendable (Error) -> Void
+    /// Static-frame gating: ScreenCaptureKit frame-status driven, zero pixel
+    /// reads. See StaticFrameGate for why CPU pixel-diffing was measured and
+    /// rejected (~3.7ms per lock on live capture IOSurfaces).
+    private let staticGate = StaticFrameGate()
+    /// Zero-copy retained last complete frame plus a 1 Hz re-feed timer.
+    /// Rationale (reference/crossdesk screen_capturer_sck_impl.mm:1064-1075,
+    /// `kIdleRefreshInterval`): when the screen is static SCK delivers nothing
+    /// at all, so a keyframe request (packet-loss recovery) or a joining
+    /// client would wait indefinitely for content to change. Re-submitting
+    /// the retained frame once a second costs a tiny skip-macroblock P-frame
+    /// in the common case, and gives forced keyframes a frame to ride on.
+    /// The retain is pointer-only — no copy (the pool depth of 8 absorbs the
+    /// one extra held surface).
+    private var lastFrameImage: CVPixelBuffer?
+    private var lastEncodeUptimeNs: UInt64 = 0
+    private var idleTimer: DispatchSourceTimer?
+    /// Re-feed interval. 1s matches crossdesk's kIdleRefreshInterval; it is a
+    /// bandwidth/power tradeoff knob, not a latency path. Instance-settable
+    /// before start() — the benchmark harness uses small values to exercise
+    /// the mechanism on machines whose screens never go fully idle.
+    public var idleRefeedIntervalNs: UInt64 = 1_000_000_000
+    /// Capture+encode frame-rate target. Configurable for the benchmark.
+    public private(set) var targetFPS: Int32 = 60
+
+    public init(
+        onVideoFrame: @escaping @Sendable (Data, Int64) -> Void,
+        onAudioPcm: @escaping @Sendable (Data, Int64) -> Void,
+        onError: @escaping @Sendable (Error) -> Void
+    ) {
+        self.onVideoFrame = onVideoFrame
+        self.onAudioPcm = onAudioPcm
+        self.onError = onError
+        super.init()
+    }
+
+    public func requestKeyframe() {
+        state.withLock { $0.encoder?.requestKeyframe() }
+    }
+
+    public func start(displayID: CGDirectDisplayID, encodeWidth: Int, encodeHeight: Int, bitrateBps: Int = 4_000_000, fps: Int32 = 60) async throws {
+        await stop()
+        targetFPS = fps
+        let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: false)
+        guard let display = content.displays.first(where: { $0.displayID == displayID }) else {
+            throw MediaBridgeError.displayNotFound(displayID)
+        }
+        let filter = SCContentFilter(display: display, excludingWindows: [])
+        let config = makeStreamConfig(width: encodeWidth, height: encodeHeight, fps: fps)
+        let newEncoder = try VideoToolboxH264Encoder(
+            width: Int32(encodeWidth),
+            height: Int32(encodeHeight),
+            fps: fps,
+            bitrateBps: bitrateBps,
+            metrics: metrics,
+            onFrame: onVideoFrame,
+            onError: onError
+        )
+        let inFmt = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: 48_000, channels: 2, interleaved: false)
+        let outFmt = AVAudioFormat(settings: [
+            AVFormatIDKey: kAudioFormatOpus,
+            AVSampleRateKey: 48_000,
+            AVNumberOfChannelsKey: 2,
+            AVEncoderBitRateKey: 64_000,
+        ])
+        let converter = (inFmt != nil && outFmt != nil) ? AVAudioConverter(from: inFmt!, to: outFmt!) : nil
+        let stream = SCStream(filter: filter, configuration: config, delegate: self)
+        try stream.addStreamOutput(self, type: .screen, sampleHandlerQueue: videoQueue)
+        try stream.addStreamOutput(self, type: .audio, sampleHandlerQueue: audioQueue)
+        try await stream.startCapture()
+        state.withLock {
+            $0.encoder = newEncoder
+            $0.opusConverter = converter
+            $0.opusInFormat = inFmt
+            $0.opusOutFormat = outFmt
+            $0.stream = stream
+        }
+        newEncoder.requestKeyframe()
+        startIdleRefeedTimer()
+    }
+
+    /// Arm the 1 Hz idle re-feed on the capture queue. Fires only when no
+    /// frame has been encoded for a full interval — i.e. exactly when the
+    /// screen is static and the pipeline would otherwise go silent.
+    private func startIdleRefeedTimer() {
+        videoQueue.async {
+            self.idleTimer?.cancel()
+            self.lastFrameImage = nil
+            self.lastEncodeUptimeNs = DispatchTime.now().uptimeNanoseconds
+            let timer = DispatchSource.makeTimerSource(queue: self.videoQueue)
+            timer.schedule(
+                deadline: .now() + .nanoseconds(Int(self.idleRefeedIntervalNs)),
+                repeating: .nanoseconds(Int(self.idleRefeedIntervalNs))
+            )
+            timer.setEventHandler { [weak self] in
+                guard let self else { return }
+                let now = DispatchTime.now().uptimeNanoseconds
+                guard now - self.lastEncodeUptimeNs >= self.idleRefeedIntervalNs,
+                      let image = self.lastFrameImage,
+                      let encoder = self.state.withLock({ $0.encoder })
+                else { return }
+                // Synthetic, monotonically advancing pts: downstream converts
+                // pts deltas into RTP timestamps, so a re-fed frame must not
+                // reuse the original pts (a zero delta would look like a
+                // duplicate). Only deltas matter, never the absolute epoch.
+                let pts = CMTime(value: CMTimeValue(now / 1_000), timescale: 1_000_000)
+                if encoder.encode(pixelBuffer: image, pts: pts, forceKeyframe: false) {
+                    self.lastEncodeUptimeNs = now
+                    self.metrics.recordIdleRefeed()
+                }
+            }
+            self.idleTimer = timer
+            timer.resume()
+        }
+    }
+
+    public func reconfigure(displayID: CGDirectDisplayID, encodeWidth: Int, encodeHeight: Int, bitrateBps: Int = 4_000_000, fps: Int32 = 60) async throws {
+        let existing = state.withLock { $0.stream }
+        guard let existing else {
+            try await start(displayID: displayID, encodeWidth: encodeWidth, encodeHeight: encodeHeight, bitrateBps: bitrateBps, fps: fps)
+            return
+        }
+        targetFPS = fps
+        let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: false)
+        guard let display = content.displays.first(where: { $0.displayID == displayID }) else {
+            throw MediaBridgeError.displayNotFound(displayID)
+        }
+        let filter = SCContentFilter(display: display, excludingWindows: [])
+        let config = makeStreamConfig(width: encodeWidth, height: encodeHeight, fps: fps)
+        let nextEncoder = try VideoToolboxH264Encoder(
+            width: Int32(encodeWidth),
+            height: Int32(encodeHeight),
+            fps: fps,
+            bitrateBps: bitrateBps,
+            metrics: metrics,
+            onFrame: onVideoFrame,
+            onError: onError
+        )
+        try await existing.updateContentFilter(filter)
+        try await existing.updateConfiguration(config)
+        state.withLock { $0.encoder = nextEncoder }
+        nextEncoder.requestKeyframe()
+        // The retained idle frame belongs to the old encoder's dimensions —
+        // feeding it to the reconfigured session would submit a size mismatch.
+        videoQueue.async {
+            self.lastFrameImage = nil
+            self.lastEncodeUptimeNs = DispatchTime.now().uptimeNanoseconds
+        }
+    }
+
+    public func stop() async {
+        let active = state.withLock { s -> SCStream? in
+            let prev = s.stream
+            s.stream = nil
+            s.encoder = nil
+            return prev
+        }
+        idleTimer?.cancel()
+        idleTimer = nil
+        if let active {
+            try? await active.stopCapture()
+        }
+    }
+
+    private func makeStreamConfig(width: Int, height: Int, fps: Int32) -> SCStreamConfiguration {
+        let config = SCStreamConfiguration()
+        config.width = max(2, (width / 2) * 2)
+        config.height = max(2, (height / 2) * 2)
+        config.scalesToFit = true
+        // NV12 video-range: what VideoToolbox encodes natively — capture hands
+        // the buffer straight to the encoder with no format conversion.
+        config.pixelFormat = kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
+        // Slightly below the exact interval: an interval of exactly 1/fps
+        // beats against WindowServer's delivery clock and suppresses frames
+        // that arrive marginally early (Sunshine sc_capture.mm:269-272).
+        config.minimumFrameInterval = CMTime(value: 9, timescale: fps * 10)
+        config.showsCursor = true
+        config.capturesAudio = true
+        config.sampleRate = 48_000
+        config.channelCount = 2
+        // WindowServer only delivers while it has a free surface, so the pool
+        // must exceed what the pipeline holds at once (in-flight capture frame
+        // + the buffer VT retains while encoding). 8 is the documented maximum
+        // (Sunshine sc_capture.mm:273-277); 4 was marginal once VT pipelining
+        // is enabled.
+        config.queueDepth = 8
+        return config
+    }
+
+    public func stream(_ stream: SCStream, didStopWithError error: Error) {
+        onError(error)
+    }
+
+    public func stream(_ stream: SCStream, didOutputSampleBuffer sample: CMSampleBuffer, of type: SCStreamOutputType) {
+        switch type {
+        case .screen:
+            guard let image = sample.imageBuffer,
+                  let attachments = CMSampleBufferGetSampleAttachmentsArray(sample, createIfNecessary: false)
+                    as? [[SCStreamFrameInfo: Any]],
+                  let statusRaw = attachments.first?[.status] as? Int
+            else { return }
+            metrics.recordCapture()
+
+            let captureEntryUs = MediaPipelineMetrics.nowUs()
+            let activeEncoder = state.withLock { $0.encoder }
+            guard let activeEncoder else { return }
+
+            // Static-screen gating on SCK frame status — no pixel reads.
+            // A pending keyframe request overrides content skipping (but never
+            // fabricates pixels that do not exist).
+            let verdict = staticGate.evaluate(
+                statusRaw: statusRaw,
+                hasPixels: true, // image non-nil already guaranteed above
+                forceEncode: activeEncoder.hasPendingKeyframeRequest
+            )
+            switch verdict {
+            case .skipNoNewContent:
+                metrics.recordSkipIdleStatus()
+                return
+            case .skipNoPixels:
+                return
+            case .encode:
+                break
+            }
+
+            let submitted = activeEncoder.encode(
+                pixelBuffer: image,
+                pts: sample.presentationTimeStamp,
+                forceKeyframe: false
+            )
+            if submitted {
+                metrics.recordSubmit(captureToSubmitUs: MediaPipelineMetrics.nowUs() &- captureEntryUs)
+                // Retain for idle re-feed (pointer-only, no copy) and stamp
+                // liveness for the timer. Both live on videoQueue — no lock.
+                lastFrameImage = image
+                lastEncodeUptimeNs = DispatchTime.now().uptimeNanoseconds
+            }
+        case .audio:
+            guard let block = sample.dataBuffer else { return }
+            let len = CMBlockBufferGetDataLength(block)
+            guard len > 0 else { return }
+            let micros = CMTimeConvertScale(sample.presentationTimeStamp, timescale: 1_000_000, method: .default).value
+            let (conv, inFmt, outFmt) = state.withLock { ($0.opusConverter, $0.opusInFormat, $0.opusOutFormat) }
+            if let conv, let inFmt, let outFmt {
+                let frameCount = AVAudioFrameCount(len / (MemoryLayout<Float>.size * 2))
+                if frameCount > 0, let pcmBuf = AVAudioPCMBuffer(pcmFormat: inFmt, frameCapacity: frameCount) {
+                    pcmBuf.frameLength = frameCount
+                    if let abList = UnsafeMutableAudioBufferListPointer(pcmBuf.mutableAudioBufferList) as UnsafeMutableAudioBufferListPointer?,
+                       abList.count == 2,
+                       let ch0 = abList[0].mData?.assumingMemoryBound(to: Float.self),
+                       let ch1 = abList[1].mData?.assumingMemoryBound(to: Float.self) {
+                        var rawBytes = [Float](repeating: 0, count: Int(frameCount) * 2)
+                        let copied = rawBytes.withUnsafeMutableBytes { dst in
+                            CMBlockBufferCopyDataBytes(block, atOffset: 0, dataLength: len, destination: dst.baseAddress!)
+                        }
+                        if copied == noErr {
+                            for i in 0..<Int(frameCount) {
+                                ch0[i] = rawBytes[i * 2]
+                                ch1[i] = rawBytes[i * 2 + 1]
+                            }
+                            let outBuf = AVAudioCompressedBuffer(format: outFmt, packetCapacity: 8, maximumPacketSize: 4000)
+                            let fedLock = OSAllocatedUnfairLock(initialState: false)
+                            var err: NSError?
+                            let st = conv.convert(to: outBuf, error: &err) { _, status in
+                                let alreadyFed = fedLock.withLock { fed in
+                                    let prev = fed
+                                    fed = true
+                                    return prev
+                                }
+                                if alreadyFed {
+                                    status.pointee = .noDataNow
+                                    return nil
+                                }
+                                status.pointee = .haveData
+                                return pcmBuf
+                            }
+                            if (st == .haveData || st == .inputRanDry) && outBuf.byteLength > 0 {
+                                let opusData = Data(bytes: outBuf.data, count: Int(outBuf.byteLength))
+                                onAudioPcm(opusData, micros)
+                            }
+                        }
+                    }
+                }
+            }
+        default:
+            break
+        }
+    }
+}

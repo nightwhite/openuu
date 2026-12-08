@@ -4,7 +4,7 @@
 
 **Goal:** Extend the macOS -> Web validation prototype so the user can choose a real Mac display (or the built-in test window) to stream via ScreenCaptureKit + VideoToolbox hardware H.264 and control that display with mouse, scroll, and keyboard events from the browser.
 
-**Architecture:** `RSDeskFixture` (`prototype/capture/main.swift`) enumerates `SCShareableContent` displays alongside the existing test window, dynamically configures `SCStream` and the hardware H.264 `Encoder` to fit the chosen display aspect ratio within `1920×1080`, and maps validated normalized input commands to `CGEvent` calls inside that shared display's bounds when remote control is enabled. The Rust signaling/media bridge (`prototype/transport/src/rtc.rs`) validates strict typed input messages over the ordered `"fixture-input"` `RTCDataChannel` and forwards single-line JSON commands to `RSDeskFixture` stdin. The NSH web client (`prototype/web/host.js` + `prototype/web/App.tsx`) adapts the video stage aspect ratio to the incoming track dimensions, converts pointer coordinates relative to the actual rendered video sub-rect (avoiding letterbox drift), and forwards mouse, wheel, and keyboard events when the stage is active.
+**Architecture:** `OpenuuFixture` (`prototype/capture/main.swift`) enumerates `SCShareableContent` displays alongside the existing test window, dynamically configures `SCStream` and the hardware H.264 `Encoder` to fit the chosen display aspect ratio within `1920×1080`, and maps validated normalized input commands to `CGEvent` calls inside that shared display's bounds when remote control is enabled. The Rust signaling/media bridge (`prototype/transport/src/rtc.rs`) validates strict typed input messages over the ordered `"fixture-input"` `RTCDataChannel` and forwards single-line JSON commands to `OpenuuFixture` stdin. The NSH web client (`prototype/web/host.js` + `prototype/web/App.tsx`) adapts the video stage aspect ratio to the incoming track dimensions, converts pointer coordinates relative to the actual rendered video sub-rect (avoiding letterbox drift), and forwards mouse, wheel, and keyboard events when the stage is active.
 
 **Tech Stack:** Swift 5 (`ScreenCaptureKit`, `VideoToolbox`, `AppKit`, `ApplicationServices`), Rust (`webrtc = "0.14.0"`, `serde_json`, `tokio`), NSH + `@nsh-coss/ui` + WebRTC (`host.js`), `node --test`.
 
@@ -20,7 +20,7 @@
 - **Letterbox coordinate offset**: If `<video>` uses `object-fit: contain` and the shared display is `16:10` (e.g. `1800×1169` Retina) inside a container with a different aspect ratio, naive `(clientX - rect.left) / rect.width` shifts click targets; compute the actual video content rect (`computeVideoContentRect`) from `videoWidth`/`videoHeight` and clamp outside clicks.
 - **Drag and double-click synthesis**: Moving the mouse while the left/right button is pressed must emit `.leftMouseDragged`/`.rightMouseDragged` (not `.mouseMoved`) and increment `mouseEventClickState` for rapid clicks, or macOS drags/window-moves/double-clicks fail.
 - **Display-bounded coordinate clamping & runaway prevention**: Every `x`/`y` arriving over WebRTC must be finite and clamped to `[0, 1]` in both Rust and Swift, mapped strictly to the currently shared `SCDisplay.frame`, and ignored if remote control is toggled off or sharing is stopped.
-- **Self-capture / control loop on multi-display**: When sharing a real display, exclude the `RSDesk · 本地验证` window from `SCContentFilter` (`excludingWindows`) so the control panel never obscures or mirrors over the shared stream, and default-select the non-cursor display when two displays exist.
+- **Self-capture / control loop on multi-display**: When sharing a real display, exclude the `openuu · 本地验证` window from `SCContentFilter` (`excludingWindows`) so the control panel never obscures or mirrors over the shared stream, and default-select the non-cursor display when two displays exist.
 - **Non-blocking DataChannel / stdin line protocol**: High-frequency `mousemove` or `wheel` events must be throttled on the browser (~60 Hz) and bounded in Rust (`MAX_INPUT_BYTES = 256`, `mpsc` channel) so input bursts never block RTCP PLI/FIR handling or crash `serde_json`.
 
 ---
@@ -32,7 +32,7 @@
 
 **Interfaces:**
 - Consumes: ordered `"fixture-input"` `RTCDataChannel` messages (JSON strings/objects, `<= 256` bytes).
-- Produces: newline-delimited JSON commands written to `RSDeskFixture` stdin:
+- Produces: newline-delimited JSON commands written to `OpenuuFixture` stdin:
   - Legacy test-window actions `"tap"` / `"space"` serialize as `{"type":"tap"}\n` / `{"type":"space"}\n`.
   - Pointer & keyboard variants:
     - `MouseMove { x: f64, y: f64 }` (`x`, `y` finite in `0.0..=1.0`)
@@ -63,8 +63,8 @@
 
 **Interfaces:**
 - Export pure helper `computeVideoContentRect(rect, videoWidth, videoHeight)` and `normalizeInputPayload(payload)` in `prototype/web/host.js` for unit testing.
-- `host.call("rsdesk.input", payload)` accepts either `"tap"` / `"space"` or structured `{ type: "mouse_move" | "mouse_button" | "wheel" | "key", ... }`.
-- `rsdesk.video` native component forwards `pointerdown`, throttled `pointermove` (~16ms), `pointerup`, `wheel` (`preventDefault`), `contextmenu` (`preventDefault`), and focused `keydown`/`keyup` (`tabIndex = 0`) into `rsdesk.input` when the session is connected and the user interacts with the video surface.
+- `host.call("openuu.input", payload)` accepts either `"tap"` / `"space"` or structured `{ type: "mouse_move" | "mouse_button" | "wheel" | "key", ... }`.
+- `openuu.video` native component forwards `pointerdown`, throttled `pointermove` (~16ms), `pointerup`, `wheel` (`preventDefault`), `contextmenu` (`preventDefault`), and focused `keydown`/`keyup` (`tabIndex = 0`) into `openuu.input` when the session is connected and the user interacts with the video surface.
 
 - [ ] **Step 1: Add unit tests in `prototype/web/tests/host.test.js`**
   - Test `computeVideoContentRect` for matching `16:9` aspect, wider box (`letterbox` horizontal bars -> offset `left`/`width`), and taller box (`pillarbox` vertical bars -> offset `top`/`height`), verifying corner clamping to `[0, 1]`.
@@ -80,7 +80,7 @@
 
 ---
 
-### Task 3: Display Selector, Dynamic-Size Hardware Encoder & Bounded `CGEvent` Control in `RSDeskFixture` (`prototype/capture/main.swift`)
+### Task 3: Display Selector, Dynamic-Size Hardware Encoder & Bounded `CGEvent` Control in `OpenuuFixture` (`prototype/capture/main.swift`)
 
 **Files:**
 - Modify: `prototype/capture/main.swift`
@@ -103,7 +103,7 @@
   - Strictly refuse `CGEvent` injection unless `sharedDisplayFrame != nil` and `allowRemoteControl.state == .on`.
   - In `测试窗口` mode (`sharedDisplayFrame == nil`), `tap` / `space` / `mouse_button(down)` increment `fixture.count` (`操作 N`) as before.
 - [ ] **Step 4: Build and run `--encoder-check` + visual screenshot check**
-  - Run: `bash prototype/capture/build.sh && "prototype/build/RSDesk Fixture.app/Contents/MacOS/RSDeskFixture" --encoder-check`
+  - Run: `bash prototype/capture/build.sh && "prototype/build/openuu Fixture.app/Contents/MacOS/OpenuuFixture" --encoder-check`
   - Inspect rendered window via `screencapture` + `Read` to verify high-contrast layout and readable controls.
 
 ---
@@ -117,7 +117,7 @@
   - Run: `node --test prototype/web/tests/*.test.js`
   - Run: `(cd prototype/transport && cargo fmt --check && cargo test --locked && cargo build --locked)`
   - Run: `bash prototype/web/build.sh && bash prototype/capture/build.sh`
-- [ ] **Step 2: Restart `RSDesk server` in a Terminal tab with the updated binaries and verify `HTTP 200`**
+- [ ] **Step 2: Restart `openuu server` in a Terminal tab with the updated binaries and verify `HTTP 200`**
 - [ ] **Step 3: Run automated Chrome E2E verification against live server**
   - Verify `测试窗口` mode still works (`960×540`, `tap`/`space` -> `操作 N`).
   - Verify switching picker to a real display, clicking `开始共享`, receiving live screen frames at expected display aspect ratio, sending a safe `mouse_move` roundtrip, and disconnecting cleanly.

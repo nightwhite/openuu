@@ -1,10 +1,10 @@
-# RSDesk Unified Account, Passkey Zero-Trust Vault & Device Management Implementation Plan
+# openuu Unified Account, Passkey Zero-Trust Vault & Device Management Implementation Plan
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
-**Goal:** Deliver a UU-Remote-style unified account and cross-platform grouped device management experience backed by `MasterIdentity` zero-trust cryptography, `rsdesk-signal` SQLite persistence, native WebAuthn Passkey + PRF vault sync across macOS/iOS/Android, automatic mutual-trust Mac connections, and instant revocation.
+**Goal:** Deliver a UU-Remote-style unified account and cross-platform grouped device management experience backed by `MasterIdentity` zero-trust cryptography, `openuu-server` SQLite persistence, native WebAuthn Passkey + PRF vault sync across macOS/iOS/Android, automatic mutual-trust Mac connections, and instant revocation.
 
-**Architecture:** `MasterIdentity` (Ed25519) serves as the single root of trust (`owner_id` = truncated SHA-256 of `owner_pubkey`). `rsdesk-signal` stores SQLite accounts, WebAuthn credentials, per-credential PRF-wrapped `EncryptedMasterVault` ciphertexts, `DeviceCertificate` records (binding both controller `device_pubkey` and Mac `host_pubkey` under one `device_id`), and monotonic `RevocationEvent` logs, pushing real-time updates over owner-isolated WebSockets. `rsdesk-hostd` authenticates autonomously as `actor = "host"`, enforces mutual exclusion against legacy 6-digit pairing once account-bound, and requires `RevocationAck` catch-up before accepting any `ConnectHello`. Shared NSH TSX UI renders a desktop/iPad split-pane left grouped sidebar (`我的电脑` + `手机与平板`) and responsive phone lists backed by native macOS/iOS/Android Passkey bridges and explicit non-PRF / recovery-key / QR flows.
+**Architecture:** `MasterIdentity` (Ed25519) serves as the single root of trust (`owner_id` = truncated SHA-256 of `owner_pubkey`). `openuu-server` stores SQLite accounts, WebAuthn credentials, per-credential PRF-wrapped `EncryptedMasterVault` ciphertexts, `DeviceCertificate` records (binding both controller `device_pubkey` and Mac `host_pubkey` under one `device_id`), and monotonic `RevocationEvent` logs, pushing real-time updates over owner-isolated WebSockets. `openuu-hostd` authenticates autonomously as `actor = "host"`, enforces mutual exclusion against legacy 6-digit pairing once account-bound, and requires `RevocationAck` catch-up before accepting any `ConnectHello`. Shared NSH TSX UI renders a desktop/iPad split-pane left grouped sidebar (`我的电脑` + `手机与平板`) and responsive phone lists backed by native macOS/iOS/Android Passkey bridges and explicit non-PRF / recovery-key / QR flows.
 
 **Tech Stack:** Rust 1.97 (edition 2024, `axum`, `rusqlite` bundled, `ed25519-dalek`, `p256`, `aes-gcm`, `hkdf`, `x25519-dalek`, `ciborium`, `tokio-tungstenite`), NSH + TypeScript/TSX (`ui/`), Swift (`ASAuthorizationController`, `LocalAuthentication`, `Security` Keychain on macOS/iOS), Kotlin (`androidx.credentials`, `BiometricPrompt`, `AndroidKeyStore` on Android).
 
@@ -16,22 +16,22 @@
 
 - **Workspace & Branch Hygiene:** Never commit onto `feat/ci-and-verify` (PR #1); execute this plan on a fresh feature branch cut from latest `origin/main` (e.g. `feat/account-passkey-devices`). Never modify `reference/nsh` (`git -C reference/nsh status --porcelain` must remain empty).
 - **Zero Silent Fallbacks:** Never silently downgrade security or hide Passkey/PRF/domain failures. When Passkey or PRF is unavailable, or when an Apple app's compiled Associated Domain does not match server `rp_id`, surface explicit user-facing recovery-key autofill or QR enrollment choices.
-- **Zero Server Plaintext Private Keys:** `rsdesk-signal` APIs, logs, and SQLite tables must never receive or store plaintext `MasterIdentity` seeds.
+- **Zero Server Plaintext Private Keys:** `openuu-server` APIs, logs, and SQLite tables must never receive or store plaintext `MasterIdentity` seeds.
 - **Pure-Rust Server & Core Dependencies:** New crates in `Cargo.toml` (`aes-gcm`, `hkdf`, `x25519-dalek`, `ciborium`, `hex`, `uuid`) must remain pure Rust with no extra C system library dependencies so `deploy/coturn/Dockerfile.signal` and cross-platform CI builds stay clean.
 - **OS Compatibility Floor:** Preserve v1 minimums (`macOS 14+`, `iOS 15+`, `Android 8+ / API 26+`), supporting recovery-key-only account creation and login on devices lacking Passkey/GMS.
-- **Passkey Env-Only Server Config:** Configure `RSDESK_DATA_DIR`, `RSDESK_RP_ID`, `RSDESK_RP_ORIGINS`, `RSDESK_APPLE_APP_IDS`, `RSDESK_ANDROID_PACKAGE_NAME`, `RSDESK_ANDROID_CERT_SHA256`, and `RSDESK_ALLOW_LEGACY_MODE` (default `0`) purely via environment variables; never hardcode domains or Team IDs.
+- **Passkey Env-Only Server Config:** Configure `OPENUU_DATA_DIR`, `OPENUU_RP_ID`, `OPENUU_RP_ORIGINS`, `OPENUU_APPLE_APP_IDS`, `OPENUU_ANDROID_PACKAGE_NAME`, `OPENUU_ANDROID_CERT_SHA256`, and `OPENUU_ALLOW_LEGACY_MODE` (default `0`) purely via environment variables; never hardcode domains or Team IDs.
 - **Clean End-User Chinese UI Copy:** Frontend strings must speak to end users only (e.g., `通行密钥`, `恢复密钥`, `我的电脑`, `手机与平板`, `移除设备`, `本机`) and must never expose internal engineering jargon (`PRF`, `Ed25519`, `SQLite`, `WebAuthn`, `RP ID`, `AASA`, `fallback`, `WebRTC`, `QuickJS`, `ICE`).
-- **Mutual Exclusion on Account-Bound Macs:** Once `host_account_binding` exists in `rsdesk.sqlite`, `rsdesk-hostd` disables legacy 6-digit pairing (`account_mode_active`) and rejects uncertified `ConnectHello` (`account_cert_required`).
+- **Mutual Exclusion on Account-Bound Macs:** Once `host_account_binding` exists in `openuu.sqlite`, `openuu-hostd` disables legacy 6-digit pairing (`account_mode_active`) and rejects uncertified `ConnectHello` (`account_cert_required`).
 
 ---
 
 ## Review Focus
 
-1. **Legacy-bypass & self-wipe on revocation:** A revoked device trying to reconnect via a pre-upgrade legacy `ConnectHello` or cached session token must be rejected (`account_cert_required` / `device_revoked`), any active WebRTC session on `rsdesk-hostd` must abort and restore display/windows, and the revoked client must immediately wipe local `MasterIdentity`, `DeviceCertificate`, session token, and subkey (pinned in Tasks 3, 5, 7, 9, 10).
-2. **Offline Mac reconnect race against a newly revoked device:** When a sleeping Mac reconnects to `rsdesk-signal`, the server must withhold forwarding any `ConnectHello` until the host verifies `DeviceDirectorySnapshot.revocations` and returns a matching `RevocationAck` (pinned in Tasks 3 and 5).
+1. **Legacy-bypass & self-wipe on revocation:** A revoked device trying to reconnect via a pre-upgrade legacy `ConnectHello` or cached session token must be rejected (`account_cert_required` / `device_revoked`), any active WebRTC session on `openuu-hostd` must abort and restore display/windows, and the revoked client must immediately wipe local `MasterIdentity`, `DeviceCertificate`, session token, and subkey (pinned in Tasks 3, 5, 7, 9, 10).
+2. **Offline Mac reconnect race against a newly revoked device:** When a sleeping Mac reconnects to `openuu-server`, the server must withhold forwarding any `ConnectHello` until the host verifies `DeviceDirectorySnapshot.revocations` and returns a matching `RevocationAck` (pinned in Tasks 3 and 5).
 3. **Concurrent device revocations colliding on `RevocationEvent.seq`:** Two devices revoking different targets simultaneously must trigger `409 Conflict` with missing signed events + updated `next_seq` so the losing client verifies the delta and re-signs cleanly instead of dropping a revocation or reporting false success (pinned in Tasks 2, 3, 6).
 4. **Android assertion-time PRF & non-PRF / domain-mismatch handling:** Android Credential Manager returning `prf.enabled = true` without `prf.results.first` at registration must run the explicit confirmation assertion to wrap the vault rather than misclassifying the device as non-PRF; truly non-PRF, GMS-free, or mismatched-domain Apple devices must explicitly present recovery-key / QR paths (pinned in Tasks 7, 9, 10).
-5. **Compromised `rsdesk-signal` forging certificates or swapping `host_pubkey_b64`:** Controllers must verify every host's `DeviceCertificate` against the locally held `owner_pubkey` before connecting, and hosts must reject any forged `DeviceCertificate` or `RevocationEvent` (pinned in Tasks 1, 5, 6).
+5. **Compromised `openuu-server` forging certificates or swapping `host_pubkey_b64`:** Controllers must verify every host's `DeviceCertificate` against the locally held `owner_pubkey` before connecting, and hosts must reject any forged `DeviceCertificate` or `RevocationEvent` (pinned in Tasks 1, 5, 6).
 
 ---
 
@@ -41,27 +41,27 @@
 
 **Files:**
 - Modify: `Cargo.toml:16-36`
-- Modify: `crates/rsdesk-core/Cargo.toml:9-20`
-- Modify: `crates/rsdesk-core/src/lib.rs:1-6`
-- Create: `crates/rsdesk-core/src/account.rs`
-- Modify: `crates/rsdesk-core/src/protocol.rs:59-131`
+- Modify: `crates/openuu-core/Cargo.toml:9-20`
+- Modify: `crates/openuu-core/src/lib.rs:1-6`
+- Create: `crates/openuu-core/src/account.rs`
+- Modify: `crates/openuu-core/src/protocol.rs:59-131`
 
 **Interfaces:**
-- Consumes: `rsdesk_core::auth::{MasterIdentity, DeviceSubkeyVerifyingKey, AuthError}` and `rsdesk_core::protocol::DevicePlatform`.
+- Consumes: `openuu_core::auth::{MasterIdentity, DeviceSubkeyVerifyingKey, AuthError}` and `openuu_core::protocol::DevicePlatform`.
 - Produces:
-  - `rsdesk_core::account::{WEBAUTHN_PRF_EVAL_FIRST, OwnerId, DeviceCapabilities, DeviceCertificate, RevocationEvent, EncryptedMasterVault, QrEnrollmentEnvelope, AccountError}`
+  - `openuu_core::account::{WEBAUTHN_PRF_EVAL_FIRST, OwnerId, DeviceCapabilities, DeviceCertificate, RevocationEvent, EncryptedMasterVault, QrEnrollmentEnvelope, AccountError}`
   - `OwnerId::from_owner_pubkey(pubkey: &[u8; 32]) -> Self` (32-char lowercase hex of `SHA-256("rsdesk-owner-v1:" || pubkey)[..16]`; `short_display(&self) -> String` e.g. `8F3A·92C1`)
   - `DeviceCertificate::sign(master: &MasterIdentity, params: DeviceCertParams) -> Self` and `DeviceCertificate::verify(&self, expected_owner_pubkey: &[u8; 32]) -> Result<(), AccountError>`
   - `RevocationEvent::sign(master: &MasterIdentity, seq: u64, revoked_device_id: String, revoked_at_unix: i64) -> Self` and `RevocationEvent::verify(&self, expected_owner_pubkey: &[u8; 32]) -> Result<(), AccountError>`
   - `EncryptedMasterVault::seal(master_seed: &[u8; 32], owner_pubkey: &[u8; 32], cred_id: &[u8], prf_output_first: &[u8; 32], hkdf_salt: [u8; 32], nonce: [u8; 12]) -> Result<Self, AccountError>` and `EncryptedMasterVault::open(&self, owner_pubkey: &[u8; 32], cred_id: &[u8], prf_output_first: &[u8; 32]) -> Result<[u8; 32], AccountError>`
   - `QrEnrollmentEnvelope::seal(master_seed: &[u8; 32], peer_x25519_pub: &[u8; 32]) -> Result<Self, AccountError>` and `QrEnrollmentEnvelope::open(&self, local_x25519_secret: &[u8; 32]) -> Result<[u8; 32], AccountError>`
-  - `rsdesk_core::protocol::{DeviceActor, DirectoryDeviceSummary, SignalMessage::{AuthSession, DeviceDirectorySnapshot, RevocationAck, DevicePresenceChanged, DeviceRenamed, RevocationSync}}` plus optional `device_cert_json: Option<String>` and `known_revocation_seq: Option<u64>` on `SignalMessage::ConnectHello` (with `#[serde(default, skip_serializing_if = "Option::is_none")]`).
+  - `openuu_core::protocol::{DeviceActor, DirectoryDeviceSummary, SignalMessage::{AuthSession, DeviceDirectorySnapshot, RevocationAck, DevicePresenceChanged, DeviceRenamed, RevocationSync}}` plus optional `device_cert_json: Option<String>` and `known_revocation_seq: Option<u64>` on `SignalMessage::ConnectHello` (with `#[serde(default, skip_serializing_if = "Option::is_none")]`).
 
-- [ ] **Step 1: Add pure-Rust workspace dependencies (`aes-gcm`, `hkdf`, `x25519-dalek`, `ciborium`, `hex`, `uuid`) to `Cargo.toml` and `crates/rsdesk-core/Cargo.toml`**
+- [ ] **Step 1: Add pure-Rust workspace dependencies (`aes-gcm`, `hkdf`, `x25519-dalek`, `ciborium`, `hex`, `uuid`) to `Cargo.toml` and `crates/openuu-core/Cargo.toml`**
 
-  Add `aes-gcm = "0.10"`, `hkdf = "0.12"`, `x25519-dalek = { version = "2", features = ["static_secrets"] }`, `ciborium = "0.2"`, `hex = "0.4"`, `uuid = { version = "1", features = ["v4"] }` under `[workspace.dependencies]` in `Cargo.toml`, and reference `aes-gcm`, `hkdf`, `x25519-dalek`, `hex` in `crates/rsdesk-core/Cargo.toml`.
+  Add `aes-gcm = "0.10"`, `hkdf = "0.12"`, `x25519-dalek = { version = "2", features = ["static_secrets"] }`, `ciborium = "0.2"`, `hex = "0.4"`, `uuid = { version = "1", features = ["v4"] }` under `[workspace.dependencies]` in `Cargo.toml`, and reference `aes-gcm`, `hkdf`, `x25519-dalek`, `hex` in `crates/openuu-core/Cargo.toml`.
 
-- [ ] **Step 2: Write failing unit tests in `crates/rsdesk-core/src/account.rs` and `crates/rsdesk-core/src/protocol.rs`**
+- [ ] **Step 2: Write failing unit tests in `crates/openuu-core/src/account.rs` and `crates/openuu-core/src/protocol.rs`**
 
   ```rust
   #[test]
@@ -129,36 +129,36 @@
 
 - [ ] **Step 3: Run tests to verify RED**
 
-  Run: `cargo test -p rsdesk-core`
+  Run: `cargo test -p openuu-core`
   Expected: FAIL with missing `account` module and undefined v2 `SignalMessage` variants.
 
-- [ ] **Step 4: Implement `crates/rsdesk-core/src/account.rs`, expose `pub mod account;` in `lib.rs`, add `MasterIdentity::seed_bytes(&self) -> [u8; 32]` in `auth.rs`, and extend `SignalMessage` in `protocol.rs`**
+- [ ] **Step 4: Implement `crates/openuu-core/src/account.rs`, expose `pub mod account;` in `lib.rs`, add `MasterIdentity::seed_bytes(&self) -> [u8; 32]` in `auth.rs`, and extend `SignalMessage` in `protocol.rs`**
 
   Use deterministic length-prefixed canonical byte transcripts for signing (`rsdesk-v2-device-cert:` and `rsdesk-v2-revoke:`), HKDF-SHA256 (`info = b"rsdesk-v2-vault-wrap"`) + AES-256-GCM (`aad = b"rsdesk-v2-vault-aad:" || owner_pubkey || cred_id`) for `EncryptedMasterVault`, and ephemeral X25519 + HKDF-SHA256 + AES-256-GCM for `QrEnrollmentEnvelope`. Keep `ConnectHello`'s new fields optional with `#[serde(default, skip_serializing_if = "Option::is_none")]` so existing tests remain wire-compatible.
 
 - [ ] **Step 5: Run tests to verify GREEN**
 
-  Run: `cargo test -p rsdesk-core`
+  Run: `cargo test -p openuu-core`
   Expected: PASS with all existing + new `account` and `protocol` tests green.
 
 - [ ] **Step 6: Commit**
 
   ```bash
-  git add Cargo.toml Cargo.lock crates/rsdesk-core/
+  git add Cargo.toml Cargo.lock crates/openuu-core/
   git commit -m "feat(core): add zero-trust account certificates, PRF vault, and v2 signal types"
   ```
 
 ---
 
-### Task 2: `rsdesk-signal` SQLite Persistent Account Directory & Pure-Rust WebAuthn Verifier
+### Task 2: `openuu-server` SQLite Persistent Account Directory & Pure-Rust WebAuthn Verifier
 
 **Files:**
-- Modify: `crates/rsdesk-signal/Cargo.toml:9-23`
-- Create: `crates/rsdesk-signal/src/storage.rs`
-- Create: `crates/rsdesk-signal/src/webauthn.rs`
+- Modify: `crates/openuu-server/Cargo.toml:9-23`
+- Create: `crates/openuu-server/src/storage.rs`
+- Create: `crates/openuu-server/src/webauthn.rs`
 
 **Interfaces:**
-- Consumes: `rsdesk_core::account::{OwnerId, DeviceCertificate, RevocationEvent, EncryptedMasterVault}` and `rusqlite` / `ciborium` / `p256` / `ed25519_dalek`.
+- Consumes: `openuu_core::account::{OwnerId, DeviceCertificate, RevocationEvent, EncryptedMasterVault}` and `rusqlite` / `ciborium` / `p256` / `ed25519_dalek`.
 - Produces:
   - `SignalStorage::open(path: &Path) -> anyhow::Result<Self>` and `SignalStorage::open_in_memory() -> anyhow::Result<Self>`
   - `SignalStorage::{upsert_account, get_account, insert_passkey, get_passkey, list_passkeys, update_passkey_usage, delete_passkey, upsert_vault_wrap, get_vault_wrap, enroll_device, list_devices, get_device, update_device_meta, touch_device_seen, start_revocation, finish_revocation, list_revocations_since}`
@@ -166,9 +166,9 @@
   - `WebAuthnConfig { rp_id: Option<String>, rp_origins: Vec<String>, apple_app_ids: Vec<String>, android_package_name: String, android_cert_sha256: Vec<String> }`
   - `WebAuthnVerifier::{new, is_enabled, build_aasa_json, build_assetlinks_json, verify_registration, verify_assertion}` returning `VerifiedRegistration { cred_id: Vec<u8>, public_key_cose: Vec<u8>, sign_count: u32 }` and `VerifiedAssertion { cred_id: Vec<u8>, sign_count: u32 }`.
 
-- [ ] **Step 1: Add `rusqlite`, `ciborium`, `p256`, `ed25519-dalek`, `sha2`, `hex`, `uuid` (all `.workspace = true`) to `crates/rsdesk-signal/Cargo.toml`**
+- [ ] **Step 1: Add `rusqlite`, `ciborium`, `p256`, `ed25519-dalek`, `sha2`, `hex`, `uuid` (all `.workspace = true`) to `crates/openuu-server/Cargo.toml`**
 
-- [ ] **Step 2: Write failing unit tests in `crates/rsdesk-signal/src/storage.rs` and `crates/rsdesk-signal/src/webauthn.rs`**
+- [ ] **Step 2: Write failing unit tests in `crates/openuu-server/src/storage.rs` and `crates/openuu-server/src/webauthn.rs`**
 
   ```rust
   #[test]
@@ -207,46 +207,46 @@
   fn webauthn_verifier_validates_es256_registration_and_assertion_and_renders_well_known() {
       // Synthesize a real P-256 COSE key + attestationObject + clientDataJSON + authenticatorData,
       // verify registration succeeds, verify assertion succeeds, and verify wrong RP ID hash,
-      // wrong origin, or tampered signature fails. Also assert AASA contains TEAM.dev.rsdesk.app
+      // wrong origin, or tampered signature fails. Also assert AASA contains TEAM.dev.openuu.app
       // and assetlinks.json contains delegate_permission/common.get_login_creds.
   }
   ```
 
 - [ ] **Step 3: Run tests to verify RED**
 
-  Run: `cargo test -p rsdesk-signal storage webauthn`
+  Run: `cargo test -p openuu-server storage webauthn`
   Expected: FAIL because `storage.rs` and `webauthn.rs` do not exist yet.
 
-- [ ] **Step 4: Implement `crates/rsdesk-signal/src/storage.rs` and `crates/rsdesk-signal/src/webauthn.rs`**
+- [ ] **Step 4: Implement `crates/openuu-server/src/storage.rs` and `crates/openuu-server/src/webauthn.rs`**
 
   - `storage.rs`: Create exact 5 tables from Spec §5.3.2 (`accounts`, `passkey_credentials`, `account_vault_wraps`, `devices` with `sharing_enabled` & `cert_version`, `revocations`), WAL mode, `PRAGMA foreign_keys = ON`, mutex-guarded `Connection` wrapped for async use. In `finish_revocation`, verify `event.verify(&account.owner_pubkey)` AND enforce `event.seq == current_max_seq + 1` inside an `IMMEDIATE` SQLite transaction; on mismatch return `RevocationConflictError { next_seq: current_max_seq + 1, missing_events }`.
   - `webauthn.rs`: Parse `clientDataJSON` (check `type`, exact `challenge`, allowed `origin`), parse `authData` (check `SHA-256(rp_id)`, UP bit `0x01`), extract attested credential data + COSE key (`ES256` alg `-7` via `p256`, `EdDSA` alg `-8` via `ed25519-dalek`), verify assertion signature over `authData || SHA-256(clientDataJSON)`, and enforce sign_count progression when non-zero. Render `.well-known/apple-app-site-association` and `.well-known/assetlinks.json` from `WebAuthnConfig`.
 
 - [ ] **Step 5: Run tests to verify GREEN**
 
-  Run: `cargo test -p rsdesk-signal`
+  Run: `cargo test -p openuu-server`
   Expected: PASS for all storage, webauthn, and existing `signal_flow` tests.
 
 - [ ] **Step 6: Commit**
 
   ```bash
-  git add crates/rsdesk-signal/
+  git add crates/openuu-server/
   git commit -m "feat(signal): add SQLite account directory storage and pure-Rust WebAuthn verifier"
   ```
 
 ---
 
-### Task 3: `rsdesk-signal` Account/Passkey/Device REST API & Owner-Isolated Real-Time WebSocket
+### Task 3: `openuu-server` Account/Passkey/Device REST API & Owner-Isolated Real-Time WebSocket
 
 **Files:**
-- Create: `crates/rsdesk-signal/src/account_api.rs`
-- Modify: `crates/rsdesk-signal/src/lib.rs:1-377`
-- Modify: `crates/rsdesk-signal/src/main.rs:1-41`
+- Create: `crates/openuu-server/src/account_api.rs`
+- Modify: `crates/openuu-server/src/lib.rs:1-377`
+- Modify: `crates/openuu-server/src/main.rs:1-41`
 - Modify: `deploy/coturn/Dockerfile.signal:1-12`
-- Create: `crates/rsdesk-signal/tests/account_flow.rs`
+- Create: `crates/openuu-server/tests/account_flow.rs`
 
 **Interfaces:**
-- Consumes: `SignalStorage`, `WebAuthnVerifier`, `rsdesk_core::account::*`, `rsdesk_core::protocol::SignalMessage`.
+- Consumes: `SignalStorage`, `WebAuthnVerifier`, `openuu_core::account::*`, `openuu_core::protocol::SignalMessage`.
 - Produces:
   - `SignalConfig` extended with `data_dir: Option<PathBuf>`, `webauthn: WebAuthnConfig`, `allow_legacy_mode: bool` (default `false`; tests can opt into legacy mode explicitly).
   - HTTP routes in `build_router`:
@@ -260,7 +260,7 @@
     - `GET /v1/ice-config` updated to accept `Authorization: Bearer <session_token>` (owner-scoped account mode) while preserving query-based access only when `allow_legacy_mode == true`
   - Owner-isolated `/ws` hub with `AuthSession`, `DeviceDirectorySnapshot`, mandatory host `RevocationAck` gate withholding `ConnectHello` until `applied_seq >= max_revocation_seq`, live `DevicePresenceChanged`/`DeviceRenamed`/`RevocationSync` broadcasts, and immediate `device_revoked` close on revoked target.
 
-- [ ] **Step 1: Write failing end-to-end HTTP + WebSocket integration tests in `crates/rsdesk-signal/tests/account_flow.rs`**
+- [ ] **Step 1: Write failing end-to-end HTTP + WebSocket integration tests in `crates/openuu-server/tests/account_flow.rs`**
 
   Cover these 6 explicit scenarios:
   1. `recovery_key_creates_account_enrolls_mac_and_phone_and_streams_presence_and_rename`
@@ -272,47 +272,47 @@
 
 - [ ] **Step 2: Run integration tests to verify RED**
 
-  Run: `cargo test -p rsdesk-signal --test account_flow`
+  Run: `cargo test -p openuu-server --test account_flow`
   Expected: FAIL because `/v2/*` routes and `AuthSession` handling do not exist yet.
 
-- [ ] **Step 3: Implement `crates/rsdesk-signal/src/account_api.rs`, update `lib.rs`, `main.rs`, and `deploy/coturn/Dockerfile.signal`**
+- [ ] **Step 3: Implement `crates/openuu-server/src/account_api.rs`, update `lib.rs`, `main.rs`, and `deploy/coturn/Dockerfile.signal`**
 
   - Maintain short-lived HMAC-signed or in-memory random bearer session tokens scoped to `(owner_id, device_id_opt, actor, master_verified)` with TTL cleanup.
-  - Keep existing `crates/rsdesk-signal/tests/signal_flow.rs` passing by setting `allow_legacy_mode: true` in that legacy test fixture while keeping production default `RSDESK_ALLOW_LEGACY_MODE=0`.
-  - In `Dockerfile.signal`, create `/data` directory, set `ENV RSDESK_DATA_DIR=/data`, and declare `VOLUME ["/data"]`.
+  - Keep existing `crates/openuu-server/tests/signal_flow.rs` passing by setting `allow_legacy_mode: true` in that legacy test fixture while keeping production default `OPENUU_ALLOW_LEGACY_MODE=0`.
+  - In `Dockerfile.signal`, create `/data` directory, set `ENV OPENUU_DATA_DIR=/data`, and declare `VOLUME ["/data"]`.
 
-- [ ] **Step 4: Run full `rsdesk-signal` test suite to verify GREEN**
+- [ ] **Step 4: Run full `openuu-server` test suite to verify GREEN**
 
-  Run: `cargo test -p rsdesk-signal`
+  Run: `cargo test -p openuu-server`
   Expected: PASS for both `signal_flow` and all 6 `account_flow` tests + unit tests.
 
 - [ ] **Step 5: Commit**
 
   ```bash
-  git add crates/rsdesk-signal/ deploy/coturn/Dockerfile.signal
+  git add crates/openuu-server/ deploy/coturn/Dockerfile.signal
   git commit -m "feat(signal): add v2 account/Passkey REST API and owner-isolated WS directory hub"
   ```
 
 ---
 
-## Phase 2: `rsdesk-hostd` Account Binding, Zero-QR Auto-Trust & Instant Revocation
+## Phase 2: `openuu-hostd` Account Binding, Zero-QR Auto-Trust & Instant Revocation
 
-### Task 4: `rsdesk-core` Ledger Account Tables & `rsdesk-hostd` Account Binding / IPC Mutual Exclusion
+### Task 4: `openuu-core` Ledger Account Tables & `openuu-hostd` Account Binding / IPC Mutual Exclusion
 
 **Files:**
-- Modify: `crates/rsdesk-core/src/ledger.rs:129-260`
-- Modify: `crates/rsdesk-hostd/src/runtime.rs:16-223`
-- Modify: `crates/rsdesk-hostd/src/main.rs:11-74`
-- Modify: `crates/rsdesk-hostd/src/lib.rs:112-165`
+- Modify: `crates/openuu-core/src/ledger.rs:129-260`
+- Modify: `crates/openuu-hostd/src/runtime.rs:16-223`
+- Modify: `crates/openuu-hostd/src/main.rs:11-74`
+- Modify: `crates/openuu-hostd/src/lib.rs:112-165`
 
 **Interfaces:**
-- Consumes: `rsdesk_core::account::{OwnerId, DeviceCertificate, RevocationEvent}`.
+- Consumes: `openuu_core::account::{OwnerId, DeviceCertificate, RevocationEvent}`.
 - Produces:
-  - `rsdesk_core::ledger::{HostAccountBinding, LedgerStore::{get_host_account_binding, bind_host_account_clearing_legacy, unbind_host_account, set_host_sharing_enabled, update_host_display_name, apply_revocation_events, list_revocation_events, max_revocation_seq, is_account_device_revoked}}`
-  - `rsdesk_hostd::runtime::ControlSocketRequest::{BindAccount, UpdateHostName, SetSharingEnabled, SyncRevocations, UnbindAccount}` and `HostStatusPayload` extended with `account_bound: bool`, `owner_id: Option<String>`, `sharing_enabled: bool`, `device_id: String`, `legacy_trusted_count: usize`.
+  - `openuu_core::ledger::{HostAccountBinding, LedgerStore::{get_host_account_binding, bind_host_account_clearing_legacy, unbind_host_account, set_host_sharing_enabled, update_host_display_name, apply_revocation_events, list_revocation_events, max_revocation_seq, is_account_device_revoked}}`
+  - `openuu_hostd::runtime::ControlSocketRequest::{BindAccount, UpdateHostName, SetSharingEnabled, SyncRevocations, UnbindAccount}` and `HostStatusPayload` extended with `account_bound: bool`, `owner_id: Option<String>`, `sharing_enabled: bool`, `device_id: String`, `legacy_trusted_count: usize`.
   - `HostDaemon::account_reload_notify: Arc<Notify>` triggered on `BindAccount` / `UnbindAccount` / `SetSharingEnabled` / `UpdateHostName` so the signaling loop immediately reconnects or broadcasts state.
 
-- [ ] **Step 1: Write failing tests in `crates/rsdesk-core/src/ledger.rs` and `crates/rsdesk-hostd/tests/daemon_lifecycle.rs`**
+- [ ] **Step 1: Write failing tests in `crates/openuu-core/src/ledger.rs` and `crates/openuu-hostd/tests/daemon_lifecycle.rs`**
 
   ```rust
   #[test]
@@ -337,45 +337,45 @@
 
 - [ ] **Step 2: Run tests to verify RED**
 
-  Run: `cargo test -p rsdesk-core ledger && cargo test -p rsdesk-hostd --test daemon_lifecycle`
+  Run: `cargo test -p openuu-core ledger && cargo test -p openuu-hostd --test daemon_lifecycle`
   Expected: FAIL with missing ledger methods and IPC variants.
 
-- [ ] **Step 3: Implement ledger account tables & `rsdesk-hostd` IPC + persisted binding loader**
+- [ ] **Step 3: Implement ledger account tables & `openuu-hostd` IPC + persisted binding loader**
 
   - In `ledger.rs`, add `host_account_binding` (single-row `id = 1 CHECK (id = 1)`) and `revocation_events (seq INT PRIMARY KEY, revoked_device_id TEXT NOT NULL, event_json TEXT NOT NULL)`. `bind_host_account_clearing_legacy` runs in one transaction deleting legacy `trusted_devices` rows and upserting `host_account_binding`.
   - In `runtime.rs`, handle `BindAccount` (verifies `DeviceCertificate` signature and that `cert.host_pubkey_b64` matches `daemon.identity.public_key_bytes()` before saving!), `UpdateHostName`, `SetSharingEnabled`, `SyncRevocations`, `UnbindAccount`, and guard `StartPairing` when bound.
-  - In `main.rs`, read persisted `host_account_binding` on startup unless explicitly overridden by `RSDESK_FORCE_LEGACY_ENV=1`.
+  - In `main.rs`, read persisted `host_account_binding` on startup unless explicitly overridden by `OPENUU_FORCE_LEGACY_ENV=1`.
 
 - [ ] **Step 4: Run tests to verify GREEN**
 
-  Run: `cargo test -p rsdesk-core && cargo test -p rsdesk-hostd --test daemon_lifecycle`
+  Run: `cargo test -p openuu-core && cargo test -p openuu-hostd --test daemon_lifecycle`
   Expected: PASS.
 
 - [ ] **Step 5: Commit**
 
   ```bash
-  git add crates/rsdesk-core/src/ledger.rs crates/rsdesk-hostd/
+  git add crates/openuu-core/src/ledger.rs crates/openuu-hostd/
   git commit -m "feat(hostd): persist account binding, IPC controls, and disable legacy pairing when bound"
   ```
 
 ---
 
-### Task 5: `rsdesk-hostd` Autonomous `actor="host"` Auth, Zero-QR Certificate Handshake & Instant Revocation Abort
+### Task 5: `openuu-hostd` Autonomous `actor="host"` Auth, Zero-QR Certificate Handshake & Instant Revocation Abort
 
 **Files:**
-- Modify: `crates/rsdesk-hostd/src/webrtc_peer.rs:143-460`
-- Create: `crates/rsdesk-hostd/tests/account_host_flow.rs`
+- Modify: `crates/openuu-hostd/src/webrtc_peer.rs:143-460`
+- Create: `crates/openuu-hostd/tests/account_host_flow.rs`
 
 **Interfaces:**
-- Consumes: `rsdesk-signal` `/v2/auth/device/challenge|verify` (`actor = "host"`), `SignalMessage::{AuthSession, DeviceDirectorySnapshot, RevocationAck, RevocationSync, ConnectHello}`.
+- Consumes: `openuu-server` `/v2/auth/device/challenge|verify` (`actor = "host"`), `SignalMessage::{AuthSession, DeviceDirectorySnapshot, RevocationAck, RevocationSync, ConnectHello}`.
 - Produces: Account-mode signaling loop in `run_signaling_loop` that:
   1. Authenticates autonomously via `HostIdentity` (`actor = "host"`), opens `/ws` with `AuthSession { session_token, device_id, actor: Host, last_revocation_seq }`, and waits for `DeviceDirectorySnapshot` → verifies & persists revocations → emits `RevocationAck { applied_seq }` before accepting any `ConnectHello`.
   2. Verifies `ConnectHello.device_cert_json` against bound `owner_pubkey` (rejects missing cert with `account_cert_required`, forged cert with `invalid_device_cert`, disabled sharing with `sharing_disabled`, revoked device with `device_revoked`).
   3. On `RevocationSync`, verifies signatures, persists revocations, aborts any matching active controller session via `session_abort_notify`, and triggers `end_session_and_restore()`.
 
-- [ ] **Step 1: Write failing integration tests in `crates/rsdesk-hostd/tests/account_host_flow.rs`**
+- [ ] **Step 1: Write failing integration tests in `crates/openuu-hostd/tests/account_host_flow.rs`**
 
-  Spin up a real in-process `rsdesk-signal` (SQLite in-memory, `allow_legacy_mode: false`) + real `HostDaemon` with `MockSystemBridge` and test:
+  Spin up a real in-process `openuu-server` (SQLite in-memory, `allow_legacy_mode: false`) + real `HostDaemon` with `MockSystemBridge` and test:
   1. `account_bound_host_authenticates_autonomously_and_accepts_certified_controller_without_qr` (new device with valid `DeviceCertificate` completes `ConnectHello` → `ConnectChallenge` → `ConnectResponse` without prior 6-digit pairing).
   2. `account_bound_host_rejects_uncertified_legacy_connect_and_forged_cert` (Review Focus #1 & #5: missing cert → `account_cert_required`; cert signed by wrong master → `invalid_device_cert`).
   3. `host_respects_sharing_disabled_toggle_and_rejects_with_sharing_disabled`.
@@ -384,10 +384,10 @@
 
 - [ ] **Step 2: Run integration tests to verify RED**
 
-  Run: `cargo test -p rsdesk-hostd --test account_host_flow`
+  Run: `cargo test -p openuu-hostd --test account_host_flow`
   Expected: FAIL because `run_signaling_loop` only implements legacy `RegisterHost` and `trusted_devices` lookup.
 
-- [ ] **Step 3: Implement account-mode signaling loop in `crates/rsdesk-hostd/src/webrtc_peer.rs`**
+- [ ] **Step 3: Implement account-mode signaling loop in `crates/openuu-hostd/src/webrtc_peer.rs`**
 
   - Add `authenticate_host_session(signal_url, device_id, &HostIdentity)` calling `/v2/auth/device/challenge` and `/verify` with `actor: "host"`.
   - Add `select!` branch for `daemon.account_reload_notify` so `BindAccount`/`UnbindAccount`/`SetSharingEnabled` trigger immediate reconnect or `PATCH /v2/devices/{id}` presence update.
@@ -396,12 +396,12 @@
 - [ ] **Step 4: Run full workspace Rust tests to verify GREEN**
 
   Run: `cargo test --workspace`
-  Expected: PASS across `rsdesk-core`, `rsdesk-signal`, and `rsdesk-hostd`.
+  Expected: PASS across `openuu-core`, `openuu-server`, and `openuu-hostd`.
 
 - [ ] **Step 5: Commit**
 
   ```bash
-  git add crates/rsdesk-hostd/
+  git add crates/openuu-hostd/
   git commit -m "feat(hostd): add autonomous host auth, zero-QR certificate verification, and revocation abort"
   ```
 
@@ -409,19 +409,19 @@
 
 ## Phase 3: Rust Account Client Bridge & Cross-Platform Grouped-Sidebar Device Management UI
 
-### Task 6: `rsdesk-nsh-ext` Native Account Client, Local Persistence, WS Directory Stream & Host Cert Pinning
+### Task 6: `openuu-nsh-ext` Native Account Client, Local Persistence, WS Directory Stream & Host Cert Pinning
 
 **Files:**
-- Modify: `crates/rsdesk-nsh-ext/Cargo.toml:12-36`
-- Create: `crates/rsdesk-nsh-ext/src/account_client.rs`
-- Modify: `crates/rsdesk-nsh-ext/src/client.rs:40-150`
-- Modify: `crates/rsdesk-nsh-ext/src/lib.rs:48-150`
-- Create: `crates/rsdesk-nsh-ext/tests/account_client_flow.rs`
+- Modify: `crates/openuu-nsh-ext/Cargo.toml:12-36`
+- Create: `crates/openuu-nsh-ext/src/account_client.rs`
+- Modify: `crates/openuu-nsh-ext/src/client.rs:40-150`
+- Modify: `crates/openuu-nsh-ext/src/lib.rs:48-150`
+- Create: `crates/openuu-nsh-ext/tests/account_client_flow.rs`
 
 **Interfaces:**
-- Consumes: `rsdesk_core::account::*`, `rsdesk-signal` `/v2/*` REST + `/ws`, `host_ipc::call_hostd`.
+- Consumes: `openuu_core::account::*`, `openuu-server` `/v2/*` REST + `/ws`, `host_ipc::call_hostd`.
 - Produces:
-  - `#[module] pub struct RsdeskAccount` exported under `rsdesk/native` with methods:
+  - `#[module] pub struct OpenuuAccount` exported under `openuu/native` with methods:
     - `load_local_state() -> Result<String, String>` (returns cached account, device_id, server_url, cached grouped devices snapshot)
     - `probe_server_info(signal_url: String) -> Result<String, String>`
     - `register_with_recovery_key(signal_url: String, device_name: String, recovery_secret_opt: String) -> Result<String, String>` (empty secret generates fresh `MasterIdentity` and returns `{ recoverySecret, state }`)
@@ -437,35 +437,35 @@
     - `export_recovery_secret() -> Result<String, String>` (biometric-gated)
     - `verify_host_cert_and_extract_pubkey(device_cert_json: String) -> Result<String, String>` (Review Focus #5)
   - `#[class] pub struct AccountDirectorySession` with `connect()` / `disconnect()` / `next_event() -> Result<String, String>` streaming `snapshot`, `presence`, `renamed`, `revoked_self` (after wiping local disk state!), and `connection_state` (`connected` | `reconnecting`).
-  - `RsdeskSession::configure` extended to accept optional `device_cert_json` and `known_revocation_seq` so `ConnectHello` carries the signed certificate.
+  - `OpenuuSession::configure` extended to accept optional `device_cert_json` and `known_revocation_seq` so `ConnectHello` carries the signed certificate.
 
-- [ ] **Step 1: Add `uuid = { version = "1", features = ["v4"] }` and `hex = "0.4"` directly to `crates/rsdesk-nsh-ext/Cargo.toml` (standalone crate workspace, do not use `.workspace = true`) and write failing tests in `crates/rsdesk-nsh-ext/tests/account_client_flow.rs`**
+- [ ] **Step 1: Add `uuid = { version = "1", features = ["v4"] }` and `hex = "0.4"` directly to `crates/openuu-nsh-ext/Cargo.toml` (standalone crate workspace, do not use `.workspace = true`) and write failing tests in `crates/openuu-nsh-ext/tests/account_client_flow.rs`**
 
-  Test against a real in-process `rsdesk-signal`:
+  Test against a real in-process `openuu-server`:
   1. `account_client_registers_enrolls_renames_streams_presence_and_verifies_host_cert` (also asserts tampered `host_pubkey_b64` in `device_cert_json` is rejected by `verify_host_cert_and_extract_pubkey` — Review Focus #5).
   2. `account_client_revoke_retries_on_409_conflict_and_revoked_peer_wipes_local_state` (Review Focus #1 & #3: after revocation, peer's local `account_state.json` and cached seed file are deleted on disk).
   3. `qr_enrollment_transfers_master_identity_e2e_encrypted_and_enrolls_new_device`.
 
 - [ ] **Step 2: Run tests to verify RED**
 
-  Run: `cargo test --manifest-path crates/rsdesk-nsh-ext/Cargo.toml --test account_client_flow`
+  Run: `cargo test --manifest-path crates/openuu-nsh-ext/Cargo.toml --test account_client_flow`
   Expected: FAIL with missing `account_client` module.
 
-- [ ] **Step 3: Implement `crates/rsdesk-nsh-ext/src/account_client.rs`, wire `RsdeskAccount` & `AccountDirectorySession` in `lib.rs`, and pass `device_cert_json` in `client.rs`**
+- [ ] **Step 3: Implement `crates/openuu-nsh-ext/src/account_client.rs`, wire `OpenuuAccount` & `AccountDirectorySession` in `lib.rs`, and pass `device_cert_json` in `client.rs`**
 
-  - Store non-sensitive account metadata + cached device snapshot in `<data_dir>/account_state.json` (mode `0600`) and protect `MasterIdentity` seed via macOS Keychain FFI (`mac_ffi`) on macOS (or mode `0600` isolated test dir when `RSDESK_DATA_DIR` is overridden in headless tests, never silently downgrading in production builds without explicit test env).
+  - Store non-sensitive account metadata + cached device snapshot in `<data_dir>/account_state.json` (mode `0600`) and protect `MasterIdentity` seed via macOS Keychain FFI (`mac_ffi`) on macOS (or mode `0600` isolated test dir when `OPENUU_DATA_DIR` is overridden in headless tests, never silently downgrading in production builds without explicit test env).
   - Always call `wipe_local_account_files()` immediately before emitting `revoked_self` event.
 
-- [ ] **Step 4: Run `rsdesk-nsh-ext` tests to verify GREEN**
+- [ ] **Step 4: Run `openuu-nsh-ext` tests to verify GREEN**
 
-  Run: `cargo test --manifest-path crates/rsdesk-nsh-ext/Cargo.toml`
+  Run: `cargo test --manifest-path crates/openuu-nsh-ext/Cargo.toml`
   Expected: PASS for `exports`, unit tests, and `account_client_flow`.
 
 - [ ] **Step 5: Commit**
 
   ```bash
-  git add crates/rsdesk-nsh-ext/
-  git commit -m "feat(nsh-ext): add RsdeskAccount client, WS directory stream, and host cert verification"
+  git add crates/openuu-nsh-ext/
+  git commit -m "feat(nsh-ext): add OpenuuAccount client, WS directory stream, and host cert verification"
   ```
 
 ---
@@ -482,7 +482,7 @@
 - Create: `ui/src/components/EnrollDeviceModal.tsx`
 
 **Interfaces:**
-- Consumes: `rsdesk/native` (`RsdeskAccount`, `AccountDirectorySession`) on desktop, and `host.call("rsdesk.account.*", ...)` / `host.call("rsdesk.passkey.*", ...)` on embedded iOS/Android hosts.
+- Consumes: `openuu/native` (`OpenuuAccount`, `AccountDirectorySession`) on desktop, and `host.call("openuu.account.*", ...)` / `host.call("openuu.passkey.*", ...)` on embedded iOS/Android hosts.
 - Produces:
   - `AccountDevice { deviceId, displayName, platform, canBeControlled, canControl, sharingEnabled, hostPubkeyB64?, deviceCertJson, online, lastSeenAt, isCurrentDevice }`
   - `accountStore`: reactive signals `accountState`, `devices` (derived `computerDevices` sorted online → current → lastSeen, `mobileDevices`), `selectedDeviceId`, `syncStatus` (`"synced" | "reconnecting" | "offline"`), `passkeyCapability` (`{ supported, prfSupported, domainMatched, reason? }`), `authNotice`, and actions `probeServer`, `signInWithPasskey`, `createAccountWithPasskey`, `signInWithRecoveryKey`, `createAccountWithRecoveryKey`, `joinWithQr`, `renameDevice`, `revokeDevice`, `toggleLocalMacSharing`, `signOutCurrentDevice`, `handleDirectoryEvent`.
@@ -503,7 +503,7 @@
 
 - [ ] **Step 3: Implement `ui/src/state/bridge.ts` account/Passkey methods, `ui/src/state/accountStore.ts`, `AuthScreen.tsx`, `AccountSecurityScreen.tsx`, and `EnrollDeviceModal.tsx`**
 
-  - In `bridge.ts`, dispatch uniformly between `isEmbeddedMobileHost()` (`host.call("rsdesk.account.*")` / `host.call("rsdesk.passkey.*")`) and desktop `getNative().RsdeskAccount` / `AccountDirectorySession`.
+  - In `bridge.ts`, dispatch uniformly between `isEmbeddedMobileHost()` (`host.call("openuu.account.*")` / `host.call("openuu.passkey.*")`) and desktop `getNative().OpenuuAccount` / `AccountDirectorySession`.
   - In `sessionStore.ts`, update `startControlSession` to verify `hostItem.deviceCertJson` (via `accountBridge.verifyHostCert`) and pass `deviceCertJson` + `knownRevocationSeq` into `s.connect(...)`.
   - Keep every UI string natural end-user Chinese (e.g., `"使用通行密钥登录"`, `"使用恢复密钥登录"`, `"扫码加入已有账户"`, `"未连接服务器 · 重连中"`, `"账户与安全"`).
 
@@ -545,7 +545,7 @@
 - [ ] **Step 1: Write failing UI tests in `ui/tests/ui.test.tsx`**
 
   Add tests:
-  1. `desktop workspace renders left grouped sidebar with computers and mobile devices and right detail panel` (verifies `我的电脑`, `手机与平板`, `本机` badge on current Mac, selecting current Mac shows `允许远程连接` instead of `连接桌面`, selecting remote Mac shows `连接桌面`, inline rename calls `rsdesk.account.renameDevice`, clicking `连接桌面` enters `DesktopViewer`, clicking `断开` returns to `WorkspaceShell` preserving selection).
+  1. `desktop workspace renders left grouped sidebar with computers and mobile devices and right detail panel` (verifies `我的电脑`, `手机与平板`, `本机` badge on current Mac, selecting current Mac shows `允许远程连接` instead of `连接桌面`, selecting remote Mac shows `连接桌面`, inline rename calls `openuu.account.renameDevice`, clicking `连接桌面` enters `DesktopViewer`, clicking `断开` returns to `WorkspaceShell` preserving selection).
   2. `phone narrow layout renders grouped lists, quick connect on Mac, and sign-out on current phone`.
   3. `offline startup displays cached device list with reconnecting status banner` (no blank screen).
   4. Update/verify existing 5 UI tests so clean Chinese copy and control HUD behavior remain 100% intact.
@@ -578,41 +578,41 @@
 ### Task 9: macOS & iOS Native Passkey (`ASAuthorizationController` + PRF), Biometric Keychain Vault & Associated Domains Packaging
 
 **Files:**
-- Create: `apps/macos/Sources/RSDeskMacCore/PasskeyBridgeCore.swift`
-- Create: `apps/macos/Sources/RSDeskMacKit/MacPasskeyBridge.swift`
-- Modify: `apps/macos/Sources/RSDeskMacKit/CExports.swift:120-260`
-- Modify: `crates/rsdesk-nsh-ext/src/mac_ffi.rs`
+- Create: `apps/macos/Sources/OpenuuMacCore/PasskeyBridgeCore.swift`
+- Create: `apps/macos/Sources/OpenuuMacKit/MacPasskeyBridge.swift`
+- Modify: `apps/macos/Sources/OpenuuMacKit/CExports.swift:120-260`
+- Modify: `crates/openuu-nsh-ext/src/mac_ffi.rs`
 - Modify: `apps/macos/scripts/package-macos.sh:34-91`
-- Create: `apps/macos/Tests/RSDeskMacTests/PasskeyBridgeCoreTests.swift`
-- Create: `apps/ios/Sources/RSDeskIOSCore/IOSAccountCore.swift`
-- Create: `apps/ios/Sources/RSDeskIOS/PasskeyAuthManager.swift`
-- Modify: `apps/ios/Sources/RSDeskIOS/DeviceKeyStore.swift:27-140`
-- Modify: `apps/ios/Sources/RSDeskIOS/MainViewController.swift:78-220`
+- Create: `apps/macos/Tests/OpenuuMacTests/PasskeyBridgeCoreTests.swift`
+- Create: `apps/ios/Sources/OpenuuIOSCore/IOSAccountCore.swift`
+- Create: `apps/ios/Sources/OpenuuIOS/PasskeyAuthManager.swift`
+- Modify: `apps/ios/Sources/OpenuuIOS/DeviceKeyStore.swift:27-140`
+- Modify: `apps/ios/Sources/OpenuuIOS/MainViewController.swift:78-220`
 - Modify: `apps/ios/Resources/Info.plist:1-77`
-- Create: `apps/ios/Resources/RSDesk.entitlements`
-- Create: `apps/ios/Tests/RSDeskIOSTests/IOSAccountCoreTests.swift`
+- Create: `apps/ios/Resources/openuu.entitlements`
+- Create: `apps/ios/Tests/OpenuuIOSTests/IOSAccountCoreTests.swift`
 - Modify: `scripts/tests/build_scripts_test.sh`
 
 **Interfaces:**
-- Consumes: `WEBAUTHN_PRF_EVAL_FIRST` (`SHA-256("rsdesk-v2-webauthn-prf-eval-v1")`), server `GET /v2/server-info` (`rp_id`), build-time `RSDESK_PASSKEY_DOMAIN`.
+- Consumes: `WEBAUTHN_PRF_EVAL_FIRST` (`SHA-256("rsdesk-v2-webauthn-prf-eval-v1")`), server `GET /v2/server-info` (`rp_id`), build-time `OPENUU_PASSKEY_DOMAIN`.
 - Produces:
   - Pure testable Swift cores (`PasskeyBridgeCore` on macOS, `IOSAccountCore` on iOS):
     - `PasskeyDomainMatcher.matches(serverRpId: String, compiledDomains: [String]) -> Bool`
     - `PrfRegistrationOutcome`: `.wrappedImmediate(prfFirst: Data)` | `.needsConfirmationAssertion` | `.unsupported`
-    - `MasterVaultCrypto` (CryptoKit HKDF-SHA256 + AES.GCM seal/open matching `rsdesk-core` byte-for-byte test vectors!)
+    - `MasterVaultCrypto` (CryptoKit HKDF-SHA256 + AES.GCM seal/open matching `openuu-core` byte-for-byte test vectors!)
     - `AccountOfflineCache` (Codable snapshot persistence + `wipeAll()`)
-  - macOS C FFI exports in `CExports.swift` (`rsdesk_mac_passkey_capability`, `rsdesk_mac_passkey_register`, `rsdesk_mac_passkey_login`, `rsdesk_mac_keychain_save_master`, `rsdesk_mac_keychain_load_master`, `rsdesk_mac_keychain_wipe_account`) bridged into `crates/rsdesk-nsh-ext/src/mac_ffi.rs`.
-  - iOS host handlers in `MainViewController.swift` (`rsdesk.passkey.capability`, `rsdesk.passkey.register`, `rsdesk.passkey.login`, `rsdesk.account.*`) + `DeviceKeyStore.wipeAllAccountMaterial()`.
-  - `package-macos.sh`: when `RSDESK_PASSKEY_DOMAIN` is non-empty, writes `RSDESKPasskeyDomain` into `Info.plist` and generates `com.apple.developer.associated-domains` entitlement passed to `codesign --entitlements`.
+  - macOS C FFI exports in `CExports.swift` (`openuu_mac_passkey_capability`, `openuu_mac_passkey_register`, `openuu_mac_passkey_login`, `openuu_mac_keychain_save_master`, `openuu_mac_keychain_load_master`, `openuu_mac_keychain_wipe_account`) bridged into `crates/openuu-nsh-ext/src/mac_ffi.rs`.
+  - iOS host handlers in `MainViewController.swift` (`openuu.passkey.capability`, `openuu.passkey.register`, `openuu.passkey.login`, `openuu.account.*`) + `DeviceKeyStore.wipeAllAccountMaterial()`.
+  - `package-macos.sh`: when `OPENUU_PASSKEY_DOMAIN` is non-empty, writes `OPENUUPasskeyDomain` into `Info.plist` and generates `com.apple.developer.associated-domains` entitlement passed to `codesign --entitlements`.
 
 - [ ] **Step 1: Write failing Swift unit tests in `PasskeyBridgeCoreTests.swift` and `IOSAccountCoreTests.swift`, plus `build_scripts_test.sh` entitlement contract**
 
   Test:
   1. `PasskeyDomainMatcher` rejects mismatched `rp_id` and empty compiled domains (Review Focus #4).
-  2. `MasterVaultCrypto` decrypts an exact fixture vector produced by `rsdesk-core::account::EncryptedMasterVault::seal` and rejects wrong `cred_id` AAD (cross-language Rust ↔ Swift vector compatibility!).
+  2. `MasterVaultCrypto` decrypts an exact fixture vector produced by `openuu-core::account::EncryptedMasterVault::seal` and rejects wrong `cred_id` AAD (cross-language Rust ↔ Swift vector compatibility!).
   3. `PrfRegistrationOutcome` classifier maps all 3 states accurately.
   4. `AccountOfflineCache.wipeAll()` deletes persisted snapshot and tokens completely (Review Focus #1).
-  5. `build_scripts_test.sh` checks `package-macos.sh` recognizes `RSDESK_PASSKEY_DOMAIN`.
+  5. `build_scripts_test.sh` checks `package-macos.sh` recognizes `OPENUU_PASSKEY_DOMAIN`.
 
 - [ ] **Step 2: Run Swift & script tests to verify RED**
 
@@ -633,7 +633,7 @@
 - [ ] **Step 5: Commit**
 
   ```bash
-  git add apps/macos/ apps/ios/ crates/rsdesk-nsh-ext/src/mac_ffi.rs scripts/tests/build_scripts_test.sh
+  git add apps/macos/ apps/ios/ crates/openuu-nsh-ext/src/mac_ffi.rs scripts/tests/build_scripts_test.sh
   git commit -m "feat(apple): add macOS/iOS native Passkey+PRF bridges, biometric Keychain vault, and Associated Domains packaging"
   ```
 
@@ -643,24 +643,24 @@
 
 **Files:**
 - Modify: `apps/android/app/build.gradle.kts:38-50`
-- Modify: `apps/android/app/src/main/java/dev/rsdesk/app/AndroidAuthCore.kt`
-- Create: `apps/android/app/src/main/java/dev/rsdesk/app/PasskeyManager.kt`
-- Modify: `apps/android/app/src/main/java/dev/rsdesk/app/KeystoreBiometricAuth.kt:30-160`
-- Modify: `apps/android/app/src/main/java/dev/rsdesk/app/MainActivity.kt:120-386`
-- Create: `apps/android/app/src/test/java/dev/rsdesk/app/AndroidAccountFlowTest.kt`
+- Modify: `apps/android/app/src/main/java/dev/openuu/app/AndroidAuthCore.kt`
+- Create: `apps/android/app/src/main/java/dev/openuu/app/PasskeyManager.kt`
+- Modify: `apps/android/app/src/main/java/dev/openuu/app/KeystoreBiometricAuth.kt:30-160`
+- Modify: `apps/android/app/src/main/java/dev/openuu/app/MainActivity.kt:120-386`
+- Create: `apps/android/app/src/test/java/dev/openuu/app/AndroidAccountFlowTest.kt`
 - Modify: `scripts/verify-e2e.sh`
 - Modify: `deploy/coturn/README.md` (or create `deploy/coturn/signal-account.env.example`)
 
 **Interfaces:**
-- Consumes: `WEBAUTHN_PRF_EVAL_FIRST`, `rsdesk-signal` `/v2/*` & `/ws`, `androidx.credentials:credentials:1.5.0`.
+- Consumes: `WEBAUTHN_PRF_EVAL_FIRST`, `openuu-server` `/v2/*` & `/ws`, `androidx.credentials:credentials:1.5.0`.
 - Produces:
   - Pure JVM-testable `AndroidAuthCore` extensions:
     - `AndroidPrfStateMachine`: handles Android Credential Manager's 3-state registration output (`results.first` present → `WRAPPED`; `enabled == true && results.first == null` → `NEEDS_CONFIRMATION_ASSERTION`; `enabled == false` → `UNSUPPORTED`) — Review Focus #4!
-    - `AndroidVaultCrypto`: HKDF-SHA256 + AES-256-GCM matching `rsdesk-core` byte-for-byte test vector!
+    - `AndroidVaultCrypto`: HKDF-SHA256 + AES-256-GCM matching `openuu-core` byte-for-byte test vector!
     - `PasskeyJsonCodec`: builds standard WebAuthn JSON with `extensions.prf.eval.first = base64url(WEBAUTHN_PRF_EVAL_FIRST)`.
   - `PasskeyManager`: wraps `CredentialManager.createCredential` / `getCredential` (`CreatePublicKeyCredentialRequest` / `GetPublicKeyCredentialOption`), catching missing GMS / `CreateCredentialProviderConfigurationException` and reporting `passkeySupported = false` honestly.
   - `KeystoreBiometricAuth`: biometric-gated AES-GCM storage for `MasterIdentity` seed + `wipeAllAccountMaterial()` deleting Keystore aliases and SharedPreferences on `device_revoked`.
-  - `scripts/verify-e2e.sh`: adds `L0:account-signal-e2e` running `cargo test -p rsdesk-signal --test account_flow` and `cargo test -p rsdesk-hostd --test account_host_flow` under `ci-linux-core`.
+  - `scripts/verify-e2e.sh`: adds `L0:account-signal-e2e` running `cargo test -p openuu-server --test account_flow` and `cargo test -p openuu-hostd --test account_host_flow` under `ci-linux-core`.
 
 - [ ] **Step 1: Add `androidx.credentials` dependencies to `apps/android/app/build.gradle.kts` and write failing JVM unit tests in `AndroidAccountFlowTest.kt`**
 
@@ -676,15 +676,15 @@
 
 - [ ] **Step 3: Implement `AndroidAuthCore.kt`, `PasskeyManager.kt`, `KeystoreBiometricAuth.kt` wipe/vault methods, `MainActivity.kt` host handlers, `scripts/verify-e2e.sh`, and `deploy/coturn/signal-account.env.example`**
 
-  - In `MainActivity.kt`, wire `rsdesk.passkey.capability`, `rsdesk.passkey.register`, `rsdesk.passkey.login`, `rsdesk.account.*`, and WS directory event bridge to `nsh.send("accountEvent", ...)`.
-  - In `deploy/coturn/signal-account.env.example`, document all Sealos single-container env vars (`RSDESK_DATA_DIR=/data`, `RSDESK_RP_ID`, `RSDESK_RP_ORIGINS`, `RSDESK_APPLE_APP_IDS`, `RSDESK_ANDROID_PACKAGE_NAME`, `RSDESK_ANDROID_CERT_SHA256`, `RSDESK_ALLOW_LEGACY_MODE=0`).
+  - In `MainActivity.kt`, wire `openuu.passkey.capability`, `openuu.passkey.register`, `openuu.passkey.login`, `openuu.account.*`, and WS directory event bridge to `nsh.send("accountEvent", ...)`.
+  - In `deploy/coturn/signal-account.env.example`, document all Sealos single-container env vars (`OPENUU_DATA_DIR=/data`, `OPENUU_RP_ID`, `OPENUU_RP_ORIGINS`, `OPENUU_APPLE_APP_IDS`, `OPENUU_ANDROID_PACKAGE_NAME`, `OPENUU_ANDROID_CERT_SHA256`, `OPENUU_ALLOW_LEGACY_MODE=0`).
 
 - [ ] **Step 4: Run full cross-platform verification suite to verify GREEN**
 
   Run:
   ```bash
   cargo test --workspace
-  cargo test --manifest-path crates/rsdesk-nsh-ext/Cargo.toml
+  cargo test --manifest-path crates/openuu-nsh-ext/Cargo.toml
   RUSTFLAGS="-C debuginfo=0" ./reference/nsh/target/debug/nsh test ui
   swift test --package-path apps/macos
   swift test --package-path apps/ios

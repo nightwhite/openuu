@@ -1,16 +1,28 @@
+# UPGRADING FROM rsdesk-signal: the service was renamed `rsdesk-signal` →
+# `openuu-server` but keeps host port 8443. A plain `docker compose up -d`
+# leaves the old container running as an orphan on that port and the new one
+# fails with "port is already allocated". Once, after pulling the rename:
+#
+#     docker compose down
+#     docker compose up -d
+#
+# (or `docker compose up -d --remove-orphans`). The `.env` variables do NOT
+# need to change: the RSDESK_* names are still honoured.
 services:
-  rsdesk-signal:
+  openuu-server:
     build:
       context: ../..
       dockerfile: deploy/coturn/Dockerfile.signal
     restart: unless-stopped
     environment:
-      RSDESK_SIGNAL_BIND: "0.0.0.0:8443"
+      OPENUU_SERVER_BIND: "0.0.0.0:8443"
       # PostgreSQL is supplied separately; use a reachable database URL.
-      RSDESK_DATABASE_URL: "${RSDESK_DATABASE_URL:?set RSDESK_DATABASE_URL in .env}"
-      RSDESK_TURN_SECRET: "${RSDESK_TURN_SECRET:?set RSDESK_TURN_SECRET in .env}"
-      RSDESK_STUN_URLS: "${RSDESK_STUN_URLS:-stun:stun.example.com:3478}"
-      RSDESK_TURN_URLS: "${RSDESK_TURN_URLS:-turns:turn.example.com:5349?transport=tcp,turn:turn.example.com:3478?transport=udp}"
+      # The legacy RSDESK_* names are still honoured so an existing .env keeps
+      # working after the rename.
+      OPENUU_DATABASE_URL: "${OPENUU_DATABASE_URL:-${RSDESK_DATABASE_URL:?set OPENUU_DATABASE_URL or RSDESK_DATABASE_URL in .env}}"
+      OPENUU_TURN_SECRET: "${OPENUU_TURN_SECRET:-${RSDESK_TURN_SECRET:?set OPENUU_TURN_SECRET or RSDESK_TURN_SECRET in .env}}"
+      OPENUU_STUN_URLS: "${OPENUU_STUN_URLS:-${RSDESK_STUN_URLS:-stun:stun.example.com:3478}}"
+      OPENUU_TURN_URLS: "${OPENUU_TURN_URLS:-${RSDESK_TURN_URLS:-turns:turn.example.com:5349?transport=tcp,turn:turn.example.com:3478?transport=udp}}"
     ports:
       - "8443:8443"
 
@@ -20,8 +32,8 @@ services:
     command:
       - "-c"
       - "/etc/coturn/turnserver.conf"
-      - "--static-auth-secret=${RSDESK_TURN_SECRET:?set RSDESK_TURN_SECRET in .env}"
-      - "--realm=${RSDESK_TURN_REALM:-turn.example.com}"
+      - "--static-auth-secret=${OPENUU_TURN_SECRET:-${RSDESK_TURN_SECRET:?set OPENUU_TURN_SECRET or RSDESK_TURN_SECRET in .env}}"
+      - "--realm=${OPENUU_TURN_REALM:-${RSDESK_TURN_REALM:-turn.example.com}}"
     volumes:
       - ./turnserver.conf:/etc/coturn/turnserver.conf:ro
       - ./certs:/etc/coturn/certs:ro

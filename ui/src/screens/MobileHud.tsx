@@ -24,7 +24,7 @@ import {
   toggleRemoteAudio,
 } from "../state/sessionStore";
 
-const RsdeskVideo = nativeComponent<{ streamId: string }>("rsdesk.video", {
+const OpenuuVideo = nativeComponent<{ streamId: string }>("openuu.video", {
   props: ["streamId"],
 });
 
@@ -44,7 +44,7 @@ export function MobileHud() {
 
   return (
     <View style={{ flex: 1, backgroundColor: "#12151f" }}>
-      <RsdeskVideo streamId={streamId} style={{ flex: 1 }} />
+      <OpenuuVideo streamId={streamId} style={{ flex: 1 }} />
       <VirtualMousePad />
       <ScrollWheelRail />
 
