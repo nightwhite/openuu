@@ -112,7 +112,11 @@ impl KeyframeGate {
         if self.synced {
             None
         } else {
-            Some(self.last_request.map_or(now, |t| t + self.pli_interval))
+            Some(
+                self.last_request
+                    .and_then(|t| t.checked_add(self.pli_interval))
+                    .unwrap_or(now),
+            )
         }
     }
 

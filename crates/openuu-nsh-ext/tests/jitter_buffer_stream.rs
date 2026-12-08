@@ -26,7 +26,11 @@ fn frame(id: u8, key: bool, size: usize) -> Vec<u8> {
 }
 
 fn keyframe_with_parameters(id: u8) -> Vec<u8> {
-    let mut bytes = vec![0, 0, 0, 1, 0x67, 0x42, 0xe0, 0x1f];
+    // SPS: profile/constraint/level bytes, then ue(seq_parameter_set_id=0)
+    // encoded as a leading 1 bit — the parameter-chain validation requires
+    // the ids to parse, not just the NAL types to be present.
+    let mut bytes = vec![0, 0, 0, 1, 0x67, 0x42, 0xe0, 0x1f, 0x80];
+    // PPS: ue(pic_parameter_set_id=0), ue(seq_parameter_set_id=0), rest filler.
     bytes.extend_from_slice(&[0, 0, 0, 1, 0x68, 0xce, 0x3c, 0x80]);
     bytes.extend_from_slice(&frame(id, true, 3000));
     bytes
@@ -133,6 +137,20 @@ fn presentation_times_follow_rtp_clock_and_wrap() {
         clock.pts_us(1000) > 33_333,
         "backward jumps remain monotonic"
     );
+}
+
+#[test]
+fn presentation_times_clamp_capture_clock_discontinuities() {
+    let mut clock = RtpClock::default();
+    assert_eq!(clock.pts_us(1_000_000), 0);
+    // A multi-hour forward jump — the capture clock restarting or mixing
+    // time bases — must not become media time: the timeline advances by the
+    // clamped two-second step instead.
+    let jumped = clock.pts_us(1_000_000 + 90_000 * 3_600 * 5);
+    assert_eq!(jumped, 2_000_000);
+    // Normal frame spacing afterwards continues from the clamped timeline.
+    let next = clock.pts_us(1_000_000 + 90_000 * 3_600 * 5 + 3000);
+    assert_eq!(next, 2_000_000 + 33_333);
 }
 
 #[test]
@@ -292,16 +310,18 @@ fn long_silence_sends_rate_limited_keyframe_probes() {
     let mut encoder = Encoder::new(1);
     let mut receiver = Harness::new();
     bootstrap(&mut receiver, &mut encoder, now);
+    // The anchored frame resolves at push time, so stream activity — and the
+    // five-second idle probe deadline — is anchored to its arrival at 60 ms.
     receiver.feed(encoder.encode(&frame(1, true, 30)), time(now, 60));
     receiver.poll(time(now, 110));
     let initial = receiver.plis;
-    receiver.poll(time(now, 5109));
+    receiver.poll(time(now, 5059));
     assert_eq!(receiver.plis, initial);
-    receiver.poll(time(now, 5110));
+    receiver.poll(time(now, 5060));
     assert_eq!(receiver.plis, initial + 1);
     receiver.poll(time(now, 6000));
     assert_eq!(receiver.plis, initial + 1);
-    receiver.poll(time(now, 10110));
+    receiver.poll(time(now, 10060));
     assert_eq!(receiver.plis, initial + 2);
 }
 

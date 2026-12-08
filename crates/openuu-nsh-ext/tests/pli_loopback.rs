@@ -99,13 +99,14 @@ async fn loss_feedback_reaches_the_remote_rtp_sender() -> anyhow::Result<()> {
     };
     receiver.push(packet(100, 100, true, &[0x61, 1, 2]), start);
     receiver.poll(start + Duration::from_millis(150));
-    receiver.push(
-        packet(101, 200, true, &[0x65, 1, 2]),
-        start + Duration::from_millis(60),
-    );
+    // Anchored and contiguous, the frame resolves at push time without
+    // waiting out the inactivity window.
     assert!(
         receiver
-            .poll(start + Duration::from_millis(210))
+            .push(
+                packet(101, 200, true, &[0x65, 1, 2]),
+                start + Duration::from_millis(60),
+            )
             .iter()
             .any(|event| matches!(event, VideoEvent::Frame { .. }))
     );

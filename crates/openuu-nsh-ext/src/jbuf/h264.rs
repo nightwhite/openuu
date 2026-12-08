@@ -1,64 +1,45 @@
 //! H.264 depayloading; the RTP frame buffer itself is codec-independent.
 
 use bytes::Bytes;
-use webrtc::rtp::codecs::h264::{FUA_NALU_TYPE, H264Packet, NALU_TYPE_BITMASK, STAPA_NALU_TYPE};
-use webrtc::rtp::packetizer::Depacketizer as _;
+use webrtc::rtp::codecs::h264::{
+    AUD_NALU_TYPE, FUA_NALU_TYPE, NALU_REF_IDC_BITMASK, NALU_TYPE_BITMASK, PPS_NALU_TYPE,
+    SPS_NALU_TYPE, STAPA_NALU_TYPE,
+};
 
 const IDR_NALU_TYPE: u8 = 5;
 const SEI_NALU_TYPE: u8 = 6;
-const SPS_NALU_TYPE: u8 = 7;
-const PPS_NALU_TYPE: u8 = 8;
-const AUD_NALU_TYPE: u8 = 9;
+
+/// Slice and parameter-set headers needed for validation never exceed a few
+/// bytes; 64 covers any plausible Exp-Golomb prefix without copying whole
+/// payloads.
+const HEAD_PREFIX_LEN: usize = 64;
+/// Real encoders emit tens of slices per frame at most. The cap bounds
+/// per-NAL metadata allocations against hostile STAP-A aggregation packets.
+const MAX_NALS_PER_ACCESS_UNIT: usize = 4096;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AssembleError {
     MalformedPayload,
-    Depacketize,
+}
+
+/// What the validation pass proved about one packet; the assembly pass uses
+/// this layout instead of re-validating.
+enum Entry {
+    Single,
+    Stap { members: Vec<(usize, usize)> },
+    FuStart { header: u8 },
+    FuMiddle,
 }
 
 struct NalInfo {
     nal_type: u8,
     nal_ref_idc: u8,
-    /// RBSP bytes from the start of the NAL unit, when this unit can carry a
-    /// slice header (FU-A only for the first fragment).
+    /// RBSP bytes from the start of the NAL unit, truncated to the short
+    /// prefix the slice/parameter-set validation actually reads.
     head: Vec<u8>,
 }
 
-/// A STAP-A ends on a member boundary and contains only complete NAL units.
-/// The upstream rtp 0.14 STAP-A parser indexes its length field without a
-/// bounds check, so validation must happen before calling it.
-fn stap_a_members(packet: &[u8]) -> Option<Vec<NalInfo>> {
-    let mut offset = 1;
-    let mut members = Vec::new();
-    if offset == packet.len() {
-        return None;
-    }
-    while offset < packet.len() {
-        if offset + 2 > packet.len() {
-            return None;
-        }
-        let len = u16::from_be_bytes([packet[offset], packet[offset + 1]]) as usize;
-        offset += 2;
-        if len == 0 || offset + len > packet.len() {
-            return None;
-        }
-        let header = packet[offset];
-        let nal_type = header & NALU_TYPE_BITMASK;
-        if header & 0x80 != 0 || !(1..=23).contains(&nal_type) {
-            return None;
-        }
-        members.push(NalInfo {
-            nal_type,
-            nal_ref_idc: header & 0x60,
-            head: packet[offset + 1..offset + len].to_vec(),
-        });
-        offset += len;
-    }
-    Some(members)
-}
-
-/// Remove emulation-prevention bytes and parse Exp-Golomb values from the
-/// start of a slice NAL unit.
+/// Remove emulation-prevention bytes and parse Exp-Golomb values.
 struct BitReader {
     bits: Vec<u8>,
     position: usize,
@@ -125,19 +106,32 @@ fn unescape_prefix(input: &[u8]) -> Vec<u8> {
     out
 }
 
+fn head_prefix(bytes: &[u8]) -> Vec<u8> {
+    bytes[..bytes.len().min(HEAD_PREFIX_LEN)].to_vec()
+}
+
 /// A complete access unit whose RTP payload structure has been validated.
 pub(crate) struct ValidatedAccessUnit<'a> {
     packets: &'a [Bytes],
+    entries: Vec<Entry>,
+    input_bytes: usize,
     idr: bool,
     nals: Vec<NalInfo>,
 }
 
 impl<'a> ValidatedAccessUnit<'a> {
     pub(crate) fn parse(packets: &'a [Bytes]) -> Result<Self, AssembleError> {
+        if packets.is_empty() {
+            return Err(AssembleError::MalformedPayload);
+        }
+        let mut entries = Vec::with_capacity(packets.len());
         let mut fu: Option<u8> = None;
-        let mut idr = false;
-        let mut nals = Vec::new();
+        let mut any_idr = false;
+        let mut other_vcl = false;
+        let mut nals: Vec<NalInfo> = Vec::new();
+        let mut input_bytes = 0usize;
         for packet in packets {
+            input_bytes = input_bytes.saturating_add(packet.len());
             let Some(&header) = packet.first() else {
                 return Err(AssembleError::MalformedPayload);
             };
@@ -145,21 +139,60 @@ impl<'a> ValidatedAccessUnit<'a> {
                 return Err(AssembleError::MalformedPayload);
             }
             let nal_type = header & NALU_TYPE_BITMASK;
+            if fu.is_some() && nal_type != FUA_NALU_TYPE {
+                return Err(AssembleError::MalformedPayload);
+            }
             match nal_type {
                 1..=23 if fu.is_none() => {
-                    idr |= nal_type == IDR_NALU_TYPE;
+                    if nal_type != AUD_NALU_TYPE && packet.len() < 3 {
+                        return Err(AssembleError::MalformedPayload);
+                    }
+                    any_idr |= nal_type == IDR_NALU_TYPE;
+                    other_vcl |= matches!(nal_type, 1..=4);
+                    if nals.len() >= MAX_NALS_PER_ACCESS_UNIT {
+                        return Err(AssembleError::MalformedPayload);
+                    }
                     nals.push(NalInfo {
                         nal_type,
-                        nal_ref_idc: header & 0x60,
-                        head: packet[1..].to_vec(),
+                        nal_ref_idc: header & NALU_REF_IDC_BITMASK,
+                        head: head_prefix(&packet[1..]),
                     });
+                    entries.push(Entry::Single);
                 }
                 STAPA_NALU_TYPE if fu.is_none() => {
-                    let members = stap_a_members(packet).ok_or(AssembleError::MalformedPayload)?;
-                    idr |= members
-                        .iter()
-                        .any(|member| member.nal_type == IDR_NALU_TYPE);
-                    nals.extend(members);
+                    let mut members = Vec::new();
+                    let mut offset = 1;
+                    if offset == packet.len() {
+                        return Err(AssembleError::MalformedPayload);
+                    }
+                    while offset < packet.len() {
+                        if offset + 2 > packet.len() {
+                            return Err(AssembleError::MalformedPayload);
+                        }
+                        let len = u16::from_be_bytes([packet[offset], packet[offset + 1]]) as usize;
+                        offset += 2;
+                        if len == 0 || offset + len > packet.len() {
+                            return Err(AssembleError::MalformedPayload);
+                        }
+                        let member_header = packet[offset];
+                        let member_type = member_header & NALU_TYPE_BITMASK;
+                        if member_header & 0x80 != 0 || !(1..=23).contains(&member_type) {
+                            return Err(AssembleError::MalformedPayload);
+                        }
+                        members.push((offset, len));
+                        any_idr |= member_type == IDR_NALU_TYPE;
+                        other_vcl |= matches!(member_type, 1..=4);
+                        if nals.len() >= MAX_NALS_PER_ACCESS_UNIT {
+                            return Err(AssembleError::MalformedPayload);
+                        }
+                        nals.push(NalInfo {
+                            nal_type: member_type,
+                            nal_ref_idc: member_header & NALU_REF_IDC_BITMASK,
+                            head: head_prefix(&packet[offset + 1..offset + len]),
+                        });
+                        offset += len;
+                    }
+                    entries.push(Entry::Stap { members });
                 }
                 FUA_NALU_TYPE if packet.len() > 2 => {
                     let flags = packet[1];
@@ -174,15 +207,23 @@ impl<'a> ValidatedAccessUnit<'a> {
                         if fu.replace(identity).is_some() {
                             return Err(AssembleError::MalformedPayload);
                         }
+                        any_idr |= kind == IDR_NALU_TYPE;
+                        other_vcl |= matches!(kind, 1..=4);
+                        if nals.len() >= MAX_NALS_PER_ACCESS_UNIT {
+                            return Err(AssembleError::MalformedPayload);
+                        }
                         nals.push(NalInfo {
                             nal_type: kind,
-                            nal_ref_idc: header & 0x60,
-                            head: packet[2..].to_vec(),
+                            nal_ref_idc: header & NALU_REF_IDC_BITMASK,
+                            head: head_prefix(&packet[2..]),
                         });
-                    } else if fu != Some(identity) {
-                        return Err(AssembleError::MalformedPayload);
+                        entries.push(Entry::FuStart { header: identity });
+                    } else {
+                        if fu != Some(identity) {
+                            return Err(AssembleError::MalformedPayload);
+                        }
+                        entries.push(Entry::FuMiddle);
                     }
-                    idr |= kind == IDR_NALU_TYPE;
                     if end {
                         fu = None;
                     }
@@ -190,28 +231,39 @@ impl<'a> ValidatedAccessUnit<'a> {
                 _ => return Err(AssembleError::MalformedPayload),
             }
         }
-        if fu.is_some() || packets.is_empty() {
+        if fu.is_some() {
             return Err(AssembleError::MalformedPayload);
         }
-        Ok(Self { packets, idr, nals })
+        Ok(Self {
+            packets,
+            entries,
+            input_bytes,
+            idr: any_idr && !other_vcl,
+            nals,
+        })
     }
 
+    /// True when every VCL slice in the unit is an IDR slice. Mixed
+    /// IDR+predictive units are not decoder entry points: their predictive
+    /// slices reference the very chain a keyframe is supposed to reset.
     pub(crate) fn is_idr(&self) -> bool {
         self.idr
     }
 
-    /// True only for a self-contained H.264 entry point: SPS/PPS precede
-    /// every slice, all slices are IDR, and the first slice starts at
-    /// macroblock zero. Frames that cannot be proven complete by sequence
-    /// order must not be decoded unless they pass this check.
+    /// True only for a self-contained H.264 entry point: parseable SPS/PPS
+    /// precede every slice, the first slice's pps_id chains to an included
+    /// PPS and that PPS chains to an included SPS, all slices are IDR, and
+    /// the first slice starts at macroblock zero. Frames that cannot be
+    /// proven complete by sequence order must not be decoded unless they
+    /// pass this check.
     pub(crate) fn self_contained_idr(&self) -> bool {
-        if self.nals.is_empty() {
+        if !self.idr || self.nals.is_empty() {
             return false;
         }
-        let mut sps = false;
-        let mut pps = false;
+        let mut sps_ids = Vec::new();
+        let mut pps_chain = Vec::new();
         let mut saw_vcl = false;
-        let mut first_vcl_validated = false;
+        let mut slice_chain = None;
         for nal in &self.nals {
             match nal.nal_type {
                 SPS_NALU_TYPE | PPS_NALU_TYPE | IDR_NALU_TYPE if nal.nal_ref_idc == 0 => {
@@ -221,19 +273,33 @@ impl<'a> ValidatedAccessUnit<'a> {
                     if saw_vcl {
                         return false;
                     }
-                    sps = true;
+                    // SPS bodies begin with profile/constraint/level bytes;
+                    // seq_parameter_set_id is the first Exp-Golomb value.
+                    if nal.head.len() < 4 {
+                        return false;
+                    }
+                    let rbsp = unescape_prefix(&nal.head[3..]);
+                    let mut reader = BitReader::from_rbsp(&rbsp);
+                    let Some(sps_id) = reader.ue() else {
+                        return false;
+                    };
+                    sps_ids.push(sps_id);
                 }
                 PPS_NALU_TYPE => {
                     if saw_vcl {
                         return false;
                     }
-                    pps = true;
+                    let rbsp = unescape_prefix(&nal.head);
+                    let mut reader = BitReader::from_rbsp(&rbsp);
+                    let (Some(pps_id), Some(sps_id)) = (reader.ue(), reader.ue()) else {
+                        return false;
+                    };
+                    pps_chain.push((pps_id, sps_id));
                 }
                 AUD_NALU_TYPE | SEI_NALU_TYPE => {}
                 IDR_NALU_TYPE => {
                     saw_vcl = true;
-                    if !first_vcl_validated {
-                        first_vcl_validated = true;
+                    if slice_chain.is_none() {
                         let rbsp = unescape_prefix(&nal.head);
                         let mut reader = BitReader::from_rbsp(&rbsp);
                         let first_mb = reader.ue();
@@ -245,38 +311,61 @@ impl<'a> ValidatedAccessUnit<'a> {
                         if !matches!(slice_type, Some(2 | 4 | 7 | 9)) {
                             return false;
                         }
-                        if pps_id.is_none() {
+                        let Some(pps_id) = pps_id else {
                             return false;
-                        }
+                        };
+                        slice_chain = Some(pps_id);
                     }
                 }
                 _ => return false,
             }
         }
-        sps && pps && saw_vcl
+        let Some(slice_pps) = slice_chain else {
+            return false;
+        };
+        if !saw_vcl || sps_ids.is_empty() {
+            return false;
+        }
+        // The slice must reference a parameter set this unit actually
+        // carries, and that set must chain to an included SPS — presence of
+        // any SPS/PPS bytes is not proof of a usable decoder configuration.
+        pps_chain
+            .iter()
+            .any(|&(pps_id, sps_id)| pps_id == slice_pps && sps_ids.contains(&sps_id))
     }
 
+    /// Assemble the validated unit into Annex-B in a single copy. The
+    /// validation pass already proved every offset used here, so no
+    /// re-parsing (and no second copy through the rtp depacketizer) is
+    /// needed; output size stays proportional to the input.
     pub(crate) fn write_annexb(&self, out: &mut Vec<u8>) -> Result<(), AssembleError> {
         out.clear();
-        let mut depacketizer = H264Packet::default();
-        for packet in self.packets {
-            let chunk = depacketizer
-                .depacketize(packet)
-                .map_err(|_| AssembleError::Depacketize)?;
-            out.extend_from_slice(&chunk);
+        out.reserve(self.input_bytes + 4 * self.nals.len());
+        for (packet, entry) in self.packets.iter().zip(self.entries.iter()) {
+            match entry {
+                Entry::Single => {
+                    out.extend_from_slice(&[0, 0, 0, 1]);
+                    out.extend_from_slice(packet);
+                }
+                Entry::Stap { members } => {
+                    for &(offset, len) in members {
+                        out.extend_from_slice(&[0, 0, 0, 1]);
+                        out.extend_from_slice(&packet[offset..offset + len]);
+                    }
+                }
+                Entry::FuStart { header } => {
+                    out.extend_from_slice(&[0, 0, 0, 1]);
+                    out.push(*header);
+                    out.extend_from_slice(&packet[2..]);
+                }
+                Entry::FuMiddle => {
+                    out.extend_from_slice(&packet[2..]);
+                }
+            }
         }
         if out.is_empty() {
             return Err(AssembleError::MalformedPayload);
         }
         Ok(())
     }
-}
-
-/// Assemble a validated access unit into Annex-B and report whether it has
-/// an IDR. Missing or malformed FU-A starts/ends make the whole unit unsafe.
-pub fn assemble_annexb(packets: &[Bytes]) -> Result<(Vec<u8>, bool), AssembleError> {
-    let access_unit = ValidatedAccessUnit::parse(packets)?;
-    let mut out = Vec::new();
-    access_unit.write_annexb(&mut out)?;
-    Ok((out, access_unit.is_idr()))
 }

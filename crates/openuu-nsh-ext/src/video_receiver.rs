@@ -31,12 +31,20 @@ pub struct RtpClock {
     elapsed_ticks: i128,
 }
 
+/// Frames are tens of milliseconds apart; a multi-second jump in the RTP
+/// timestamp is a capture-clock discontinuity (sleep/wake, timebase mixups
+/// in the refeed path), not media time. Treating it as elapsed media time
+/// would shift every later presentation timestamp hours into the future.
+const MAX_FRAME_STEP_TICKS: i32 = 2 * 90_000;
+
 impl RtpClock {
     pub fn pts_us(&mut self, timestamp: u32) -> i64 {
         if let Some(previous) = self.previous {
             // A normal u32 wrap is positive in the signed half-range. If the
             // sender's clock jumps backward, keep the timeline monotonic.
-            let delta = (timestamp.wrapping_sub(previous) as i32).max(1);
+            // Discontinuities beyond any plausible frame gap are clamped:
+            // playback pacing must not inherit capture-clock jumps.
+            let delta = (timestamp.wrapping_sub(previous) as i32).clamp(1, MAX_FRAME_STEP_TICKS);
             self.elapsed_ticks += i128::from(delta);
         }
         self.previous = Some(timestamp);
@@ -135,9 +143,7 @@ impl VideoReceiver {
                             // An unanchored frame may be a fragment whose head
                             // never arrived: treating it as loss is the only
                             // safe response, regardless of its NAL content.
-                            if self.gate.on_loss(now).request_keyframe {
-                                events.push(VideoEvent::RequestKeyframe);
-                            }
+                            Self::lose(&mut self.gate, &mut events, now);
                         }
                         Ok(access_unit) if !self.gate.is_synced() && !access_unit.is_idr() => {
                             if self.gate.on_frame(false, now).request_keyframe {
@@ -163,16 +169,12 @@ impl VideoReceiver {
                                 }
                                 Err(_) => {
                                     self.recycle_frame(annex_b);
-                                    if self.gate.on_loss(now).request_keyframe {
-                                        events.push(VideoEvent::RequestKeyframe);
-                                    }
+                                    Self::lose(&mut self.gate, &mut events, now);
                                 }
                             }
                         }
                         Err(_) => {
-                            if self.gate.on_loss(now).request_keyframe {
-                                events.push(VideoEvent::RequestKeyframe);
-                            }
+                            Self::lose(&mut self.gate, &mut events, now);
                         }
                     }
                     self.buffer.recycle_packets(frame.packets);
@@ -181,13 +183,19 @@ impl VideoReceiver {
                     // A predictive H.264 decoder must not receive further
                     // inter frames after any loss until an IDR restores its
                     // reference state (RFC 6184 / RFC 4585 PLI).
-                    if self.gate.on_loss(now).request_keyframe {
-                        events.push(VideoEvent::RequestKeyframe);
-                    }
+                    Self::lose(&mut self.gate, &mut events, now);
                 }
             }
         }
         events
+    }
+
+    /// Record a loss in the gate and translate its rate-limited answer into
+    /// the keyframe request event the client sends as RTCP PLI.
+    fn lose(gate: &mut KeyframeGate, events: &mut Vec<VideoEvent>, now: Instant) {
+        if gate.on_loss(now).request_keyframe {
+            events.push(VideoEvent::RequestKeyframe);
+        }
     }
 }
 
@@ -218,21 +226,21 @@ mod tests {
             payload: Bytes::from_static(payload),
         };
         receiver.push(packet(100, 100, &[0x61, 1, 2]), now);
+        // The unanchored bootstrap establishes the sequence cursor; anchored
+        // frames afterwards emit at push time without waiting.
         receiver.poll(now + Duration::from_millis(150));
-        receiver.push(
+        let first = take_frame(receiver.push(
             packet(101, 200, &[0x65, 1, 2]),
-            now + Duration::from_millis(60),
-        );
-        let first = take_frame(receiver.poll(now + Duration::from_millis(210)));
+            now + Duration::from_millis(160),
+        ));
         assert_eq!(first, [0, 0, 0, 1, 0x65, 1, 2]);
         let storage = first.as_ptr();
         receiver.recycle_frame(first);
 
-        receiver.push(
+        let second = take_frame(receiver.push(
             packet(102, 300, &[0x61, 3, 4]),
-            now + Duration::from_millis(120),
-        );
-        let second = take_frame(receiver.poll(now + Duration::from_millis(270)));
+            now + Duration::from_millis(170),
+        ));
         assert_eq!(second, [0, 0, 0, 1, 0x61, 3, 4]);
         assert_eq!(second.as_ptr(), storage);
     }
@@ -260,22 +268,20 @@ mod tests {
             stap.extend_from_slice(&[0, 2, 0x65, index]);
         }
         let stap_len = stap.len();
-        receiver.push(
+        let first = take_frame(receiver.push(
             packet(101, 200, Bytes::copy_from_slice(&stap)),
-            now + Duration::from_millis(60),
-        );
-        let first = take_frame(receiver.poll(now + Duration::from_millis(210)));
+            now + Duration::from_millis(160),
+        ));
         assert_eq!(first.len(), 30 * (4 + 2));
         assert!(first.capacity() > 128);
         assert!(stap_len <= 128);
         let storage = first.as_ptr();
         receiver.recycle_frame(first);
 
-        receiver.push(
+        let second = take_frame(receiver.push(
             packet(102, 300, Bytes::from_static(&[0x61, 3, 4])),
-            now + Duration::from_millis(120),
-        );
-        let second = take_frame(receiver.poll(now + Duration::from_millis(270)));
+            now + Duration::from_millis(170),
+        ));
         assert_eq!(second, [0, 0, 0, 1, 0x61, 3, 4]);
         assert_ne!(second.as_ptr(), storage);
     }

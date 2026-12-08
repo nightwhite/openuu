@@ -100,7 +100,11 @@ pub struct JitterBuffer {
     packet_scratch: Vec<Bytes>,
     bytes: usize,
     max_seq: Option<i64>,
-    /// Expected sequence at the beginning of the next frame, when known.
+    /// Expected sequence at the beginning of the next frame, when the
+    /// boundary was proven by a natural frame end. Unlike `consumed`, this
+    /// is cleared whenever epoch state is destroyed: a rewound consumed
+    /// after a restart artificially satisfies consumed+1 == first and must
+    /// not count as proof that the replayed frame's head arrived.
     cursor: Option<i64>,
     /// Late packets at or below this sequence have already been resolved.
     consumed: Option<i64>,
@@ -112,6 +116,9 @@ pub struct JitterBuffer {
     /// retransmissions of the current stream.
     epoch_start: Option<u16>,
     /// Frames whose head packets are in restart probation must not decode.
+    /// Bounded like drop_evidence: protection only matters while the frame
+    /// is in flight, and bounding it keeps long sessions from growing memory
+    /// or false-positive ancient timestamp reuse after the 32-bit wrap.
     unanchored_timestamps: Vec<u32>,
     /// Most recent accepted timestamp, excluding duplicates and late packets.
     last_progress_timestamp: Option<u32>,
@@ -156,6 +163,38 @@ impl JitterBuffer {
         self.bytes = 0;
         self.cursor = None;
         self.unanchored_timestamps.clear();
+    }
+
+    fn mark_unanchored(&mut self, timestamp: u32) {
+        if self.unanchored_timestamps.contains(&timestamp) {
+            return;
+        }
+        // Bounded like drop_evidence: protection only matters while the
+        // frame is in flight, and an unbounded list would grow memory for
+        // the whole session and false-positive on timestamp reuse after
+        // the 32-bit RTP timestamp wrap.
+        if self.unanchored_timestamps.len() == 8 {
+            self.unanchored_timestamps.remove(0);
+        }
+        self.unanchored_timestamps.push(timestamp);
+    }
+
+    fn close_timestamp(&mut self, timestamp: u32) {
+        self.closed_timestamps.push_back(timestamp);
+        if self.closed_timestamps.len() > self.config.max_frames.max(1) {
+            self.closed_timestamps.pop_front();
+        }
+    }
+
+    /// Frames discarded wholesale must still count as closed: their late
+    /// retransmissions are replay of known-old data, not forward content.
+    /// Without this, the restart proof mistakes them for a fresh stream and
+    /// wipes healthy in-flight frames in a spurious reset.
+    fn close_pending_timestamps(&mut self) {
+        let pending: Vec<u32> = self.frames.keys().copied().collect();
+        for timestamp in pending {
+            self.close_timestamp(timestamp);
+        }
     }
 
     pub(crate) fn recycle_packets(&mut self, mut packets: Vec<Bytes>) {
@@ -207,11 +246,10 @@ impl JitterBuffer {
             .drop_evidence
             .iter()
             .any(|&(_, ts)| ts == packet.timestamp)
-            && !self.unanchored_timestamps.contains(&packet.timestamp)
         {
             // Evidence already showed older sequence numbers for this frame:
             // its head is unprovable and no tail may be decoded.
-            self.unanchored_timestamps.push(packet.timestamp);
+            self.mark_unanchored(packet.timestamp);
         }
         self.epoch_start.get_or_insert(packet.sequence_number);
         self.max_seq = Some(self.max_seq.map_or(seq, |max| max.max(seq)));
@@ -245,11 +283,22 @@ impl JitterBuffer {
             // partial data must never escape just to satisfy a memory limit.
             let timestamp = self.packets.first_key_value().unwrap().1.timestamp;
             self.consumed = self.packets.last_key_value().map(|(&seq, _)| seq);
+            self.close_pending_timestamps();
             self.clear_pending();
             result.push(FrameVerdict::Dropped {
                 timestamp,
                 reason: DropReason::Overflow,
             });
+            return result;
+        }
+
+        // Fast path: a frame proven complete — anchored head, contiguous
+        // sequence, terminator received — needs no reorder slack: nothing
+        // still in flight can change its payload, so waiting out the
+        // inactivity window would only add decode latency. Frames with gaps
+        // or unprovable heads still wait for retransmissions as before.
+        while let Some(verdict) = self.resolve_leading(true) {
+            result.push(verdict);
         }
         result
     }
@@ -365,113 +414,129 @@ impl JitterBuffer {
 
     pub fn next_deadline(&self) -> Option<Instant> {
         let timestamp = self.packets.first_key_value()?.1.timestamp;
-        Some(self.frames[&timestamp].last_seen + self.config.frame_timeout)
+        Some(
+            self.frames[&timestamp]
+                .last_seen
+                .checked_add(self.config.frame_timeout)
+                .unwrap_or_else(Instant::now),
+        )
+    }
+
+    /// Scan the leading frame and resolve it. With `complete_only`, only a
+    /// frame proven complete (contiguous, bounded, terminator seen) is
+    /// resolved — anything else stays buffered for the inactivity timeout,
+    // so retransmissions can still repair it.
+    fn resolve_leading(&mut self, complete_only: bool) -> Option<FrameVerdict> {
+        let (&first, first_packet) = self.packets.first_key_value()?;
+        let timestamp = first_packet.timestamp;
+        let mut last = first;
+        let mut previous = None;
+        let head_in_probation = self
+            .drop_evidence
+            .iter()
+            .any(|&(seq, ts)| ts == timestamp && i64::from(seq) == first - 1);
+        let head_anchored = self.cursor == Some(first)
+            && self.consumed.is_none_or(|last| last + 1 == first)
+            && !self.unanchored_timestamps.contains(&timestamp)
+            && !head_in_probation;
+        let mut contiguous = true;
+        let mut marker = false;
+        let mut invalid_marker = false;
+        let mut successor = None;
+
+        for (&seq, packet) in &self.packets {
+            if packet.timestamp != timestamp {
+                successor = Some(seq);
+                break;
+            }
+            if previous.is_some_and(|p| seq != p + 1) {
+                contiguous = false;
+            }
+            if marker {
+                // The marker must be the last packet of its timestamp.
+                invalid_marker = true;
+            }
+            marker |= packet.marker;
+            previous = Some(seq);
+            last = seq;
+        }
+
+        // A timestamp cannot resume after a different timestamp in a
+        // non-interleaved video stream. Reject the buffered epoch: using
+        // its first transition as a boundary could emit a partial frame.
+        let corrupt = successor.is_some_and(|next| self.frames[&timestamp].last_seq > next);
+
+        // A timestamp transition proves the boundary only when there is
+        // no sequence gap across it. If there is a gap, missing packets
+        // could be either the previous tail or the successor's head.
+        let transition_is_adjacent = successor == Some(last + 1);
+        let boundary_known = (marker && !invalid_marker) || transition_is_adjacent;
+        let complete = contiguous && boundary_known && !invalid_marker;
+
+        if corrupt {
+            // Timestamp resumption cannot heal: destroy the epoch as soon as
+            // the scan can see it, in fast scans as well as forced ones.
+            self.consumed = self.packets.last_key_value().map(|(&seq, _)| seq);
+            self.close_pending_timestamps();
+            self.clear_pending();
+            return Some(FrameVerdict::Dropped {
+                timestamp,
+                reason: DropReason::Incomplete,
+            });
+        }
+        if complete_only && (!complete || !head_anchored) {
+            // Fast resolution is only for frames whose content is final.
+            // An unanchored frame's missing head may still be reordered in
+            // flight — it carries the parameter sets a cold-start IDR needs —
+            // so it must wait out the window for its best-effort content.
+            return None;
+        }
+
+        let mut payloads = if complete {
+            std::mem::take(&mut self.packet_scratch)
+        } else {
+            Vec::new()
+        };
+        while self
+            .packets
+            .first_key_value()
+            .is_some_and(|(_, packet)| packet.timestamp == timestamp)
+        {
+            let (_, packet) = self.packets.pop_first().unwrap();
+            self.bytes -= packet.payload.len();
+            if complete {
+                payloads.push(packet.payload);
+            }
+        }
+        self.frames.remove(&timestamp);
+        self.close_timestamp(timestamp);
+        self.consumed = Some(last);
+        self.cursor = boundary_known.then_some(last + 1);
+
+        Some(if complete {
+            FrameVerdict::Complete(CompletedFrame {
+                timestamp,
+                packets: payloads,
+                head_anchored,
+            })
+        } else {
+            FrameVerdict::Dropped {
+                timestamp,
+                reason: DropReason::Incomplete,
+            }
+        })
     }
 
     pub fn poll(&mut self, now: Instant) -> Vec<FrameVerdict> {
         let mut result = Vec::new();
         while self.next_deadline().is_some_and(|deadline| now >= deadline) {
-            let (&first, first_packet) = self.packets.first_key_value().unwrap();
-            let timestamp = first_packet.timestamp;
-            let mut last = first;
-            let mut previous = None;
-            let head_in_probation = self
-                .drop_evidence
-                .iter()
-                .any(|&(seq, ts)| ts == timestamp && i64::from(seq) == first - 1);
-            let head_anchored = self.cursor == Some(first)
-                && self.consumed.is_none_or(|last| last + 1 == first)
-                && !self.unanchored_timestamps.contains(&timestamp)
-                && !head_in_probation;
-            let mut contiguous = true;
-            let mut marker = false;
-            let mut invalid_marker = false;
-            let mut successor = None;
-
-            for (&seq, packet) in &self.packets {
-                if packet.timestamp != timestamp {
-                    successor = Some(seq);
-                    break;
-                }
-                if previous.is_some_and(|p| seq != p + 1) {
-                    let gap = seq - 1;
-                    if !self.packets.contains_key(&gap)
-                        && self.restart_candidates.iter().any(|candidate| {
-                            i64::from(candidate.sequence_number) == gap
-                                && candidate.timestamp == timestamp
-                        })
-                    {
-                        // A probation packet proves this frame's head existed
-                        // but was old-looking: no tail may be decoded.
-                        contiguous = false;
-                    } else {
-                        contiguous = false;
-                    }
-                }
-                if marker {
-                    // The marker must be the last packet of its timestamp.
-                    invalid_marker = true;
-                }
-                marker |= packet.marker;
-                previous = Some(seq);
-                last = seq;
-            }
-
-            // A timestamp cannot resume after a different timestamp in a
-            // non-interleaved video stream. Reject the buffered epoch: using
-            // its first transition as a boundary could emit a partial frame.
-            if successor.is_some_and(|next| self.frames[&timestamp].last_seq > next) {
-                self.consumed = self.packets.last_key_value().map(|(&seq, _)| seq);
-                self.clear_pending();
-                result.push(FrameVerdict::Dropped {
-                    timestamp,
-                    reason: DropReason::Incomplete,
-                });
-                continue;
-            }
-
-            // A timestamp transition proves the boundary only when there is
-            // no sequence gap across it. If there is a gap, missing packets
-            // could be either the previous tail or the successor's head.
-            let transition_is_adjacent = successor == Some(last + 1);
-            let boundary_known = (marker && !invalid_marker) || transition_is_adjacent;
-            let complete = contiguous && boundary_known && !invalid_marker;
-            let mut payloads = if complete {
-                std::mem::take(&mut self.packet_scratch)
+            // The forced resolution never fails: an incomplete frame is a
+            // drop verdict, which is still progress out of the buffer.
+            if let Some(verdict) = self.resolve_leading(false) {
+                result.push(verdict);
             } else {
-                Vec::new()
-            };
-            while self
-                .packets
-                .first_key_value()
-                .is_some_and(|(_, packet)| packet.timestamp == timestamp)
-            {
-                let (_, packet) = self.packets.pop_first().unwrap();
-                self.bytes -= packet.payload.len();
-                if complete {
-                    payloads.push(packet.payload);
-                }
+                break;
             }
-            self.frames.remove(&timestamp);
-            self.closed_timestamps.push_back(timestamp);
-            if self.closed_timestamps.len() > self.config.max_frames.max(1) {
-                self.closed_timestamps.pop_front();
-            }
-            self.consumed = Some(last);
-            self.cursor = boundary_known.then_some(last + 1);
-
-            result.push(if complete {
-                FrameVerdict::Complete(CompletedFrame {
-                    timestamp,
-                    packets: payloads,
-                    head_anchored,
-                })
-            } else {
-                FrameVerdict::Dropped {
-                    timestamp,
-                    reason: DropReason::Incomplete,
-                }
-            });
         }
         result
     }

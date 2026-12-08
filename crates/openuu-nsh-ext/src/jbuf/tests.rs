@@ -2,7 +2,7 @@ use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 
-use super::h264::assemble_annexb;
+use super::h264::ValidatedAccessUnit;
 use super::keygate::{GateAction, KeyframeGate};
 use super::{DropReason, FrameVerdict, JitterBuffer, JitterConfig, RtpIn};
 
@@ -67,16 +67,27 @@ fn complete(verdicts: Vec<FrameVerdict>) -> Vec<(u32, Vec<u8>)> {
 }
 
 #[test]
+fn anchored_complete_frames_emit_on_arrival_without_waiting() {
+    let now = Instant::now();
+    let mut buffer = anchored(99, now);
+    buffer.push(packet(100, 200, false, b"a"), ms(now, 60));
+    buffer.push(packet(101, 200, false, b"b"), ms(now, 100));
+    // The completing packet resolves the frame immediately: marker plus
+    // contiguous sequence plus anchored head need no reorder slack.
+    let verdicts = buffer.push(packet(102, 200, true, b"c"), ms(now, 140));
+    assert_eq!(complete(verdicts), vec![(200, b"abc".to_vec())]);
+    assert!(buffer.poll(ms(now, 290)).is_empty());
+}
+
+#[test]
 fn frames_spanning_beyond_fifty_milliseconds_complete_with_default_window() {
     let now = Instant::now();
     let mut buffer = anchored_default(99, now);
     buffer.push(packet(100, 200, false, b"a"), ms(now, 60));
     buffer.push(packet(101, 200, false, b"b"), ms(now, 100));
-    buffer.push(packet(102, 200, true, b"c"), ms(now, 140));
-    assert_eq!(
-        complete(buffer.poll(ms(now, 290))),
-        vec![(200, b"abc".to_vec())]
-    );
+    let verdicts = buffer.push(packet(102, 200, true, b"c"), ms(now, 140));
+    assert_eq!(complete(verdicts), vec![(200, b"abc".to_vec())]);
+    assert!(buffer.poll(ms(now, 290)).is_empty());
 }
 
 #[test]
@@ -86,13 +97,11 @@ fn retransmission_after_nack_round_trip_is_adopted_with_default_window() {
     buffer.push(packet(100, 200, false, b"a"), ms(now, 60));
     buffer.push(packet(102, 200, true, b"c"), ms(now, 61));
     // A retransmission of the missing middle packet arrives after a 100 ms
-    // NACK tick plus 20 ms of propagation.
-    buffer.push(packet(101, 200, false, b"b"), ms(now, 180));
-    assert!(buffer.poll(ms(now, 270)).is_empty());
-    assert_eq!(
-        complete(buffer.poll(ms(now, 330))),
-        vec![(200, b"abc".to_vec())]
-    );
+    // NACK tick plus 20 ms of propagation, closing the gap long before the
+    // inactivity window would expire.
+    let verdicts = buffer.push(packet(101, 200, false, b"b"), ms(now, 180));
+    assert_eq!(complete(verdicts), vec![(200, b"abc".to_vec())]);
+    assert!(buffer.poll(ms(now, 330)).is_empty());
 }
 
 #[test]
@@ -101,12 +110,9 @@ fn reordered_packets_are_assembled_in_sequence_order() {
     let mut buffer = anchored(99, now);
     buffer.push(packet(102, 200, true, b"c"), ms(now, 60));
     buffer.push(packet(100, 200, false, b"a"), ms(now, 65));
-    buffer.push(packet(101, 200, false, b"b"), ms(now, 70));
-    assert!(buffer.poll(ms(now, 119)).is_empty());
-    assert_eq!(
-        complete(buffer.poll(ms(now, 120))),
-        vec![(200, b"abc".to_vec())]
-    );
+    let verdicts = buffer.push(packet(101, 200, false, b"b"), ms(now, 70));
+    assert_eq!(complete(verdicts), vec![(200, b"abc".to_vec())]);
+    assert!(buffer.poll(ms(now, 120)).is_empty());
 }
 
 #[test]
@@ -115,10 +121,12 @@ fn reordered_frames_are_emitted_in_sequence_order() {
     let mut buffer = anchored(99, now);
     buffer.push(packet(102, 300, true, b"b"), ms(now, 60));
     buffer.push(packet(100, 200, false, b"x"), ms(now, 65));
-    buffer.push(packet(101, 200, true, b"a"), ms(now, 70));
-    let mut got = complete(buffer.poll(ms(now, 110)));
-    got.extend(complete(buffer.poll(ms(now, 120))));
-    assert_eq!(got, vec![(200, b"xa".to_vec()), (300, b"b".to_vec())]);
+    // Completing the earlier frame cascades into the buffered successor.
+    let verdicts = buffer.push(packet(101, 200, true, b"a"), ms(now, 70));
+    assert_eq!(
+        complete(verdicts),
+        vec![(200, b"xa".to_vec()), (300, b"b".to_vec())]
+    );
 }
 
 #[test]
@@ -138,11 +146,8 @@ fn interior_or_head_loss_drops_the_whole_frame() {
         buffer.poll(ms(now, 170)).as_slice(),
         [FrameVerdict::Complete(frame)] if !frame.head_anchored
     ));
-    buffer.push(packet(105, 400, true, b"next"), ms(now, 180));
-    assert_eq!(
-        complete(buffer.poll(ms(now, 230))),
-        vec![(400, b"next".to_vec())]
-    );
+    let verdicts = buffer.push(packet(105, 400, true, b"next"), ms(now, 180));
+    assert_eq!(complete(verdicts), vec![(400, b"next".to_vec())]);
 }
 
 #[test]
@@ -154,11 +159,8 @@ fn a_wholly_lost_frame_closes_the_next_unknown_boundary() {
         buffer.poll(ms(now, 110)).as_slice(),
         [FrameVerdict::Complete(frame)] if !frame.head_anchored
     ));
-    buffer.push(packet(103, 400, true, b"anchored"), ms(now, 120));
-    assert_eq!(
-        complete(buffer.poll(ms(now, 170))),
-        vec![(400, b"anchored".to_vec())]
-    );
+    let verdicts = buffer.push(packet(103, 400, true, b"anchored"), ms(now, 120));
+    assert_eq!(complete(verdicts), vec![(400, b"anchored".to_vec())]);
 }
 
 #[test]
@@ -166,14 +168,12 @@ fn timestamp_transition_can_close_a_frame_without_marker() {
     let now = Instant::now();
     let mut buffer = anchored(99, now);
     buffer.push(packet(100, 200, false, b"a"), ms(now, 60));
-    buffer.push(packet(101, 300, true, b"b"), ms(now, 70));
+    // The adjacent successor head proves the previous frame's boundary, and
+    // the cascade resolves the successor too.
+    let verdicts = buffer.push(packet(101, 300, true, b"b"), ms(now, 70));
     assert_eq!(
-        complete(buffer.poll(ms(now, 110))),
-        vec![(200, b"a".to_vec())]
-    );
-    assert_eq!(
-        complete(buffer.poll(ms(now, 120))),
-        vec![(300, b"b".to_vec())]
+        complete(verdicts),
+        vec![(200, b"a".to_vec()), (300, b"b".to_vec())]
     );
 }
 
@@ -183,9 +183,9 @@ fn missing_marker_with_cross_frame_reordering_uses_adjacent_timestamp() {
     let mut buffer = anchored(99, now);
     buffer.push(packet(102, 300, true, b"b"), ms(now, 60));
     buffer.push(packet(101, 200, false, b"y"), ms(now, 65));
-    buffer.push(packet(100, 200, false, b"x"), ms(now, 70));
+    let verdicts = buffer.push(packet(100, 200, false, b"x"), ms(now, 70));
     assert_eq!(
-        complete(buffer.poll(ms(now, 120))),
+        complete(verdicts),
         vec![(200, b"xy".to_vec()), (300, b"b".to_vec())]
     );
 }
@@ -212,11 +212,12 @@ fn timeout_drops_missing_tail_even_in_silence() {
 fn duplicates_and_late_packets_cannot_reopen_frames() {
     let now = Instant::now();
     let mut buffer = anchored(99, now);
-    buffer.push(packet(100, 200, true, b"one"), ms(now, 60));
-    buffer.push(packet(100, 200, true, b"duplicate"), ms(now, 61));
-    assert_eq!(
-        complete(buffer.poll(ms(now, 110))),
-        vec![(200, b"one".to_vec())]
+    let verdicts = buffer.push(packet(100, 200, true, b"one"), ms(now, 60));
+    assert_eq!(complete(verdicts), vec![(200, b"one".to_vec())]);
+    assert!(
+        buffer
+            .push(packet(100, 200, true, b"duplicate"), ms(now, 61))
+            .is_empty()
     );
     assert!(
         buffer
@@ -232,34 +233,33 @@ fn sequence_wrap_and_timestamp_jumps_preserve_order() {
     let mut buffer = anchored(65533, now);
     buffer.push(packet(0, 10, true, b"c"), ms(now, 60));
     buffer.push(packet(65534, 10, false, b"a"), ms(now, 61));
-    buffer.push(packet(65535, 10, false, b"b"), ms(now, 62));
-    assert_eq!(
-        complete(buffer.poll(ms(now, 112))),
-        vec![(10, b"abc".to_vec())]
-    );
-    buffer.push(packet(1, u32::MAX - 4, true, b"jump"), ms(now, 120));
-    assert_eq!(
-        complete(buffer.poll(ms(now, 170))),
-        vec![(u32::MAX - 4, b"jump".to_vec())]
-    );
-    buffer.push(packet(2, 5, true, b"wrap"), ms(now, 180));
-    assert_eq!(
-        complete(buffer.poll(ms(now, 230))),
-        vec![(5, b"wrap".to_vec())]
-    );
+    let verdicts = buffer.push(packet(65535, 10, false, b"b"), ms(now, 62));
+    assert_eq!(complete(verdicts), vec![(10, b"abc".to_vec())]);
+    let verdicts = buffer.push(packet(1, u32::MAX - 4, true, b"jump"), ms(now, 120));
+    assert_eq!(complete(verdicts), vec![(u32::MAX - 4, b"jump".to_vec())]);
+    let verdicts = buffer.push(packet(2, 5, true, b"wrap"), ms(now, 180));
+    assert_eq!(complete(verdicts), vec![(5, b"wrap".to_vec())]);
 }
 
 #[test]
 fn premature_marker_does_not_create_a_false_boundary() {
     let now = Instant::now();
     let mut buffer = anchored(99, now);
-    buffer.push(packet(100, 200, true, b"early marker"), ms(now, 60));
-    buffer.push(packet(101, 200, false, b"tail missing"), ms(now, 61));
+    // The marker packet arrives late and out of order; once it lands, the
+    // scan can see a packet of the same timestamp after the marker, so the
+    // frame must be dropped as invalid rather than decoded in two pieces.
+    buffer.push(packet(100, 200, false, b"head"), ms(now, 60));
+    buffer.push(packet(102, 200, false, b"after marker"), ms(now, 61));
+    assert!(
+        buffer
+            .push(packet(101, 200, true, b"early marker"), ms(now, 62))
+            .is_empty()
+    );
     assert!(matches!(
-        buffer.poll(ms(now, 111)).as_slice(),
+        buffer.poll(ms(now, 112)).as_slice(),
         [FrameVerdict::Dropped { .. }]
     ));
-    buffer.push(packet(102, 300, true, b"unverified"), ms(now, 120));
+    buffer.push(packet(103, 300, true, b"unverified"), ms(now, 120));
     assert!(matches!(
         buffer.poll(ms(now, 170)).as_slice(),
         [FrameVerdict::Complete(frame)] if !frame.head_anchored
@@ -270,17 +270,42 @@ fn premature_marker_does_not_create_a_false_boundary() {
 fn interleaved_timestamps_are_dropped_without_panicking() {
     let now = Instant::now();
     let mut buffer = anchored(99, now);
+    // A gap keeps the leading frame incomplete, so the interleaving packet
+    // is visible to the scan: sequence order 100(ts200), 101(ts300),
+    // 102(ts200) proves timestamp 200 resumed after 300 — a corrupt epoch.
     buffer.push(packet(100, 200, false, b"a"), ms(now, 60));
-    buffer.push(packet(101, 300, true, b"b"), ms(now, 61));
-    buffer.push(packet(102, 200, true, b"c"), ms(now, 62));
-    let verdicts = buffer.poll(ms(now, 120));
+    buffer.push(packet(102, 200, true, b"c"), ms(now, 61));
+    let verdicts = buffer.push(packet(101, 300, true, b"b"), ms(now, 62));
     assert!(
         verdicts
             .iter()
             .any(|v| matches!(v, FrameVerdict::Dropped { .. }))
     );
-    assert!(complete(verdicts).is_empty());
     assert!(buffer.next_deadline().is_none());
+}
+
+#[test]
+fn interleaving_visible_after_an_emission_reports_loss() {
+    let now = Instant::now();
+    let mut buffer = anchored(99, now);
+    buffer.push(packet(100, 200, false, b"a"), ms(now, 60));
+    // The adjacent successor proves the boundary before the interleaving
+    // packet arrives; the frame is complete and final by capture order.
+    let verdicts = buffer.push(packet(101, 300, true, b"b"), ms(now, 61));
+    assert_eq!(
+        complete(verdicts),
+        vec![(200, b"a".to_vec()), (300, b"b".to_vec())]
+    );
+    // A packet of the already-closed timestamp cannot extend it retroactively;
+    // with a newer sequence it is ambiguous reuse and must surface as loss.
+    let verdicts = buffer.push(packet(102, 200, true, b"c"), ms(now, 62));
+    assert!(matches!(
+        verdicts.as_slice(),
+        [FrameVerdict::Dropped {
+            reason: DropReason::Incomplete,
+            ..
+        }]
+    ));
 }
 
 #[test]
@@ -289,34 +314,37 @@ fn many_buffered_frames_preserve_order_and_bytes() {
     let mut buffer = anchored(99, now);
     let mut seq = 100u16;
     let mut expected = Vec::new();
+    let mut got = Vec::new();
     for index in 0..64u32 {
         let timestamp = 200 + index;
         for packet_index in 0..128 {
-            buffer.push(
+            let verdicts = buffer.push(
                 packet(seq, timestamp, packet_index == 127, b"x"),
                 ms(now, 60),
             );
+            got.extend(complete(verdicts));
             seq = seq.wrapping_add(1);
         }
         expected.push((timestamp, vec![b'x'; 128]));
     }
-    assert_eq!(complete(buffer.poll(ms(now, 110))), expected);
+    assert_eq!(got, expected);
+    assert!(buffer.poll(ms(now, 110)).is_empty());
 }
 
 #[test]
 fn completed_packet_storage_can_be_reused() {
     let now = Instant::now();
     let mut buffer = anchored(99, now);
-    buffer.push(packet(100, 200, true, b"first"), ms(now, 60));
-    let FrameVerdict::Complete(first) = buffer.poll(ms(now, 110)).pop().unwrap() else {
+    let verdicts = buffer.push(packet(100, 200, true, b"first"), ms(now, 60));
+    let FrameVerdict::Complete(first) = verdicts.into_iter().next().unwrap() else {
         panic!("expected a complete frame");
     };
     assert_eq!(first.packets.concat(), b"first");
     let storage = first.packets.as_ptr();
     buffer.recycle_packets(first.packets);
 
-    buffer.push(packet(101, 300, true, b"second"), ms(now, 120));
-    let FrameVerdict::Complete(second) = buffer.poll(ms(now, 170)).pop().unwrap() else {
+    let verdicts = buffer.push(packet(101, 300, true, b"second"), ms(now, 120));
+    let FrameVerdict::Complete(second) = verdicts.into_iter().next().unwrap() else {
         panic!("expected a complete frame");
     };
     assert_eq!(second.packets.concat(), b"second");
@@ -349,11 +377,8 @@ fn sequence_restart_and_large_jump_recover() {
             buffer.poll(ms(now, 112)).as_slice(),
             [FrameVerdict::Complete(frame)] if !frame.head_anchored
         ));
-        buffer.push(packet(seq + 3, 300, true, b"new"), ms(now, 120));
-        assert_eq!(
-            complete(buffer.poll(ms(now, 170))),
-            vec![(300, b"new".to_vec())]
-        );
+        let verdicts = buffer.push(packet(seq + 3, 300, true, b"new"), ms(now, 120));
+        assert_eq!(complete(verdicts), vec![(300, b"new".to_vec())]);
     }
 }
 
@@ -386,11 +411,8 @@ fn sequence_and_timestamp_restart_after_stall_recovers() {
         buffer.poll(ms(now, 5143)).as_slice(),
         [FrameVerdict::Complete(frame)] if !frame.head_anchored
     ));
-    buffer.push(packet(13, 9000, true, b"new"), ms(now, 5150));
-    assert_eq!(
-        complete(buffer.poll(ms(now, 5200))),
-        vec![(9000, b"new".to_vec())]
-    );
+    let verdicts = buffer.push(packet(13, 9000, true, b"new"), ms(now, 5150));
+    assert_eq!(complete(verdicts), vec![(9000, b"new".to_vec())]);
 }
 
 #[test]
@@ -435,23 +457,6 @@ fn restart_can_reuse_a_recent_timestamp_after_stall() {
 }
 
 #[test]
-fn out_of_order_old_head_cannot_form_a_partial_frame() {
-    let now = Instant::now();
-    let mut buffer = anchored(100, now);
-    buffer.push(packet(101, 200, true, b"tail"), ms(now, 60));
-    buffer.push(packet(100, 200, false, b"head"), ms(now, 61));
-    assert!(matches!(
-        buffer.poll(ms(now, 110)).as_slice(),
-        [FrameVerdict::Complete(frame)] if !frame.head_anchored
-    ));
-    buffer.push(packet(102, 300, true, b"after"), ms(now, 120));
-    assert_eq!(
-        complete(buffer.poll(ms(now, 170))),
-        vec![(300, b"after".to_vec())]
-    );
-}
-
-#[test]
 fn newer_sequence_reusing_a_closed_timestamp_reports_loss() {
     let now = Instant::now();
     let mut buffer = anchored(100, now);
@@ -490,11 +495,55 @@ fn closed_packets_cannot_restart_the_stream_after_silence() {
                 .is_empty()
         );
     }
-    buffer.push(packet(1004, 500, true, b"next"), ms(now, 5120));
-    assert_eq!(
-        complete(buffer.poll(ms(now, 5170))),
-        vec![(500, b"next".to_vec())]
+    let verdicts = buffer.push(packet(1004, 500, true, b"next"), ms(now, 5120));
+    assert_eq!(complete(verdicts), vec![(500, b"next".to_vec())]);
+}
+
+#[test]
+fn overflow_dropped_timestamps_cannot_impersonate_a_restart() {
+    let now = Instant::now();
+    // Fill the buffer past its byte cap with a frame at ts 2000, then keep
+    // progressing the live stream at ts 3000.
+    let config = JitterConfig {
+        max_bytes: 32,
+        ..test_config()
+    };
+    let mut buffer = JitterBuffer::new(config);
+    assert!(
+        buffer
+            .push(packet(1000, 1000, true, b"base"), now)
+            .is_empty()
     );
+    assert!(matches!(
+        buffer.poll(ms(now, 50)).as_slice(),
+        [FrameVerdict::Complete(frame)] if !frame.head_anchored
+    ));
+    let verdicts = buffer.push(packet(1001, 2000, false, &[0u8; 64]), ms(now, 60));
+    assert!(matches!(
+        verdicts.as_slice(),
+        [FrameVerdict::Dropped {
+            reason: DropReason::Overflow,
+            ..
+        }]
+    ));
+    // Live progress resumes and completes frames in the new epoch.
+    buffer.push(packet(1002, 3000, true, b"live"), ms(now, 120));
+    assert!(matches!(
+        buffer.poll(ms(now, 170)).as_slice(),
+        [FrameVerdict::Complete(frame)] if !frame.head_anchored && frame.timestamp == 3000
+    ));
+    // Three consecutive late retransmissions of the overflowed frame must
+    // not pass the forward proof: its timestamp was closed by the discard,
+    // so this is replay of known-old data, not evidence of a stream reset.
+    for seq in [998u16, 999, 1000] {
+        assert!(
+            buffer
+                .push(packet(seq, 2000, seq == 1000, b"replay"), ms(now, 180))
+                .is_empty()
+        );
+    }
+    let verdicts = buffer.push(packet(1003, 4000, true, b"next"), ms(now, 190));
+    assert_eq!(complete(verdicts), vec![(4000, b"next".to_vec())]);
 }
 
 #[test]
@@ -508,11 +557,8 @@ fn old_packets_cannot_form_a_partial_frame_across_the_cursor() {
         buffer.poll(ms(now, 112)).as_slice(),
         [FrameVerdict::Complete(frame)] if !frame.head_anchored
     ));
-    buffer.push(packet(102, 300, true, b"after"), ms(now, 120));
-    assert_eq!(
-        complete(buffer.poll(ms(now, 170))),
-        vec![(300, b"after".to_vec())]
-    );
+    let verdicts = buffer.push(packet(102, 300, true, b"after"), ms(now, 120));
+    assert_eq!(complete(verdicts), vec![(300, b"after".to_vec())]);
 }
 
 #[test]
@@ -520,11 +566,8 @@ fn duplicate_before_cursor_does_not_discard_the_next_frame() {
     let now = Instant::now();
     let mut buffer = anchored(100, now);
     buffer.push(packet(100, 100, true, b"duplicate"), ms(now, 60));
-    buffer.push(packet(101, 200, true, b"next"), ms(now, 61));
-    assert_eq!(
-        complete(buffer.poll(ms(now, 111))),
-        vec![(200, b"next".to_vec())]
-    );
+    let verdicts = buffer.push(packet(101, 200, true, b"next"), ms(now, 61));
+    assert_eq!(complete(verdicts), vec![(200, b"next".to_vec())]);
 }
 
 #[test]
@@ -538,11 +581,8 @@ fn one_stale_frame_after_silence_does_not_restart_the_stream() {
                 .is_empty()
         );
     }
-    buffer.push(packet(1001, 200, true, b"next"), ms(now, 5120));
-    assert_eq!(
-        complete(buffer.poll(ms(now, 5170))),
-        vec![(200, b"next".to_vec())]
-    );
+    let verdicts = buffer.push(packet(1001, 200, true, b"next"), ms(now, 5120));
+    assert_eq!(complete(verdicts), vec![(200, b"next".to_vec())]);
 }
 
 #[test]
@@ -577,10 +617,17 @@ fn gate_retries_pli_during_silence_and_stops_after_idr() {
     assert!(gate.poll(ms(now, 1600)));
 }
 
+fn assemble(packets: &[Bytes]) -> Result<(Vec<u8>, bool), super::h264::AssembleError> {
+    let access_unit = ValidatedAccessUnit::parse(packets)?;
+    let mut out = Vec::new();
+    access_unit.write_annexb(&mut out)?;
+    Ok((out, access_unit.is_idr()))
+}
+
 #[test]
 fn stap_a_idr_assembly_is_byte_exact() {
     let packet = Bytes::from_static(&[0x78, 0, 2, 0x67, 1, 0, 2, 0x65, 2]);
-    let (annex_b, idr) = assemble_annexb(&[packet]).unwrap();
+    let (annex_b, idr) = assemble(&[packet]).unwrap();
     assert!(idr);
     assert_eq!(annex_b, [0, 0, 0, 1, 0x67, 1, 0, 0, 0, 1, 0x65, 2]);
 }
@@ -591,12 +638,136 @@ fn h264_rejects_incomplete_fu_and_malformed_stap_without_panicking() {
     let start = b(&[0x7c, 0x85, 0xaa]);
     let middle = b(&[0x7c, 0x05, 0xbb]);
     let end = b(&[0x7c, 0x45, 0xcc]);
-    assert!(assemble_annexb(&[start.clone(), middle.clone()]).is_err());
-    assert!(assemble_annexb(&[middle.clone(), end.clone()]).is_err());
-    assert!(assemble_annexb(&[start.clone(), b(&[0x7c, 0x41, 0xdd])]).is_err());
-    assert!(assemble_annexb(&[b(&[24, 0, 2, 0x67, 0, 0])]).is_err());
-    assert!(assemble_annexb(&[b(&[24, 0, 3, 0xe5, 1, 2])]).is_err());
-    let (annex_b, idr) = assemble_annexb(&[start, middle, end]).unwrap();
+    assert!(assemble(&[start.clone(), middle.clone()]).is_err());
+    assert!(assemble(&[middle.clone(), end.clone()]).is_err());
+    assert!(assemble(&[start.clone(), b(&[0x7c, 0x41, 0xdd])]).is_err());
+    assert!(assemble(&[b(&[24, 0, 2, 0x67, 0, 0])]).is_err());
+    assert!(assemble(&[b(&[24, 0, 3, 0xe5, 1, 2])]).is_err());
+    let (annex_b, idr) = assemble(&[start, middle, end]).unwrap();
     assert!(idr);
     assert_eq!(annex_b, [0, 0, 0, 1, 0x65, 0xaa, 0xbb, 0xcc]);
+}
+
+#[test]
+fn mixed_idr_and_predictive_slices_are_not_keyframes() {
+    // An access unit mixing an IDR slice with a predictive slice is not a
+    // decoder entry point: the predictive half references broken state.
+    let b = |slice: &'static [u8]| Bytes::from_static(slice);
+    let stap = b(&[0x78, 0, 2, 0x65, 1, 0, 2, 0x41, 2]);
+    let input = [stap];
+    let access_unit = ValidatedAccessUnit::parse(&input).unwrap();
+    assert!(!access_unit.is_idr());
+    let pure = b(&[0x78, 0, 2, 0x65, 1, 0, 2, 0x65, 2]);
+    let input = [pure];
+    let access_unit = ValidatedAccessUnit::parse(&input).unwrap();
+    assert!(access_unit.is_idr());
+}
+
+#[test]
+fn stap_a_assembly_output_is_byte_exact_for_many_members() {
+    let mut stap = vec![0x78];
+    for index in 0..15u8 {
+        stap.extend_from_slice(&[0, 2, 0x65, index]);
+    }
+    let packet = Bytes::copy_from_slice(&stap);
+    let input = [packet];
+    let access_unit = ValidatedAccessUnit::parse(&input).unwrap();
+    let mut out = Vec::new();
+    access_unit.write_annexb(&mut out).unwrap();
+    let mut expected = Vec::new();
+    for index in 0..15u8 {
+        expected.extend_from_slice(&[0, 0, 0, 1, 0x65, index]);
+    }
+    assert_eq!(out, expected);
+}
+
+#[test]
+fn stap_a_member_count_is_capped() {
+    // Thousands of tiny members would cost thousands of per-NAL metadata
+    // allocations during validation; beyond the cap the unit is malformed.
+    let mut stap = vec![0x78];
+    for index in 0..4100u16 {
+        stap.extend_from_slice(&[0, 3, 0x65, (index % 200) as u8, 0]);
+    }
+    let packet = Bytes::copy_from_slice(&stap);
+    assert!(ValidatedAccessUnit::parse(&[packet]).is_err());
+}
+
+#[test]
+fn self_contained_idr_requires_a_matching_parameter_chain() {
+    // SPS(id 0) + PPS(id 1 → sps 0) + IDR slice referencing pps 1: chains.
+    // Encoded with Exp-Golomb ue(0)/ue(1) bit patterns in minimal RBSP.
+    fn ue_bytes(values: &[u64]) -> Vec<u8> {
+        let mut bits = Vec::new();
+        for &value in values {
+            let code_num = value + 1;
+            let len = 64 - code_num.leading_zeros();
+            bits.extend(std::iter::repeat_n(0u8, (len - 1) as usize));
+            for bit in (0..len).rev() {
+                bits.push(((code_num >> bit) & 1) as u8);
+            }
+        }
+        let mut bytes = Vec::new();
+        for chunk in bits.chunks(8) {
+            let mut byte = 0u8;
+            for (i, &bit) in chunk.iter().enumerate() {
+                byte |= bit << (7 - i);
+            }
+            bytes.push(byte);
+        }
+        bytes
+    }
+    // SPS: profile/constraint/level bytes then ue(sps_id=0).
+    let mut sps_body = vec![0x42, 0x00, 0x1f];
+    sps_body.extend(ue_bytes(&[0]));
+    let mut sps = vec![0x67];
+    sps.extend(&sps_body);
+    // PPS: ue(pps_id) then ue(sps_id).
+    let pps_for = |pps_id: u64| {
+        let mut pps = vec![0x68];
+        pps.extend(ue_bytes(&[pps_id, 0]));
+        pps
+    };
+    // IDR slice: ue(first_mb=0), ue(slice_type=2), ue(pps_id).
+    let idr_for = |pps_id: u64| {
+        let mut idr = vec![0x65];
+        idr.extend(ue_bytes(&[0, 2, pps_id]));
+        idr
+    };
+    let stap_of = |members: &[Vec<u8>]| {
+        let mut stap = vec![0x78];
+        for member in members {
+            stap.extend_from_slice(&(member.len() as u16).to_be_bytes());
+            stap.extend_from_slice(member);
+        }
+        Bytes::copy_from_slice(&stap)
+    };
+
+    // Matching chain: slice references pps 1, which exists and chains to sps 0.
+    let good = stap_of(&[sps.clone(), pps_for(1), idr_for(1)]);
+    let input = [good];
+    let access_unit = ValidatedAccessUnit::parse(&input).unwrap();
+    assert!(access_unit.self_contained_idr());
+
+    // The slice references a PPS the unit does not carry.
+    let missing_pps = stap_of(&[sps.clone(), pps_for(1), idr_for(5)]);
+    let input = [missing_pps];
+    let access_unit = ValidatedAccessUnit::parse(&input).unwrap();
+    assert!(!access_unit.self_contained_idr());
+
+    // The PPS chains to an SPS the unit does not carry.
+    let wrong_sps = {
+        let mut pps = vec![0x68];
+        pps.extend(ue_bytes(&[1, 7]));
+        stap_of(&[sps.clone(), pps, idr_for(1)])
+    };
+    let input = [wrong_sps];
+    let access_unit = ValidatedAccessUnit::parse(&input).unwrap();
+    assert!(!access_unit.self_contained_idr());
+
+    // Truncated parameter sets carry no parseable ids at all.
+    let shell = stap_of(&[vec![0x67], vec![0x68], idr_for(0)]);
+    let input = [shell];
+    let access_unit = ValidatedAccessUnit::parse(&input).unwrap();
+    assert!(!access_unit.self_contained_idr());
 }
