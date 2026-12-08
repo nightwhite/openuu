@@ -2,31 +2,31 @@
 import PackageDescription
 
 let package = Package(
-    name: "RSDeskMacBridge",
+    name: "OpenuuMacBridge",
     platforms: [.macOS(.v14)],
     products: [
-        .library(name: "RSDeskSystem", targets: ["RSDeskSystem"]),
-        .executable(name: "rsdesk-helper", targets: ["RSDeskHelper"]),
-        .executable(name: "rsdesk-bridge-host", targets: ["RSDeskBridgeHost"]),
+        .library(name: "OpenuuSystem", targets: ["OpenuuSystem"]),
+        .executable(name: "openuu-helper", targets: ["OpenuuHelper"]),
+        .executable(name: "openuu-bridge-host", targets: ["OpenuuBridgeHost"]),
     ],
     targets: [
         .target(name: "CGVirtualDisplayBridge"),
-        .target(name: "RSDeskBridgeCore"),
+        .target(name: "OpenuuBridgeCore"),
         .target(
-            name: "RSDeskSystem",
-            dependencies: ["RSDeskBridgeCore", "CGVirtualDisplayBridge"]
+            name: "OpenuuSystem",
+            dependencies: ["OpenuuBridgeCore", "CGVirtualDisplayBridge"]
         ),
         .executableTarget(
-            name: "RSDeskHelper",
-            dependencies: ["RSDeskBridgeCore", "RSDeskSystem"]
+            name: "OpenuuHelper",
+            dependencies: ["OpenuuBridgeCore", "OpenuuSystem"]
         ),
         .executableTarget(
-            name: "RSDeskBridgeHost",
-            dependencies: ["RSDeskBridgeCore", "RSDeskSystem"]
+            name: "OpenuuBridgeHost",
+            dependencies: ["OpenuuBridgeCore", "OpenuuSystem"]
         ),
         .testTarget(
-            name: "RSDeskBridgeTests",
-            dependencies: ["RSDeskBridgeCore", "RSDeskSystem"]
+            name: "OpenuuBridgeTests",
+            dependencies: ["OpenuuBridgeCore", "OpenuuSystem"]
         ),
     ]
 )

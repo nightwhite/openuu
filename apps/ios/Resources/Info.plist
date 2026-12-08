@@ -11,7 +11,7 @@
   <key>CFBundleInfoDictionaryVersion</key>
   <string>6.0</string>
   <key>CFBundleName</key>
-  <string>RSDesk</string>
+  <string>openuu</string>
   <key>CFBundlePackageType</key>
   <string>APPL</string>
   <key>CFBundleShortVersionString</key>
@@ -22,9 +22,12 @@
   <array>
     <dict>
       <key>CFBundleURLName</key>
-      <string>dev.rsdesk.app</string>
+      <string>dev.openuu.app</string>
       <key>CFBundleURLSchemes</key>
       <array>
+        <string>openuu</string>
+        <!-- The pre-rename scheme stays registered so links and pairing
+             QRs produced by a not-yet-upgraded build still open the app. -->
         <string>rsdesk</string>
       </array>
     </dict>
@@ -33,8 +36,8 @@
   <string>用于扫描被控端 Mac 的配对二维码</string>
   <key>NSFaceIDUsageDescription</key>
   <string>用于解锁本机设备密钥以安全连接你的 Mac</string>
-  <key>RSDESKPasskeyDomain</key>
-  <string>$(RSDESK_PASSKEY_DOMAIN)</string>
+  <key>OPENUUPasskeyDomain</key>
+  <string>$(OPENUU_PASSKEY_DOMAIN)</string>
   <key>NSLocalNetworkUsageDescription</key>
   <string>用于在局域网内与被控端 Mac 建立低延迟直连</string>
   <key>NSAppTransportSecurity</key>

@@ -25,7 +25,7 @@ import {
   signInWithPasskey,
   signInWithRecoveryKey,
 } from "../state/accountStore";
-import { rsdeskBridge } from "../state/bridge";
+import { openuuBridge } from "../state/bridge";
 import { screen } from "../state/sessionStore";
 
 export function AuthScreen() {
@@ -88,7 +88,7 @@ export function AuthScreen() {
 
   const onScanQr = async () => {
     try {
-      const uri = await rsdeskBridge.scanQr();
+      const uri = await openuuBridge.scanQr();
       qrUriInput.set(uri);
       await onJoinQr();
     } catch (e) {
@@ -148,7 +148,7 @@ export function AuthScreen() {
               <Field>
                 <FieldLabel>服务器地址</FieldLabel>
                 <Input
-                  placeholder="例如 https://rsdesk.example.com"
+                  placeholder="例如 https://openuu.example.com"
                   value={serverUrl()}
                   onChange={(e) => serverUrl.set(e.value)}
                 />
@@ -277,7 +277,7 @@ export function AuthScreen() {
                     </Field>
                     <View style={{ flexDirection: "row", gap: 10, flexWrap: "wrap" }}>
                       {() =>
-                        rsdeskBridge.isEmbeddedMobile() ? (
+                        openuuBridge.isEmbeddedMobile() ? (
                           <Button disabled={busy()} onPress={onScanQr}>
                             打开相机扫码
                           </Button>

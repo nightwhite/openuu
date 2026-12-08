@@ -2,5 +2,5 @@
 !Cargo.toml
 !Cargo.lock
 !crates/
-crates/rsdesk-nsh-ext
+crates/openuu-nsh-ext
 crates/*/target

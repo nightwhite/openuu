@@ -1,6 +1,6 @@
 import { Badge, Button, Card, CardHeader, CardPanel, CardTitle } from "../components/UiPrimitives";
 import { Scroll, signal, Text, View } from "nsh";
-import { rsdeskBridge } from "../state/bridge";
+import { openuuBridge } from "../state/bridge";
 import { type HostStatus, screen, type TrustedDevice } from "../state/sessionStore";
 
 export function HostMenuScreen() {
@@ -13,11 +13,11 @@ export function HostMenuScreen() {
 
   const refresh = async () => {
     try {
-      const raw = await rsdeskBridge.hostStatus();
+      const raw = await openuuBridge.hostStatus();
       status.set(JSON.parse(raw) as HostStatus);
       daemonOffline.set(false);
       statusMessage.set("");
-      const rawDevs = await rsdeskBridge.listTrustedDevices();
+      const rawDevs = await openuuBridge.listTrustedDevices();
       const parsed = JSON.parse(rawDevs);
       if (Array.isArray(parsed)) {
         devices.set(parsed as TrustedDevice[]);
@@ -32,7 +32,7 @@ export function HostMenuScreen() {
 
   const startHostDaemon = async () => {
     try {
-      await rsdeskBridge.installAndStartHostd();
+      await openuuBridge.installAndStartHostd();
       await refresh();
     } catch (e) {
       statusMessage.set(e instanceof Error ? e.message : "启动后台共享服务失败");
@@ -41,12 +41,12 @@ export function HostMenuScreen() {
 
   const startPair = async () => {
     try {
-      const allowed = await rsdeskBridge.authorizeOwner("授权新设备连接此 Mac");
+      const allowed = await openuuBridge.authorizeOwner("授权新设备连接此 Mac");
       if (!allowed) {
         statusMessage.set("未通过本机身份验证");
         return;
       }
-      const raw = await rsdeskBridge.startPairing();
+      const raw = await openuuBridge.startPairing();
       const tok = JSON.parse(raw) as {
         code_6digit?: string;
         host_id?: string;
@@ -68,9 +68,9 @@ export function HostMenuScreen() {
 
   const revoke = async (id: string) => {
     try {
-      const allowed = await rsdeskBridge.authorizeOwner("吊销已授权控制设备的访问权限");
+      const allowed = await openuuBridge.authorizeOwner("吊销已授权控制设备的访问权限");
       if (!allowed) return;
-      await rsdeskBridge.revokeDevice(id);
+      await openuuBridge.revokeDevice(id);
       await refresh();
     } catch (e) {
       statusMessage.set(e instanceof Error ? e.message : "吊销设备失败");

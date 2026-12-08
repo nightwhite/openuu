@@ -11,7 +11,7 @@
 
     <application
         android:allowBackup="false"
-        android:label="RSDesk"
+        android:label="openuu"
         android:networkSecurityConfig="@xml/network_security_config"
         android:supportsRtl="true">
         <activity
@@ -27,6 +27,10 @@
                 <action android:name="android.intent.action.VIEW" />
                 <category android:name="android.intent.category.DEFAULT" />
                 <category android:name="android.intent.category.BROWSABLE" />
+                <data android:scheme="openuu" />
+                <!-- The pre-rename scheme stays registered so links and
+                     pairing QRs produced by a not-yet-upgraded build still
+                     open the app. -->
                 <data android:scheme="rsdesk" />
             </intent-filter>
         </activity>

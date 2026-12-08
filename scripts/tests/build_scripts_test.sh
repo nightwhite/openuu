@@ -84,7 +84,7 @@ fi
 if ! grep -q -- "-framework CoreTelephony" "$ROOT_DIR/apps/ios/scripts/verify-ios-build.sh"; then
   fail "verify-ios-build.sh missing -framework CoreTelephony link flag for NativeShell.xcframework"
 fi
-python3 - "$ROOT_DIR/apps/ios/RSDesk.xcodeproj/project.pbxproj" <<'PY'
+python3 - "$ROOT_DIR/apps/ios/openuu.xcodeproj/project.pbxproj" <<'PY'
 import re, sys
 text = open(sys.argv[1], encoding="utf-8").read()
 blocks = re.findall(r"OTHER_LDFLAGS\s*=\s*\((.*?)\);", text, flags=re.S)
@@ -95,15 +95,15 @@ for idx, block in enumerate(blocks):
             f"project.pbxproj OTHER_LDFLAGS block #{idx} missing -framework {fw}"
         )
 PY
-python3 - "$ROOT_DIR/apps/ios/Sources/RSDeskIOS" <<'PY'
+python3 - "$ROOT_DIR/apps/ios/Sources/OpenuuIOS" <<'PY'
 import glob, os, sys
 for path in sorted(glob.glob(os.path.join(sys.argv[1], "*.swift"))):
     lines = open(path, encoding="utf-8").read().splitlines()
     for i, line in enumerate(lines):
-        if line.strip() == "import RSDeskIOSCore":
+        if line.strip() == "import OpenuuIOSCore":
             prev = lines[i - 1].strip() if i > 0 else ""
-            assert prev == "#if canImport(RSDeskIOSCore)", (
-                f"{path}:{i + 1} has unguarded 'import RSDeskIOSCore' (breaks single-target Xcode project)"
+            assert prev == "#if canImport(OpenuuIOSCore)", (
+                f"{path}:{i + 1} has unguarded 'import OpenuuIOSCore' (breaks single-target Xcode project)"
             )
 PY
 if grep -q "SKIPPED" "$ROOT_DIR/apps/ios/scripts/verify-ios-build.sh"; then
@@ -117,10 +117,10 @@ set -e
 [[ "$RC_IOS_FLAG" -ne 0 ]] || fail "verify-ios-build.sh accepted unknown flag"
 
 set +e
-ERR_IOS_SIGN="$(RSDESK_IOS_CODESIGNING=INVALID bash "$ROOT_DIR/apps/ios/scripts/verify-ios-build.sh" --xcode 2>&1)"
+ERR_IOS_SIGN="$(OPENUU_IOS_CODESIGNING=INVALID bash "$ROOT_DIR/apps/ios/scripts/verify-ios-build.sh" --xcode 2>&1)"
 RC_IOS_SIGN=$?
 set -e
-[[ "$RC_IOS_SIGN" -ne 0 ]] || fail "verify-ios-build.sh accepted invalid RSDESK_IOS_CODESIGNING"
+[[ "$RC_IOS_SIGN" -ne 0 ]] || fail "verify-ios-build.sh accepted invalid OPENUU_IOS_CODESIGNING"
 
 echo "[5/5] Verify scripts fail fast on missing ui/node_modules/lucide..."
 mkdir -p "$TMP_DIR/apps/macos/scripts" "$TMP_DIR/apps/android/scripts" "$TMP_DIR/apps/ios/scripts" "$TMP_DIR/ui"
@@ -140,22 +140,22 @@ for s in \
   assert_contains "$ERR_LUCIDE" "npm ci --prefix ui" "$s missing lucide remediation"
 done
 
-if ! grep -q "RSDESK_PASSKEY_DOMAIN" "$ROOT_DIR/apps/macos/scripts/package-macos.sh"; then
-  fail "package-macos.sh missing RSDESK_PASSKEY_DOMAIN associated-domains packaging support"
+if ! grep -q "OPENUU_PASSKEY_DOMAIN" "$ROOT_DIR/apps/macos/scripts/package-macos.sh"; then
+  fail "package-macos.sh missing OPENUU_PASSKEY_DOMAIN associated-domains packaging support"
 fi
 if ! grep -q "com.apple.developer.associated-domains" "$ROOT_DIR/apps/macos/scripts/package-macos.sh"; then
   fail "package-macos.sh missing com.apple.developer.associated-domains entitlement generation"
 fi
-if [[ ! -f "$ROOT_DIR/apps/ios/Resources/RSDesk.entitlements" ]]; then
-  fail "apps/ios/Resources/RSDesk.entitlements missing"
+if [[ ! -f "$ROOT_DIR/apps/ios/Resources/openuu.entitlements" ]]; then
+  fail "apps/ios/Resources/openuu.entitlements missing"
 fi
-python3 - "$ROOT_DIR/apps/ios/RSDesk.xcodeproj/project.pbxproj" <<'PY'
+python3 - "$ROOT_DIR/apps/ios/openuu.xcodeproj/project.pbxproj" <<'PY'
 import re, sys
 text = open(sys.argv[1], encoding="utf-8").read()
-ent = re.findall(r"CODE_SIGN_ENTITLEMENTS\s*=\s*Resources/RSDesk\.entitlements;", text)
-dom = re.findall(r"RSDESK_PASSKEY_DOMAIN\s*=\s*[^;]+;", text)
+ent = re.findall(r"CODE_SIGN_ENTITLEMENTS\s*=\s*Resources/openuu\.entitlements;", text)
+dom = re.findall(r"OPENUU_PASSKEY_DOMAIN\s*=\s*[^;]+;", text)
 assert len(ent) >= 2, f"Expected Debug+Release CODE_SIGN_ENTITLEMENTS in project.pbxproj, found {len(ent)}"
-assert len(dom) >= 2, f"Expected Debug+Release RSDESK_PASSKEY_DOMAIN in project.pbxproj, found {len(dom)}"
+assert len(dom) >= 2, f"Expected Debug+Release OPENUU_PASSKEY_DOMAIN in project.pbxproj, found {len(dom)}"
 PY
 
 if grep -Eq '^[[:space:]]*"\$\{PASSKEY_ARGS\[@\]\}"' "$ROOT_DIR/apps/ios/scripts/verify-ios-build.sh"; then

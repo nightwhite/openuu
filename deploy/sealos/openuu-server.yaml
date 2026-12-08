@@ -1,0 +1,89 @@
+# openuu-server on Sealos — annotated reference manifest (not applied automatically).
+#
+# Since the PostgreSQL migration the server is STATELESS: accounts, passkeys,
+# devices and revocations all live in PostgreSQL. There is no volume to mount.
+# Requirements:
+#   1. A PostgreSQL database reachable from the pod (Sealos managed database,
+#      the cluster-shared instance, or an external one). Create an empty database
+#      once (e.g. `createdb openuu_server`); the server migrates its own schema
+#      on boot via sqlx migrations and refuses to start without a reachable URL.
+#   2. The URL delivered through the `openuu-server` Secret below.
+#
+# Example secret (create before applying):
+#   kubectl create secret generic openuu-server \
+#     --from-literal=OPENUU_DATABASE_URL='postgres://user:example-password@pg.example.internal:5432/openuu_server' \
+#     --from-literal=OPENUU_TURN_SECRET='replace-with-strong-random-turn-secret'
+
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: openuu-server
+  labels:
+    app: openuu-server
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: openuu-server
+  template:
+    metadata:
+      labels:
+        app: openuu-server
+    spec:
+      containers:
+        - name: openuu-server
+          image: ghcr.io/nightwhite/openuu-server:latest
+          ports:
+            - containerPort: 8443
+          env:
+            - name: OPENUU_SERVER_BIND
+              value: "0.0.0.0:8443"
+            # PostgreSQL connection — REQUIRED, server exits without it.
+            - name: OPENUU_DATABASE_URL
+              valueFrom:
+                secretKeyRef:
+                  name: openuu-server
+                  key: OPENUU_DATABASE_URL
+            - name: OPENUU_TURN_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: openuu-server
+                  key: OPENUU_TURN_SECRET
+            - name: OPENUU_STUN_URLS
+              value: "stun:stun.example.com:3478"
+            - name: OPENUU_TURN_URLS
+              value: "turns:turn.example.com:5349?transport=tcp"
+            - name: OPENUU_ALLOW_LEGACY_MODE
+              value: "0"
+            # 1 behind the Sealos ingress so client IPs survive for rate limiting.
+            - name: OPENUU_TRUST_PROXY_HEADERS
+              value: "1"
+            # WebAuthn/passkey relying party: the public HTTPS domain.
+            - name: OPENUU_RP_ID
+              value: "openuu.example.com"
+            - name: OPENUU_RP_ORIGINS
+              value: "https://openuu.example.com"
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: 8443
+            initialDelaySeconds: 2
+            periodSeconds: 10
+          resources:
+            requests:
+              cpu: 50m
+              memory: 128Mi
+            limits:
+              cpu: "1"
+              memory: 512Mi
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: openuu-server
+spec:
+  selector:
+    app: openuu-server
+  ports:
+    - port: 443
+      targetPort: 8443

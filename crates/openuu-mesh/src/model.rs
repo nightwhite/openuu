@@ -18,8 +18,8 @@ pub fn in_virtual_net(ip: Ipv4Addr) -> bool {
 }
 
 /// Owner account identifier, as issued by the openuu account system
-/// (`rsdesk-owner-v1:` hash form today; opaque string here — the data plane
-/// never parses it, only compares it).
+/// (`rsdesk-owner-v1:` hash form today — a frozen wire value; opaque string
+/// here — the data plane never parses it, only compares it).
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct OwnerId(pub String);
 

@@ -8,15 +8,15 @@ VERIFY_SUMMARY_ROWS=()
 # target/ tree stays empty there). Falls back to the conventional path so
 # builds without the redirect behave exactly as before.
 
-# PostgreSQL helpers for rsdesk-signal verification (server storage migrated from
-# SQLite to PostgreSQL; the signal binary refuses to start without RSDESK_DATABASE_URL).
+# PostgreSQL helpers for openuu-server verification (server storage migrated from
+# SQLite to PostgreSQL; the signal binary refuses to start without OPENUU_DATABASE_URL).
 # Resolution order for an admin/maintenance connection URL:
-#   1. $RSDESK_TEST_DATABASE_URL (explicit override, e.g. remote/cluster PG)
+#   1. $OPENUU_TEST_DATABASE_URL (explicit override, e.g. remote/cluster PG)
 #   2. postgres://postgres@127.0.0.1/postgres — matches the shared dev container and the
 #      self-hosted CI runner provisioning (Ubuntu postgresql + loopback trust).
 verify_pg_admin_url() {
-  if [[ -n "${RSDESK_TEST_DATABASE_URL:-}" ]]; then
-    printf '%s' "$RSDESK_TEST_DATABASE_URL"
+  if [[ -n "${OPENUU_TEST_DATABASE_URL:-}" ]]; then
+    printf '%s' "$OPENUU_TEST_DATABASE_URL"
   else
     printf '%s' "postgres://postgres@127.0.0.1/postgres"
   fi
@@ -60,7 +60,7 @@ from urllib.parse import urlsplit, urlunsplit
 
 url = urlsplit(sys.argv[1])
 if url.scheme not in ("postgres", "postgresql") or not url.netloc:
-    raise SystemExit("RSDESK_TEST_DATABASE_URL must be a PostgreSQL URL")
+    raise SystemExit("OPENUU_TEST_DATABASE_URL must be a PostgreSQL URL")
 print(urlunsplit((url.scheme, url.netloc, "/" + sys.argv[2], url.query, url.fragment)), end="")
 PY
 }
@@ -207,7 +207,7 @@ emit_summary_markdown() {
   done
   printf '\n%s\n' "$table"
   if [[ -n "$summary_file" ]]; then
-    printf '\n### RSDesk Verification Summary\n%s\n' "$table" >> "$summary_file"
+    printf '\n### openuu Verification Summary\n%s\n' "$table" >> "$summary_file"
   fi
 }
 

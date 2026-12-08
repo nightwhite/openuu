@@ -25,15 +25,15 @@ run the other Linux jobs through their common `openuu` label.
 
 ## PostgreSQL provisioning (added 2026-12, PostgreSQL storage migration)
 
-`rsdesk-signal` stores all server state in PostgreSQL since the SQLite removal.
+`openuu-server` stores all server state in PostgreSQL since the SQLite removal.
 Each test fixture creates a scratch database
-(`rsdesk_test_<pid>_<n>_<rand>`) and drops it on teardown; the verify script
-creates `rsdesk_smoke_*` scratch databases for live smoke servers. The default
+(`openuu_test_<pid>_<n>_<rand>`) and drops it on teardown; the verify script
+creates `openuu_smoke_*` scratch databases for live smoke servers. The default
 connection URL everywhere is:
 
     postgres://postgres@127.0.0.1/postgres
 
-(overridable via `RSDESK_TEST_DATABASE_URL`). For this to work the runner needs
+(overridable via `OPENUU_TEST_DATABASE_URL`). For this to work the runner needs
 PostgreSQL listening on loopback with `trust` auth for `127.0.0.1/32` and
 `::1/128`. This is CI-only infrastructure on an isolated VM — trust on loopback
 is acceptable there and must never be copied to a shared/production host.
@@ -62,10 +62,10 @@ with `scripts/start-test-postgres-macos.sh`.
 ## Scratch database hygiene
 
 Databases are dropped on normal teardown, including panic unwinding. A killed
-process can leave `rsdesk_test_%` / `rsdesk_smoke_%` databases behind. Before
+process can leave `openuu_test_%` / `openuu_smoke_%` databases behind. Before
 removing one, confirm that its creating run has finished and no other run uses it:
 
 ```sql
-SELECT datname FROM pg_database WHERE datname LIKE 'rsdesk\_test\_%' OR datname LIKE 'rsdesk\_smoke\_%';
+SELECT datname FROM pg_database WHERE datname LIKE 'openuu\_test\_%' OR datname LIKE 'openuu\_smoke\_%';
 -- then DROP DATABASE "<name>" WITH (FORCE); for each
 ```

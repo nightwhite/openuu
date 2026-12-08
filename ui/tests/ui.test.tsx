@@ -91,13 +91,13 @@ test("derives tablet formFactor for ipad_os, avoids fake 12ms latency, and passe
         hostName: "Mac Studio",
       },
       handlers: {
-        "rsdesk.attachSession": () => ({ ok: true }),
-        "rsdesk.sendControl": (data: unknown) => {
+        "openuu.attachSession": () => ({ ok: true }),
+        "openuu.sendControl": (data: unknown) => {
           sentControls.push(data);
           return { ok: true };
         },
-        "rsdesk.disconnectSession": () => ({ ok: true }),
-        "rsdesk.focusIme": () => ({ focused: true }),
+        "openuu.disconnectSession": () => ({ ok: true }),
+        "openuu.focusIme": () => ({ focused: true }),
       },
     },
   });
@@ -127,7 +127,7 @@ test("derives tablet formFactor for ipad_os, avoids fake 12ms latency, and passe
   ).toBe(true);
 });
 
-test("embedded ios flow pairs and connects via rsdesk.* host handlers with honest errors", async () => {
+test("embedded ios flow pairs and connects via openuu.* host handlers with honest errors", async () => {
   const app = await open("../App.tsx", {
     host: {
       params: {
@@ -137,7 +137,7 @@ test("embedded ios flow pairs and connects via rsdesk.* host handlers with hones
         scale: 3,
       },
       handlers: {
-        "rsdesk.pair": (data: any) => {
+        "openuu.pair": (data: any) => {
           if (data?.code === "000000") {
             throw new Error("配对码无效或已过期");
           }
@@ -149,9 +149,9 @@ test("embedded ios flow pairs and connects via rsdesk.* host handlers with hones
             signalUrl: "wss://signal.example.com/ws",
           };
         },
-        "rsdesk.attachSession": () => ({ ok: true }),
-        "rsdesk.sendControl": () => ({ ok: true }),
-        "rsdesk.disconnectSession": () => ({ ok: true }),
+        "openuu.attachSession": () => ({ ok: true }),
+        "openuu.sendControl": () => ({ ok: true }),
+        "openuu.disconnectSession": () => ({ ok: true }),
       },
     },
   });
@@ -176,15 +176,15 @@ test("auth screen shows explicit passkey domain mismatch notice and recovery-key
         initialScreen: "auth",
       },
       handlers: {
-        "rsdesk.account.loadLocalState": () => ({ signedIn: false, state: null }),
-        "rsdesk.account.probeServer": () => ({
+        "openuu.account.loadLocalState": () => ({ signedIn: false, state: null }),
+        "openuu.account.probeServer": () => ({
           protocolVersion: 2,
           passkeyEnabled: true,
           rpId: "other.example.com",
           prfEvalFirstB64: "AAAA",
           signalUrl: "wss://other.example.com/ws",
         }),
-        "rsdesk.passkey.capability": () => ({
+        "openuu.passkey.capability": () => ({
           supported: true,
           prfSupported: true,
           domainMatched: false,
@@ -212,27 +212,27 @@ test("android assertion-time PRF notice and non-PRF explicit recovery prompt ren
         initialScreen: "auth",
       },
       handlers: {
-        "rsdesk.account.loadLocalState": () => ({ signedIn: false, state: null }),
-        "rsdesk.account.probeServer": () => ({
+        "openuu.account.loadLocalState": () => ({ signedIn: false, state: null }),
+        "openuu.account.probeServer": () => ({
           protocolVersion: 2,
           passkeyEnabled: true,
-          rpId: "rsdesk.example.com",
+          rpId: "openuu.example.com",
           prfEvalFirstB64: "AAAA",
-          signalUrl: "wss://rsdesk.example.com/ws",
+          signalUrl: "wss://openuu.example.com/ws",
         }),
-        "rsdesk.passkey.capability": () => ({
+        "openuu.passkey.capability": () => ({
           supported: true,
           prfSupported: true,
           domainMatched: true,
         }),
-        "rsdesk.passkey.register": () => ({
+        "openuu.passkey.register": () => ({
           prfState: "needs_assertion",
           challengeId: "ch-1",
           credentialIdB64: "cred-1",
           clientDataJsonB64: "cdj",
           attestationObjectB64: "att",
         }),
-        "rsdesk.passkey.login": () => ({
+        "openuu.passkey.login": () => ({
           prfState: "unsupported",
           challengeId: "ch-2",
           credentialIdB64: "cred-1",
@@ -240,7 +240,7 @@ test("android assertion-time PRF notice and non-PRF explicit recovery prompt ren
           authenticatorDataB64: "auth",
           signatureB64: "sig",
         }),
-        "rsdesk.account.completePasskeyLogin": () => ({
+        "openuu.account.completePasskeyLogin": () => ({
           needsRecoveryUnlock: true,
           ownerId: "aabbccdd11223344aabbccdd11223344",
           ownerPubkeyB64: "AAAA",
@@ -270,7 +270,7 @@ test("revoked_self event wipes session and redirects to auth screen with clear C
         initialScreen: "account_security",
       },
       handlers: {
-        "rsdesk.account.loadLocalState": () => ({
+        "openuu.account.loadLocalState": () => ({
           signedIn: true,
           state: {
             ownerId: "a1b2c3d4e5f60718a1b2c3d4e5f60718",
@@ -278,7 +278,7 @@ test("revoked_self event wipes session and redirects to auth screen with clear C
             ownerPubkeyB64: "AAAA",
             displayName: "办公室 Mac",
             deviceId: "dev_mac_1",
-            signalUrl: "wss://rsdesk.example.com/ws",
+            signalUrl: "wss://openuu.example.com/ws",
             certVersion: 1,
             deviceCertJson: "{}",
             sharingEnabled: true,
@@ -302,7 +302,7 @@ test("revoked_self event wipes session and redirects to auth screen with clear C
             revokedDeviceIds: [],
           },
         }),
-        "rsdesk.account.listPasskeys": () => ({ passkeys: [] }),
+        "openuu.account.listPasskeys": () => ({ passkeys: [] }),
       },
     },
   });
@@ -332,7 +332,7 @@ test("account security screen lists passkeys, allows adding/deleting, and never 
         initialScreen: "account_security",
       },
       handlers: {
-        "rsdesk.account.loadLocalState": () => ({
+        "openuu.account.loadLocalState": () => ({
           signedIn: true,
           state: {
             ownerId: "a1b2c3d4e5f60718a1b2c3d4e5f60718",
@@ -340,7 +340,7 @@ test("account security screen lists passkeys, allows adding/deleting, and never 
             ownerPubkeyB64: "AAAA",
             displayName: "办公室 Mac",
             deviceId: "dev_mac_1",
-            signalUrl: "wss://rsdesk.example.com/ws",
+            signalUrl: "wss://openuu.example.com/ws",
             certVersion: 1,
             deviceCertJson: "{}",
             sharingEnabled: true,
@@ -350,13 +350,13 @@ test("account security screen lists passkeys, allows adding/deleting, and never 
             revokedDeviceIds: [],
           },
         }),
-        "rsdesk.account.listPasskeys": () => ({ passkeys }),
-        "rsdesk.account.deletePasskey": (data: any) => {
+        "openuu.account.listPasskeys": () => ({ passkeys }),
+        "openuu.account.deletePasskey": (data: any) => {
           deletedCred = String(data?.credIdB64 ?? "");
           passkeys = passkeys.filter((p) => p.cred_id_b64 !== deletedCred);
           return { deleted: true };
         },
-        "rsdesk.account.exportRecoverySecret": () => ({
+        "openuu.account.exportRecoverySecret": () => ({
           recoverySecret: "rsdesk-rk1:TESTRECOVERYSECRET123456",
         }),
       },
@@ -398,7 +398,7 @@ test("desktop workspace renders left grouped sidebar with computers and mobile d
         initialScreen: "devices",
       },
       handlers: {
-        "rsdesk.account.loadLocalState": () => ({
+        "openuu.account.loadLocalState": () => ({
           signedIn: true,
           state: {
             ownerId: "a1b2c3d4e5f60718a1b2c3d4e5f60718",
@@ -406,7 +406,7 @@ test("desktop workspace renders left grouped sidebar with computers and mobile d
             ownerPubkeyB64: "AAAA",
             displayName: "本机 MacBook",
             deviceId: "dev_mac_local",
-            signalUrl: "wss://rsdesk.example.com/ws",
+            signalUrl: "wss://openuu.example.com/ws",
             certVersion: 2,
             deviceCertJson: "{\"device_id\":\"dev_mac_local\"}",
             sharingEnabled: true,
@@ -459,18 +459,18 @@ test("desktop workspace renders left grouped sidebar with computers and mobile d
             revokedDeviceIds: [],
           },
         }),
-        "rsdesk.account.connectDirectory": () => ({ ok: true }),
-        "rsdesk.account.disconnectDirectory": () => ({ ok: true }),
-        "rsdesk.account.renameDevice": (data: any) => {
+        "openuu.account.connectDirectory": () => ({ ok: true }),
+        "openuu.account.disconnectDirectory": () => ({ ok: true }),
+        "openuu.account.renameDevice": (data: any) => {
           renamedPayload = data;
           return { deviceId: data.deviceId, displayName: data.newName };
         },
-        "rsdesk.account.verifyHostCert": () => ({ hostPubkeyB64: "REMOTEPK" }),
-        "rsdesk.attachSession": (data: any) => {
+        "openuu.account.verifyHostCert": () => ({ hostPubkeyB64: "REMOTEPK" }),
+        "openuu.attachSession": (data: any) => {
           attachedHost = String(data?.hostId ?? "");
           return { ok: true };
         },
-        "rsdesk.disconnectSession": () => ({ ok: true }),
+        "openuu.disconnectSession": () => ({ ok: true }),
       },
     },
   });
@@ -516,7 +516,7 @@ test("phone narrow layout renders grouped lists, quick connect on Mac, and sign-
         initialScreen: "devices",
       },
       handlers: {
-        "rsdesk.account.loadLocalState": () => ({
+        "openuu.account.loadLocalState": () => ({
           signedIn: true,
           state: {
             ownerId: "a1b2c3d4e5f60718a1b2c3d4e5f60718",
@@ -524,7 +524,7 @@ test("phone narrow layout renders grouped lists, quick connect on Mac, and sign-
             ownerPubkeyB64: "AAAA",
             displayName: "我的 iPhone",
             deviceId: "dev_phone_cur",
-            signalUrl: "wss://rsdesk.example.com/ws",
+            signalUrl: "wss://openuu.example.com/ws",
             certVersion: 1,
             deviceCertJson: "{}",
             sharingEnabled: false,
@@ -562,9 +562,9 @@ test("phone narrow layout renders grouped lists, quick connect on Mac, and sign-
             revokedDeviceIds: [],
           },
         }),
-        "rsdesk.account.connectDirectory": () => ({ ok: true }),
-        "rsdesk.account.disconnectDirectory": () => ({ ok: true }),
-        "rsdesk.account.signOut": () => {
+        "openuu.account.connectDirectory": () => ({ ok: true }),
+        "openuu.account.disconnectDirectory": () => ({ ok: true }),
+        "openuu.account.signOut": () => {
           signedOut = true;
           return { ok: true };
         },
@@ -592,7 +592,7 @@ test("offline startup displays cached device list with reconnecting status banne
         initialScreen: "devices",
       },
       handlers: {
-        "rsdesk.account.loadLocalState": () => ({
+        "openuu.account.loadLocalState": () => ({
           signedIn: true,
           state: {
             ownerId: "a1b2c3d4e5f60718a1b2c3d4e5f60718",
@@ -600,7 +600,7 @@ test("offline startup displays cached device list with reconnecting status banne
             ownerPubkeyB64: "AAAA",
             displayName: "本机 Mac",
             deviceId: "dev_mac_cached",
-            signalUrl: "wss://rsdesk.example.com/ws",
+            signalUrl: "wss://openuu.example.com/ws",
             certVersion: 1,
             deviceCertJson: "{}",
             sharingEnabled: true,
@@ -624,7 +624,7 @@ test("offline startup displays cached device list with reconnecting status banne
             revokedDeviceIds: [],
           },
         }),
-        "rsdesk.account.connectDirectory": () => ({ ok: true }),
+        "openuu.account.connectDirectory": () => ({ ok: true }),
       },
     },
   });
@@ -643,7 +643,7 @@ test("account mode connection fails closed when target host cert is missing and 
         initialScreen: "devices",
       },
       handlers: {
-        "rsdesk.account.loadLocalState": () => ({
+        "openuu.account.loadLocalState": () => ({
           signedIn: true,
           state: {
             ownerId: "a1b2c3d4e5f60718a1b2c3d4e5f60718",
@@ -651,7 +651,7 @@ test("account mode connection fails closed when target host cert is missing and 
             ownerPubkeyB64: "AAAA",
             displayName: "控制端 Mac",
             deviceId: "dev_ctrl_1",
-            signalUrl: "wss://rsdesk.example.com/ws",
+            signalUrl: "wss://openuu.example.com/ws",
             certVersion: 1,
             deviceCertJson: "{\"valid\":true}",
             sharingEnabled: false,
@@ -690,12 +690,12 @@ test("account mode connection fails closed when target host cert is missing and 
             revokedDeviceIds: [],
           },
         }),
-        "rsdesk.account.connectDirectory": () => ({ ok: true }),
-        "rsdesk.account.verifyHostCert": (p: any) => {
+        "openuu.account.connectDirectory": () => ({ ok: true }),
+        "openuu.account.verifyHostCert": (p: any) => {
           verifiedArgs = p;
           return { hostPubkeyB64: "VERIFIED_HOST_PK" };
         },
-        "rsdesk.attachSession": () => {
+        "openuu.attachSession": () => {
           attachCalled = true;
           return { ok: true };
         },
@@ -730,27 +730,27 @@ test("passkey registration with unsupported PRF still completes registration wit
         initialScreen: "auth",
       },
       handlers: {
-        "rsdesk.account.loadLocalState": () => ({ signedIn: false, state: null }),
-        "rsdesk.account.probeServer": () => ({
+        "openuu.account.loadLocalState": () => ({ signedIn: false, state: null }),
+        "openuu.account.probeServer": () => ({
           protocolVersion: 2,
           passkeyEnabled: true,
-          rpId: "rsdesk.example.com",
+          rpId: "openuu.example.com",
           prfEvalFirstB64: "AAAA",
-          signalUrl: "wss://rsdesk.example.com/ws",
+          signalUrl: "wss://openuu.example.com/ws",
         }),
-        "rsdesk.passkey.capability": () => ({
+        "openuu.passkey.capability": () => ({
           supported: true,
           prfSupported: false,
           domainMatched: true,
         }),
-        "rsdesk.passkey.register": () => ({
+        "openuu.passkey.register": () => ({
           prfState: "unsupported",
           challengeId: "ch-noprf",
           credentialIdB64: "cred-noprf",
           clientDataJsonB64: "cdj",
           attestationObjectB64: "att",
         }),
-        "rsdesk.account.completePasskeyRegister": (payload: any) => {
+        "openuu.account.completePasskeyRegister": (payload: any) => {
           completedPayload = payload;
           return {
             recoverySecret: "rsdesk-rk1:TEST-RECOVERY-NO-PRF",
@@ -762,7 +762,7 @@ test("passkey registration with unsupported PRF still completes registration wit
               ownerPubkeyB64: "AAAA",
               displayName: "旧款 Mac",
               deviceId: "dev_noprf",
-              signalUrl: "wss://rsdesk.example.com/ws",
+              signalUrl: "wss://openuu.example.com/ws",
               certVersion: 1,
               deviceCertJson: "{}",
               sharingEnabled: false,
@@ -773,7 +773,7 @@ test("passkey registration with unsupported PRF still completes registration wit
             },
           };
         },
-        "rsdesk.account.connectDirectory": () => ({ ok: true }),
+        "openuu.account.connectDirectory": () => ({ ok: true }),
       },
     },
   });
@@ -797,7 +797,7 @@ test("live revocation event updates maxRevocationSeq used on subsequent connecti
         initialScreen: "devices",
       },
       handlers: {
-        "rsdesk.account.loadLocalState": () => ({
+        "openuu.account.loadLocalState": () => ({
           signedIn: true,
           state: {
             ownerId: "a1b2c3d4e5f60718a1b2c3d4e5f60718",
@@ -805,7 +805,7 @@ test("live revocation event updates maxRevocationSeq used on subsequent connecti
             ownerPubkeyB64: "AAAA",
             displayName: "控制端 Mac",
             deviceId: "dev_ctrl_m6",
-            signalUrl: "wss://rsdesk.example.com/ws",
+            signalUrl: "wss://openuu.example.com/ws",
             certVersion: 1,
             deviceCertJson: "{}",
             sharingEnabled: false,
@@ -844,9 +844,9 @@ test("live revocation event updates maxRevocationSeq used on subsequent connecti
             revokedDeviceIds: [],
           },
         }),
-        "rsdesk.account.connectDirectory": () => ({ ok: true }),
-        "rsdesk.account.verifyHostCert": () => ({ hostPubkeyB64: "VERIFIED_PK" }),
-        "rsdesk.attachSession": (params: any) => {
+        "openuu.account.connectDirectory": () => ({ ok: true }),
+        "openuu.account.verifyHostCert": () => ({ hostPubkeyB64: "VERIFIED_PK" }),
+        "openuu.attachSession": (params: any) => {
           lastKnownRevSeq = params.knownRevocationSeq;
           return { ok: true };
         },
@@ -877,8 +877,8 @@ test("signing out clears previous account recovery secret banner before switchin
         initialScreen: "auth",
       },
       handlers: {
-        "rsdesk.account.loadLocalState": () => ({ signedIn: false, state: null }),
-        "rsdesk.account.registerWithRecoveryKey": () => ({
+        "openuu.account.loadLocalState": () => ({ signedIn: false, state: null }),
+        "openuu.account.registerWithRecoveryKey": () => ({
           recoverySecret: "rsdesk-rk1:ACCOUNT_A_SECRET_MUST_NOT_LEAK",
           state: {
             ownerId: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
@@ -886,7 +886,7 @@ test("signing out clears previous account recovery secret banner before switchin
             ownerPubkeyB64: "AAAA",
             displayName: "账号A Mac",
             deviceId: "dev_a_1",
-            signalUrl: "wss://rsdesk.example.com/ws",
+            signalUrl: "wss://openuu.example.com/ws",
             certVersion: 1,
             deviceCertJson: "{}",
             sharingEnabled: false,
@@ -910,7 +910,7 @@ test("signing out clears previous account recovery secret banner before switchin
             revokedDeviceIds: [],
           },
         }),
-        "rsdesk.account.loginWithRecoveryKey": () => {
+        "openuu.account.loginWithRecoveryKey": () => {
           accountStage = "b";
           return {
             state: {
@@ -919,7 +919,7 @@ test("signing out clears previous account recovery secret banner before switchin
               ownerPubkeyB64: "BBBB",
               displayName: "账号B Mac",
               deviceId: "dev_b_1",
-              signalUrl: "wss://rsdesk.example.com/ws",
+              signalUrl: "wss://openuu.example.com/ws",
               certVersion: 1,
               deviceCertJson: "{}",
               sharingEnabled: false,
@@ -944,10 +944,10 @@ test("signing out clears previous account recovery secret banner before switchin
             },
           };
         },
-        "rsdesk.account.signOut": () => ({ ok: true }),
-        "rsdesk.account.connectDirectory": () => ({ ok: true }),
-        "rsdesk.account.disconnectDirectory": () => ({ ok: true }),
-        "rsdesk.account.listPasskeys": () => ({ passkeys: [] }),
+        "openuu.account.signOut": () => ({ ok: true }),
+        "openuu.account.connectDirectory": () => ({ ok: true }),
+        "openuu.account.disconnectDirectory": () => ({ ok: true }),
+        "openuu.account.listPasskeys": () => ({ passkeys: [] }),
       },
     },
   });
@@ -981,7 +981,7 @@ test("account security add-passkey auto-probes server on relaunch and stays on s
         initialScreen: "account_security",
       },
       handlers: {
-        "rsdesk.account.loadLocalState": () => ({
+        "openuu.account.loadLocalState": () => ({
           signedIn: true,
           state: {
             ownerId: "a1b2c3d4e5f60718a1b2c3d4e5f60718",
@@ -989,7 +989,7 @@ test("account security add-passkey auto-probes server on relaunch and stays on s
             ownerPubkeyB64: "AAAA",
             displayName: "办公室 Mac",
             deviceId: "dev_mac_1",
-            signalUrl: "wss://rsdesk.example.com/ws",
+            signalUrl: "wss://openuu.example.com/ws",
             certVersion: 1,
             deviceCertJson: "{}",
             sharingEnabled: true,
@@ -999,22 +999,22 @@ test("account security add-passkey auto-probes server on relaunch and stays on s
             revokedDeviceIds: [],
           },
         }),
-        "rsdesk.account.probeServer": (p: any) => {
+        "openuu.account.probeServer": (p: any) => {
           probedUrl = String(p?.signalUrl ?? "");
           return {
             protocolVersion: 2,
             passkeyEnabled: true,
-            rpId: "rsdesk.example.com",
+            rpId: "openuu.example.com",
             prfEvalFirstB64: "AAAA",
-            signalUrl: "wss://rsdesk.example.com/ws",
+            signalUrl: "wss://openuu.example.com/ws",
           };
         },
-        "rsdesk.passkey.capability": () => ({
+        "openuu.passkey.capability": () => ({
           supported: true,
           prfSupported: true,
           domainMatched: true,
         }),
-        "rsdesk.passkey.register": () => ({
+        "openuu.passkey.register": () => ({
           prfState: "wrapped_immediate",
           challengeId: "ch-add-pk",
           credentialIdB64: "cred-added-1",
@@ -1022,7 +1022,7 @@ test("account security add-passkey auto-probes server on relaunch and stays on s
           attestationObjectB64: "att",
           prfOutputB64: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
         }),
-        "rsdesk.account.completePasskeyRegister": () => {
+        "openuu.account.completePasskeyRegister": () => {
           passkeyItems = [
             {
               cred_id_b64: "cred-added-1",
@@ -1040,7 +1040,7 @@ test("account security add-passkey auto-probes server on relaunch and stays on s
             state: null,
           };
         },
-        "rsdesk.account.listPasskeys": () => {
+        "openuu.account.listPasskeys": () => {
           listCount += 1;
           return { passkeys: passkeyItems };
         },
@@ -1051,7 +1051,7 @@ test("account security add-passkey auto-probes server on relaunch and stays on s
   await app.waitFor("账户与安全");
   await app.press("添加新通行密钥");
   await app.waitFor("已添加新通行密钥");
-  expect(probedUrl).toBe("wss://rsdesk.example.com/ws");
+  expect(probedUrl).toBe("wss://openuu.example.com/ws");
   expect(app.shows("账户与安全")).toBe(true);
   expect(app.shows("办公室 Mac 通行密钥")).toBe(true);
   expect(listCount).toBeGreaterThanOrEqual(2);
@@ -1070,7 +1070,7 @@ test("cancelling control session before async verifyHostCert resolves prevents z
         initialScreen: "devices",
       },
       handlers: {
-        "rsdesk.account.loadLocalState": () => ({
+        "openuu.account.loadLocalState": () => ({
           signedIn: true,
           state: {
             ownerId: "a1b2c3d4e5f60718a1b2c3d4e5f60718",
@@ -1078,7 +1078,7 @@ test("cancelling control session before async verifyHostCert resolves prevents z
             ownerPubkeyB64: "AAAA",
             displayName: "控制端 Mac",
             deviceId: "dev_ctrl_zombie",
-            signalUrl: "wss://rsdesk.example.com/ws",
+            signalUrl: "wss://openuu.example.com/ws",
             certVersion: 1,
             deviceCertJson: "{}",
             sharingEnabled: false,
@@ -1103,8 +1103,8 @@ test("cancelling control session before async verifyHostCert resolves prevents z
             revokedDeviceIds: [],
           },
         }),
-        "rsdesk.account.connectDirectory": () => ({ ok: true }),
-        "rsdesk.account.verifyHostCert": async () => {
+        "openuu.account.connectDirectory": () => ({ ok: true }),
+        "openuu.account.verifyHostCert": async () => {
           verifyStarted = true;
           // User cancels (presses 断开) while verifyHostCert is still in flight
           await appRef!.waitFor("断开");
@@ -1113,12 +1113,12 @@ test("cancelling control session before async verifyHostCert resolves prevents z
           verifyResolved = true;
           return { hostPubkeyB64: "VERIFIED_AFTER_CANCEL" };
         },
-        "rsdesk.attachSession": () => {
+        "openuu.attachSession": () => {
           attachCalls += 1;
           return { ok: true };
         },
-        "rsdesk.disconnectSession": () => ({ ok: true }),
-        "rsdesk.focusIme": () => ({ ok: true }),
+        "openuu.disconnectSession": () => ({ ok: true }),
+        "openuu.focusIme": () => ({ ok: true }),
       },
     },
   });
@@ -1143,7 +1143,7 @@ test("auth_required directory state shows retry button and restarts stream on pr
         initialScreen: "devices",
       },
       handlers: {
-        "rsdesk.account.loadLocalState": () => ({
+        "openuu.account.loadLocalState": () => ({
           signedIn: true,
           state: {
             ownerId: "a1b2c3d4e5f60718a1b2c3d4e5f60718",
@@ -1151,7 +1151,7 @@ test("auth_required directory state shows retry button and restarts stream on pr
             ownerPubkeyB64: "AAAA",
             displayName: "控制端 Mac",
             deviceId: "dev_ctrl_auth",
-            signalUrl: "wss://rsdesk.example.com/ws",
+            signalUrl: "wss://openuu.example.com/ws",
             certVersion: 1,
             deviceCertJson: "{}",
             sharingEnabled: false,
@@ -1161,11 +1161,11 @@ test("auth_required directory state shows retry button and restarts stream on pr
             revokedDeviceIds: [],
           },
         }),
-        "rsdesk.account.connectDirectory": () => {
+        "openuu.account.connectDirectory": () => {
           connectCount += 1;
           return { ok: true };
         },
-        "rsdesk.account.disconnectDirectory": () => ({ ok: true }),
+        "openuu.account.disconnectDirectory": () => ({ ok: true }),
       },
     },
   });

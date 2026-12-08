@@ -9,7 +9,7 @@ import {
   ThemedInput as Input,
 } from "../components/UiPrimitives";
 import { Scroll, signal, Text, View } from "nsh";
-import { rsdeskBridge } from "../state/bridge";
+import { openuuBridge } from "../state/bridge";
 import { savedHosts, screen } from "../state/sessionStore";
 
 export function PairingWalletScreen() {
@@ -22,7 +22,7 @@ export function PairingWalletScreen() {
 
   const generateWallet = async () => {
     try {
-      const secret = await rsdeskBridge.createWalletSecret();
+      const secret = await openuuBridge.createWalletSecret();
       walletSecret.set(secret);
       walletMessage.set("已生成恢复密钥，请及时保存至密码钱包（1Password / Bitwarden / Apple 密码）。");
     } catch (e) {
@@ -32,7 +32,7 @@ export function PairingWalletScreen() {
 
   const verifyWallet = async () => {
     try {
-      const pk = await rsdeskBridge.importWalletSecret(walletSecret());
+      const pk = await openuuBridge.importWalletSecret(walletSecret());
       walletMessage.set(`恢复密钥已校验（公钥摘要 ${pk.slice(0, 12)}…）`);
     } catch {
       walletMessage.set("密钥格式无效，请检查是否完整复制");
@@ -41,13 +41,13 @@ export function PairingWalletScreen() {
 
   const scanQrAndFill = async () => {
     try {
-      const uri = await rsdeskBridge.scanQr();
-      const parsed = await rsdeskBridge.parsePairingQr(uri);
+      const uri = await openuuBridge.scanQr();
+      const parsed = await openuuBridge.parsePairingQr(uri);
       signalServer.set(parsed.signal_url);
       pairCode.set(parsed.code_6digit);
       hostIdInput.set(parsed.host_id);
       qrStatus.set(`已识别主机 ${parsed.host_name}（指纹 ${parsed.fingerprint}），正在确认配对…`);
-      const res = await rsdeskBridge.pairHost({
+      const res = await openuuBridge.pairHost({
         signalUrl: parsed.signal_url,
         hostId: parsed.host_id,
         hostName: parsed.host_name,
@@ -81,7 +81,7 @@ export function PairingWalletScreen() {
     }
     qrStatus.set("正在验证配对码…");
     try {
-      const res = await rsdeskBridge.pairHost({
+      const res = await openuuBridge.pairHost({
         signalUrl: signalServer().trim(),
         hostId: hostIdInput().trim(),
         code,

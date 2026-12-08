@@ -52,8 +52,8 @@ echo "[1/6] Loading verify_common.sh..."
 source "$COMMON_SH"
 
 # Scratch database URLs must preserve TLS options and work without a database path.
-[[ "$(verify_pg_database_url 'postgres://user@host' 'rsdesk_smoke_1')" == 'postgres://user@host/rsdesk_smoke_1' ]] || fail "scratch URL without path"
-[[ "$(verify_pg_database_url 'postgres://user@host/admin?sslrootcert=/etc/ssl/ca.pem' 'rsdesk_smoke_1')" == 'postgres://user@host/rsdesk_smoke_1?sslrootcert=/etc/ssl/ca.pem' ]] || fail "scratch URL with TLS options"
+[[ "$(verify_pg_database_url 'postgres://user@host' 'openuu_smoke_1')" == 'postgres://user@host/openuu_smoke_1' ]] || fail "scratch URL without path"
+[[ "$(verify_pg_database_url 'postgres://user@host/admin?sslrootcert=/etc/ssl/ca.pem' 'openuu_smoke_1')" == 'postgres://user@host/openuu_smoke_1?sslrootcert=/etc/ssl/ca.pem' ]] || fail "scratch URL with TLS options"
 
 echo "[2/6] Testing resolve_profile_steps ordering and isolation..."
 for prof in ci-linux ci-linux-core ci-ui ci-macos ci-ios ci-android local-mac; do

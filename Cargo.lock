@@ -2210,7 +2210,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "rsdesk-core"
+name = "openuu-core"
 version = "0.1.0"
 dependencies = [
  "aes-gcm",
@@ -2230,7 +2230,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "rsdesk-hostd"
+name = "openuu-hostd"
 version = "0.1.0"
 dependencies = [
  "anyhow",
@@ -2240,8 +2240,8 @@ dependencies = [
  "futures-util",
  "rand 0.8.8",
  "reqwest",
- "rsdesk-core",
- "rsdesk-signal",
+ "openuu-core",
+ "openuu-server",
  "serde",
  "serde_json",
  "thiserror 2.0.21",
@@ -2252,7 +2252,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "rsdesk-signal"
+name = "openuu-server"
 version = "0.1.0"
 dependencies = [
  "anyhow",
@@ -2267,7 +2267,7 @@ dependencies = [
  "p256",
  "rand 0.8.8",
  "reqwest",
- "rsdesk-core",
+ "openuu-core",
  "serde",
  "serde_json",
  "sha1",

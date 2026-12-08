@@ -193,7 +193,7 @@ def main() -> int:
     assert rel.get("permissions", {}).get("packages") == "write", rel.get("permissions")
     assert rel.get("permissions", {}).get("contents") == "write", rel.get("permissions")
     rel_text = json.dumps(rel)
-    assert "ghcr.io/nightwhite/rsdesk-signal" in rel_text
+    assert "ghcr.io/nightwhite/openuu-server" in rel_text
     assert "/healthz" in rel_text
     rel_jobs = rel["jobs"]
     assert "scripts/start-test-postgres-macos.sh" in job_scripts(rel_jobs["macos-app"])

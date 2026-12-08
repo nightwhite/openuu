@@ -14,5 +14,5 @@ dependencyResolutionManagement {
     }
 }
 
-rootProject.name = "RSDeskAndroid"
+rootProject.name = "OpenuuAndroid"
 include(":app")
