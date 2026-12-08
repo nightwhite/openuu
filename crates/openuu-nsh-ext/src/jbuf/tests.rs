@@ -539,7 +539,7 @@ fn overflow_dropped_timestamps_cannot_impersonate_a_restart() {
     for seq in [998u16, 999] {
         assert!(
             buffer
-                .push(packet(seq, 2000, seq == 1000, b"replay"), ms(now, 70))
+                .push(packet(seq, 2000, false, b"replay"), ms(now, 70))
                 .is_empty()
         );
     }
@@ -594,6 +594,65 @@ fn corrupt_dropped_timestamps_cannot_impersonate_a_restart() {
     assert!(
         !saw_reset,
         "destroyed timestamps must not impersonate a restart"
+    );
+}
+
+#[test]
+fn frame_exposed_by_internal_poll_emits_without_waiting() {
+    let now = Instant::now();
+    let mut buffer = anchored(99, now);
+    // Frame A (ts 200) has a gap and cannot complete. Frame B (ts 300) is
+    // fully buffered behind it but cannot anchor until A resolves.
+    buffer.push(packet(100, 200, false, b"a"), ms(now, 60));
+    buffer.push(packet(102, 200, true, b"c"), ms(now, 61));
+    buffer.push(packet(103, 300, false, b"x"), ms(now, 62));
+    buffer.push(packet(104, 300, true, b"y"), ms(now, 63));
+    // A's inactivity deadline passes; the next push's internal poll
+    // force-resolves A and exposes B as anchored. B must emit immediately
+    // on this push even though the packet itself is unrelated to B —
+    // waiting for B's own deadline would regress the fast path.
+    let verdicts = buffer.push(packet(106, 400, false, b"z"), ms(now, 115));
+    assert!(
+        verdicts.iter().any(|v| matches!(
+            v,
+            FrameVerdict::Complete(frame) if frame.head_anchored && frame.timestamp == 300
+        )),
+        "frame exposed by the internal poll must emit at push time: {verdicts:?}"
+    );
+}
+
+#[test]
+fn retransmission_in_probation_does_not_veto_a_forward_restart() {
+    let now = Instant::now();
+    let mut buffer = anchored(1000, now);
+    let verdicts = buffer.push(packet(1001, 200, true, b"closed"), ms(now, 60));
+    assert_eq!(complete(verdicts), vec![(200, b"closed".to_vec())]);
+    // consumed is 1001, so probation candidates are packets with seq <=
+    // 1001. A stream restart rewinds sequence numbers into exactly that
+    // range — and in a lossy network a NACK retransmission of the closed
+    // frame interleaves with the run. The forward proof must still fire:
+    // the retransmission is explainable replay, not evidence against a
+    // restart. (Pre-fix: the closed candidate vetoed the proof entirely.)
+    assert!(
+        buffer
+            .push(packet(999, 200, true, b"replay"), ms(now, 70))
+            .is_empty()
+    );
+    assert!(
+        buffer
+            .push(packet(1000, 5000, false, b"restart-a"), ms(now, 71))
+            .is_empty()
+    );
+    let verdicts = buffer.push(packet(1001, 6000, true, b"restart-b"), ms(now, 72));
+    assert!(
+        verdicts.iter().any(|v| matches!(
+            v,
+            FrameVerdict::Dropped {
+                reason: DropReason::StreamReset,
+                ..
+            }
+        )),
+        "the restart must be detected despite the interleaved retransmission: {verdicts:?}"
     );
 }
 
@@ -784,6 +843,26 @@ fn h264_rejects_incomplete_fu_and_malformed_stap_without_panicking() {
 }
 
 #[test]
+fn short_legal_nals_are_accepted_by_the_parser() {
+    // End-of-stream/sequence is a single byte, AUD is two, and filler can
+    // carry a one-byte payload — all legal NAL shapes the transport parser
+    // must accept rather than dropping the access unit as malformed.
+    for packet in [
+        &[0x0a][..],
+        &[0x0b][..],
+        &[0x09, 0x02][..],
+        &[0x0c, 0xff][..],
+        &[0x61, 1][..],
+    ] {
+        let input = [Bytes::copy_from_slice(packet)];
+        assert!(
+            ValidatedAccessUnit::parse(&input).is_ok(),
+            "packet {packet:x?} must parse"
+        );
+    }
+}
+
+#[test]
 fn mixed_idr_and_predictive_slices_are_not_keyframes() {
     // An access unit mixing an IDR slice with a predictive slice is not a
     // decoder entry point: the predictive half references broken state.
@@ -920,14 +999,7 @@ fn self_contained_idr_requires_a_matching_parameter_chain() {
 
     // A second slice referencing a missing PPS invalidates the unit even
     // when the first slice's chain is intact.
-    let second_slice_bad = {
-        let mut stap = vec![0x78];
-        for member in [&sps, &pps_for(1), &idr_for(1), &idr_for(5)] {
-            stap.extend_from_slice(&(member.len() as u16).to_be_bytes());
-            stap.extend_from_slice(member);
-        }
-        Bytes::copy_from_slice(&stap)
-    };
+    let second_slice_bad = stap_of(&[sps.clone(), pps_for(1), idr_for(1), idr_for(5)]);
     let input = [second_slice_bad];
     let access_unit = ValidatedAccessUnit::parse(&input).unwrap();
     assert!(!access_unit.self_contained_idr());
@@ -947,15 +1019,7 @@ fn self_contained_idr_requires_a_matching_parameter_chain() {
 
     // Filler data is legal and ignorable: it must not disqualify a valid
     // entry point.
-    let with_filler = {
-        let mut stap = vec![0x78];
-        let filler = vec![0x6c, 0xff];
-        for member in [&sps, &pps_for(1), &filler, &idr_for(1)] {
-            stap.extend_from_slice(&(member.len() as u16).to_be_bytes());
-            stap.extend_from_slice(member);
-        }
-        Bytes::copy_from_slice(&stap)
-    };
+    let with_filler = stap_of(&[sps.clone(), pps_for(1), vec![0x6c, 0xff], idr_for(1)]);
     let input = [with_filler];
     let access_unit = ValidatedAccessUnit::parse(&input).unwrap();
     assert!(access_unit.self_contained_idr());
