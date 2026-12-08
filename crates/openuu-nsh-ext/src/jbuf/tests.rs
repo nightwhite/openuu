@@ -6,6 +6,13 @@ use super::h264::assemble_annexb;
 use super::keygate::{GateAction, KeyframeGate};
 use super::{DropReason, FrameVerdict, JitterBuffer, JitterConfig, RtpIn};
 
+fn test_config() -> JitterConfig {
+    JitterConfig {
+        frame_timeout: Duration::from_millis(50),
+        ..JitterConfig::default()
+    }
+}
+
 fn packet(seq: u16, ts: u32, marker: bool, data: &'static [u8]) -> RtpIn {
     RtpIn {
         sequence_number: seq,
@@ -20,7 +27,7 @@ fn ms(start: Instant, n: u64) -> Instant {
 }
 
 fn anchored(seq: u16, now: Instant) -> JitterBuffer {
-    let mut buffer = JitterBuffer::new(JitterConfig::default());
+    let mut buffer = JitterBuffer::new(test_config());
     assert!(
         buffer
             .push(packet(seq, 100, true, b"bootstrap"), now)
@@ -30,6 +37,20 @@ fn anchored(seq: u16, now: Instant) -> JitterBuffer {
     // resolving it still establishes the sequence cursor for later frames.
     assert!(matches!(
         buffer.poll(ms(now, 50)).as_slice(),
+        [FrameVerdict::Complete(frame)] if !frame.head_anchored
+    ));
+    buffer
+}
+
+fn anchored_default(seq: u16, now: Instant) -> JitterBuffer {
+    let mut buffer = JitterBuffer::new(JitterConfig::default());
+    assert!(
+        buffer
+            .push(packet(seq, 100, true, b"bootstrap"), now)
+            .is_empty()
+    );
+    assert!(matches!(
+        buffer.poll(ms(now, 150)).as_slice(),
         [FrameVerdict::Complete(frame)] if !frame.head_anchored
     ));
     buffer
@@ -46,15 +67,44 @@ fn complete(verdicts: Vec<FrameVerdict>) -> Vec<(u32, Vec<u8>)> {
 }
 
 #[test]
+fn frames_spanning_beyond_fifty_milliseconds_complete_with_default_window() {
+    let now = Instant::now();
+    let mut buffer = anchored_default(99, now);
+    buffer.push(packet(100, 200, false, b"a"), ms(now, 60));
+    buffer.push(packet(101, 200, false, b"b"), ms(now, 100));
+    buffer.push(packet(102, 200, true, b"c"), ms(now, 140));
+    assert_eq!(
+        complete(buffer.poll(ms(now, 290))),
+        vec![(200, b"abc".to_vec())]
+    );
+}
+
+#[test]
+fn retransmission_after_nack_round_trip_is_adopted_with_default_window() {
+    let now = Instant::now();
+    let mut buffer = anchored_default(99, now);
+    buffer.push(packet(100, 200, false, b"a"), ms(now, 60));
+    buffer.push(packet(102, 200, true, b"c"), ms(now, 61));
+    // A retransmission of the missing middle packet arrives after a 100 ms
+    // NACK tick plus 20 ms of propagation.
+    buffer.push(packet(101, 200, false, b"b"), ms(now, 180));
+    assert!(buffer.poll(ms(now, 270)).is_empty());
+    assert_eq!(
+        complete(buffer.poll(ms(now, 330))),
+        vec![(200, b"abc".to_vec())]
+    );
+}
+
+#[test]
 fn reordered_packets_are_assembled_in_sequence_order() {
     let now = Instant::now();
     let mut buffer = anchored(99, now);
     buffer.push(packet(102, 200, true, b"c"), ms(now, 60));
     buffer.push(packet(100, 200, false, b"a"), ms(now, 65));
     buffer.push(packet(101, 200, false, b"b"), ms(now, 70));
-    assert!(buffer.poll(ms(now, 109)).is_empty());
+    assert!(buffer.poll(ms(now, 119)).is_empty());
     assert_eq!(
-        complete(buffer.poll(ms(now, 110))),
+        complete(buffer.poll(ms(now, 120))),
         vec![(200, b"abc".to_vec())]
     );
 }
@@ -66,7 +116,7 @@ fn reordered_frames_are_emitted_in_sequence_order() {
     buffer.push(packet(102, 300, true, b"b"), ms(now, 60));
     buffer.push(packet(100, 200, false, b"x"), ms(now, 65));
     buffer.push(packet(101, 200, true, b"a"), ms(now, 70));
-    let mut got = complete(buffer.poll(ms(now, 115)));
+    let mut got = complete(buffer.poll(ms(now, 110)));
     got.extend(complete(buffer.poll(ms(now, 120))));
     assert_eq!(got, vec![(200, b"xa".to_vec()), (300, b"b".to_vec())]);
 }
@@ -78,7 +128,7 @@ fn interior_or_head_loss_drops_the_whole_frame() {
     buffer.push(packet(100, 200, false, b"a"), ms(now, 60));
     buffer.push(packet(102, 200, true, b"c"), ms(now, 61));
     assert!(matches!(
-        buffer.poll(ms(now, 110)).as_slice(),
+        buffer.poll(ms(now, 111)).as_slice(),
         [FrameVerdict::Dropped { .. }]
     ));
     // Missing head packet 103: the frame's head is unprovable; jbuf surfaces
@@ -135,7 +185,7 @@ fn missing_marker_with_cross_frame_reordering_uses_adjacent_timestamp() {
     buffer.push(packet(101, 200, false, b"y"), ms(now, 65));
     buffer.push(packet(100, 200, false, b"x"), ms(now, 70));
     assert_eq!(
-        complete(buffer.poll(ms(now, 115))),
+        complete(buffer.poll(ms(now, 120))),
         vec![(200, b"xy".to_vec()), (300, b"b".to_vec())]
     );
 }
@@ -184,7 +234,7 @@ fn sequence_wrap_and_timestamp_jumps_preserve_order() {
     buffer.push(packet(65534, 10, false, b"a"), ms(now, 61));
     buffer.push(packet(65535, 10, false, b"b"), ms(now, 62));
     assert_eq!(
-        complete(buffer.poll(ms(now, 110))),
+        complete(buffer.poll(ms(now, 112))),
         vec![(10, b"abc".to_vec())]
     );
     buffer.push(packet(1, u32::MAX - 4, true, b"jump"), ms(now, 120));
@@ -206,7 +256,7 @@ fn premature_marker_does_not_create_a_false_boundary() {
     buffer.push(packet(100, 200, true, b"early marker"), ms(now, 60));
     buffer.push(packet(101, 200, false, b"tail missing"), ms(now, 61));
     assert!(matches!(
-        buffer.poll(ms(now, 110)).as_slice(),
+        buffer.poll(ms(now, 111)).as_slice(),
         [FrameVerdict::Dropped { .. }]
     ));
     buffer.push(packet(102, 300, true, b"unverified"), ms(now, 120));
@@ -310,7 +360,7 @@ fn sequence_restart_and_large_jump_recover() {
 #[test]
 fn sequence_and_timestamp_restart_after_stall_recovers() {
     let now = Instant::now();
-    let mut buffer = JitterBuffer::new(JitterConfig::default());
+    let mut buffer = JitterBuffer::new(test_config());
     buffer.push(packet(1000, 900_000, true, b"old"), now);
     buffer.poll(ms(now, 50));
 
@@ -399,6 +449,27 @@ fn out_of_order_old_head_cannot_form_a_partial_frame() {
         complete(buffer.poll(ms(now, 170))),
         vec![(300, b"after".to_vec())]
     );
+}
+
+#[test]
+fn newer_sequence_reusing_a_closed_timestamp_reports_loss() {
+    let now = Instant::now();
+    let mut buffer = anchored(100, now);
+    let verdicts = buffer.push(packet(101, 100, true, b"reused-ts"), ms(now, 60));
+    assert!(matches!(
+        verdicts.as_slice(),
+        [FrameVerdict::Dropped {
+            reason: DropReason::Incomplete,
+            ..
+        }]
+    ));
+    // The ambiguous packet is not buffered, and the boundary for the next
+    // frame stays unanchored rather than silently skipping the loss.
+    buffer.push(packet(102, 200, true, b"next"), ms(now, 70));
+    assert!(matches!(
+        buffer.poll(ms(now, 220)).as_slice(),
+        [FrameVerdict::Complete(frame)] if !frame.head_anchored
+    ));
 }
 
 #[test]

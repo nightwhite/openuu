@@ -3,9 +3,9 @@
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
-use rand::{Rng as _, SeedableRng as _, rngs::StdRng};
 use openuu_nsh_ext::jbuf::{JitterConfig, RtpIn};
 use openuu_nsh_ext::video_receiver::{RtpClock, VideoEvent, VideoReceiver};
+use rand::{Rng as _, SeedableRng as _, rngs::StdRng};
 use webrtc::rtp::codecs::h264::H264Payloader;
 use webrtc::rtp::packetizer::Payloader as _;
 
@@ -81,7 +81,10 @@ struct Harness {
 impl Harness {
     fn new() -> Self {
         Self {
-            receiver: VideoReceiver::new(JitterConfig::default()),
+            receiver: VideoReceiver::new(JitterConfig {
+                frame_timeout: Duration::from_millis(50),
+                ..JitterConfig::default()
+            }),
             decoded: Vec::new(),
             plis: 0,
         }

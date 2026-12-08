@@ -218,12 +218,12 @@ mod tests {
             payload: Bytes::from_static(payload),
         };
         receiver.push(packet(100, 100, &[0x61, 1, 2]), now);
-        receiver.poll(now + Duration::from_millis(50));
+        receiver.poll(now + Duration::from_millis(150));
         receiver.push(
             packet(101, 200, &[0x65, 1, 2]),
             now + Duration::from_millis(60),
         );
-        let first = take_frame(receiver.poll(now + Duration::from_millis(110)));
+        let first = take_frame(receiver.poll(now + Duration::from_millis(210)));
         assert_eq!(first, [0, 0, 0, 1, 0x65, 1, 2]);
         let storage = first.as_ptr();
         receiver.recycle_frame(first);
@@ -232,7 +232,7 @@ mod tests {
             packet(102, 300, &[0x61, 3, 4]),
             now + Duration::from_millis(120),
         );
-        let second = take_frame(receiver.poll(now + Duration::from_millis(170)));
+        let second = take_frame(receiver.poll(now + Duration::from_millis(270)));
         assert_eq!(second, [0, 0, 0, 1, 0x61, 3, 4]);
         assert_eq!(second.as_ptr(), storage);
     }
@@ -252,7 +252,7 @@ mod tests {
             payload,
         };
         receiver.push(packet(100, 100, Bytes::from_static(&[0x61, 1, 2])), now);
-        receiver.poll(now + Duration::from_millis(50));
+        receiver.poll(now + Duration::from_millis(150));
         // A STAP-A of many IDR NALs expands to Annex-B output larger than
         // the input cap: the scratch buffer must not be retained at that size.
         let mut stap = vec![0x78];
@@ -264,7 +264,7 @@ mod tests {
             packet(101, 200, Bytes::copy_from_slice(&stap)),
             now + Duration::from_millis(60),
         );
-        let first = take_frame(receiver.poll(now + Duration::from_millis(110)));
+        let first = take_frame(receiver.poll(now + Duration::from_millis(210)));
         assert_eq!(first.len(), 30 * (4 + 2));
         assert!(first.capacity() > 128);
         assert!(stap_len <= 128);
@@ -275,7 +275,7 @@ mod tests {
             packet(102, 300, Bytes::from_static(&[0x61, 3, 4])),
             now + Duration::from_millis(120),
         );
-        let second = take_frame(receiver.poll(now + Duration::from_millis(170)));
+        let second = take_frame(receiver.poll(now + Duration::from_millis(270)));
         assert_eq!(second, [0, 0, 0, 1, 0x61, 3, 4]);
         assert_ne!(second.as_ptr(), storage);
     }

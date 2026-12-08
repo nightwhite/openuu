@@ -9,9 +9,11 @@
 //! missing frame. We therefore discard that frame and request a keyframe;
 //! guessing would allow a partial H.264 access unit to poison decoder state.
 //!
-//! The application reads `OPENUU_JITTER_BUFFER_MS` to override the 50 ms
-//! timeout, clamped to 1–5000 ms. A fixed timeout can be shorter than a NACK
-//! round trip on high-latency paths; RTT-adaptive sizing is not yet wired up.
+//! The application reads `OPENUU_JITTER_BUFFER_MS` to override the 150 ms
+//! timeout, clamped to 1–5000 ms. The window is an inactivity timeout: each
+//! accepted packet extends it, so large frames spread over slow links are not
+//! dropped, and NACK retransmissions (100 ms interceptor tick plus RTT) can
+//! still land before a frame resolves.
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::time::{Duration, Instant};
@@ -26,7 +28,9 @@ pub mod keygate;
 
 #[derive(Debug, Clone)]
 pub struct JitterConfig {
-    /// Reordering and playout delay; 50 ms is about 1.5 frames at 30 fps.
+    /// Inactivity window for reordering and playout. The default is above
+    /// the NACK interceptor's 100 ms reporting tick so retransmissions can
+    /// still repair a frame; playout latency follows the newest packet.
     pub frame_timeout: Duration,
     pub max_frames: usize,
     pub max_bytes: usize,
@@ -36,7 +40,7 @@ pub struct JitterConfig {
 impl Default for JitterConfig {
     fn default() -> Self {
         Self {
-            frame_timeout: Duration::from_millis(50),
+            frame_timeout: Duration::from_millis(150),
             max_frames: 64,
             max_bytes: 16 * 1024 * 1024,
             max_packets: 8192,
@@ -84,7 +88,7 @@ struct Packet {
 }
 
 struct PendingFrame {
-    first_seen: Instant,
+    last_seen: Instant,
     last_seq: i64,
 }
 
@@ -185,6 +189,18 @@ impl JitterBuffer {
             return result;
         }
         if self.closed_timestamps.contains(&packet.timestamp) {
+            // The sequence number is newer than everything consumed, so this
+            // cannot be a retransmission of the closed frame. A reused
+            // timestamp within the deduplication window is ambiguous: it may
+            // be genuine forward content (an IDR!) that must not vanish
+            // silently, since predictive frames after it would poison the
+            // reference chain. Drop it as loss and let the keyframe gate
+            // request recovery; the codec layer cannot validate it because
+            // its continuity is unprovable either way.
+            result.push(FrameVerdict::Dropped {
+                timestamp: packet.timestamp,
+                reason: DropReason::Incomplete,
+            });
             return result;
         }
         if self
@@ -204,9 +220,12 @@ impl JitterBuffer {
         self.bytes += packet.payload.len();
         self.frames
             .entry(packet.timestamp)
-            .and_modify(|frame| frame.last_seq = frame.last_seq.max(seq))
+            .and_modify(|frame| {
+                frame.last_seq = frame.last_seq.max(seq);
+                frame.last_seen = frame.last_seen.max(now);
+            })
             .or_insert(PendingFrame {
-                first_seen: now,
+                last_seen: now,
                 last_seq: seq,
             });
         self.packets.insert(
@@ -346,7 +365,7 @@ impl JitterBuffer {
 
     pub fn next_deadline(&self) -> Option<Instant> {
         let timestamp = self.packets.first_key_value()?.1.timestamp;
-        Some(self.frames[&timestamp].first_seen + self.config.frame_timeout)
+        Some(self.frames[&timestamp].last_seen + self.config.frame_timeout)
     }
 
     pub fn poll(&mut self, now: Instant) -> Vec<FrameVerdict> {

@@ -98,14 +98,14 @@ async fn loss_feedback_reaches_the_remote_rtp_sender() -> anyhow::Result<()> {
         payload: Bytes::from_static(payload),
     };
     receiver.push(packet(100, 100, true, &[0x61, 1, 2]), start);
-    receiver.poll(start + Duration::from_millis(50));
+    receiver.poll(start + Duration::from_millis(150));
     receiver.push(
         packet(101, 200, true, &[0x65, 1, 2]),
         start + Duration::from_millis(60),
     );
     assert!(
         receiver
-            .poll(start + Duration::from_millis(110))
+            .poll(start + Duration::from_millis(210))
             .iter()
             .any(|event| matches!(event, VideoEvent::Frame { .. }))
     );
@@ -117,7 +117,7 @@ async fn loss_feedback_reaches_the_remote_rtp_sender() -> anyhow::Result<()> {
         packet(104, 300, true, &[0x61, 1, 2]),
         start + Duration::from_millis(701),
     );
-    let request = receiver.poll(start + Duration::from_millis(750));
+    let request = receiver.poll(start + Duration::from_millis(851));
     assert!(
         request
             .iter()
