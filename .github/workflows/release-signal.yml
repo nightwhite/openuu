@@ -16,8 +16,7 @@ on:
         required: true
 
 permissions:
-  contents: write
-  packages: write
+  contents: read
 
 concurrency:
   group: release-${{ github.ref }}
@@ -34,12 +33,14 @@ jobs:
       version: ${{ steps.v.outputs.version }}
     steps:
       - id: v
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
         run: |
           set -euo pipefail
           if [[ "${{ github.event_name }}" == "push" ]]; then
             ver="${GITHUB_REF_NAME#v}"
           else
-            ver="${{ inputs.version }}"
+            ver="$INPUT_VERSION"
           fi
           [[ "$ver" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[a-z0-9.]+)?$ ]] || { echo "bad version: $ver" >&2; exit 1; }
           echo "version=$ver" >> "$GITHUB_OUTPUT"
@@ -49,6 +50,9 @@ jobs:
     needs: version
     runs-on: [self-hosted, linux, x64, openuu]
     timeout-minutes: 40
+    permissions:
+      contents: read
+      packages: write
     env:
       CARGO_TARGET_DIR: /home/ci/ci-target/openuu-release-server
     outputs:
@@ -349,6 +353,8 @@ jobs:
   publish:
     needs: [version, server, macos-app, ios-app, android-app]
     runs-on: ubuntu-24.04
+    permissions:
+      contents: write
     steps:
       - uses: actions/download-artifact@v4
         with:

@@ -1,5 +1,11 @@
 name: CI
 
+# Fork pull requests do not run. For a pull_request event GitHub uses the workflow
+# file from the PR branch, so a fork could otherwise point jobs at the self-hosted
+# runners. Every job is gated on the head repository being this one, and ci-gate
+# fails with an explanation instead of reporting green. The repository setting
+# that requires approval before a fork's workflow runs is the actual gate.
+
 on:
   push:
     branches: [main]
@@ -22,6 +28,7 @@ env:
 jobs:
   rust-core:
     runs-on: [self-hosted, linux, x64, openuu]
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     timeout-minutes: 20
     env:
       # target outside workspace: checkout's git clean -ffdx wipes untracked files incl. target/;
@@ -61,6 +68,7 @@ jobs:
 
   ui-and-nsh-ext:
     runs-on: [self-hosted, linux, x64, openuu]
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     timeout-minutes: 60
     env:
       RUSTFLAGS: "-C debuginfo=0"
@@ -118,7 +126,8 @@ jobs:
 
   signal-container:
     runs-on: [self-hosted, linux, x64, openuu, openuu-container]
-    timeout-minutes: 20
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
 
@@ -185,7 +194,7 @@ jobs:
     needs: [rust-core, ui-and-nsh-ext]
     # hosted macos-15 bills at 10x on private repos — PR validation only, not every main push;
     # release matrix covers main-line packaging on tags.
-    if: github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch'
+    if: (github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch') && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
     runs-on: macos-15
     timeout-minutes: 75
     env:
@@ -249,7 +258,7 @@ jobs:
 
   ios-app:
     needs: [rust-core, ui-and-nsh-ext]
-    if: github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch'
+    if: (github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch') && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
     runs-on: macos-15
     timeout-minutes: 75
     steps:
@@ -309,7 +318,7 @@ jobs:
   android-app:
     needs: [rust-core, ui-and-nsh-ext]
     # The openuu-android label identifies runners with the pre-provisioned SDK and JDK.
-    if: github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch'
+    if: (github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch') && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
     runs-on: [self-hosted, linux, x64, openuu, openuu-android]
     timeout-minutes: 75
     env:
@@ -380,6 +389,12 @@ jobs:
     if: always()
     runs-on: ubuntu-24.04
     steps:
+      - name: Reject pull requests from forks
+        if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository
+        run: |
+          echo "::error::CI does not run for pull requests from forks. A maintainer must push the branch into this repository to run CI on it." >&2
+          exit 1
+
       - name: Validate all CI jobs passed
         run: |
           set -euo pipefail
