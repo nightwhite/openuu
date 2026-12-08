@@ -12,6 +12,7 @@ publish = false
 [dependencies]
 anyhow = "1"
 base64 = "0.22"
+bytes = "1"
 futures-util = "0.3"
 hex = "0.4"
 nsh-base = { version = "0.8.0", path = "../../reference/nsh/crates/nsh-base", default-features = false }

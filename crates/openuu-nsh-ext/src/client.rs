@@ -28,7 +28,6 @@ use webrtc::interceptor::registry::Registry;
 use webrtc::peer_connection::configuration::RTCConfiguration;
 use webrtc::peer_connection::policy::ice_transport_policy::RTCIceTransportPolicy;
 use webrtc::peer_connection::sdp::session_description::RTCSessionDescription;
-use webrtc::rtp::codecs::h264::H264Packet;
 use webrtc::rtp::codecs::opus::OpusPacket;
 use webrtc::rtp::packetizer::Depacketizer as _;
 use webrtc::rtp_transceiver::RTCPFeedback;
@@ -525,6 +524,81 @@ fn push_video_frame(stream_id: &str, annex_b: &[u8], pts_us: i64) {
 #[cfg(not(target_os = "macos"))]
 fn push_video_frame(_stream_id: &str, _annex_b: &[u8], _pts_us: i64) {}
 
+async fn read_or_deadline<F: std::future::Future>(
+    read: std::pin::Pin<&mut F>,
+    deadline: Option<Instant>,
+) -> Option<F::Output> {
+    tokio::select! {
+        result = read => Some(result),
+        _ = async {
+            if let Some(deadline) = deadline {
+                tokio::time::sleep_until(deadline.into()).await;
+            } else {
+                std::future::pending::<()>().await;
+            }
+        } => None,
+    }
+}
+
+/// Consume RTP in sequence order and request an IDR after loss. Loss is
+/// detected from RTP sequence gaps, independent of WebRTC statistics.
+async fn run_video_pipeline(
+    track: Arc<webrtc::track::track_remote::TrackRemote>,
+    stream_id: String,
+    pc: std::sync::Weak<webrtc::peer_connection::RTCPeerConnection>,
+) {
+    use crate::jbuf::{JitterConfig, RtpIn};
+    use crate::video_receiver::{RtpClock, VideoEvent, VideoReceiver, send_pli};
+
+    let mut config = JitterConfig::default();
+    // This is local receiver configuration, not part of the IPC schema.
+    if let Ok(ms) = std::env::var("OPENUU_JITTER_BUFFER_MS")
+        && let Ok(ms) = ms.parse::<u64>()
+    {
+        config.frame_timeout = Duration::from_millis(ms.clamp(1, 5_000));
+    }
+    let mut receiver = VideoReceiver::new(config);
+    let media_ssrc = track.ssrc();
+    let sender_ssrc = rand::random::<u32>();
+    let mut clock = RtpClock::default();
+    // TrackRemote::read_rtp is not cancellation safe. Keep the same read
+    // future alive when a jitter or PLI deadline wins the race.
+    let read = track.read_rtp();
+    tokio::pin!(read);
+    loop {
+        let deadline = receiver.next_deadline(Instant::now());
+        let events = match read_or_deadline(read.as_mut(), deadline).await {
+            Some(Ok((packet, _))) => {
+                read.set(track.read_rtp());
+                receiver.push(
+                    RtpIn {
+                        sequence_number: packet.header.sequence_number,
+                        timestamp: packet.header.timestamp,
+                        marker: packet.header.marker,
+                        payload: packet.payload,
+                    },
+                    Instant::now(),
+                )
+            }
+            Some(Err(_)) => break,
+            None => receiver.poll(Instant::now()),
+        };
+
+        for event in events {
+            match event {
+                VideoEvent::Frame { timestamp, annex_b } => {
+                    push_video_frame(&stream_id, &annex_b, clock.pts_us(timestamp));
+                    receiver.recycle_frame(annex_b);
+                }
+                VideoEvent::RequestKeyframe => {
+                    let Some(pc) = pc.upgrade() else { return };
+                    let _ = send_pli(&pc, sender_ssrc, media_ssrc).await;
+                }
+            }
+        }
+    }
+}
+
 #[cfg(target_os = "macos")]
 struct AudioPlayerGuard(usize);
 
@@ -725,28 +799,13 @@ where
     }));
 
     let stream_video = stream_id.to_string();
+    let pc_for_tracks = Arc::downgrade(&pc);
     pc.on_track(Box::new(move |track, _, _| {
         let sid = stream_video.clone();
+        let pc = pc_for_tracks.clone();
         Box::pin(async move {
             if track.kind() == RTPCodecType::Video {
-                let mut depkt = H264Packet::default();
-                let mut frame_buf = Vec::<u8>::with_capacity(64 * 1024);
-                let start = Instant::now();
-                while let Ok((pkt, _)) = track.read_rtp().await {
-                    if pkt.payload.len() >= 2
-                        && (pkt.payload[0] & 0x1f) == 28
-                        && (pkt.payload[1] & 0x80) != 0
-                    {
-                        depkt = H264Packet::default();
-                    }
-                    if let Ok(chunk) = depkt.depacketize(&pkt.payload) {
-                        frame_buf.extend_from_slice(&chunk);
-                    }
-                    if pkt.header.marker && !frame_buf.is_empty() {
-                        push_video_frame(&sid, &frame_buf, start.elapsed().as_micros() as i64);
-                        frame_buf.clear();
-                    }
-                }
+                run_video_pipeline(track, sid, pc).await;
             } else if track.kind() == RTPCodecType::Audio {
                 let mut opus = OpusPacket;
                 let player = AudioPlayerGuard::create();
@@ -954,6 +1013,38 @@ pub fn block_on_future<F: std::future::Future>(fut: F) -> F::Output {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn deadlines_do_not_cancel_a_pending_video_read() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        struct DropProbe(Arc<AtomicBool>);
+        impl Drop for DropProbe {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::SeqCst);
+            }
+        }
+
+        let dropped = Arc::new(AtomicBool::new(false));
+        let probe = DropProbe(Arc::clone(&dropped));
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let read = async move {
+            let _probe = probe;
+            rx.await.unwrap()
+        };
+        tokio::pin!(read);
+
+        for _ in 0..3 {
+            assert_eq!(
+                read_or_deadline(read.as_mut(), Some(Instant::now())).await,
+                None
+            );
+            assert!(!dropped.load(Ordering::SeqCst));
+        }
+        tx.send(42).unwrap();
+        assert_eq!(read_or_deadline(read.as_mut(), None).await, Some(42));
+        assert!(dropped.load(Ordering::SeqCst));
+    }
 
     #[test]
     fn media_sink_adapters_ignore_empty_or_null_targets() {
