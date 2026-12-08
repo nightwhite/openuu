@@ -112,11 +112,12 @@ impl KeyframeGate {
         if self.synced {
             None
         } else {
-            Some(
-                self.last_request
-                    .and_then(|t| t.checked_add(self.pli_interval))
-                    .unwrap_or(now),
-            )
+            match self.last_request {
+                None => Some(now),
+                // A misconfigured huge interval means no retries, not a spin
+                // on immediate deadlines that the rate limiter suppresses.
+                Some(t) => t.checked_add(self.pli_interval),
+            }
         }
     }
 

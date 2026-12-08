@@ -281,6 +281,8 @@ fn interleaved_timestamps_are_dropped_without_panicking() {
             .iter()
             .any(|v| matches!(v, FrameVerdict::Dropped { .. }))
     );
+    // Nothing may escape a corrupt epoch: no complete frame leaks from it.
+    assert!(complete(verdicts).is_empty());
     assert!(buffer.next_deadline().is_none());
 }
 
@@ -502,8 +504,6 @@ fn closed_packets_cannot_restart_the_stream_after_silence() {
 #[test]
 fn overflow_dropped_timestamps_cannot_impersonate_a_restart() {
     let now = Instant::now();
-    // Fill the buffer past its byte cap with a frame at ts 2000, then keep
-    // progressing the live stream at ts 3000.
     let config = JitterConfig {
         max_bytes: 32,
         ..test_config()
@@ -518,6 +518,7 @@ fn overflow_dropped_timestamps_cannot_impersonate_a_restart() {
         buffer.poll(ms(now, 50)).as_slice(),
         [FrameVerdict::Complete(frame)] if !frame.head_anchored
     ));
+    // The overflowed frame at ts 2000 is discarded wholesale.
     let verdicts = buffer.push(packet(1001, 2000, false, &[0u8; 64]), ms(now, 60));
     assert!(matches!(
         verdicts.as_slice(),
@@ -526,24 +527,99 @@ fn overflow_dropped_timestamps_cannot_impersonate_a_restart() {
             ..
         }]
     ));
-    // Live progress resumes and completes frames in the new epoch.
-    buffer.push(packet(1002, 3000, true, b"live"), ms(now, 120));
-    assert!(matches!(
-        buffer.poll(ms(now, 170)).as_slice(),
-        [FrameVerdict::Complete(frame)] if !frame.head_anchored && frame.timestamp == 3000
-    ));
-    // Three consecutive late retransmissions of the overflowed frame must
-    // not pass the forward proof: its timestamp was closed by the discard,
-    // so this is replay of known-old data, not evidence of a stream reset.
-    for seq in [998u16, 999, 1000] {
+    // A live frame is pending but not yet closed when three consecutive
+    // late retransmissions of the overflowed frame arrive. Only because the
+    // overflow closed ts 2000 do these packets fail the forward proof as
+    // replay of known-old data; otherwise they would impersonate a restart
+    // and reset the healthy stream. Sequences 998..1000 straddle consumed
+    // (the bootstrap consumed 1000 pre-overflow — replaying it is replay of
+    // the closed base frame, whose timestamp 1000 is also closed, so this
+    // run is consecutively old-looking either way).
+    buffer.push(packet(1002, 3000, false, b"live"), ms(now, 62));
+    for seq in [998u16, 999] {
         assert!(
             buffer
-                .push(packet(seq, 2000, seq == 1000, b"replay"), ms(now, 180))
+                .push(packet(seq, 2000, seq == 1000, b"replay"), ms(now, 70))
                 .is_empty()
         );
     }
-    let verdicts = buffer.push(packet(1003, 4000, true, b"next"), ms(now, 190));
-    assert_eq!(complete(verdicts), vec![(4000, b"next".to_vec())]);
+    assert!(
+        buffer
+            .push(packet(1000, 2000, true, b"replay"), ms(now, 71))
+            .is_empty()
+    );
+    // The live frame must survive unharmed in the buffer — a spurious reset
+    // would have destroyed it.
+    assert!(buffer.next_deadline().is_some());
+    buffer.push(packet(1003, 3000, true, b"tail"), ms(now, 72));
+    assert!(matches!(
+        buffer.poll(ms(now, 122)).as_slice(),
+        [FrameVerdict::Complete(frame)] if frame.timestamp == 3000
+    ));
+}
+
+#[test]
+fn corrupt_dropped_timestamps_cannot_impersonate_a_restart() {
+    let now = Instant::now();
+    let mut buffer = anchored(1000, now);
+    // A gap keeps the leading frame incomplete while interleaving becomes
+    // visible: 1001(ts2000), 1002(ts3000), 1003(ts2000) — timestamp 2000
+    // resuming after 3000 destroys the epoch without closing any frame.
+    buffer.push(packet(1001, 2000, false, b"a"), ms(now, 60));
+    buffer.push(packet(1003, 2000, true, b"c"), ms(now, 61));
+    let verdicts = buffer.push(packet(1002, 3000, true, b"b"), ms(now, 62));
+    assert!(matches!(
+        verdicts.as_slice(),
+        [FrameVerdict::Dropped {
+            reason: DropReason::Incomplete,
+            ..
+        }]
+    ));
+    assert!(buffer.next_deadline().is_none());
+    // Three consecutive retransmissions of the destroyed frames must not
+    // pass the forward proof: both timestamps were closed by the discard.
+    let mut saw_reset = false;
+    for (seq, ts) in [(998u16, 2000u32), (999, 2000), (1000, 3000)] {
+        let verdicts = buffer.push(packet(seq, ts, seq == 1000, b"replay"), ms(now, 70));
+        saw_reset |= verdicts.iter().any(|v| {
+            matches!(
+                v,
+                FrameVerdict::Dropped {
+                    reason: DropReason::StreamReset,
+                    ..
+                }
+            )
+        });
+    }
+    assert!(
+        !saw_reset,
+        "destroyed timestamps must not impersonate a restart"
+    );
+}
+
+#[test]
+fn retransmissions_of_closed_frames_are_not_evidence() {
+    let now = Instant::now();
+    let mut buffer = anchored(100, now);
+    // Complete a frame so its timestamp enters the closed ring.
+    let verdicts = buffer.push(packet(101, 200, true, b"live"), ms(now, 60));
+    assert_eq!(complete(verdicts), vec![(200, b"live".to_vec())]);
+    // Its NACK retransmission arrives with a consumed sequence number. It
+    // must be ignored silently — not recorded as restart evidence.
+    assert!(
+        buffer
+            .push(packet(101, 200, true, b"live"), ms(now, 170))
+            .is_empty()
+    );
+    // A following in-flight frame must not be poisoned by that noise.
+    buffer.push(packet(102, 300, false, b"head"), ms(now, 180));
+    let verdicts = buffer.push(packet(103, 300, true, b"tail"), ms(now, 181));
+    assert!(
+        complete(verdicts)
+            .iter()
+            .any(|(ts, data)| *ts == 300 && data == b"headtail"),
+        "frame after retransmission noise must still emit anchored"
+    );
 }
 
 #[test]
@@ -770,4 +846,58 @@ fn self_contained_idr_requires_a_matching_parameter_chain() {
     let input = [shell];
     let access_unit = ValidatedAccessUnit::parse(&input).unwrap();
     assert!(!access_unit.self_contained_idr());
+
+    // A duplicate PPS id: the decoder keeps the LAST definition, so an
+    // override chaining to a missing SPS must fail validation even though
+    // the first definition chained fine.
+    let overridden = {
+        let mut pps_bad = vec![0x68];
+        pps_bad.extend(ue_bytes(&[1, 7]));
+        stap_of(&[sps.clone(), pps_for(1), pps_bad, idr_for(1)])
+    };
+    let input = [overridden];
+    let access_unit = ValidatedAccessUnit::parse(&input).unwrap();
+    assert!(!access_unit.self_contained_idr());
+
+    // A second slice referencing a missing PPS invalidates the unit even
+    // when the first slice's chain is intact.
+    let second_slice_bad = {
+        let mut stap = vec![0x78];
+        for member in [&sps, &pps_for(1), &idr_for(1), &idr_for(5)] {
+            stap.extend_from_slice(&(member.len() as u16).to_be_bytes());
+            stap.extend_from_slice(member);
+        }
+        Bytes::copy_from_slice(&stap)
+    };
+    let input = [second_slice_bad];
+    let access_unit = ValidatedAccessUnit::parse(&input).unwrap();
+    assert!(!access_unit.self_contained_idr());
+
+    // Out-of-range ids are not valid parameter sets.
+    let bad_range = {
+        let mut sps32 = vec![0x67, 0x42, 0x00, 0x1f];
+        sps32.extend(ue_bytes(&[32]));
+        let mut pps256 = vec![0x68];
+        pps256.extend(ue_bytes(&[256, 32]));
+        stap_of(&[sps32, pps256, idr_for(5)])
+    };
+    let input = [bad_range];
+    assert!(ValidatedAccessUnit::parse(&input).is_ok());
+    let access_unit = ValidatedAccessUnit::parse(&input).unwrap();
+    assert!(!access_unit.self_contained_idr());
+
+    // Filler data is legal and ignorable: it must not disqualify a valid
+    // entry point.
+    let with_filler = {
+        let mut stap = vec![0x78];
+        let filler = vec![0x6c, 0xff];
+        for member in [&sps, &pps_for(1), &filler, &idr_for(1)] {
+            stap.extend_from_slice(&(member.len() as u16).to_be_bytes());
+            stap.extend_from_slice(member);
+        }
+        Bytes::copy_from_slice(&stap)
+    };
+    let input = [with_filler];
+    let access_unit = ValidatedAccessUnit::parse(&input).unwrap();
+    assert!(access_unit.self_contained_idr());
 }

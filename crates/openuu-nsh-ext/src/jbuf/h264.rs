@@ -2,8 +2,8 @@
 
 use bytes::Bytes;
 use webrtc::rtp::codecs::h264::{
-    AUD_NALU_TYPE, FUA_NALU_TYPE, NALU_REF_IDC_BITMASK, NALU_TYPE_BITMASK, PPS_NALU_TYPE,
-    SPS_NALU_TYPE, STAPA_NALU_TYPE,
+    AUD_NALU_TYPE, FILLER_NALU_TYPE, FUA_NALU_TYPE, NALU_REF_IDC_BITMASK, NALU_TYPE_BITMASK,
+    PPS_NALU_TYPE, SPS_NALU_TYPE, STAPA_NALU_TYPE,
 };
 
 const IDR_NALU_TYPE: u8 = 5;
@@ -260,10 +260,13 @@ impl<'a> ValidatedAccessUnit<'a> {
         if !self.idr || self.nals.is_empty() {
             return false;
         }
-        let mut sps_ids = Vec::new();
-        let mut pps_chain = Vec::new();
+        // Parameter sets use last-definition-wins semantics: a decoder keeps
+        // the most recent set for each id, so validation must too. Ranges
+        // come from H.264: sps id 0–31, pps id 0–255.
+        let mut sps_ids: std::collections::HashMap<u64, ()> = std::collections::HashMap::new();
+        let mut pps_chain: std::collections::HashMap<u64, u64> = std::collections::HashMap::new();
         let mut saw_vcl = false;
-        let mut slice_chain = None;
+        let mut slice_chains = Vec::new();
         for nal in &self.nals {
             match nal.nal_type {
                 SPS_NALU_TYPE | PPS_NALU_TYPE | IDR_NALU_TYPE if nal.nal_ref_idc == 0 => {
@@ -283,7 +286,10 @@ impl<'a> ValidatedAccessUnit<'a> {
                     let Some(sps_id) = reader.ue() else {
                         return false;
                     };
-                    sps_ids.push(sps_id);
+                    if sps_id > 31 {
+                        return false;
+                    }
+                    sps_ids.insert(sps_id, ());
                 }
                 PPS_NALU_TYPE => {
                     if saw_vcl {
@@ -294,44 +300,52 @@ impl<'a> ValidatedAccessUnit<'a> {
                     let (Some(pps_id), Some(sps_id)) = (reader.ue(), reader.ue()) else {
                         return false;
                     };
-                    pps_chain.push((pps_id, sps_id));
+                    if pps_id > 255 || sps_id > 31 {
+                        return false;
+                    }
+                    pps_chain.insert(pps_id, sps_id);
                 }
-                AUD_NALU_TYPE | SEI_NALU_TYPE => {}
+                // Filler data is legal in Baseline streams and explicitly
+                // ignorable; it must not disqualify an entry point.
+                AUD_NALU_TYPE | SEI_NALU_TYPE | FILLER_NALU_TYPE => {}
                 IDR_NALU_TYPE => {
                     saw_vcl = true;
-                    if slice_chain.is_none() {
-                        let rbsp = unescape_prefix(&nal.head);
-                        let mut reader = BitReader::from_rbsp(&rbsp);
-                        let first_mb = reader.ue();
-                        let slice_type = reader.ue();
-                        let pps_id = reader.ue();
-                        if first_mb != Some(0) {
-                            return false;
-                        }
-                        if !matches!(slice_type, Some(2 | 4 | 7 | 9)) {
-                            return false;
-                        }
-                        let Some(pps_id) = pps_id else {
-                            return false;
-                        };
-                        slice_chain = Some(pps_id);
+                    // Every IDR slice must be provable, not just the first:
+                    // a later slice referencing a missing parameter set is
+                    // exactly as undecodable as a first one would be.
+                    let rbsp = unescape_prefix(&nal.head);
+                    let mut reader = BitReader::from_rbsp(&rbsp);
+                    let first_mb = reader.ue();
+                    let slice_type = reader.ue();
+                    let pps_id = reader.ue();
+                    if !matches!(slice_type, Some(2 | 4 | 7 | 9)) {
+                        return false;
                     }
+                    let Some(pps_id) = pps_id else {
+                        return false;
+                    };
+                    if pps_id > 255 {
+                        return false;
+                    }
+                    if slice_chains.is_empty() && first_mb != Some(0) {
+                        return false;
+                    }
+                    slice_chains.push(pps_id);
                 }
                 _ => return false,
             }
         }
-        let Some(slice_pps) = slice_chain else {
-            return false;
-        };
-        if !saw_vcl || sps_ids.is_empty() {
+        if !saw_vcl || sps_ids.is_empty() || slice_chains.is_empty() {
             return false;
         }
-        // The slice must reference a parameter set this unit actually
+        // Every slice must reference a parameter set this unit actually
         // carries, and that set must chain to an included SPS — presence of
         // any SPS/PPS bytes is not proof of a usable decoder configuration.
-        pps_chain
-            .iter()
-            .any(|&(pps_id, sps_id)| pps_id == slice_pps && sps_ids.contains(&sps_id))
+        slice_chains.iter().all(|slice_pps| {
+            pps_chain
+                .get(slice_pps)
+                .is_some_and(|sps_id| sps_ids.contains_key(sps_id))
+        })
     }
 
     /// Assemble the validated unit into Annex-B in a single copy. The

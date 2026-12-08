@@ -1,8 +1,11 @@
 //! Bounded, codec-independent RTP packet reordering and frame assembly.
 //!
 //! A frame consists of consecutive packets with the same RTP timestamp. The
-//! marker bit, or the first packet with a different timestamp, ends it. The
-//! buffer waits for the configured reorder window before resolving a frame.
+//! marker bit, or the first packet with a different timestamp, ends it. A
+//! frame whose head is anchored and whose contiguous packets end in a
+//! terminator is already final, so it resolves the moment that proof
+//! completes; anything with a gap or an unprovable head waits out the
+//! configured window for retransmissions instead.
 //!
 //! RTP does not identify the first packet of a video frame. Until a previous
 //! boundary is known, a packet gap may be a missing frame head, not a whole
@@ -169,13 +172,11 @@ impl JitterBuffer {
         if self.unanchored_timestamps.contains(&timestamp) {
             return;
         }
-        // Bounded like drop_evidence: protection only matters while the
-        // frame is in flight, and an unbounded list would grow memory for
-        // the whole session and false-positive on timestamp reuse after
-        // the 32-bit RTP timestamp wrap.
-        if self.unanchored_timestamps.len() == 8 {
-            self.unanchored_timestamps.remove(0);
-        }
+        // Entries live exactly as long as their frame is in flight: they are
+        // pruned when the frame resolves and cleared with the epoch, so the
+        // list is bounded by the in-flight frame count — no eviction can
+        // strip protection from a frame that still needs it, and no stale
+        // entry survives to false-positive on timestamp reuse.
         self.unanchored_timestamps.push(timestamp);
     }
 
@@ -189,10 +190,17 @@ impl JitterBuffer {
     /// Frames discarded wholesale must still count as closed: their late
     /// retransmissions are replay of known-old data, not forward content.
     /// Without this, the restart proof mistakes them for a fresh stream and
-    /// wipes healthy in-flight frames in a spurious reset.
+    /// wipes healthy in-flight frames in a spurious reset. Closure order
+    /// follows capture order (per-frame last sequence) so that the ring's
+    /// back is the newest timestamp the restart watermark expects.
     fn close_pending_timestamps(&mut self) {
-        let pending: Vec<u32> = self.frames.keys().copied().collect();
-        for timestamp in pending {
+        let mut pending: Vec<(i64, u32)> = self
+            .frames
+            .iter()
+            .map(|(&timestamp, frame)| (frame.last_seq, timestamp))
+            .collect();
+        pending.sort_unstable();
+        for (_, timestamp) in pending {
             self.close_timestamp(timestamp);
         }
     }
@@ -297,18 +305,42 @@ impl JitterBuffer {
         // still in flight can change its payload, so waiting out the
         // inactivity window would only add decode latency. Frames with gaps
         // or unprovable heads still wait for retransmissions as before.
-        while let Some(verdict) = self.resolve_leading(true) {
-            result.push(verdict);
+        // Skip the scan when this packet cannot change the leading frame's
+        // outcome: a packet beyond the leading frame's contiguous tail + 1
+        // is neither part of it nor its adjacent successor. If the frame
+        // could already have been proven complete before this insertion,
+        // it was resolved by the earlier packet's scan.
+        let scan_relevant = match self.packets.first_key_value() {
+            None => false,
+            Some((&first, first_packet)) => {
+                let leading_ts = first_packet.timestamp;
+                seq <= first
+                    || packet.timestamp == leading_ts
+                    || seq <= self.frames[&leading_ts].last_seq + 1
+            }
+        };
+        if scan_relevant {
+            while let Some(verdict) = self.resolve_leading(true) {
+                result.push(verdict);
+            }
         }
         result
     }
 
     fn observe_restart(&mut self, packet: RtpIn, now: Instant, out: &mut Vec<FrameVerdict>) {
-        if self.drop_evidence.len() == 8 {
-            self.drop_evidence.remove(0);
+        // Fast-path emission routes retransmissions of completed frames here
+        // (their sequence numbers are consumed by definition). They are
+        // replay of known-resolved content, not evidence of anything: skip
+        // recording them or every repaired frame in a lossy network would
+        // evict genuine splice evidence and poison the unanchored list.
+        let retransmission_of_closed = self.closed_timestamps.contains(&packet.timestamp);
+        if !retransmission_of_closed {
+            if self.drop_evidence.len() == 8 {
+                self.drop_evidence.remove(0);
+            }
+            self.drop_evidence
+                .push((packet.sequence_number, packet.timestamp));
         }
-        self.drop_evidence
-            .push((packet.sequence_number, packet.timestamp));
         // Keep only a small run of consecutive old-looking packets. A newer
         // timestamp can confirm a restart immediately; a backward clock is
         // ambiguous with retransmission, so it also needs prolonged silence
@@ -336,12 +368,10 @@ impl JitterBuffer {
             self.restart_candidates.clear();
             return;
         }
-        if self.frames.contains_key(&packet.timestamp) {
+        if self.frames.contains_key(&packet.timestamp) && !retransmission_of_closed {
             // A probation packet sharing its timestamp with in-flight packets
             // may be that frame's missing head. Never let the tail decode.
-            if !self.unanchored_timestamps.contains(&packet.timestamp) {
-                self.unanchored_timestamps.push(packet.timestamp);
-            }
+            self.mark_unanchored(packet.timestamp);
         }
         self.restart_candidates.push(packet);
         if self.restart_candidates.len() < RESTART_PROBATION_PACKETS {
@@ -414,12 +444,11 @@ impl JitterBuffer {
 
     pub fn next_deadline(&self) -> Option<Instant> {
         let timestamp = self.packets.first_key_value()?.1.timestamp;
-        Some(
-            self.frames[&timestamp]
-                .last_seen
-                .checked_add(self.config.frame_timeout)
-                .unwrap_or_else(Instant::now),
-        )
+        // A misconfigured huge timeout must not expire frames early or spin
+        // the caller on immediate deadlines: treat it as no timeout at all.
+        self.frames[&timestamp]
+            .last_seen
+            .checked_add(self.config.frame_timeout)
     }
 
     /// Scan the leading frame and resolve it. With `complete_only`, only a
@@ -431,14 +460,13 @@ impl JitterBuffer {
         let timestamp = first_packet.timestamp;
         let mut last = first;
         let mut previous = None;
-        let head_in_probation = self
-            .drop_evidence
-            .iter()
-            .any(|&(seq, ts)| ts == timestamp && i64::from(seq) == first - 1);
+        // Probation evidence for this frame is fully covered by the
+        // timestamp-keyed unanchored list, which is marked both at accept
+        // time and in probation — a sequence-number comparison here would
+        // additionally mix raw u16 evidence with extended sequences.
         let head_anchored = self.cursor == Some(first)
             && self.consumed.is_none_or(|last| last + 1 == first)
-            && !self.unanchored_timestamps.contains(&timestamp)
-            && !head_in_probation;
+            && !self.unanchored_timestamps.contains(&timestamp);
         let mut contiguous = true;
         let mut marker = false;
         let mut invalid_marker = false;
@@ -509,6 +537,15 @@ impl JitterBuffer {
             }
         }
         self.frames.remove(&timestamp);
+        // The frame is resolved; its unanchored protection has served its
+        // purpose. Entries must not outlive the frames they guard.
+        if let Some(index) = self
+            .unanchored_timestamps
+            .iter()
+            .position(|&ts| ts == timestamp)
+        {
+            self.unanchored_timestamps.remove(index);
+        }
         self.close_timestamp(timestamp);
         self.consumed = Some(last);
         self.cursor = boundary_known.then_some(last + 1);
