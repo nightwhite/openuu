@@ -352,7 +352,7 @@ async fn wg_rx(
         }
         _ => {}
     }
-    flush_queued(&mut end.tunn, sock, src, dec).await;
+    flush_queued(&mut end.tunn, sock, src, dec, end.id).await;
     let _ = packet;
     out
 }
@@ -361,6 +361,11 @@ async fn wg_rx(
 
 fn wg_common(args: &Args) -> Result<(u8, String, String, Option<u16>)> {
     let id: u8 = args.get_or("id", "1").parse()?;
+    // client_vip(254) collides with RELAY_VIP: relay-local dispatch would
+    // swallow traffic for such a client and the relay would impersonate it.
+    if id == RELAY_VIP[3] {
+        anyhow::bail!("peer id {id} collides with the relay vip — reserved");
+    }
     let priv_hex = args.need("priv")?.to_string();
     let relaypub = args.need("relaypub")?.to_string();
     let ka = if args.flags.contains("noka") { None } else { Some(args.u64("ka", 25) as u16) };
@@ -858,9 +863,12 @@ async fn duo_flood(
     let drain_deadline = deadline + Duration::from_secs(2);
     let mut next_send = Instant::now();
     let mut last_report = Instant::now();
+    // Housekeeping tick for wg timers/progress only — packet pacing is driven
+    // by a per-packet sleep so sends are NOT released in tick-sized bursts.
     let mut tick = tokio::time::interval(Duration::from_millis(100));
     tick.tick().await;
     while Instant::now() < drain_deadline {
+        let sending = Instant::now() < deadline && tx_count < 2_000_000;
         tokio::select! {
             r = sock1.recv_from(&mut buf1) => {
                 if let Ok((len, src)) = r {
@@ -879,23 +887,23 @@ async fn duo_flood(
                     }
                 }
             }
+            _ = tokio::time::sleep_until(tokio::time::Instant::from_std(next_send)), if sending => {
+                // stamp seq into the id field — one packet per scheduled slot
+                let mut pl = payload.clone();
+                pl[4..8].copy_from_slice(&seq.to_be_bytes());
+                a.send_inner(sock1, client_vip(2), &pl, &mut enc).await;
+                seq = seq.wrapping_add(1);
+                tx_count += 1;
+                next_send += interval;
+                if next_send + Duration::from_millis(500) < Instant::now() {
+                    // far behind (e.g. blocked on a synchronous batch of
+                    // receives): rebase rather than burst-catch-up
+                    next_send = Instant::now();
+                }
+            }
             _ = tick.tick() => {
                 a.pump_timers(sock1, &mut enc).await;
                 b.pump_timers(sock2, &mut enc).await;
-                while Instant::now() < deadline && Instant::now() >= next_send && tx_count < 2_000_000 {
-                    // stamp seq into the id field
-                    let mut pl = payload.clone();
-                    pl[4..8].copy_from_slice(&seq.to_be_bytes());
-                    a.send_inner(sock1, client_vip(2), &pl, &mut enc).await;
-                    seq = seq.wrapping_add(1);
-                    tx_count += 1;
-                    next_send += interval;
-                    if next_send + Duration::from_millis(500) < Instant::now() {
-                        // don't burst-catchup unboundedly
-                        next_send = Instant::now();
-                        break;
-                    }
-                }
                 if last_report.elapsed() > Duration::from_secs(2) {
                     last_report = Instant::now();
                     log(jevent("flood_progress", &[("tx", tx_count.into()), ("rx", b_rx_count.into())]));
@@ -949,12 +957,29 @@ async fn run_natprobe(args: &Args) -> Result<()> {
     }
     let symmetric = mappings.len() > 1 && mappings.iter().any(|(_, m)| *m != mappings[0].1);
     log(jevent("nat_type_probe", &[("symmetric_suspected", symmetric.into()), ("mappings", format!("{:?}", mappings.iter().map(|(_, m)| m.to_string()).collect::<Vec<_>>()).into())]));
-    let Some((_, mapped)) = mappings.first().cloned() else {
+    let Some((first_server, first_mapped)) = mappings.first().cloned() else {
         anyhow::bail!("no stun server answered — cannot discover mapping");
     };
 
-    // keep the mapping warm-ish for symmetric NAT? NO — the whole point is the
-    // mapping exists; we send one more stun refresh right before firing.
+    // The first mapping may have aged while later servers were queried:
+    // refresh it through the server that minted it immediately before firing.
+    let mut mapped = first_mapped;
+    if let Some(sa) = lookup_host(&first_server).await.ok().and_then(|mut it| it.next()) {
+        match stun::binding_query(&sock, sa).await {
+            Ok(fresh) => {
+                if fresh != first_mapped {
+                    log(jevent("stun_refresh_changed", &[("from", first_mapped.to_string().into()), ("to", fresh.to_string().into())]));
+                    mapped = fresh;
+                } else {
+                    log(jevent("stun_refresh_ok", &[("mapped", fresh.to_string().into())]));
+                }
+            }
+            Err(e) => {
+                log(jevent("stun_refresh_err", &[("err", format!("{e:#}").into())]));
+            }
+        }
+    }
+
     // Now command the relay to fire at the mapped address.
     let ctrl = UdpSocket::bind(("0.0.0.0", 0)).await?;
     let mut dgram = Vec::new();
@@ -963,14 +988,33 @@ async fn run_natprobe(args: &Args) -> Result<()> {
     ctrl.send_to(&dgram, relay).await?;
     log(jevent("rawfire_requested", &[("mapped", mapped.to_string().into())]));
 
-    // drain relay command replies on ctrl (non-fatal)
+    // The relay's reply decides whether the fire was accepted at all — a
+    // rejected command must not masquerade as a genuine zero-arrival result.
     let mut cbuf = [0u8; 512];
-    let _ = tokio::time::timeout(Duration::from_millis(600), ctrl.recv_from(&mut cbuf)).await;
+    match tokio::time::timeout(Duration::from_millis(1500), ctrl.recv_from(&mut cbuf)).await {
+        Ok(Ok((len, _))) => {
+            let data = &cbuf[..len];
+            let text = if data.len() >= 4 && &data[..4] == RPL_MAGIC {
+                String::from_utf8_lossy(&data[4..]).into_owned()
+            } else {
+                String::from_utf8_lossy(data).into_owned()
+            };
+            log(jevent("rawfire_reply", &[("text", text.clone().into())]));
+            if text.trim_start().starts_with("err") {
+                log(jevent("natprobe_end", &[("arrivals", 0.into()), ("expected", (count as u64).into()), ("aborted", "rawfire rejected".into())]));
+                anyhow::bail!("relay rejected rawfire: {text}");
+            }
+        }
+        _ => {
+            log(jevent("rawfire_reply", &[("text", "none".into())]));
+        }
+    }
 
     // listen for probe arrivals on the mapped socket
     let mut buf = [0u8; 2048];
     let deadline = Instant::now() + listen_dur;
     let mut arrivals = 0u64;
+    let mut seen = std::collections::HashSet::new();
     while Instant::now() < deadline {
         let left = deadline.saturating_duration_since(Instant::now());
         match tokio::time::timeout(left.min(Duration::from_secs(1)), sock.recv_from(&mut buf)).await {
@@ -979,12 +1023,21 @@ async fn run_natprobe(args: &Args) -> Result<()> {
                 if len >= 16 && &data[..4] == PROBE_MAGIC {
                     let seq = u32::from_be_bytes(data[4..8].try_into().unwrap());
                     let txns = u64::from_be_bytes(data[8..16].try_into().unwrap());
-                    arrivals += 1;
-                    log(jevent("natprobe_rx", &[
-                        ("seq", (seq as u64).into()),
-                        ("owd_ms", ((now_unix_ns().saturating_sub(txns)) as f64 / 1e6).into()),
-                        ("src", src.to_string().into()),
-                    ]));
+                    // Count each in-range sequence once: duplicates and
+                    // out-of-range seqs cannot inflate the arrival count.
+                    if seq < count && seen.insert(seq) {
+                        arrivals += 1;
+                        log(jevent("natprobe_rx", &[
+                            ("seq", (seq as u64).into()),
+                            ("owd_ms", ((now_unix_ns().saturating_sub(txns)) as f64 / 1e6).into()),
+                            ("src", src.to_string().into()),
+                        ]));
+                    } else {
+                        log(jevent("natprobe_stray", &[
+                            ("seq", (seq as u64).into()),
+                            ("src", src.to_string().into()),
+                        ]));
+                    }
                 }
             }
             _ => {}

@@ -19,6 +19,11 @@ struct Peer {
     endpoint: Option<SocketAddr>,
 }
 
+/// Probe payloads are copied into buffers and sent as single datagrams; sizes
+/// beyond the IPv4 UDP payload maximum can never be sent, and absurd sizes
+/// would panic or exhaust memory at allocation time.
+const MAX_PROBE_SIZE: usize = 65507;
+
 /// A scheduled burst of probe shots (raw or wg-encapsulated) toward a peer.
 struct ProbeJob {
     peer_slot: usize,
@@ -85,6 +90,15 @@ async fn main() -> Result<()> {
     let mut peers: Vec<Peer> = Vec::new();
     let mut by_index: HashMap<u32, usize> = HashMap::new();
     for (id, pubhex) in &peer_keys {
+        // client_vip(254) collides with RELAY_VIP — such a peer would be
+        // unreachable and impersonated by the relay itself. Duplicate ids
+        // alias the wireguard index namespace onto the first peer.
+        if *id == RELAY_VIP[3] {
+            anyhow::bail!("peer id {id} collides with the relay vip — reserved");
+        }
+        if by_index.contains_key(&u32::from(*id)) {
+            anyhow::bail!("duplicate peer id {id}");
+        }
         let pub_bytes: [u8; 32] = hex::decode(pubhex.trim())
             .context("peer pubkey hex")?
             .try_into()
@@ -110,7 +124,9 @@ async fn main() -> Result<()> {
     let mut udp_buf = vec![0u8; 65535];
     let mut enc_buf = vec![0u8; 65535 + 32];
     let mut dec_buf = vec![0u8; 65535];
-    let mut tick = tokio::time::interval(Duration::from_millis(100));
+    // 10ms tick: probe scheduling quantizes to it, so keep quantization well
+    // below the smallest meaningful probe interval.
+    let mut tick = tokio::time::interval(Duration::from_millis(10));
 
     loop {
         tokio::select! {
@@ -168,7 +184,7 @@ async fn fire_probe_shot(
     let Some(ep) = peers[slot].endpoint else {
         log(jevent("probe_tx_skip_no_ep", &[("peer", peer_id.into())]));
         job.seq += 1;
-        job.next_fire = Instant::now() + job.interval;
+        job.next_fire += job.interval;
         return;
     };
     let seq = job.seq;
@@ -179,9 +195,29 @@ async fn fire_probe_shot(
             payload.push(0xAA);
         }
         let pkt = ipv4_wrap(RELAY_VIP, client_vip(peer_id), &payload);
-        if let TunnResult::WriteToNetwork(enc) = peers[slot].tunn.encapsulate(&pkt, enc_buf) {
-            let _ = socket.send_to(enc, ep).await;
-            log(jevent("probe_tx", &[("peer", peer_id.into()), ("seq", seq.into()), ("wg", true.into()), ("ep", ep.to_string().into())]));
+        // Every shot must leave exactly one audit record. probe_tx means the
+        // encapsulated TRANSPORT packet was sent; anything else is not a probe.
+        match peers[slot].tunn.encapsulate(&pkt, enc_buf) {
+            TunnResult::WriteToNetwork(enc) => {
+                let is_transport = enc.first().copied() == Some(4);
+                let _ = socket.send_to(enc, ep).await;
+                if is_transport {
+                    log(jevent("probe_tx", &[("peer", peer_id.into()), ("seq", seq.into()), ("wg", true.into()), ("ep", ep.to_string().into())]));
+                } else {
+                    // boringtun queued the payload and emitted a handshake init:
+                    // the probe itself was NOT sent.
+                    log(jevent("probe_queued", &[("peer", peer_id.into()), ("seq", seq.into()), ("wgt", enc.first().copied().unwrap_or(0).into()), ("ep", ep.to_string().into())]));
+                }
+            }
+            TunnResult::Err(e) => {
+                log(jevent("probe_err", &[("peer", peer_id.into()), ("seq", seq.into()), ("err", format!("{e:?}").into())]));
+            }
+            TunnResult::Done => {
+                log(jevent("probe_miss", &[("peer", peer_id.into()), ("seq", seq.into()), ("result", "done".into())]));
+            }
+            TunnResult::WriteToTunnelV4(_, _) | TunnResult::WriteToTunnelV6(_, _) => {
+                log(jevent("probe_miss", &[("peer", peer_id.into()), ("seq", seq.into()), ("result", "tunnel".into())]));
+            }
         }
     } else {
         let mut payload = Vec::with_capacity(job.size.max(16));
@@ -195,7 +231,14 @@ async fn fire_probe_shot(
         log(jevent("probe_tx", &[("peer", peer_id.into()), ("seq", seq.into()), ("wg", false.into()), ("ep", ep.to_string().into())]));
     }
     job.seq += 1;
-    job.next_fire = Instant::now() + job.interval;
+    // Anchor to the previous deadline, not the send time: intervals must not
+    // accumulate tick-quantization drift. A heavily delayed job caps its
+    // catch-up instead of bursting.
+    job.next_fire += job.interval;
+    let now = Instant::now();
+    if job.next_fire + Duration::from_millis(500) < now {
+        job.next_fire = now;
+    }
 }
 
 async fn handle_udp(
@@ -239,10 +282,11 @@ async fn handle_udp(
 
     if let Some(slot) = slot {
         let result = peers[slot].tunn.decapsulate(Some(src.ip()), datagram, dec_buf);
-        let authenticated = !matches!(&result, TunnResult::Err(_));
-        if authenticated {
+        if authenticated_result(&result) {
             // Endpoint updates happen only after the datagram authenticates —
             // a forged datagram with a matching index must not redirect the peer.
+            // A cookie reply (wireguard type 3) is NOT authentication: boringtun
+            // emits it pre-authentication when the rate limiter is loaded.
             note_endpoint(peers, slot, src);
         }
         match result {
@@ -267,7 +311,8 @@ async fn handle_udp(
             }
             _ => {}
         }
-        flush_queued(&mut peers[slot].tunn, socket, src, dec_buf).await;
+        let peer_id = peers[slot].id;
+        flush_queued(&mut peers[slot].tunn, socket, src, dec_buf, peer_id).await;
         return;
     }
 
@@ -282,18 +327,42 @@ async fn handle_udp(
         if matches!(result, TunnResult::Err(_)) {
             continue;
         }
-        note_endpoint(peers, candidate, src);
-        log(jevent(
-            "handshake_init_reply",
-            &[("peer", peers[candidate].id.into()), ("src", src.to_string().into())],
-        ));
+        // Same cookie-reply exclusion as the slot-matched path: a rate-limit
+        // cookie challenge must not authenticate the sender's address — but the
+        // reply itself is still sent, since cookies exist to be answered.
+        if authenticated_result(&result) {
+            note_endpoint(peers, candidate, src);
+        }
         if let TunnResult::WriteToNetwork(pkt) = result {
+            let kind = if pkt.first().copied() == Some(3) {
+                "handshake_cookie_reply"
+            } else {
+                "handshake_init_reply"
+            };
+            log(jevent(
+                kind,
+                &[("peer", peers[candidate].id.into()), ("src", src.to_string().into())],
+            ));
             let _ = socket.send_to(pkt, src).await;
         }
-        flush_queued(&mut peers[candidate].tunn, socket, src, dec_buf).await;
+        let peer_id = peers[candidate].id;
+        flush_queued(&mut peers[candidate].tunn, socket, src, dec_buf, peer_id).await;
         return;
     }
     log(jevent("handshake_init_nomatch", &[("src", src.to_string().into())]));
+}
+
+/// True only when a decapsulate result proves the sender authenticated:
+/// decrypted tunnel data always does; a handshake response (wireguard type 2)
+/// proves the initiation was encrypted to the configured peer static key.
+/// A cookie reply (type 3) is emitted by boringtun's rate limiter BEFORE
+/// authentication and must never count.
+fn authenticated_result(result: &TunnResult) -> bool {
+    match result {
+        TunnResult::WriteToTunnelV4(_, _) | TunnResult::WriteToTunnelV6(_, _) => true,
+        TunnResult::WriteToNetwork(pkt) => pkt.first().copied() != Some(3),
+        _ => false,
+    }
 }
 
 fn note_endpoint(peers: &mut [Peer], slot: usize, src: SocketAddr) {
@@ -431,7 +500,12 @@ async fn handle_cmd(
                 let port = num("port")?;
                 let count = num("count")?;
                 let interval_ms = num("interval_ms")?;
-                let size = it.next().and_then(|s| s.parse::<u64>().ok()).unwrap_or(32);
+                // Optional size is strict too: a present-but-invalid token is
+                // an error, not a silent default.
+                let size = match it.next() {
+                    None => 32,
+                    Some(s) => s.parse::<u64>().map_err(|_| "err bad size".to_string())?,
+                };
                 if it.next().is_some() {
                     return Err("err too many arguments".into());
                 }
@@ -450,7 +524,22 @@ async fn handle_cmd(
                 let _ = socket.send_to(&v, src).await;
                 return;
             };
-            let (count, interval_ms, size) = (count_u as u32, interval_ms_u, size_u as usize);
+            let Ok(count) = u32::try_from(count_u) else {
+                let v = reply("err bad count".to_string());
+                let _ = socket.send_to(&v, src).await;
+                return;
+            };
+            let Ok(size) = usize::try_from(size_u) else {
+                let v = reply("err bad size".to_string());
+                let _ = socket.send_to(&v, src).await;
+                return;
+            };
+            if size > MAX_PROBE_SIZE {
+                let v = reply(format!("err bad size (max {MAX_PROBE_SIZE})"));
+                let _ = socket.send_to(&v, src).await;
+                return;
+            }
+            let interval_ms = interval_ms_u;
             let target = format!("{ip}:{port}");
             let Ok(target_addr) = target.parse::<SocketAddr>() else {
                 let v = reply(format!("err bad addr {target}"));
@@ -496,9 +585,15 @@ async fn handle_cmd(
                     .ok_or("err missing interval_ms")?
                     .parse::<u64>()
                     .map_err(|_| "err bad interval_ms".to_string())?;
-                let size = parts.next().and_then(|s| s.parse::<usize>().ok()).unwrap_or(32);
+                let size = match parts.next() {
+                    None => 32,
+                    Some(s) => s.parse::<usize>().map_err(|_| "err bad size".to_string())?,
+                };
                 if parts.next().is_some() {
                     return Err("err too many arguments".into());
+                }
+                if size > MAX_PROBE_SIZE {
+                    return Err(format!("err bad size (max {MAX_PROBE_SIZE})"));
                 }
                 Ok((peer_id, count, interval_ms, size))
             })();

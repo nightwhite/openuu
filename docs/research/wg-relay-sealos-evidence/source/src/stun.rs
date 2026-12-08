@@ -27,19 +27,32 @@ pub async fn binding_query(sock: &UdpSocket, server: SocketAddr) -> Result<Socke
     req.extend_from_slice(&txn);
 
     let mut buf = [0u8; 1024];
+    // RFC 5389 §7.2.1: retransmit starting at RTO 500ms, doubling each time,
+    // up to 7 transmissions. The overall cap here stays 4 seconds, so the
+    // schedule is t=0, 0.5, 1.5, 3.5 (later transmissions would not fit).
+    sock.send_to(&req, server).await?;
+    let mut next_tx = Instant::now() + Duration::from_millis(500);
+    let mut rto = Duration::from_millis(500);
+    let mut sends = 1u32;
     let overall = Instant::now() + Duration::from_secs(4);
-    let mut attempts = 0u32;
     loop {
-        if attempts < 3 {
-            sock.send_to(&req, server).await?;
-            attempts += 1;
-        }
-        let window = overall.saturating_duration_since(Instant::now());
-        if window.is_zero() {
+        let now = Instant::now();
+        if now >= overall {
             return Err(anyhow!("stun response timeout"));
         }
-        match tokio::time::timeout(window.min(Duration::from_millis(500)), sock.recv_from(&mut buf)).await {
-            Err(_) => continue, // per-attempt window elapsed; retransmit if attempts remain
+        // Retransmit on schedule — never because a stray datagram arrived.
+        if now >= next_tx && sends < 7 {
+            sock.send_to(&req, server).await?;
+            sends += 1;
+            rto *= 2;
+            next_tx += rto;
+        }
+        // Once transmissions are exhausted, sleep straight to the overall
+        // deadline instead of spinning on the stale retransmit time.
+        let wake = if sends < 7 { next_tx.min(overall) } else { overall };
+        let wait = wake.saturating_duration_since(Instant::now());
+        match tokio::time::timeout(wait, sock.recv_from(&mut buf)).await {
+            Err(_) => continue, // retransmit deadline reached (or overall expiry)
             Ok(Err(e)) => return Err(e.into()),
             Ok(Ok((len, src))) => {
                 if src != server {

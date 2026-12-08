@@ -46,8 +46,22 @@ pub fn wg_index_of(datagram: &[u8], packet: &Packet) -> Option<u32> {
 }
 
 /// Drain any queued network-bound output (post-handshake flush pattern).
-pub async fn flush_queued(tunn: &mut Tunn, socket: &UdpSocket, src: SocketAddr, buf: &mut [u8]) {
+/// boringtun queues encapsulate() input while no session exists and releases
+/// it once the handshake completes; without logging here, those datagrams
+/// would be the relay's only unaccounted autonomous outbound traffic.
+pub async fn flush_queued(tunn: &mut Tunn, socket: &UdpSocket, src: SocketAddr, buf: &mut [u8], peer: u8) {
     while let TunnResult::WriteToNetwork(pkt) = tunn.decapsulate(None, &[], buf) {
+        println!(
+            "{}",
+            serde_json::json!({
+                "ep": src.to_string(),
+                "ev": "queued_tx",
+                "len": pkt.len(),
+                "peer": peer,
+                "t": crate::now_unix_ns(),
+                "wgt": pkt.first().copied().unwrap_or(0),
+            })
+        );
         let _ = socket.send_to(pkt, src).await;
     }
 }
