@@ -75,6 +75,16 @@ def main() -> int:
     gate = jobs["ci-gate"]
     assert gate.get("if") == "always()", gate.get("if")
     assert set(gate.get("needs", [])) == (phase_a | phase_b), gate.get("needs")
+    fork_guard = "github.event.pull_request.head.repo.full_name == github.repository"
+    for name in phase_a | phase_b:
+        cond = str(jobs[name].get("if", ""))
+        assert fork_guard in cond, (
+            f"{name} must not run for pull requests from forks, got if={cond!r}"
+        )
+    assert any(
+        "head.repo.full_name != github.repository" in str(step.get("if", ""))
+        for step in gate.get("steps", [])
+    ), "ci-gate must report that CI does not run for fork pull requests"
 
     assert "scripts/tests/verify_runner_test.sh" in job_scripts(jobs["rust-core"])
     assert "scripts/start-test-postgres-macos.sh" in job_scripts(jobs["macos-app"])
