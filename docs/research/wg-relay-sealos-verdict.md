@@ -1,13 +1,13 @@
 # Sealos NodePort 上的 WireGuard 中继实测
 
-2026-12-07；Sealos 命名空间 `ns-46mdsm6p`；客户端为杭州家宽后的 Mac。
+2026-12-07；Sealos 私有云集群（命名空间名不公开）；客户端为家宽后的 Mac。
 
 **结论：可用，但必须维持客户端到中继的 UDP 映射。** 本次 `externalTrafficPolicy: Local` 实测中，WireGuard 认证握手 5/5 成功，两个客户端经中继的加密往返 10/10 成功；中继也能主动向已建立会话的客户端发包。无保活静默约 25 秒后，下行 0/3；打开 10 秒持续保活后，同样等待约 25 秒，下行 3/3。这是单条家宽链路的结果，不能作为所有 NAT 的超时保证或长期稳定性结论。
 
 ## 实验配置与判据
 
 - 中继为临时 Rust 探针，使用 boringtun 0.6；它在每个客户端与中继之间分别建立 WireGuard 会话，并在解密后按虚拟 IPv4 目标地址转发，再加密给另一端。
-- 入口为 NLB UDP → NodePort `45020` → Pod UDP `51820`。主要实测配置为 `externalTrafficPolicy: Local`，中继 Pod 固定到本次确认的 UDP 入口节点 `sealos-run-node0025`。对照配置为 `Cluster`，Pod 当时位于 `sealos-run-node0043`。以上策略与节点安排均为操作者按部署时配置的自述；证据包未包含 Kubernetes Service/Pod/Endpoints 的状态回读，仅有间接的中继侧源地址形态（`Cluster` 阶段中继看到单一私网地址配多个端口）与 kube-proxy 改写相符。
+- 入口为 NLB UDP → NodePort `45020` → Pod UDP `51820`。主要实测配置为 `externalTrafficPolicy: Local`，中继 Pod 固定到本次确认的 UDP 入口节点 `节点-A`。对照配置为 `Cluster`，Pod 当时位于 `节点-B`。以上策略与节点安排均为操作者按部署时配置的自述；证据包未包含 Kubernetes Service/Pod/Endpoints 的状态回读，仅有间接的中继侧源地址形态（`Cluster` 阶段中继看到单一私网地址配多个端口）与 kube-proxy 改写相符。
 - 判断握手成功时，客户端不只检查报文类型，还检查 boringtun 已接受响应并建立会话；隧道 ping/pong 再验证实际加解密。
 - A、B 是同一台 Mac 的两个独立 UDP socket、两套临时密钥。它们在同一个家庭 NAT 后；该实验不等同于两处不同网络的端到端验证。
 - 探针是用户态应用层转发，没有 TUN 或内核 WireGuard 接口，因此**没有配置或验证 MTU 1420**。粗带宽试验使用 1,000 字节应用载荷，包含虚拟 IPv4、WireGuard 和外层 IPv4/UDP 开销后，单个外层报文约 1,080 字节。
