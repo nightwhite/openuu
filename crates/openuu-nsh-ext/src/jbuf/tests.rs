@@ -598,6 +598,56 @@ fn corrupt_dropped_timestamps_cannot_impersonate_a_restart() {
 }
 
 #[test]
+fn protection_survives_more_than_eight_marks_and_prunes_on_resolve() {
+    let now = Instant::now();
+    let mut buffer = anchored(100, now);
+    // Nine in-flight frames each collect probation evidence. Regression:
+    // the FIFO bound of eight used to evict the first frame's protection
+    // while it was still buffered, letting it emit as head-anchored.
+    for seq in (92..=99u16).rev() {
+        let ts = 2000 + u32::from(99 - seq);
+        buffer.push(packet(seq, ts, false, b"evidence"), ms(now, 60));
+    }
+    for index in 0..8u16 {
+        let seq = 101 + index * 2;
+        let ts = 2000 + u32::from(index);
+        buffer.push(packet(seq, ts, false, b"part"), ms(now, 61));
+    }
+    // The ninth frame needs evidence of its own timestamp before creation.
+    buffer.push(packet(91, 2008, false, b"evidence"), ms(now, 62));
+    buffer.push(packet(117, 2008, false, b"part"), ms(now, 63));
+    // Completing the first frame must NOT fast-emit: its head is unprovable
+    // and the protection must still be there even after nine marks.
+    let verdicts = buffer.push(packet(102, 2000, true, b"tail"), ms(now, 64));
+    assert!(
+        verdicts.is_empty(),
+        "protected frame must wait for the window, got {verdicts:?}"
+    );
+    let verdicts = buffer.poll(ms(now, 114));
+    assert!(
+        verdicts.iter().any(|v| matches!(
+            v,
+            FrameVerdict::Complete(frame) if !frame.head_anchored && frame.timestamp == 2000
+        )),
+        "the protected frame must resolve as unanchored: {verdicts:?}"
+    );
+    // No frame may have emitted as anchored anywhere in this scenario.
+    assert!(
+        !verdicts.iter().any(|v| matches!(
+            v,
+            FrameVerdict::Complete(frame) if frame.head_anchored
+        )),
+        "no protected frame may emit as anchored: {verdicts:?}"
+    );
+    // Once resolved, the entry is pruned: a fresh frame reusing the
+    // timestamp shape is no longer influenced by the old evidence.
+    assert!(
+        !buffer.unanchored_timestamps.contains(&2000),
+        "resolved timestamps must be pruned from the unanchored list"
+    );
+}
+
+#[test]
 fn retransmissions_of_closed_frames_are_not_evidence() {
     let now = Instant::now();
     let mut buffer = anchored(100, now);
@@ -610,6 +660,15 @@ fn retransmissions_of_closed_frames_are_not_evidence() {
         buffer
             .push(packet(101, 200, true, b"live"), ms(now, 170))
             .is_empty()
+    );
+    assert!(
+        buffer.drop_evidence.is_empty(),
+        "retransmissions of closed frames must not become evidence: {:?}",
+        buffer.drop_evidence
+    );
+    assert!(
+        !buffer.unanchored_timestamps.contains(&200),
+        "retransmissions must not poison the unanchored list"
     );
     // A following in-flight frame must not be poisoned by that noise.
     buffer.push(packet(102, 300, false, b"head"), ms(now, 180));
