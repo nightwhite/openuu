@@ -176,6 +176,14 @@ and caches it in the scope of the pull request, where the next commit of that
 pull request reads it; the merge into `main` builds it once more, because an
 entry of a pull request is invisible to the default branch.
 
+The same scope rule applies to the other caches of the macOS and iOS jobs —
+the cargo target of the workspace, the NSH UI target and the SwiftPM build
+directories. Those jobs do not run on `main`, so `cache-warm.yml` re-runs
+their compile stages on every push to `main` with jobs of the same ids: the
+cache keys carry `github.job`, which is the job id, so the pull request
+restores what the warm job saved on `main`. `check_workflows.py` pins the
+mirror, so the two files cannot drift apart.
+
 Pull request artifacts (the packaged macOS app, the unsigned iOS app and the
 Android APK) are kept for three days, not seven. Artifact storage is a hard
 quota on the account, and the December runs filled it with 3.5 GB of artifacts

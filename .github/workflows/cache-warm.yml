@@ -8,6 +8,10 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: cache-warm-${{ github.ref }}
+  cancel-in-progress: true
+
 # actions/cache scopes an entry to the branch that wrote it, and a pull
 # request can only restore the cache of its base branch or of the default
 # branch. The macOS and iOS jobs of ci.yml do not run on main, so without
