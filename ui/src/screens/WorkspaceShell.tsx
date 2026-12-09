@@ -379,7 +379,7 @@ function MobileWorkspace() {
                   <Card>
                     <CardPanel>
                       <Text class="text-muted-foreground" style={{ fontSize: 13 }}>
-                        暂无可连接的 Mac 电脑，在电脑端登录同一账户后将自动显示。
+                        暂无电脑设备，在电脑端登录同一账户后将自动显示。
                       </Text>
                     </CardPanel>
                   </Card>
@@ -408,7 +408,7 @@ function MobileWorkspace() {
                               {d.isCurrentDevice ? <Badge variant="secondary">本机</Badge> : null}
                             </View>
                             <Text class="text-muted-foreground" style={{ fontSize: 12 }}>
-                              {d.online ? "点击连接即可远程控制" : "电脑当前离线"}
+                              {!d.canBeControlled ? "该电脑未启用被控功能" : d.online ? "点击连接即可远程控制" : "电脑当前离线"}
                             </Text>
                           </View>
                           {d.isCurrentDevice ? (
@@ -417,7 +417,7 @@ function MobileWorkspace() {
                             </Button>
                           ) : (
                             <Button
-                              disabled={!d.online || !d.sharingEnabled}
+                              disabled={!d.canBeControlled || !d.online || !d.sharingEnabled}
                               onPress={() => connectAccountMac(d)}
                             >
                               连接

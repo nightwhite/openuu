@@ -375,12 +375,17 @@ class MainActivity : FragmentActivity() {
             val streamId = map?.get("streamId") as? String
             val viewportJson = (map?.get("viewportJson") as? String) ?: "{}"
 
-            if (signalUrl.isBlank() && webRtc.isActive()) {
-                webRtc.updateViewport(viewportJson)
-                reply.resolve(mapOf("ok" to true))
+            if (signalUrl.isBlank()) {
+                if (!hostId.isNullOrBlank() && !streamId.isNullOrBlank() &&
+                    webRtc.updateViewport(hostId, streamId, viewportJson)
+                ) {
+                    reply.resolve(mapOf("ok" to true))
+                } else {
+                    reply.reject("当前连接与屏幕更新不匹配")
+                }
                 return@handle
             }
-            if (signalUrl.isBlank() || hostId.isNullOrBlank() || streamId.isNullOrBlank()) {
+            if (hostId.isNullOrBlank() || streamId.isNullOrBlank()) {
                 reply.reject("连接参数无效")
                 return@handle
             }
@@ -1215,8 +1220,12 @@ class MainActivity : FragmentActivity() {
 
         nsh.handle("openuu.sendControl") { data, reply ->
             @Suppress("UNCHECKED_CAST")
-            (data as? Map<String, Any?>)?.let { webRtc.sendControl(it) }
-            reply.resolve(mapOf("ok" to true))
+            val payload = data as? Map<String, Any?>
+            if (payload == null || !webRtc.sendControl(payload)) {
+                reply.reject("控制连接不可用")
+            } else {
+                reply.resolve(mapOf("ok" to true))
+            }
         }
 
         nsh.handle("openuu.sendPointer") { data, _ ->
@@ -1641,7 +1650,7 @@ class MainActivity : FragmentActivity() {
 
         val socketGen = directoryGeneration.incrementAndGet()
         directoryWs?.close(1000, "reconnect")
-        val req = Request.Builder().url(wsUrl).build()
+        val req = Request.Builder().url(wsUrl).header("x-openuu-windows-platform", "1").build()
         directoryWs = accountHttp.newWebSocket(req, object : WebSocketListener() {
             override fun onOpen(webSocket: WebSocket, response: Response) {
                 if (directoryGeneration.get() != socketGen) {

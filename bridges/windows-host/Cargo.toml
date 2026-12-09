@@ -1,0 +1,58 @@
+[package]
+name = "openuu-windows-host"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.97"
+license = "AGPL-3.0-or-later"
+publish = false
+description = "Windows application discovery and launch bridge for openuu (host side)."
+
+# Standalone crate on purpose: the repository workspace only lists the
+# server/hostd crates, and this bridge ships to Windows machines only.
+# The empty [workspace] table keeps it out of the parent workspace without
+# touching the root Cargo.toml.
+[workspace]
+exclude = ["captures"]
+
+[lib]
+name = "openuu_windows_host"
+path = "src/lib.rs"
+
+[[bin]]
+name = "openuu-bridge-host"
+path = "src/main.rs"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+
+[target.'cfg(windows)'.dependencies]
+openuu-windows-capture = { path = "captures" }
+windows = { version = "0.61", features = [
+    "Foundation",
+    "Graphics_Capture",
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Storage_Packaging_Appx",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Com",
+    "Win32_System_Com_StructuredStorage",
+    "Win32_System_Diagnostics_ToolHelp",
+    "Win32_System_DataExchange",
+    "Win32_System_Memory",
+    "Win32_System_Ole",
+    "Win32_System_Registry",
+    "Win32_System_RemoteDesktop",
+    "Win32_System_StationsAndDesktops",
+    "Win32_System_Threading",
+    "Win32_System_Variant",
+    "Win32_System_WinRT",
+    "Win32_System_WinRT_Graphics_Capture",
+    "Win32_UI_HiDpi",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_Shell",
+    "Win32_UI_Shell_Common",
+    "Win32_UI_Shell_PropertiesSystem",
+    "Win32_UI_WindowsAndMessaging",
+] }

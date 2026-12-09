@@ -7,9 +7,7 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use futures_util::{SinkExt as _, StreamExt as _};
 use openuu_core::auth::{MasterIdentity, PinnedHost, device_auth_transcript};
-use openuu_core::protocol::{
-    ControlMessage, DevicePlatform, PointerMessage, SignalMessage, ViewportSpec,
-};
+use openuu_core::protocol::{ControlMessage, PointerMessage, SignalMessage, ViewportSpec};
 use rand::RngCore as _;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -64,31 +62,45 @@ pub fn load_or_create_controller_identity(data_dir: &Path) -> Result<MasterIdent
         let _ = std::fs::set_permissions(data_dir, std::fs::Permissions::from_mode(0o700));
     }
     let seed_path = data_dir.join("controller_ed25519.seed");
-    if seed_path.exists() {
-        let bytes = std::fs::read(&seed_path).map_err(|e| e.to_string())?;
-        if bytes.len() != 32 {
-            return Err(format!(
-                "corrupted controller identity seed {} (expected 32 bytes, got {})",
-                seed_path.display(),
-                bytes.len()
-            ));
-        }
-        let mut arr = [0u8; 32];
-        arr.copy_from_slice(&bytes);
-        return Ok(MasterIdentity::from_seed(arr));
-    }
-    let mut seed = [0u8; 32];
-    rand::rngs::OsRng.fill_bytes(&mut seed);
-    let tmp = data_dir.join("controller_ed25519.seed.tmp");
-    std::fs::write(&tmp, seed).map_err(|e| e.to_string())?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt as _;
-        std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600))
-            .map_err(|e| e.to_string())?;
-    }
-    std::fs::rename(&tmp, &seed_path).map_err(|e| e.to_string())?;
+    let seed = load_or_create_controller_seed(&seed_path)?;
     Ok(MasterIdentity::from_seed(seed))
+}
+
+/// Read the controller seed, creating it when the file does not exist yet.
+///
+/// The store keeps the file under a cross-process lock and writes it
+/// atomically, so two processes starting at the same time end up with the
+/// same controller identity instead of two different ones.
+#[cfg(not(target_os = "windows"))]
+fn load_or_create_controller_seed(seed_path: &Path) -> Result<[u8; 32], String> {
+    use openuu_core::secure_seed_file::{Protection, SeedFile};
+
+    let store = SeedFile::new(seed_path);
+    store
+        .load_or_create(&Protection::plaintext(), &mut || {
+            let mut seed = [0u8; 32];
+            rand::rngs::OsRng.fill_bytes(&mut seed);
+            seed
+        })
+        .map_err(|e| e.to_string())
+}
+
+/// Read the controller seed, creating it when the file does not exist yet.
+///
+/// On Windows the seed is stored as a DPAPI-protected blob; a legacy raw seed
+/// is migrated in place the first time it is read.
+#[cfg(target_os = "windows")]
+fn load_or_create_controller_seed(seed_path: &Path) -> Result<[u8; 32], String> {
+    use openuu_core::secure_seed_file::{Protection, SeedFile};
+
+    let store = SeedFile::new(seed_path);
+    store
+        .load_or_create(&Protection::dpapi(), &mut || {
+            let mut seed = [0u8; 32];
+            rand::rngs::OsRng.fill_bytes(&mut seed);
+            seed
+        })
+        .map_err(|e| e.to_string())
 }
 
 fn ws_to_http_url(
@@ -150,7 +162,7 @@ pub async fn pair_host(
         host_id: host_id.to_string(),
         device_id: device_id.to_string(),
         device_name: device_name.to_string(),
-        platform: DevicePlatform::MacOs,
+        platform: crate::account_client::current_platform(),
         device_pubkey_b64: device_pubkey_b64.to_string(),
         code_6digit: code_6digit.to_string(),
     };
@@ -393,7 +405,8 @@ async fn run_controller_task(
     )
     .await?;
 
-    let (ws, _) = tokio_tungstenite::connect_async(&config.signal_url).await?;
+    let request = crate::account_client::windows_capable_ws_request(&config.signal_url)?;
+    let (ws, _) = tokio_tungstenite::connect_async(request).await?;
     let (mut ws_sink, mut ws_stream) = ws.split();
 
     if let Some(ref tok) = bearer_token {
@@ -830,7 +843,7 @@ where
         Box::pin(async move {
             let hs = ControlMessage::Handshake {
                 device_id: d,
-                platform: DevicePlatform::MacOs,
+                platform: crate::account_client::current_platform(),
                 viewport: vp,
             };
             if let Ok(bytes) = serde_json::to_vec(&hs) {
@@ -848,9 +861,24 @@ where
         Box::pin(async move {
             if let Ok(ctrl) = ControlMessage::decode_checked(&msg.data) {
                 match ctrl {
-                    ControlMessage::WindowList { windows } => {
+                    ControlMessage::WindowList { windows, error } => {
+                        // The "windows" payload stays a bare JSON array; a
+                        // failure rides on a separate event so the UI can show
+                        // the reason instead of an empty list that reads as
+                        // "no windows". The list event must come first: the UI
+                        // clears a previous failure whenever a list is
+                        // accepted, and this error then re-arms it.
                         if let Ok(s) = serde_json::to_string(&windows) {
                             let _ = ev_tx.send(json!({ "event": "windows", "data": s }).to_string());
+                        }
+                        if let Some(message) = error {
+                            let _ = ev_tx
+                                .send(json!({ "event": "windows_error", "data": message }).to_string());
+                        }
+                    }
+                    app_message @ (ControlMessage::AppList { .. } | ControlMessage::AppLaunchResult { .. }) => {
+                        if let Ok(data) = serde_json::to_string(&app_message) {
+                            let _ = ev_tx.send(json!({ "event": "app_control", "data": data }).to_string());
                         }
                     }
                     ControlMessage::SessionLocked { locked } => {

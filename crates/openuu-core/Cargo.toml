@@ -21,3 +21,11 @@ sha2.workspace = true
 subtle.workspace = true
 thiserror.workspace = true
 x25519-dalek.workspace = true
+
+# Windows-only: user-scoped DPAPI (CryptProtectData / CryptUnprotectData) for
+# keeping identity seeds out of plaintext at rest.
+[target.'cfg(target_os = "windows")'.dependencies]
+windows-sys = { workspace = true, features = [
+    "Win32_Foundation",
+    "Win32_Security_Cryptography",
+] }

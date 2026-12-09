@@ -21,7 +21,10 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use hmac::{Hmac, Mac as _};
 use openuu_core::account::{OwnerId, RevocationEvent};
-use openuu_core::protocol::{DeviceActor, DirectoryDeviceSummary, SignalMessage};
+use openuu_core::protocol::{
+    DeviceActor, DevicePlatform, DirectoryDeviceSummary, SignalMessage,
+    WINDOWS_PLATFORM_CAPABILITY_HEADER,
+};
 use serde::{Deserialize, Serialize};
 use sha1::Sha1;
 use tokio::sync::{RwLock, mpsc, watch};
@@ -175,6 +178,7 @@ pub struct AccountPeerEntry {
     pub conn_id: u64,
     pub device_id: String,
     pub actor: DeviceActor,
+    pub supports_windows: bool,
     pub revocation_acked_seq: u64,
     pub required_revocation_seq: u64,
     pub control_target_host: Option<String>,
@@ -195,6 +199,21 @@ pub struct AppState {
     pub controllers: Arc<RwLock<HashMap<String, mpsc::Sender<WsOut>>>>,
     next_conn_id: Arc<AtomicU64>,
     next_item_seq: Arc<AtomicU64>,
+}
+
+pub(crate) fn supports_windows_platform(headers: &HeaderMap) -> bool {
+    headers
+        .get(WINDOWS_PLATFORM_CAPABILITY_HEADER)
+        .is_some_and(|value| value == "1")
+}
+
+pub(crate) fn filter_supported_devices(
+    devices: &mut Vec<DirectoryDeviceSummary>,
+    supports_windows: bool,
+) {
+    if !supports_windows {
+        devices.retain(|device| device.platform != DevicePlatform::Windows);
+    }
 }
 
 impl AppState {
@@ -251,7 +270,7 @@ impl AppState {
         let Ok(devices) = self.build_directory_summaries(owner_id).await else {
             return;
         };
-        let targets: Vec<(u64, mpsc::Sender<WsOut>, ForceCloseTx)> = {
+        let targets: Vec<(u64, bool, mpsc::Sender<WsOut>, ForceCloseTx)> = {
             let peers = self.account_peers.read().await;
             peers
                 .get(owner_id.as_str())
@@ -260,6 +279,7 @@ impl AppState {
                         .map(|p| {
                             (
                                 p.revocation_acked_seq,
+                                p.supports_windows,
                                 p.tx.clone(),
                                 p.force_close_tx.clone(),
                             )
@@ -268,12 +288,14 @@ impl AppState {
                 })
                 .unwrap_or_default()
         };
-        for (acked_seq, tx, force_close_tx) in targets {
+        for (acked_seq, supports_windows, tx, force_close_tx) in targets {
             let Ok(snapshot) = self.storage.start_revocation(owner_id, acked_seq).await else {
                 continue;
             };
+            let mut visible_devices = devices.clone();
+            filter_supported_devices(&mut visible_devices, supports_windows);
             let msg = SignalMessage::DeviceDirectorySnapshot {
-                devices: devices.clone(),
+                devices: visible_devices,
                 revocations: snapshot.missing_events,
                 max_revocation_seq: snapshot.next_seq - 1,
             };
@@ -485,8 +507,13 @@ async fn ice_config(
     }))
 }
 
-async fn ws_handler(State(state): State<AppState>, ws: WebSocketUpgrade) -> impl IntoResponse {
-    ws.on_upgrade(move |socket| handle_ws_socket(state, socket))
+async fn ws_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    ws: WebSocketUpgrade,
+) -> impl IntoResponse {
+    let supports_windows = supports_windows_platform(&headers);
+    ws.on_upgrade(move |socket| handle_ws_socket(state, socket, supports_windows))
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -634,8 +661,9 @@ async fn forward_to_account_controller(
     let found = {
         let peers = state.account_peers.read().await;
         peers.get(owner_id.as_str()).and_then(|list| {
-            // Prefer the Controller socket that initiated signaling for this host_id so a
-            // concurrent directory WebSocket never hijacks WebRTC handshake/ICE frames.
+            // Prefer the Controller socket that initiated signaling for this
+            // host_id so a concurrent directory WebSocket never hijacks
+            // WebRTC handshake/ICE frames.
             list.iter()
                 .filter(|p| {
                     p.device_id == device_id
@@ -668,26 +696,38 @@ async fn forward_to_account_controller(
     }
 }
 
-async fn bind_controller_control_host(
+/// Outcome of pinning a controller socket to a control session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ControlBindOutcome {
+    /// The socket already targets this host.
+    Unchanged,
+    /// The socket now targets this host.
+    Bound,
+}
+
+async fn bind_controller_control_session(
     state: &AppState,
     owner_id: &OwnerId,
     conn_id: u64,
     host_id: &str,
     active_control_host: &mut Option<String>,
-) {
+) -> ControlBindOutcome {
     if active_control_host.as_deref() == Some(host_id) {
-        return;
+        return ControlBindOutcome::Unchanged;
     }
-    let mut peers = state.account_peers.write().await;
-    if let Some(list) = peers.get_mut(owner_id.as_str())
-        && let Some(entry) = list.iter_mut().find(|p| p.conn_id == conn_id)
     {
-        entry.control_target_host = Some(host_id.to_string());
+        let mut peers = state.account_peers.write().await;
+        if let Some(list) = peers.get_mut(owner_id.as_str())
+            && let Some(entry) = list.iter_mut().find(|p| p.conn_id == conn_id)
+        {
+            entry.control_target_host = Some(host_id.to_string());
+        }
     }
     *active_control_host = Some(host_id.to_string());
+    ControlBindOutcome::Bound
 }
 
-async fn handle_ws_socket(state: AppState, mut socket: WebSocket) {
+async fn handle_ws_socket(state: AppState, mut socket: WebSocket, supports_windows: bool) {
     let (tx, mut rx) = mpsc::channel::<WsOut>(128);
     let (force_close_tx, mut force_close_rx) = watch::channel::<Option<Vec<String>>>(None);
     let mut role = PeerRole::Unbound;
@@ -862,6 +902,7 @@ async fn handle_ws_socket(state: AppState, mut socket: WebSocket) {
                                 conn_id,
                                 device_id: device_id.clone(),
                                 actor: *actor,
+                                supports_windows,
                                 revocation_acked_seq: *last_revocation_seq,
                                 required_revocation_seq: 0,
                                 control_target_host: None,
@@ -929,10 +970,11 @@ async fn handle_ws_socket(state: AppState, mut socket: WebSocket) {
                             }
                         }
 
-                        let devices = state
+                        let mut devices = state
                             .build_directory_summaries(&owner_id)
                             .await
                             .unwrap_or_default();
+                        filter_supported_devices(&mut devices, supports_windows);
                         let snap = SignalMessage::DeviceDirectorySnapshot {
                             devices,
                             revocations,
@@ -1056,14 +1098,18 @@ async fn handle_ws_socket(state: AppState, mut socket: WebSocket) {
                                     send_error(&tx, "unauthorized", "device_id mismatch on socket").await;
                                     continue;
                                 }
-                                bind_controller_control_host(
+                                match bind_controller_control_session(
                                     &state,
                                     owner_id,
                                     *conn_id,
                                     host_id,
                                     &mut active_control_host,
                                 )
-                                .await;
+                                .await
+                                {
+                                    ControlBindOutcome::Bound
+                                    | ControlBindOutcome::Unchanged => {}
+                                }
                                 forward_to_account_host(
                                     &state,
                                     &tx,
@@ -1149,14 +1195,18 @@ async fn handle_ws_socket(state: AppState, mut socket: WebSocket) {
                                 device_id: bound_dev,
                                 actor: DeviceActor::Controller,
                             } if bound_dev == device_id => {
-                                bind_controller_control_host(
+                                match bind_controller_control_session(
                                     &state,
                                     owner_id,
                                     *conn_id,
                                     host_id,
                                     &mut active_control_host,
                                 )
-                                .await;
+                                .await
+                                {
+                                    ControlBindOutcome::Bound
+                                    | ControlBindOutcome::Unchanged => {}
+                                }
                                 forward_to_account_host(&state, &tx, owner_id, host_id, false, &text).await;
                             }
                             PeerRole::AccountPeer { .. } => {

@@ -527,6 +527,64 @@ async fn concurrent_atomic_writes_and_immediate_stream_disconnect_do_not_corrupt
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn enable_sharing_uses_its_account_directory_and_signs_the_local_platform() {
+    use std::io::{BufRead as _, BufReader, Write as _};
+    use std::os::unix::net::UnixListener;
+
+    let (addr, sig_task, _test_db) = spawn_account_signal().await;
+    let dir = PathBuf::from(format!(
+        "/tmp/rsd-share-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos(),
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let client = AccountClient::new_for_test(dir.clone());
+    client
+        .register_with_recovery_key(&format!("ws://{addr}/ws"), "Share Test", "")
+        .await
+        .unwrap();
+
+    let host_key = STANDARD.encode([0x42u8; 32]);
+    let listener = UnixListener::bind(dir.join("hostd.sock")).unwrap();
+    let expected_key = host_key.clone();
+    let server = std::thread::spawn(move || {
+        for expected_op in ["status", "bind_account"] {
+            let (mut conn, _) = listener.accept().unwrap();
+            let mut line = String::new();
+            BufReader::new(conn.try_clone().unwrap())
+                .read_line(&mut line)
+                .unwrap();
+            let request: Value = serde_json::from_str(&line).unwrap();
+            assert_eq!(request["op"], expected_op);
+            let reply = if expected_op == "status" {
+                json!({ "host_pubkey_b64": expected_key })
+            } else {
+                let cert: DeviceCertificate =
+                    serde_json::from_str(request["device_cert_json"].as_str().unwrap()).unwrap();
+                assert_eq!(cert.host_pubkey_b64.as_deref(), Some(expected_key.as_str()));
+                assert_eq!(cert.platform, openuu_core::protocol::DevicePlatform::MacOs);
+                json!({ "ok": true })
+            };
+            writeln!(conn, "{reply}").unwrap();
+        }
+    });
+
+    client.enable_local_mac_sharing(true).await.unwrap();
+    server.join().unwrap();
+    let state = openuu_nsh_ext::account_client::load_account_state(&dir)
+        .unwrap()
+        .unwrap();
+    assert_eq!(state.host_pubkey_b64.as_deref(), Some(host_key.as_str()));
+    assert!(state.can_be_controlled);
+    sig_task.abort();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[tokio::test]
 async fn sign_out_and_pause_sharing_fail_closed_when_hostd_unreachable_and_snapshot_never_trusts_unverified_seq()
  {

@@ -31,6 +31,28 @@ webrtc = "=0.14.0"
 [target.'cfg(target_os = "macos")'.dependencies]
 nsh-platform-macos = { version = "0.8.0", path = "../../reference/nsh/crates/nsh-platform-macos", default-features = false }
 
+[target.'cfg(windows)'.dependencies]
+# Win32 FFI for the client-side pipe-server ownership verification
+# (GetNamedPipeServerProcessId + token SID equality against the squatter
+# threat). 0.61 is already in the dependency graph via tokio.
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_System_Pipes",
+    "Win32_System_Threading",
+] }
+# WinRT UserConsentVerifier (Windows Hello) for the owner-presence prompt.
+windows = { version = "0.62", features = [
+    "Security_Credentials_UI",
+    "Win32_Foundation",
+    "Win32_System_Com",
+    "Win32_System_Threading",
+    "Win32_System_WinRT",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_WindowsAndMessaging",
+] }
+windows-future = "0.3"
+
 [dev-dependencies]
 axum = { version = "0.8", features = ["ws"] }
 nsh-core = { version = "0.8.0", path = "../../reference/nsh/crates/nsh-core", features = ["declarations"] }

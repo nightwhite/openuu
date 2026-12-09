@@ -4,18 +4,29 @@ use openuu_core::auth::HostIdentity;
 use openuu_core::input::DisplayRect;
 use openuu_core::ledger::{LedgerStore, PlacedWindowRecord, SavedDisplayModeRecord};
 use openuu_core::protocol::{
-    ControlMessage, DevicePlatform, KeyAction, MouseButtonKind, Orientation, ViewportSpec,
+    AppSummary, ControlMessage, DevicePlatform, KeyAction, MouseButtonKind, Orientation,
+    PointerMessage, ViewportSpec,
 };
-use openuu_core::session::SessionDirective;
+use openuu_core::session::{ConnectionPath, SessionDirective, SessionState};
 use openuu_core::virtual_display::DisplayModePlan;
 use openuu_hostd::{BridgePermissions, DaemonError, HostDaemon, SystemBridge, WindowSnapshot};
 
 struct MockBridge {
     permissions: Mutex<BridgePermissions>,
     calls: Mutex<Vec<String>>,
-    windows: Vec<WindowSnapshot>,
+    windows: Mutex<Vec<WindowSnapshot>>,
+    virtual_rect: Mutex<DisplayRect>,
+    minimum_window_size: Mutex<(f64, f64)>,
+    reshape_ok: Mutex<bool>,
+    move_ok: Mutex<bool>,
+    move_error: Mutex<bool>,
+    retire_ok: Mutex<bool>,
+    restore_mode_ok: Mutex<bool>,
     modes: Vec<SavedDisplayModeRecord>,
     restore_window_ok: Mutex<bool>,
+    undo_font_ok: Mutex<bool>,
+    window_capture: Mutex<bool>,
+    window_capture_ok: Mutex<bool>,
 }
 
 impl MockBridge {
@@ -23,7 +34,7 @@ impl MockBridge {
         Self {
             permissions: Mutex::new(permissions),
             calls: Mutex::new(Vec::new()),
-            windows: vec![WindowSnapshot {
+            windows: Mutex::new(vec![WindowSnapshot {
                 window_id: 101,
                 pid: 500,
                 app_name: "Safari".into(),
@@ -35,13 +46,28 @@ impl MockBridge {
                 was_fullscreen: false,
                 was_minimized: false,
                 is_on_virtual_display: false,
-            }],
+            }]),
+            virtual_rect: Mutex::new(DisplayRect {
+                x: 2560.0,
+                y: 0.0,
+                width: 540.0,
+                height: 1173.0,
+            }),
+            minimum_window_size: Mutex::new((0.0, 0.0)),
+            reshape_ok: Mutex::new(true),
+            move_ok: Mutex::new(true),
+            move_error: Mutex::new(false),
+            retire_ok: Mutex::new(true),
+            restore_mode_ok: Mutex::new(true),
             modes: vec![SavedDisplayModeRecord {
                 display_id: 1,
                 mode_json: r#"{"width":2560,"height":1440}"#.into(),
                 saved_at: 1000,
             }],
             restore_window_ok: Mutex::new(true),
+            undo_font_ok: Mutex::new(true),
+            window_capture: Mutex::new(false),
+            window_capture_ok: Mutex::new(true),
         }
     }
 
@@ -59,21 +85,34 @@ impl SystemBridge for MockBridge {
         Ok(self.modes.clone())
     }
 
+    fn list_apps(&self) -> Result<Vec<AppSummary>, DaemonError> {
+        self.log("list_apps");
+        Ok(vec![AppSummary {
+            app_id: "org.example.Safari".into(),
+            name: "Safari".into(),
+            running: true,
+        }])
+    }
+
+    fn launch_app(&self, app_id: &str) -> Result<i32, DaemonError> {
+        self.log(format!("launch_app:{app_id}"));
+        if app_id == "org.example.Safari" {
+            Ok(500)
+        } else {
+            Err(DaemonError::Bridge("application not found".into()))
+        }
+    }
+
     fn list_windows(
         &self,
         _virtual_display_id: Option<u32>,
     ) -> Result<Vec<WindowSnapshot>, DaemonError> {
-        Ok(self.windows.clone())
+        Ok(self.windows.lock().unwrap().clone())
     }
 
     fn display_bounds(&self, display_id: u32) -> Result<DisplayRect, DaemonError> {
         Ok(if display_id == 99 {
-            DisplayRect {
-                x: 2560.0,
-                y: 0.0,
-                width: 540.0,
-                height: 1173.0,
-            }
+            *self.virtual_rect.lock().unwrap()
         } else {
             DisplayRect {
                 x: 0.0,
@@ -90,6 +129,9 @@ impl SystemBridge for MockBridge {
         _name: &str,
     ) -> Result<u32, DaemonError> {
         self.log(format!("create_virtual_display:{}", plan.base_width));
+        let mut rect = self.virtual_rect.lock().unwrap();
+        rect.width = f64::from(plan.base_width);
+        rect.height = (rect.width * plan.ratio).round();
         Ok(99)
     }
 
@@ -102,6 +144,12 @@ impl SystemBridge for MockBridge {
             "reshape_virtual_display:{display_id}:{}",
             plan.base_width
         ));
+        if !*self.reshape_ok.lock().unwrap() {
+            return Err(DaemonError::Bridge("reshape failed".into()));
+        }
+        let mut rect = self.virtual_rect.lock().unwrap();
+        rect.width = f64::from(plan.base_width);
+        rect.height = (rect.width * plan.ratio).round();
         Ok(())
     }
 
@@ -110,33 +158,73 @@ impl SystemBridge for MockBridge {
         pid: i32,
         window_id: u32,
         display_id: u32,
-        _bottom_inset: f64,
+        bottom_inset: f64,
         font_steps: i32,
     ) -> Result<bool, DaemonError> {
         self.log(format!(
             "move_window:{pid}:{window_id}:{display_id}:{font_steps}"
         ));
+        if *self.move_error.lock().unwrap() {
+            return Err(DaemonError::Bridge("move outcome unknown".into()));
+        }
+        if !*self.move_ok.lock().unwrap() {
+            return Ok(false);
+        }
+        let rect = self.display_bounds(display_id)?;
+        let minimum = *self.minimum_window_size.lock().unwrap();
+        if let Some(window) = self
+            .windows
+            .lock()
+            .unwrap()
+            .iter_mut()
+            .find(|window| window.pid == pid && window.window_id == window_id)
+        {
+            window.x = rect.x;
+            window.y = rect.y + 24.0;
+            window.width = rect.width.max(minimum.0);
+            window.height = (rect.height - 24.0 - bottom_inset).max(minimum.1);
+            window.is_on_virtual_display =
+                window.width <= rect.width && window.height <= rect.height - 24.0;
+        }
         Ok(true)
     }
 
     fn undo_font(&self, pid: i32, window_id: u32, steps: i32) -> Result<(), DaemonError> {
         self.log(format!("undo_font:{pid}:{window_id}:{steps}"));
-        Ok(())
+        if *self.undo_font_ok.lock().unwrap() {
+            Ok(())
+        } else {
+            Err(DaemonError::Bridge("window unavailable".into()))
+        }
     }
 
     fn restore_window(&self, record: &PlacedWindowRecord) -> Result<bool, DaemonError> {
         self.log(format!("restore_window:{}", record.window_id));
-        Ok(*self.restore_window_ok.lock().unwrap())
+        let ok = *self.restore_window_ok.lock().unwrap();
+        if ok {
+            let mut windows = self.windows.lock().unwrap();
+            if let Some(window) = windows
+                .iter_mut()
+                .find(|window| window.pid == record.pid && window.window_id == record.window_id)
+            {
+                window.x = record.orig_x;
+                window.y = record.orig_y;
+                window.width = record.orig_w;
+                window.height = record.orig_h;
+                window.is_on_virtual_display = false;
+            }
+        }
+        Ok(ok)
     }
 
     fn restore_display_mode(&self, mode: &SavedDisplayModeRecord) -> Result<bool, DaemonError> {
         self.log(format!("restore_display_mode:{}", mode.display_id));
-        Ok(true)
+        Ok(*self.restore_mode_ok.lock().unwrap())
     }
 
     fn retire_virtual_display(&self, screen_id: u32) -> Result<bool, DaemonError> {
         self.log(format!("retire_virtual_display:{screen_id}"));
-        Ok(true)
+        Ok(*self.retire_ok.lock().unwrap())
     }
 
     fn inject_action(
@@ -144,6 +232,29 @@ impl SystemBridge for MockBridge {
         action: &openuu_core::input::InjectedAction,
     ) -> Result<(), DaemonError> {
         self.log(format!("inject:{action:?}"));
+        Ok(())
+    }
+
+    fn captures_windows(&self) -> bool {
+        *self.window_capture.lock().unwrap()
+    }
+
+    fn start_window_media(&self, pid: i32, window_id: u32) -> Result<(), DaemonError> {
+        self.log(format!("start_window_media:{pid}:{window_id}"));
+        if *self.window_capture_ok.lock().unwrap() {
+            Ok(())
+        } else {
+            Err(DaemonError::Bridge("window capture failed".into()))
+        }
+    }
+
+    fn inject_window_action(
+        &self,
+        pid: i32,
+        window_id: u32,
+        action: &openuu_core::input::InjectedAction,
+    ) -> Result<(), DaemonError> {
+        self.log(format!("window_input:{pid}:{window_id}:{action:?}"));
         Ok(())
     }
 
@@ -222,6 +333,142 @@ fn startup_recovery_executes_unsettled_ledger_after_crash() {
         ]
     );
     assert!(store.build_recovery_plan().unwrap().is_empty());
+}
+
+#[test]
+fn failed_virtual_display_retirement_remains_retryable_without_any_window() {
+    let (mut daemon, bridge) = phone_session_with_two_windows();
+    *bridge.retire_ok.lock().unwrap() = false;
+    // A display that cannot be retired must not keep the daemon from
+    // serving; the step stays on record so it is retried.
+    daemon.end_session_and_restore().unwrap();
+    // The session is over, so the daemon no longer owns the display; the
+    // retirement stays on record and is retried from there.
+    assert_eq!(daemon.active_virtual_display, None);
+    assert!(
+        daemon
+            .ledger
+            .lock()
+            .unwrap()
+            .build_recovery_plan()
+            .unwrap()
+            .iter()
+            .any(|step| matches!(
+                step,
+                openuu_core::ledger::RecoveryStep::RetireVirtualDisplay { screen_id: 99 }
+            ))
+    );
+
+    *bridge.retire_ok.lock().unwrap() = true;
+    daemon.end_session_and_restore().unwrap();
+    assert_eq!(daemon.active_virtual_display, None);
+    assert!(
+        daemon
+            .ledger
+            .lock()
+            .unwrap()
+            .build_recovery_plan()
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        bridge
+            .calls
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|call| *call == "retire_virtual_display:99")
+            .count(),
+        2
+    );
+}
+
+#[test]
+fn failed_physical_mode_restore_does_not_repeat_successful_retirement() {
+    let (mut daemon, bridge) = phone_session_with_two_windows();
+    daemon.handle_switch_window(101, 0, 2_000).unwrap();
+    *bridge.restore_mode_ok.lock().unwrap() = false;
+    // A mode that cannot be restored must not keep the daemon from serving.
+    daemon.end_session_and_restore().unwrap();
+    let plan = daemon.ledger.lock().unwrap().build_recovery_plan().unwrap();
+    assert!(plan.iter().any(|step| matches!(
+        step, openuu_core::ledger::RecoveryStep::RestoreDisplayMode(mode) if mode.display_id == 1
+    )));
+    assert!(!plan.iter().any(|step| matches!(
+        step,
+        openuu_core::ledger::RecoveryStep::RetireVirtualDisplay { .. }
+    )));
+
+    *bridge.restore_mode_ok.lock().unwrap() = true;
+    daemon.end_session_and_restore().unwrap();
+    assert!(
+        daemon
+            .ledger
+            .lock()
+            .unwrap()
+            .build_recovery_plan()
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        bridge
+            .calls
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|call| *call == "retire_virtual_display:99")
+            .count(),
+        1
+    );
+}
+
+#[test]
+fn recovery_keeps_a_window_record_if_font_restoration_fails() {
+    let (mut daemon, bridge) = phone_session_with_two_windows();
+    daemon.handle_switch_window(101, 2, 2_000).unwrap();
+    *bridge.undo_font_ok.lock().unwrap() = false;
+    {
+        let mut ledger = daemon.ledger.lock().unwrap();
+        HostDaemon::run_startup_recovery(&mut ledger, bridge.as_ref()).unwrap();
+        assert!(ledger.build_recovery_plan().unwrap().iter().any(|step| matches!(
+            step,
+            openuu_core::ledger::RecoveryStep::RestoreWindowFrame(record) if record.window_id == 101
+        )));
+    }
+    *bridge.undo_font_ok.lock().unwrap() = true;
+    {
+        let mut ledger = daemon.ledger.lock().unwrap();
+        HostDaemon::run_startup_recovery(&mut ledger, bridge.as_ref()).unwrap();
+        assert!(ledger.build_recovery_plan().unwrap().is_empty());
+    }
+}
+
+#[test]
+fn recovery_does_not_repeat_font_undo_after_a_frame_failure() {
+    let (mut daemon, bridge) = phone_session_with_two_windows();
+    daemon.handle_switch_window(101, 2, 2_000).unwrap();
+    *bridge.restore_window_ok.lock().unwrap() = false;
+    {
+        let mut ledger = daemon.ledger.lock().unwrap();
+        HostDaemon::run_startup_recovery(&mut ledger, bridge.as_ref()).unwrap();
+    }
+    *bridge.restore_window_ok.lock().unwrap() = true;
+    daemon.list_window_summaries().unwrap();
+    let calls = bridge.calls.lock().unwrap();
+    assert_eq!(
+        calls
+            .iter()
+            .filter(|call| *call == "undo_font:500:101:-2")
+            .count(),
+        1
+    );
+    assert_eq!(
+        calls
+            .iter()
+            .filter(|call| *call == "restore_window:101")
+            .count(),
+        2
+    );
 }
 
 #[test]
@@ -311,6 +558,729 @@ fn authenticated_takeover_keeps_virtual_display_and_clears_old_input() {
             .unwrap()
             .iter()
             .any(|c| c.contains("pressed: false"))
+    );
+}
+
+#[test]
+fn rotating_a_connected_phone_preserves_the_relay_session() {
+    let store = LedgerStore::open_in_memory().unwrap();
+    let bridge = Arc::new(MockBridge::new(BridgePermissions {
+        screen_recording: true,
+        accessibility: true,
+        screen_locked: false,
+    }));
+    let mut daemon = HostDaemon::new(store, HostIdentity::generate(), bridge.clone());
+    let mut viewport = ViewportSpec {
+        width: 1320,
+        height: 2868,
+        scale: 3.0,
+        orientation: Orientation::Portrait,
+        virtual_display: true,
+    };
+    daemon
+        .handle_handshake(
+            "iphone-1".into(),
+            DevicePlatform::Ios,
+            viewport.clone(),
+            1_000,
+            true,
+        )
+        .unwrap();
+    daemon.session.on_ice_state(false, 1_100, true, true, true);
+
+    viewport.width = 2868;
+    viewport.height = 1320;
+    viewport.orientation = Orientation::Landscape;
+    let directive = daemon
+        .handle_handshake(
+            "iphone-1".into(),
+            DevicePlatform::Ios,
+            viewport,
+            2_000,
+            true,
+        )
+        .unwrap();
+    assert_eq!(directive, SessionDirective::Wait);
+    assert!(matches!(
+        daemon.session.state(),
+        SessionState::Active {
+            path: ConnectionPath::Relayed,
+            ..
+        }
+    ));
+    assert!(daemon.session.can_inject_input());
+    let calls = bridge.calls.lock().unwrap();
+    assert_eq!(
+        calls
+            .iter()
+            .filter(|c| c.starts_with("create_virtual_display:"))
+            .count(),
+        1
+    );
+    assert!(calls.iter().any(|c| c == "reshape_virtual_display:99:1140"));
+    assert!(calls.iter().any(|c| c == "reconfigure_media:99:2280x1050"));
+}
+
+#[test]
+fn app_catalog_and_launch_require_the_active_unlocked_controller() {
+    let store = LedgerStore::open_in_memory().unwrap();
+    let bridge = Arc::new(MockBridge::new(BridgePermissions {
+        screen_recording: true,
+        accessibility: true,
+        screen_locked: false,
+    }));
+    let mut daemon = HostDaemon::new(store, HostIdentity::generate(), bridge.clone());
+    assert!(matches!(
+        daemon.list_apps_for_controller("iphone-1"),
+        Err(DaemonError::Auth(_))
+    ));
+    let viewport = ViewportSpec {
+        width: 1320,
+        height: 2868,
+        scale: 3.0,
+        orientation: Orientation::Portrait,
+        virtual_display: true,
+    };
+    daemon
+        .handle_handshake(
+            "iphone-1".into(),
+            DevicePlatform::Ios,
+            viewport.clone(),
+            1_000,
+            true,
+        )
+        .unwrap();
+    daemon.session.on_ice_state(false, 1_100, true, false, true);
+
+    assert!(matches!(
+        daemon.launch_app_for_controller("other-device", "org.example.Safari"),
+        Err(DaemonError::Auth(_))
+    ));
+    assert!(
+        !bridge
+            .calls
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|c| c.starts_with("launch_app:"))
+    );
+    let apps = daemon.list_apps_for_controller("iphone-1").unwrap();
+    assert_eq!(apps[0].app_id, "org.example.Safari");
+    let pid = daemon
+        .launch_app_for_controller("iphone-1", &apps[0].app_id)
+        .unwrap();
+    let windows = daemon.list_windows_for_controller("iphone-1").unwrap();
+    assert_eq!(
+        windows
+            .iter()
+            .find(|window| window.pid == pid)
+            .map(|window| window.window_id),
+        Some(101)
+    );
+    daemon.handle_switch_window(101, 2, 2_000).unwrap();
+    assert!(
+        bridge
+            .calls
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|c| c == "move_window:500:101:99:2")
+    );
+
+    bridge.permissions.lock().unwrap().screen_locked = true;
+    assert!(matches!(
+        daemon.list_apps_for_controller("iphone-1"),
+        Err(DaemonError::SessionLocked)
+    ));
+    bridge.permissions.lock().unwrap().screen_locked = false;
+    daemon
+        .handle_handshake(
+            "ipad-2".into(),
+            DevicePlatform::IpadOs,
+            viewport,
+            2_000,
+            true,
+        )
+        .unwrap();
+    assert!(matches!(
+        daemon.launch_app_for_controller("iphone-1", "org.example.Safari"),
+        Err(DaemonError::Auth(_))
+    ));
+}
+
+fn phone_session_with_two_windows() -> (HostDaemon, Arc<MockBridge>) {
+    let store = LedgerStore::open_in_memory().unwrap();
+    let bridge = Arc::new(MockBridge::new(BridgePermissions {
+        screen_recording: true,
+        accessibility: true,
+        screen_locked: false,
+    }));
+    let mut second = bridge.windows.lock().unwrap()[0].clone();
+    second.window_id = 102;
+    second.pid = 600;
+    second.title = "Second".into();
+    bridge.windows.lock().unwrap().push(second);
+    let mut daemon = HostDaemon::new(store, HostIdentity::generate(), bridge.clone());
+    let viewport = ViewportSpec {
+        width: 1320,
+        height: 2868,
+        scale: 3.0,
+        orientation: Orientation::Portrait,
+        virtual_display: true,
+    };
+    daemon
+        .handle_handshake(
+            "iphone-1".into(),
+            DevicePlatform::Ios,
+            viewport,
+            1_000,
+            true,
+        )
+        .unwrap();
+    daemon.session.on_ice_state(false, 1_100, true, false, true);
+    (daemon, bridge)
+}
+
+#[test]
+fn window_capture_routes_input_only_to_the_selected_window() {
+    let store = LedgerStore::open_in_memory().unwrap();
+    let bridge = Arc::new(MockBridge::new(BridgePermissions {
+        screen_recording: true,
+        accessibility: true,
+        screen_locked: false,
+    }));
+    *bridge.window_capture.lock().unwrap() = true;
+    let mut second = bridge.windows.lock().unwrap()[0].clone();
+    second.window_id = 102;
+    second.pid = 600;
+    bridge.windows.lock().unwrap().push(second);
+    let mut daemon = HostDaemon::new(store, HostIdentity::generate(), bridge.clone());
+    let viewport = ViewportSpec {
+        width: 1320,
+        height: 2868,
+        scale: 3.0,
+        orientation: Orientation::Portrait,
+        virtual_display: true,
+    };
+    daemon
+        .handle_handshake("phone".into(), DevicePlatform::Ios, viewport, 1_000, true)
+        .unwrap();
+    daemon.session.on_ice_state(false, 1_100, true, false, true);
+    let pointer = PointerMessage::MouseMove { x: 0.25, y: 0.5 };
+    assert!(daemon.handle_pointer_message(&pointer).is_err());
+    assert_eq!(daemon.active_virtual_display, None);
+    assert!(
+        daemon
+            .ledger
+            .lock()
+            .unwrap()
+            .build_recovery_plan()
+            .unwrap()
+            .is_empty()
+    );
+
+    daemon.handle_switch_window(101, 0, 2_000).unwrap();
+    daemon.handle_pointer_message(&pointer).unwrap();
+    daemon
+        .handle_control_message(&ControlMessage::MouseButton {
+            x: 0.25,
+            y: 0.5,
+            button: MouseButtonKind::Left,
+            action: KeyAction::Down,
+        })
+        .unwrap();
+    assert!(bridge.calls.lock().unwrap().iter().any(|call| {
+        call == "window_input:500:101:Move { x: 16384.0, y: 32768.0, dragged_button: None }"
+    }));
+
+    *bridge.window_capture_ok.lock().unwrap() = false;
+    assert!(daemon.handle_switch_window(102, 0, 2_001).is_err());
+    assert!(bridge.calls.lock().unwrap().iter().any(|call| {
+        call.contains("window_input:500:101:Button") && call.contains("pressed: false")
+    }));
+    assert!(daemon.handle_pointer_message(&pointer).is_err());
+}
+
+#[test]
+fn minimum_window_width_expands_the_virtual_display_and_video() {
+    let (mut daemon, bridge) = phone_session_with_two_windows();
+    *bridge.minimum_window_size.lock().unwrap() = (900.0, 400.0);
+    let before = bridge.calls.lock().unwrap().len();
+
+    daemon.handle_switch_window(101, 2, 2_000).unwrap();
+
+    assert_eq!(daemon.active_rect.unwrap().width, 900.0);
+    let calls = bridge.calls.lock().unwrap();
+    assert_eq!(
+        &calls[before..],
+        [
+            "move_window:500:101:99:2",
+            "reshape_virtual_display:99:900",
+            "reconfigure_media:99:1800x3910",
+            "move_window:500:101:99:0",
+        ]
+    );
+}
+
+#[test]
+fn failed_virtual_display_reshape_blocks_input_until_bounds_are_restored() {
+    for rotate in [true, false] {
+        let (mut daemon, bridge) = phone_session_with_two_windows();
+        let pointer = PointerMessage::MouseMove { x: 0.5, y: 0.5 };
+        daemon.handle_pointer_message(&pointer).unwrap();
+        let injected_before = bridge
+            .calls
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|call| call.starts_with("inject:"))
+            .count();
+        assert_eq!(injected_before, 1);
+        *bridge.reshape_ok.lock().unwrap() = false;
+        let viewport = ViewportSpec {
+            width: 2868,
+            height: 1320,
+            scale: 3.0,
+            orientation: Orientation::Landscape,
+            virtual_display: true,
+        };
+
+        let result = if rotate {
+            daemon
+                .handle_handshake(
+                    "iphone-1".into(),
+                    DevicePlatform::Ios,
+                    viewport.clone(),
+                    2_000,
+                    true,
+                )
+                .map(|_| ())
+        } else {
+            *bridge.minimum_window_size.lock().unwrap() = (900.0, 400.0);
+            daemon.handle_switch_window(101, 0, 2_000)
+        };
+        assert!(result.is_err());
+        assert!(daemon.active_rect.is_none());
+        assert!(daemon.handle_switch_window(102, 0, 2_001).is_err());
+        assert!(daemon.active_rect.is_none());
+        assert!(daemon.handle_pointer_message(&pointer).is_err());
+        assert!(
+            daemon
+                .handle_control_message(&ControlMessage::MouseButton {
+                    x: 0.5,
+                    y: 0.5,
+                    button: MouseButtonKind::Left,
+                    action: KeyAction::Down,
+                })
+                .is_err()
+        );
+        assert_eq!(
+            bridge
+                .calls
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|call| call.starts_with("inject:"))
+                .count(),
+            injected_before
+        );
+
+        *bridge.reshape_ok.lock().unwrap() = true;
+        daemon
+            .handle_handshake(
+                "iphone-1".into(),
+                DevicePlatform::Ios,
+                viewport,
+                2_001,
+                true,
+            )
+            .unwrap();
+        daemon.handle_pointer_message(&pointer).unwrap();
+        assert_eq!(
+            bridge
+                .calls
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|call| call.starts_with("inject:"))
+                .count(),
+            injected_before + 1
+        );
+    }
+}
+
+#[test]
+fn failed_move_rolls_back_only_a_known_unsent_font_adjustment() {
+    use openuu_core::ledger::RecoveryStep;
+
+    let (mut daemon, bridge) = phone_session_with_two_windows();
+    daemon.handle_switch_window(101, 2, 2_000).unwrap();
+    *bridge.move_ok.lock().unwrap() = false;
+    assert!(daemon.handle_switch_window(101, -1, 2_001).is_err());
+    let plan = daemon.ledger.lock().unwrap().build_recovery_plan().unwrap();
+    assert!(plan.iter().any(|step| matches!(
+        step,
+        RecoveryStep::UndoFontDelta {
+            pid: 500,
+            window_id: 101,
+            steps: -2,
+        }
+    )));
+
+    *bridge.move_error.lock().unwrap() = true;
+    assert!(daemon.handle_switch_window(101, -1, 2_002).is_err());
+    let plan = daemon.ledger.lock().unwrap().build_recovery_plan().unwrap();
+    assert!(plan.iter().any(|step| matches!(
+        step,
+        RecoveryStep::UndoFontDelta {
+            pid: 500,
+            window_id: 101,
+            steps: -1,
+        }
+    )));
+}
+
+#[test]
+fn rotating_a_phone_refits_the_selected_window() {
+    let (mut daemon, bridge) = phone_session_with_two_windows();
+    daemon.handle_switch_window(101, 2, 2_000).unwrap();
+    let before = bridge.calls.lock().unwrap().len();
+    let viewport = ViewportSpec {
+        width: 2868,
+        height: 1320,
+        scale: 3.0,
+        orientation: Orientation::Landscape,
+        virtual_display: true,
+    };
+
+    daemon
+        .handle_handshake(
+            "iphone-1".into(),
+            DevicePlatform::Ios,
+            viewport,
+            2_001,
+            true,
+        )
+        .unwrap();
+
+    let calls = bridge.calls.lock().unwrap();
+    assert_eq!(
+        &calls[before..],
+        [
+            "reshape_virtual_display:99:1140",
+            "reconfigure_media:99:2280x1050",
+            "move_window:500:101:99:0",
+        ]
+    );
+    let windows = bridge.windows.lock().unwrap();
+    assert!(
+        windows
+            .iter()
+            .any(|window| window.window_id == 101 && window.is_on_virtual_display)
+    );
+}
+
+#[test]
+fn window_larger_than_all_virtual_modes_returns_an_error() {
+    let (mut daemon, bridge) = phone_session_with_two_windows();
+    *bridge.minimum_window_size.lock().unwrap() = (2_000.0, 400.0);
+
+    assert!(daemon.handle_switch_window(101, 0, 2_000).is_err());
+    assert!(daemon.ledger.lock().unwrap().build_recovery_plan().unwrap().iter().any(|step| matches!(
+        step,
+        openuu_core::ledger::RecoveryStep::RestoreWindowFrame(record) if record.window_id == 101
+    )));
+}
+
+#[test]
+fn delayed_disconnect_from_a_replaced_peer_does_not_end_the_current_session() {
+    let (mut daemon, bridge) = phone_session_with_two_windows();
+    let old_peer = daemon.begin_peer();
+    let current_peer = daemon.begin_peer();
+    let before = bridge.calls.lock().unwrap().len();
+
+    daemon.on_peer_disconnected_for(old_peer, 2_000).unwrap();
+    assert!(daemon.session.can_inject_input());
+    assert_eq!(bridge.calls.lock().unwrap().len(), before);
+
+    daemon
+        .on_peer_disconnected_for(current_peer, 2_001)
+        .unwrap();
+    assert!(matches!(
+        daemon.session.state(),
+        SessionState::GracePeriod { .. }
+    ));
+}
+
+#[test]
+fn physical_viewport_handshake_restores_the_previous_virtual_display() {
+    let (mut daemon, bridge) = phone_session_with_two_windows();
+    daemon.handle_switch_window(101, 0, 2_000).unwrap();
+    let viewport = ViewportSpec {
+        width: 1320,
+        height: 2868,
+        scale: 3.0,
+        orientation: Orientation::Portrait,
+        virtual_display: false,
+    };
+    let before = bridge.calls.lock().unwrap().len();
+
+    let directive = daemon
+        .handle_handshake(
+            "iphone-1".into(),
+            DevicePlatform::Ios,
+            viewport,
+            2_001,
+            true,
+        )
+        .unwrap();
+
+    assert_eq!(directive, SessionDirective::Wait);
+    assert_eq!(daemon.active_controller_id.as_deref(), Some("iphone-1"));
+    assert!(daemon.session.can_inject_input());
+    assert_eq!(daemon.active_virtual_display, None);
+    let calls = bridge.calls.lock().unwrap();
+    assert!(
+        calls[before..]
+            .iter()
+            .any(|call| call == "restore_window:101")
+    );
+    assert!(
+        calls[before..]
+            .iter()
+            .any(|call| call == "start_media:0:5120x2880")
+    );
+}
+
+#[test]
+fn switching_to_physical_display_keeps_the_controller_and_restarts_media() {
+    let (mut daemon, bridge) = phone_session_with_two_windows();
+    daemon.handle_switch_window(101, 0, 2_000).unwrap();
+    let before = bridge.calls.lock().unwrap().len();
+
+    daemon
+        .handle_control_message(&ControlMessage::RestorePhysicalDisplay { display_id: None })
+        .unwrap();
+
+    assert_eq!(daemon.active_controller_id.as_deref(), Some("iphone-1"));
+    assert!(daemon.session.can_inject_input());
+    assert_eq!(daemon.active_virtual_display, None);
+    assert_eq!(daemon.active_rect.unwrap().width, 2560.0);
+    assert_eq!(
+        daemon
+            .launch_app_for_controller("iphone-1", "org.example.Safari")
+            .unwrap(),
+        500
+    );
+    let calls = bridge.calls.lock().unwrap();
+    let new_calls = &calls[before..];
+    assert!(new_calls.iter().any(|call| call == "stop_media"));
+    assert!(new_calls.iter().any(|call| call == "restore_window:101"));
+    assert!(
+        new_calls
+            .iter()
+            .any(|call| call == "retire_virtual_display:99")
+    );
+    assert!(
+        new_calls
+            .iter()
+            .any(|call| call == "start_media:0:5120x2880")
+    );
+}
+
+#[test]
+fn switching_from_physical_screen_recreates_virtual_display_with_latest_viewport() {
+    let (mut daemon, bridge) = phone_session_with_two_windows();
+    daemon
+        .handle_control_message(&ControlMessage::RestorePhysicalDisplay { display_id: None })
+        .unwrap();
+    let viewport = ViewportSpec {
+        width: 2868,
+        height: 1320,
+        scale: 3.0,
+        orientation: Orientation::Landscape,
+        virtual_display: false,
+    };
+    daemon
+        .handle_handshake(
+            "iphone-1".into(),
+            DevicePlatform::Ios,
+            viewport,
+            2_000,
+            true,
+        )
+        .unwrap();
+    assert_eq!(daemon.active_virtual_display, None);
+    let before = bridge.calls.lock().unwrap().len();
+
+    daemon.handle_switch_window(101, 0, 2_001).unwrap();
+
+    assert_eq!(daemon.active_virtual_display, Some(99));
+    assert!(daemon.session.can_inject_input());
+    assert!(
+        bridge
+            .windows
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|w| w.window_id == 101 && w.is_on_virtual_display)
+    );
+    let calls = bridge.calls.lock().unwrap();
+    assert!(
+        calls[before..]
+            .iter()
+            .any(|call| call == "create_virtual_display:1140")
+    );
+    assert!(
+        calls[before..]
+            .iter()
+            .any(|call| call == "move_window:500:101:99:0")
+    );
+}
+
+#[test]
+fn switching_windows_restores_the_previous_window_before_moving_the_next() {
+    let (mut daemon, bridge) = phone_session_with_two_windows();
+    daemon.handle_switch_window(101, 2, 2_000).unwrap();
+    let before = bridge.calls.lock().unwrap().len();
+    daemon.handle_switch_window(102, 2, 2_001).unwrap();
+    let calls = bridge.calls.lock().unwrap();
+    assert_eq!(
+        &calls[before..],
+        [
+            "restore_window:101",
+            "undo_font:500:101:-2",
+            "move_window:600:102:99:2"
+        ]
+    );
+    let plan = daemon.ledger.lock().unwrap().build_recovery_plan().unwrap();
+    assert!(!plan.iter().any(|step| matches!(step, openuu_core::ledger::RecoveryStep::RestoreWindowFrame(record) if record.window_id == 101)));
+    assert!(plan.iter().any(|step| matches!(step, openuu_core::ledger::RecoveryStep::RestoreWindowFrame(record) if record.window_id == 102)));
+}
+
+#[test]
+fn switching_continues_if_the_previous_window_cannot_be_restored() {
+    let (mut daemon, bridge) = phone_session_with_two_windows();
+    daemon.handle_switch_window(101, 2, 2_000).unwrap();
+    *bridge.restore_window_ok.lock().unwrap() = false;
+    let before = bridge.calls.lock().unwrap().len();
+    // A window that cannot be moved back (a hung app) must not block the
+    // switch: the user would be unable to select any window at all.
+    daemon.handle_switch_window(102, 2, 2_001).unwrap();
+    let calls = bridge.calls.lock().unwrap();
+    assert_eq!(calls[before], "restore_window:101");
+    assert!(
+        calls.iter().any(|call| *call == "move_window:600:102:99:2"),
+        "the requested window must still be moved onto the virtual display"
+    );
+    // The window that could not be restored stays on record, so it is
+    // restored on a later pass.
+    let plan = daemon.ledger.lock().unwrap().build_recovery_plan().unwrap();
+    assert!(plan.iter().any(|step| matches!(step, openuu_core::ledger::RecoveryStep::RestoreWindowFrame(record) if record.window_id == 101)));
+}
+
+#[test]
+fn hidden_window_restoration_is_retried_after_a_temporary_failure() {
+    let (mut daemon, bridge) = phone_session_with_two_windows();
+    daemon.handle_switch_window(101, 2, 2_000).unwrap();
+    let mut reopened = bridge.windows.lock().unwrap()[0].clone();
+    bridge
+        .windows
+        .lock()
+        .unwrap()
+        .retain(|window| window.window_id != 101);
+    daemon.handle_switch_window(102, 2, 2_001).unwrap();
+
+    reopened.width = 540.0;
+    reopened.height = 1140.0;
+    bridge.windows.lock().unwrap().push(reopened);
+    *bridge.restore_window_ok.lock().unwrap() = false;
+    daemon.list_window_summaries().unwrap();
+    *bridge.restore_window_ok.lock().unwrap() = true;
+    daemon.list_window_summaries().unwrap();
+
+    let calls = bridge.calls.lock().unwrap();
+    assert_eq!(
+        calls
+            .iter()
+            .filter(|call| *call == "restore_window:101")
+            .count(),
+        2
+    );
+    assert_eq!(
+        calls
+            .iter()
+            .filter(|call| *call == "undo_font:500:101:-2")
+            .count(),
+        1
+    );
+}
+
+#[test]
+fn a_same_size_window_does_not_claim_another_windows_deferred_restore() {
+    let (mut daemon, bridge) = phone_session_with_two_windows();
+    daemon.handle_switch_window(101, 2, 2_000).unwrap();
+    let mut other = bridge.windows.lock().unwrap()[0].clone();
+    other.window_id = 103;
+    bridge
+        .windows
+        .lock()
+        .unwrap()
+        .retain(|window| window.window_id != 101);
+    daemon.handle_switch_window(102, 2, 2_001).unwrap();
+    let before = bridge.calls.lock().unwrap().len();
+    bridge.windows.lock().unwrap().push(other);
+
+    daemon.list_window_summaries().unwrap();
+
+    let calls = bridge.calls.lock().unwrap();
+    assert!(
+        !calls[before..]
+            .iter()
+            .any(|call| call == "restore_window:103")
+    );
+    assert!(
+        !calls[before..]
+            .iter()
+            .any(|call| call == "undo_font:500:103:-2")
+    );
+}
+
+#[test]
+fn reused_window_ids_do_not_overwrite_another_process_recovery_record() {
+    let (mut daemon, bridge) = phone_session_with_two_windows();
+    daemon.handle_switch_window(101, 2, 2_000).unwrap();
+    bridge
+        .windows
+        .lock()
+        .unwrap()
+        .retain(|window| window.window_id != 101);
+    daemon.handle_switch_window(102, 0, 2_001).unwrap();
+
+    let mut replacement = bridge.windows.lock().unwrap()[0].clone();
+    replacement.window_id = 101;
+    replacement.pid = 700;
+    bridge.windows.lock().unwrap().push(replacement);
+    daemon.handle_switch_window(101, 1, 2_002).unwrap();
+    bridge
+        .windows
+        .lock()
+        .unwrap()
+        .retain(|window| window.window_id != 101);
+    daemon.handle_switch_window(102, 0, 2_003).unwrap();
+
+    let ledger = daemon.ledger.lock().unwrap();
+    assert!(
+        ledger
+            .find_deferred_window_by_identity(500, 101)
+            .unwrap()
+            .is_some()
+    );
+    assert!(
+        ledger
+            .find_deferred_window_by_identity(700, 101)
+            .unwrap()
+            .is_some()
     );
 }
 
@@ -459,6 +1429,21 @@ async fn signaling_loop_enforces_challenge_auth_ice_and_revocation() {
     use webrtc::ice_transport::ice_candidate::RTCIceCandidateInit;
     use webrtc::peer_connection::configuration::RTCConfiguration;
     use webrtc::peer_connection::sdp::session_description::RTCSessionDescription;
+
+    async fn receive_control(rx: &mut tokio::sync::mpsc::Receiver<String>) -> ControlMessage {
+        tokio::time::timeout(std::time::Duration::from_secs(4), async {
+            loop {
+                let raw = rx.recv().await.expect("control channel closed");
+                let message: ControlMessage =
+                    serde_json::from_str(&raw).expect("invalid control message");
+                if !matches!(&message, ControlMessage::PathReport { .. }) {
+                    return message;
+                }
+            }
+        })
+        .await
+        .expect("timed out waiting for control response")
+    }
 
     let test_db = openuu_server::testsupport::TestDatabase::new().await;
     let cfg = SignalConfig {
@@ -758,13 +1743,61 @@ async fn signaling_loop_enforces_challenge_auth_ice_and_revocation() {
         .await
         .unwrap();
 
-    let win_list_txt = tokio::time::timeout(std::time::Duration::from_secs(4), msg_rx.recv())
-        .await
-        .unwrap()
-        .unwrap();
+    let win_list = receive_control(&mut msg_rx).await;
     assert!(matches!(
-        serde_json::from_str::<ControlMessage>(&win_list_txt).unwrap(),
-        ControlMessage::WindowList { windows } if windows.len() == 1
+        win_list,
+        ControlMessage::WindowList { windows, .. } if windows.len() == 1
+    ));
+
+    ctrl_dc
+        .send(
+            &serde_json::to_vec(&ControlMessage::RequestApps { request_id: 7 })
+                .unwrap()
+                .into(),
+        )
+        .await
+        .unwrap();
+    let apps = receive_control(&mut msg_rx).await;
+    assert!(matches!(
+        apps,
+        ControlMessage::AppList { request_id: 7, apps, done: true, error: None }
+            if apps.len() == 1 && apps[0].app_id == "org.example.Safari"
+    ));
+
+    ctrl_dc
+        .send(
+            &serde_json::to_vec(&ControlMessage::LaunchApp {
+                request_id: 8,
+                app_id: "org.example.Safari".into(),
+            })
+            .unwrap()
+            .into(),
+        )
+        .await
+        .unwrap();
+    let launched = receive_control(&mut msg_rx).await;
+    assert!(matches!(
+        launched,
+        ControlMessage::AppLaunchResult {
+            request_id: 8,
+            pid: Some(500),
+            error: None,
+            ..
+        }
+    ));
+
+    ctrl_dc
+        .send(
+            &serde_json::to_vec(&ControlMessage::RequestWindows)
+                .unwrap()
+                .into(),
+        )
+        .await
+        .unwrap();
+    let refreshed = receive_control(&mut msg_rx).await;
+    assert!(matches!(
+        refreshed,
+        ControlMessage::WindowList { windows, .. } if windows.iter().any(|window| window.pid == 500)
     ));
 
     // Verify both H.264 video and Opus audio RTP packets arrive over the peer connection.
@@ -904,6 +1937,21 @@ async fn control_socket_bind_account_persists_binding_and_blocks_legacy_pairing(
     tokio::time::sleep(std::time::Duration::from_millis(50)).await;
 
     let mut stream = UnixStream::connect(&sock_path).await.unwrap();
+
+    // Framing (shared by the Unix and Windows transports): one reply line per
+    // request line; a malformed line yields an {"error":...} reply on the same
+    // connection, which must stay usable for well-formed requests afterwards.
+    stream.write_all(b"not-json\n").await.unwrap();
+    let mut error_reply = String::new();
+    BufReader::new(&mut stream)
+        .read_line(&mut error_reply)
+        .await
+        .unwrap();
+    assert!(
+        error_reply.contains("\"error\""),
+        "malformed line must get an Error reply, got {error_reply:?}"
+    );
+
     async fn rpc(stream: &mut UnixStream, req: &ControlSocketRequest) -> ControlSocketResponse {
         let mut line = serde_json::to_string(req).unwrap();
         line.push('\n');

@@ -1746,7 +1746,7 @@ pub async fn list_devices(State(state): State<AppState>, headers: HeaderMap) -> 
         Ok(s) => s,
         Err(resp) => return resp,
     };
-    let devices = match state.build_directory_summaries(&session.owner_id).await {
+    let mut devices = match state.build_directory_summaries(&session.owner_id).await {
         Ok(d) => d,
         Err(e) => {
             return json_err(
@@ -1756,6 +1756,7 @@ pub async fn list_devices(State(state): State<AppState>, headers: HeaderMap) -> 
             );
         }
     };
+    crate::filter_supported_devices(&mut devices, crate::supports_windows_platform(&headers));
     let snapshot = match state.storage.start_revocation(&session.owner_id, 0).await {
         Ok(snapshot) => snapshot,
         Err(e) => {

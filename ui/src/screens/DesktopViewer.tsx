@@ -1,8 +1,11 @@
 import { nativeComponent, Text, View } from "nsh";
+import { WindowDrawer } from "../components/WindowDrawer";
 import {
   activeHostName,
+  activeHostPlatform,
   activeSession,
   audioEnabled,
+  drawerOpen,
   endControlSession,
   selectedDisplay,
   sessionStats,
@@ -61,22 +64,45 @@ export function DesktopViewer() {
         </View>
 
         <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 8 }}>
+          {() => activeHostPlatform() === "windows" ? null : (
+            <View
+              role="button"
+              onPress={() => {
+                const order: Array<"main" | "secondary" | "virtual"> = ["main", "secondary", "virtual"];
+                const next = order[(order.indexOf(selectedDisplay()) + 1) % order.length];
+                selectedDisplay.set(next);
+                activeSession()?.connect(
+                  JSON.stringify({
+                    width: 2560,
+                    height: 1440,
+                    scale: 2.0,
+                    orientation: "landscape",
+                    virtual_display: next === "virtual",
+                  }),
+                );
+              }}
+              style={{
+                paddingHorizontal: 10,
+                paddingVertical: 6,
+                borderRadius: 8,
+                backgroundColor: "rgba(255, 255, 255, 0.12)",
+              }}
+            >
+              <Text style={{ color: "#ffffff", fontSize: 12, fontWeight: "600" }}>
+                {() =>
+                  selectedDisplay() === "main"
+                    ? "主显示器"
+                    : selectedDisplay() === "secondary"
+                      ? "副显示器"
+                      : "虚拟显示器"
+                }
+              </Text>
+            </View>
+          )}
+
           <View
             role="button"
-            onPress={() => {
-              const order: Array<"main" | "secondary" | "virtual"> = ["main", "secondary", "virtual"];
-              const next = order[(order.indexOf(selectedDisplay()) + 1) % order.length];
-              selectedDisplay.set(next);
-              activeSession()?.connect(
-                JSON.stringify({
-                  width: 2560,
-                  height: 1440,
-                  scale: 2.0,
-                  orientation: "landscape",
-                  virtual_display: next === "virtual",
-                }),
-              );
-            }}
+            onPress={() => drawerOpen.set(!drawerOpen())}
             style={{
               paddingHorizontal: 10,
               paddingVertical: 6,
@@ -84,15 +110,7 @@ export function DesktopViewer() {
               backgroundColor: "rgba(255, 255, 255, 0.12)",
             }}
           >
-            <Text style={{ color: "#ffffff", fontSize: 12, fontWeight: "600" }}>
-              {() =>
-                selectedDisplay() === "main"
-                  ? "主显示器"
-                  : selectedDisplay() === "secondary"
-                    ? "副显示器"
-                    : "虚拟显示器"
-              }
-            </Text>
+            <Text style={{ color: "#ffffff", fontSize: 12, fontWeight: "600" }}>窗口与应用</Text>
           </View>
 
           <View
@@ -145,6 +163,7 @@ export function DesktopViewer() {
       </View>
 
       <OpenuuVideo streamId={streamId} style={{ flex: 1 }} />
+      {() => (drawerOpen() ? <WindowDrawer /> : null)}
     </View>
   );
 }

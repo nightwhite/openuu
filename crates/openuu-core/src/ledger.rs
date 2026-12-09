@@ -1,4 +1,3 @@
-use std::collections::BTreeSet;
 use std::path::Path;
 
 use base64::Engine as _;
@@ -118,6 +117,7 @@ fn platform_to_str(p: DevicePlatform) -> &'static str {
         DevicePlatform::IpadOs => "ipad_os",
         DevicePlatform::Android => "android",
         DevicePlatform::MacOs => "mac_os",
+        DevicePlatform::Windows => "windows",
     }
 }
 
@@ -127,6 +127,7 @@ fn platform_from_str(s: &str) -> Result<DevicePlatform, LedgerError> {
         "ipad_os" => Ok(DevicePlatform::IpadOs),
         "android" => Ok(DevicePlatform::Android),
         "mac_os" => Ok(DevicePlatform::MacOs),
+        "windows" => Ok(DevicePlatform::Windows),
         other => Err(LedgerError::InvalidPlatform(other.to_string())),
     }
 }
@@ -200,6 +201,12 @@ impl LedgerStore {
                 mode_json TEXT NOT NULL,
                 saved_at INT NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS virtual_display_recovery (
+                display_id INT PRIMARY KEY,
+                retired INT NOT NULL DEFAULT 0
+            );
+            INSERT OR IGNORE INTO virtual_display_recovery (display_id)
+                SELECT DISTINCT screen_id FROM placed_windows;
             CREATE TABLE IF NOT EXISTS deferred_windows (
                 id TEXT PRIMARY KEY,
                 screen_id INT NOT NULL,
@@ -403,6 +410,10 @@ impl LedgerStore {
         modes: &[SavedDisplayModeRecord],
     ) -> Result<(), LedgerError> {
         let tx = self.conn.transaction()?;
+        tx.execute(
+            "INSERT OR IGNORE INTO virtual_display_recovery (display_id) VALUES (?1)",
+            params![screen_id],
+        )?;
         for mode in modes {
             tx.execute(
                 "INSERT INTO saved_display_modes (display_id, mode_json, saved_at)
@@ -438,6 +449,44 @@ impl LedgerStore {
         Ok(())
     }
 
+    pub fn record_virtual_display(&mut self, display_id: u32) -> Result<(), LedgerError> {
+        self.conn.execute(
+            "INSERT INTO virtual_display_recovery (display_id, retired) VALUES (?1, 0)
+             ON CONFLICT(display_id) DO UPDATE SET retired = 0",
+            params![display_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn ensure_virtual_display_tracked(&mut self, display_id: u32) -> Result<(), LedgerError> {
+        self.conn.execute(
+            "INSERT OR IGNORE INTO virtual_display_recovery (display_id) VALUES (?1)",
+            params![display_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn mark_virtual_display_retired(&mut self, display_id: u32) -> Result<(), LedgerError> {
+        self.conn.execute(
+            "UPDATE virtual_display_recovery SET retired = 1 WHERE display_id = ?1",
+            params![display_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn adjust_window_font_delta(&mut self, id: &str, delta: i32) -> Result<(), LedgerError> {
+        let updated = self.conn.execute(
+            "UPDATE placed_windows SET font_delta = font_delta + ?1 WHERE id = ?2",
+            params![delta, id],
+        )?;
+        if updated != 1 {
+            return Err(LedgerError::InvalidData(format!(
+                "missing placed window {id}"
+            )));
+        }
+        Ok(())
+    }
+
     pub fn build_recovery_plan(&self) -> Result<Vec<RecoveryStep>, LedgerError> {
         let mut stmt = self.conn.prepare(
             "SELECT id, screen_id, pid, window_id, orig_x, orig_y, orig_w, orig_h, was_fullscreen, was_minimized, font_delta, updated_at
@@ -462,11 +511,8 @@ impl LedgerStore {
         })?;
 
         let mut windows = Vec::new();
-        let mut screen_ids = BTreeSet::new();
         for row in rows {
-            let rec = row?;
-            screen_ids.insert(rec.screen_id);
-            windows.push(rec);
+            windows.push(row?);
         }
 
         let mut steps = Vec::new();
@@ -497,8 +543,14 @@ impl LedgerStore {
             steps.push(RecoveryStep::RestoreDisplayMode(mode?));
         }
 
-        for screen_id in screen_ids {
-            steps.push(RecoveryStep::RetireVirtualDisplay { screen_id });
+        let mut display_stmt = self.conn.prepare(
+            "SELECT display_id FROM virtual_display_recovery WHERE retired = 0 ORDER BY display_id",
+        )?;
+        let display_ids = display_stmt.query_map([], |row| row.get::<_, u32>(0))?;
+        for display_id in display_ids {
+            steps.push(RecoveryStep::RetireVirtualDisplay {
+                screen_id: display_id?,
+            });
         }
 
         Ok(steps)
@@ -552,8 +604,8 @@ impl LedgerStore {
         Ok(())
     }
 
-    pub fn take_matching_deferred_window(
-        &mut self,
+    pub fn find_matching_deferred_window(
+        &self,
         pid: i32,
         width: f64,
         height: f64,
@@ -585,11 +637,61 @@ impl LedgerStore {
                 },
             )
             .optional()?;
-        if let Some(rec) = &found {
-            self.conn.execute(
-                "DELETE FROM deferred_windows WHERE id = ?1",
-                params![rec.id],
-            )?;
+        Ok(found)
+    }
+
+    /// The deferred record of one window, matched by its owner process and its
+    /// window id.
+    ///
+    /// The window id is what makes the match exact: a window id can be reused
+    /// by another process, and restoring that other window's frame would move
+    /// a window the user never placed. A window that was closed and reopened
+    /// comes back with a new id and is therefore not restored; matching by
+    /// size instead would restore the wrong window when two windows of the
+    /// same application have the same size.
+    pub fn find_deferred_window_by_identity(
+        &self,
+        pid: i32,
+        window_id: u32,
+    ) -> Result<Option<PlacedWindowRecord>, LedgerError> {
+        let found = self.conn.query_row(
+            "SELECT id, screen_id, pid, window_id, orig_x, orig_y, orig_w, orig_h, was_fullscreen, was_minimized, font_delta, deferred_at
+             FROM deferred_windows WHERE pid = ?1 AND window_id = ?2
+             ORDER BY deferred_at DESC LIMIT 1",
+            params![pid, window_id as i64],
+            |row| Ok(PlacedWindowRecord {
+                id: row.get(0)?,
+                screen_id: row.get(1)?,
+                pid: row.get(2)?,
+                window_id: row.get(3)?,
+                orig_x: row.get(4)?,
+                orig_y: row.get(5)?,
+                orig_w: row.get(6)?,
+                orig_h: row.get(7)?,
+                was_fullscreen: row.get::<_, i64>(8)? != 0,
+                was_minimized: row.get::<_, i64>(9)? != 0,
+                font_delta: row.get(10)?,
+                updated_at: row.get(11)?,
+            }),
+        ).optional()?;
+        Ok(found)
+    }
+
+    pub fn mark_deferred_window_restored(&mut self, id: &str) -> Result<(), LedgerError> {
+        self.conn
+            .execute("DELETE FROM deferred_windows WHERE id = ?1", params![id])?;
+        Ok(())
+    }
+
+    pub fn take_matching_deferred_window(
+        &mut self,
+        pid: i32,
+        width: f64,
+        height: f64,
+    ) -> Result<Option<PlacedWindowRecord>, LedgerError> {
+        let found = self.find_matching_deferred_window(pid, width, height)?;
+        if let Some(record) = &found {
+            self.mark_deferred_window_restored(&record.id)?;
         }
         Ok(found)
     }
@@ -784,6 +886,22 @@ mod tests {
     }
 
     #[test]
+    fn persists_windows_trusted_device_platform() {
+        let mut store = LedgerStore::open_in_memory().unwrap();
+        let device = TrustedDeviceRecord {
+            device_id: "windows-1".into(),
+            name: "Windows PC".into(),
+            platform: DevicePlatform::Windows,
+            pubkey_pem: vec![1, 2, 3],
+            created_at: 1000,
+            last_seen_at: 1005,
+            revoked: false,
+        };
+        store.upsert_trusted_device(&device).unwrap();
+        assert_eq!(store.list_trusted_devices().unwrap(), vec![device]);
+    }
+
+    #[test]
     fn persists_virtual_screen_profiles_and_saved_display_modes() {
         let mut store = LedgerStore::open_in_memory().unwrap();
         let profile = VirtualScreenProfileRecord {
@@ -869,6 +987,7 @@ mod tests {
         store.mark_window_restored("w1").unwrap();
         store.mark_window_restored("w2").unwrap();
         store.clear_saved_display_mode(1).unwrap();
+        store.mark_virtual_display_retired(99).unwrap();
         assert!(store.build_recovery_plan().unwrap().is_empty());
 
         // Second placement on existing id must NOT clobber original physical frame;
@@ -931,6 +1050,47 @@ mod tests {
             .unwrap()
             .expect("matching reopened window must dequeue from deferred_windows");
         assert_eq!(restored.orig_x, 10.0);
+    }
+
+    #[test]
+    fn virtual_displays_remain_tracked_until_retired_and_can_be_reused() {
+        let mut store = LedgerStore::open_in_memory().unwrap();
+        store.record_virtual_display(99).unwrap();
+        assert_eq!(
+            store.build_recovery_plan().unwrap(),
+            vec![RecoveryStep::RetireVirtualDisplay { screen_id: 99 },]
+        );
+        let window = PlacedWindowRecord {
+            id: "w1".into(),
+            screen_id: 99,
+            pid: 1,
+            window_id: 2,
+            orig_x: 0.0,
+            orig_y: 0.0,
+            orig_w: 100.0,
+            orig_h: 100.0,
+            was_fullscreen: false,
+            was_minimized: false,
+            font_delta: 0,
+            updated_at: 1,
+        };
+        store
+            .record_window_placement_atomic(99, &window, &[])
+            .unwrap();
+        store.mark_virtual_display_retired(99).unwrap();
+        let mut store = LedgerStore::init(store.conn).unwrap();
+        assert_eq!(
+            store.build_recovery_plan().unwrap(),
+            vec![RecoveryStep::RestoreWindowFrame(window.clone()),]
+        );
+        store.record_virtual_display(99).unwrap();
+        assert_eq!(
+            store.build_recovery_plan().unwrap(),
+            vec![
+                RecoveryStep::RestoreWindowFrame(window),
+                RecoveryStep::RetireVirtualDisplay { screen_id: 99 },
+            ]
+        );
     }
 
     #[test]

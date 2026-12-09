@@ -44,7 +44,7 @@ def main() -> int:
 
     jobs = ci["jobs"]
     phase_a = {"rust-core", "ui-and-nsh-ext", "signal-container"}
-    phase_b = {"macos-app", "ios-app", "android-app"}
+    phase_b = {"macos-app", "ios-app", "android-app", "windows-catalog"}
     for name in phase_a | phase_b | {"ci-gate"}:
         assert name in jobs, f"Missing job '{name}' in ci.yml"
 
@@ -88,6 +88,12 @@ def main() -> int:
 
     assert "scripts/tests/verify_runner_test.sh" in job_scripts(jobs["rust-core"])
     assert "scripts/start-test-postgres-macos.sh" in job_scripts(jobs["macos-app"])
+    windows_steps = job_scripts(jobs["windows-catalog"])
+    assert "bridges/windows-host/Cargo.toml --locked" in windows_steps
+    assert "bridges/windows-host/captures/Cargo.toml --locked" in windows_steps
+    assert "crates/openuu-nsh-ext/Cargo.toml --locked --lib" in windows_steps, (
+        "the Windows-only code of the native extension must be compiled on Windows"
+    )
 
     for lint_job in ("ui-and-nsh-ext", "macos-app"):
         steps = jobs[lint_job]["steps"]

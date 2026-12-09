@@ -26,6 +26,7 @@ export interface HostItem {
   targetHostCertJson?: string;
   knownRevocationSeq?: number;
   requiresAccountCert?: boolean;
+  targetPlatform?: string;
 }
 
 export interface WindowEntry {
@@ -34,6 +35,28 @@ export interface WindowEntry {
   app_name: string;
   title: string;
   is_on_virtual_display: boolean;
+}
+
+export interface RemoteAppEntry {
+  app_id: string;
+  name: string;
+  running: boolean;
+}
+
+export type AppListPhase = "idle" | "loading" | "ready" | "error";
+
+export interface AppListState {
+  phase: AppListPhase;
+  message: string | null;
+}
+
+export type AppLaunchPhase = "launching" | "confirming" | "error";
+
+export interface AppLaunchStatus {
+  appId: string;
+  appName: string;
+  phase: AppLaunchPhase;
+  message: string | null;
 }
 
 export interface SessionStats {
@@ -111,12 +134,21 @@ export const activeHostName = signal<string>(
 export const activeHostId = signal<string>(
   typeof params.hostId === "string" ? params.hostId : "mac-studio",
 );
+export const activeHostPlatform = signal<string>(
+  typeof params.hostPlatform === "string" ? params.hostPlatform : "mac_os",
+);
 export const activeSession = signal<SessionBridge | null>(
   params.initialScreen === "control" ? openuuBridge.createSession(activeHostId()) : null,
 );
 
 export const savedHosts = signal<HostItem[]>([]);
 export const windowsList = signal<WindowEntry[]>([]);
+// Set when the host reports that it could not produce a window list; shown in
+// place of "no windows" so a broken listing never masquerades as an empty one.
+export const windowsListError = signal<string | null>(null);
+export const remoteAppList = signal<RemoteAppEntry[]>([]);
+export const appListState = signal<AppListState>({ phase: "idle", message: null });
+export const appLaunchStatuses = signal<AppLaunchStatus[]>([]);
 export const sessionStats = signal<SessionStats>({
   phase: params.initialScreen === "control" ? "connected" : "idle",
   path: "direct",
@@ -139,6 +171,18 @@ export const selectedDisplay = signal<"main" | "secondary" | "virtual">("main");
 
 let cursorX = 0.5;
 let cursorY = 0.5;
+
+// Whether the remote session currently presents windows on the virtual display.
+// Rotations / viewport updates must preserve this mode instead of always
+// recreating the virtual display after the user switched back to the physical one.
+let virtualDisplayActive = initialFormFactor !== "desktop" && activeHostPlatform() !== "windows";
+
+export function restorePhysicalDisplayMode(): void {
+  cancelAppLaunchFlow(appLaunchFlow);
+  cancelManualSwitchFlow();
+  virtualDisplayActive = false;
+  activeSession()?.restorePhysicalDisplay();
+}
 
 export function getCursor(): { x: number; y: number } {
   return { x: cursorX, y: cursorY };
@@ -214,8 +258,475 @@ export function toggleImeDrawer(): void {
 }
 
 export function switchActiveWindow(windowId: number, fontDelta?: number): void {
-  const delta = fontDelta ?? (formFactor() === "phone" ? 2 : 0);
-  activeSession()?.switchWindow(windowId, delta);
+  cancelAppLaunchFlow(appLaunchFlow);
+  cancelManualSwitchFlow();
+  sendWindowSwitch(windowId, fontDelta ?? defaultFontDelta());
+}
+
+// ---------------------------------------------------------------------------
+// Installed-app catalog + launch/switch interaction.
+//
+// Outbound through the active session's control channel:
+//   {type:"request_apps", request_id:N}
+//   {type:"launch_app", request_id:N, app_id:string}
+//   {type:"request_windows"}
+// Inbound through the session event stream:
+//   {type:"app_list", request_id:N, apps:[{app_id,name,running}], done:boolean, error?:string}
+//   {type:"app_launch_result", request_id:N, app_id, pid?:number, error?:string}
+//   {type:"window_list", windows:WindowEntry[], error?:string}
+//
+// The embedded mobile sendControl can silently drop payloads (older clients,
+// timeouts, server never replying), and a resolved Promise does NOT mean the
+// host processed the message. Every request therefore runs against a deadline,
+// and window selection/confirmation only trusts window_list updates that arrive
+// after the corresponding request (switch_window has no explicit receipt).
+// ---------------------------------------------------------------------------
+
+const APP_WINDOW_POLL_MS = 500;
+const CONTROL_DEADLINE_MS = 20_000;
+
+// Monotonic counter bumped on every accepted window_list update, used to tell
+// "state cached before a request was sent" from "state observed after it".
+let windowsListVersion = 0;
+
+function setWindowsList(list: unknown[]): void {
+  // An accepted list clears a previous listing failure; a failing frame
+  // re-arms the error right after (see "windows_error" / window_list below).
+  windowsListError.set(null);
+  windowsList.set(list.filter((entry): entry is WindowEntry => {
+    if (!entry || typeof entry !== "object") return false;
+    const w = entry as Record<string, unknown>;
+    return typeof w.window_id === "number" && Number.isInteger(w.window_id)
+      && w.window_id >= 0 && w.window_id <= 0xffff_ffff
+      && typeof w.pid === "number" && Number.isInteger(w.pid) && w.pid > 0 && w.pid <= 0x7fff_ffff
+      && typeof w.app_name === "string" && typeof w.title === "string"
+      && typeof w.is_on_virtual_display === "boolean";
+  }));
+  windowsListVersion += 1;
+  evaluateLaunchFlow(appLaunchFlow);
+  evaluateManualSwitchFlow();
+}
+
+function sendControlMessage(payload: Record<string, unknown>): Promise<boolean> {
+  return activeSession()?.sendAppControl(payload) ?? Promise.resolve(false);
+}
+
+// --- app catalog aggregation -------------------------------------------------
+
+interface AppsRequestState {
+  id: number;
+  gen: number;
+  timer: number | null;
+  appsById: Map<string, RemoteAppEntry>;
+}
+
+let controlRequestSeq = 0;
+let appsRequest: AppsRequestState | null = null;
+
+function cancelAppsRequest(): void {
+  if (!appsRequest) return;
+  if (appsRequest.timer !== null) clearTimeout(appsRequest.timer);
+  appsRequest = null;
+}
+
+function publishAppsRequest(req: AppsRequestState): void {
+  remoteAppList.set(Array.from(req.appsById.values()));
+}
+
+export function requestInstalledApps(): void {
+  cancelAppsRequest();
+  if (!activeSession()) {
+    remoteAppList.set([]);
+    appListState.set({ phase: "error", message: "尚未连接，无法获取应用列表" });
+    return;
+  }
+  controlRequestSeq += 1;
+  const req: AppsRequestState = {
+    id: controlRequestSeq,
+    gen: activeSessionGen,
+    timer: null,
+    appsById: new Map(),
+  };
+  appsRequest = req;
+  appListState.set({ phase: "loading", message: null });
+  req.timer = setTimeout(() => {
+    if (appsRequest !== req) return;
+    appsRequest = null;
+    appListState.set({ phase: "error", message: "获取应用列表超时，请刷新重试" });
+  }, CONTROL_DEADLINE_MS);
+  // A resolved promise does not guarantee the host received the payload
+  // (native sendControl may drop it silently); the deadline above is the
+  // real bound. A rejection fails fast with an explicit error.
+  void sendControlMessage({ type: "request_apps", request_id: req.id }).then((ok) => {
+    if (ok || appsRequest !== req) return; // success, or the request was already superseded
+    if (req.timer !== null) clearTimeout(req.timer);
+    appsRequest = null;
+    appListState.set({ phase: "error", message: "无法发送应用列表请求，请检查连接" });
+  });
+}
+
+function sanitizeAppEntry(raw: unknown): RemoteAppEntry | null {
+  if (!raw || typeof raw !== "object") return null;
+  const rec = raw as Record<string, unknown>;
+  if (typeof rec.app_id !== "string" || rec.app_id.length === 0) return null;
+  return {
+    app_id: rec.app_id,
+    name: typeof rec.name === "string" && rec.name.length > 0 ? rec.name : rec.app_id,
+    running: rec.running === true,
+  };
+}
+
+function handleAppListMessage(msg: Record<string, unknown>): void {
+  const req = appsRequest;
+  if (!req) return;
+  if (req.gen !== activeSessionGen) {
+    cancelAppsRequest();
+    return;
+  }
+  if (msg.request_id !== req.id) return; // stale batch from an older request or another device
+  if (Array.isArray(msg.apps)) {
+    for (const raw of msg.apps) {
+      const entry = sanitizeAppEntry(raw);
+      if (entry) req.appsById.set(entry.app_id, entry);
+    }
+    publishAppsRequest(req);
+  }
+  if (typeof msg.error === "string" && msg.error.length > 0) {
+    cancelAppsRequest();
+    appListState.set({ phase: "error", message: msg.error });
+    return;
+  }
+  if (msg.done === true) {
+    cancelAppsRequest();
+    appListState.set({ phase: "ready", message: null });
+  }
+}
+
+// --- launch flow (single flight: newest launch supersedes older ones) --------
+
+interface AppLaunchFlow {
+  appId: string;
+  appName: string;
+  requestId: number;
+  gen: number;
+  pid: number | null;
+  resultReceived: boolean;
+  resultVersion: number;
+  selectedWindowId: number | null;
+  switchVersion: number;
+  deadline: number;
+  timer: number | null;
+}
+
+let appLaunchFlow: AppLaunchFlow | null = null;
+
+function setAppLaunchStatus(status: AppLaunchStatus): void {
+  const cur = appLaunchStatuses().filter((s) => s.appId !== status.appId);
+  cur.push(status);
+  appLaunchStatuses.set(cur);
+}
+
+function clearAppLaunchStatus(appId: string): void {
+  appLaunchStatuses.set(appLaunchStatuses().filter((s) => s.appId !== appId));
+}
+
+function finishAppLaunchSuccess(flow: AppLaunchFlow): void {
+  if (appLaunchFlow !== flow) return;
+  if (flow.timer !== null) clearTimeout(flow.timer);
+  appLaunchFlow = null;
+  clearAppLaunchStatus(flow.appId);
+  drawerOpen.set(false);
+}
+
+function finishAppLaunchError(flow: AppLaunchFlow, message: string): void {
+  if (appLaunchFlow !== flow) return;
+  if (flow.timer !== null) clearTimeout(flow.timer);
+  appLaunchFlow = null;
+  setAppLaunchStatus({
+    appId: flow.appId,
+    appName: flow.appName,
+    phase: "error",
+    message,
+  });
+}
+
+function cancelAppLaunchFlow(flow: AppLaunchFlow | null): void {
+  if (!flow || appLaunchFlow !== flow) return;
+  if (flow.timer !== null) clearTimeout(flow.timer);
+  appLaunchFlow = null;
+  clearAppLaunchStatus(flow.appId);
+}
+
+function ensureVirtualDisplay(): void {
+  if (activeHostPlatform() === "windows" || virtualDisplayActive) return;
+  virtualDisplayActive = true;
+  const s = activeSession();
+  if (s && formFactor() !== "desktop") {
+    s.connect(JSON.stringify(currentViewportPayload(true)));
+  }
+}
+
+function defaultFontDelta(): number {
+  return formFactor() === "phone" && activeHostPlatform() !== "windows" ? 2 : 0;
+}
+
+function sendWindowSwitch(windowId: number, fontDelta: number): void {
+  ensureVirtualDisplay();
+  activeSession()?.switchWindow(windowId, fontDelta);
+}
+
+function findWindowByPid(pid: number): WindowEntry | "ambiguous" | null {
+  let match: WindowEntry | null = null;
+  for (const w of windowsList()) {
+    if (w.pid !== pid) continue;
+    if (match && match.window_id !== w.window_id) return "ambiguous";
+    match = w;
+  }
+  return match;
+}
+
+function evaluateLaunchFlow(flow: AppLaunchFlow | null): void {
+  if (!flow || appLaunchFlow !== flow) return;
+  if (flow.gen !== activeSessionGen) {
+    cancelAppLaunchFlow(flow);
+    return;
+  }
+  if (!flow.resultReceived || flow.pid === null) return;
+  // Only window_list updates that arrived AFTER the launch receipt may be used
+  // to pick the window; earlier lists are stale cache.
+  if (windowsListVersion <= flow.resultVersion) return;
+  const w = flow.selectedWindowId === null
+    ? findWindowByPid(flow.pid)
+    : windowsList().find((item) => item.window_id === flow.selectedWindowId && item.pid === flow.pid);
+  if (w === "ambiguous") {
+    finishAppLaunchError(flow, "该应用有多个窗口，请在上方选择要打开的窗口");
+    return;
+  }
+  if (!w) return;
+  if (flow.selectedWindowId === null) {
+    flow.selectedWindowId = w.window_id;
+    flow.switchVersion = windowsListVersion;
+    sendWindowSwitch(w.window_id, defaultFontDelta());
+  }
+  // switch_window has no explicit receipt: a list observed before or at the
+  // moment of sending never counts as confirmation; only a later one showing
+  // the window on the virtual display does.
+  if (windowsListVersion > flow.switchVersion && w.is_on_virtual_display === true) {
+    finishAppLaunchSuccess(flow);
+  }
+}
+
+function scheduleLaunchPoll(flow: AppLaunchFlow): void {
+  if (appLaunchFlow !== flow) return;
+  if (flow.timer !== null) clearTimeout(flow.timer);
+  flow.timer = setTimeout(() => pollLaunchFlow(flow), APP_WINDOW_POLL_MS);
+}
+
+function pollLaunchFlow(flow: AppLaunchFlow): void {
+  if (appLaunchFlow !== flow) return;
+  if (flow.timer !== null) clearTimeout(flow.timer);
+  flow.timer = null;
+  if (flow.gen !== activeSessionGen || !activeSession()) {
+    cancelAppLaunchFlow(flow);
+    return;
+  }
+  if (Date.now() > flow.deadline) {
+    finishAppLaunchError(
+      flow,
+      flow.resultReceived
+        ? "窗口迟迟没有出现，请在电脑上手动打开该应用"
+        : "启动请求超时，请检查电脑是否在线后重试",
+    );
+    return;
+  }
+  if (flow.resultReceived) void sendControlMessage({ type: "request_windows" });
+  evaluateLaunchFlow(flow);
+  scheduleLaunchPoll(flow);
+}
+
+export function launchRemoteApp(appId: string, appName: string): void {
+  if (!activeSession()) return;
+  if (appLaunchFlow && appLaunchFlow.appId === appId) return;
+  cancelManualSwitchFlow();
+  // Only the newest launch flow is kept: the superseded flow's replies and
+  // timers must never switch windows.
+  if (appLaunchFlow) cancelAppLaunchFlow(appLaunchFlow);
+  controlRequestSeq += 1;
+  const flow: AppLaunchFlow = {
+    appId,
+    appName,
+    requestId: controlRequestSeq,
+    gen: activeSessionGen,
+    pid: null,
+    resultReceived: false,
+    resultVersion: 0,
+    selectedWindowId: null,
+    switchVersion: 0,
+    deadline: Date.now() + CONTROL_DEADLINE_MS,
+    timer: null,
+  };
+  appLaunchFlow = flow;
+  setAppLaunchStatus({ appId, appName, phase: "launching", message: null });
+  void sendControlMessage({
+    type: "launch_app",
+    request_id: flow.requestId,
+    app_id: appId,
+  }).then((ok) => {
+    if (!ok && appLaunchFlow === flow) {
+      finishAppLaunchError(flow, "无法发送启动请求，请检查连接");
+    }
+  });
+  scheduleLaunchPoll(flow);
+}
+
+function handleAppLaunchResult(msg: Record<string, unknown>): void {
+  const appId = typeof msg.app_id === "string" ? msg.app_id : null;
+  if (!appId) return;
+  const flow = appLaunchFlow;
+  if (!flow || flow.appId !== appId) return; // no launch in flight for this app
+  if (msg.request_id !== flow.requestId) return;
+  if (flow.gen !== activeSessionGen) {
+    cancelAppLaunchFlow(flow);
+    return;
+  }
+  if (flow.resultReceived) return; // duplicate reply
+  if (typeof msg.error === "string" && msg.error.length > 0) {
+    finishAppLaunchError(flow, `启动失败：${msg.error}`);
+    return;
+  }
+  const pid = typeof msg.pid === "number" && Number.isInteger(msg.pid)
+    && msg.pid > 0 && msg.pid <= 0x7fff_ffff ? msg.pid : null;
+  if (pid === null) {
+    finishAppLaunchError(flow, "应用已启动但未返回窗口信息，无法自动切换");
+    return;
+  }
+  flow.pid = pid;
+  flow.resultReceived = true;
+  flow.resultVersion = windowsListVersion;
+  setAppLaunchStatus({ appId: flow.appId, appName: flow.appName, phase: "confirming", message: null });
+  // Contract: once the pid is known, pull the current window list immediately
+  // instead of waiting for the next poll.
+  void sendControlMessage({ type: "request_windows" });
+  evaluateLaunchFlow(flow);
+}
+
+// --- manual window switch (confirmation flow) --------------------------------
+
+export type WindowSwitchPhase = "switching" | "error";
+
+export interface WindowSwitchState {
+  windowId: number;
+  phase: WindowSwitchPhase;
+  message: string | null;
+}
+
+interface ManualSwitchFlow {
+  windowId: number;
+  gen: number;
+  sendVersion: number;
+  deadline: number;
+  timer: number | null;
+}
+
+let manualSwitchFlow: ManualSwitchFlow | null = null;
+export const windowSwitchState = signal<WindowSwitchState | null>(null);
+
+function finishManualSwitchSuccess(flow: ManualSwitchFlow): void {
+  if (manualSwitchFlow !== flow) return;
+  if (flow.timer !== null) clearTimeout(flow.timer);
+  manualSwitchFlow = null;
+  windowSwitchState.set(null);
+  drawerOpen.set(false);
+}
+
+function cancelManualSwitchFlow(): void {
+  if (manualSwitchFlow && manualSwitchFlow.timer !== null) clearTimeout(manualSwitchFlow.timer);
+  manualSwitchFlow = null;
+  windowSwitchState.set(null);
+}
+
+function evaluateManualSwitchFlow(): void {
+  const flow = manualSwitchFlow;
+  if (!flow) return;
+  if (flow.gen !== activeSessionGen) {
+    cancelManualSwitchFlow();
+    return;
+  }
+  if (windowsListVersion <= flow.sendVersion) return; // list predates the switch request
+  for (const w of windowsList()) {
+    if (w.window_id === flow.windowId) {
+      if (w.is_on_virtual_display === true) finishManualSwitchSuccess(flow);
+      return;
+    }
+  }
+}
+
+function scheduleManualSwitchPoll(flow: ManualSwitchFlow): void {
+  if (manualSwitchFlow !== flow) return;
+  if (flow.timer !== null) clearTimeout(flow.timer);
+  flow.timer = setTimeout(() => pollManualSwitchFlow(flow), APP_WINDOW_POLL_MS);
+}
+
+function pollManualSwitchFlow(flow: ManualSwitchFlow): void {
+  if (manualSwitchFlow !== flow) return;
+  if (flow.timer !== null) clearTimeout(flow.timer);
+  flow.timer = null;
+  if (flow.gen !== activeSessionGen || !activeSession()) {
+    cancelManualSwitchFlow();
+    return;
+  }
+  if (Date.now() > flow.deadline) {
+    manualSwitchFlow = null;
+    windowSwitchState.set({
+      windowId: flow.windowId,
+      phase: "error",
+      message: "切换窗口超时，请在电脑上确认后重试",
+    });
+    return;
+  }
+  void sendControlMessage({ type: "request_windows" });
+  evaluateManualSwitchFlow();
+  scheduleManualSwitchPoll(flow);
+}
+
+export function switchWindowWithConfirmation(windowId: number): void {
+  if (!activeSession()) return;
+  if (manualSwitchFlow && manualSwitchFlow.windowId === windowId) return;
+  cancelAppLaunchFlow(appLaunchFlow);
+  cancelManualSwitchFlow();
+  const flow: ManualSwitchFlow = {
+    windowId,
+    gen: activeSessionGen,
+    sendVersion: windowsListVersion,
+    deadline: Date.now() + CONTROL_DEADLINE_MS,
+    timer: null,
+  };
+  manualSwitchFlow = flow;
+  windowSwitchState.set({ windowId, phase: "switching", message: null });
+  sendWindowSwitch(windowId, defaultFontDelta());
+  scheduleManualSwitchPoll(flow);
+}
+
+// --- session-level abort -------------------------------------------------------
+
+function abortActiveControlWork(): void {
+  cancelAppsRequest();
+  if (appListState().phase === "loading") {
+    appListState.set({ phase: "error", message: "连接已断开，请重新连接后刷新应用列表" });
+  }
+  if (appLaunchFlow) {
+    finishAppLaunchError(appLaunchFlow, "连接已断开，无法确认应用是否启动");
+  }
+  if (manualSwitchFlow) {
+    const windowId = manualSwitchFlow.windowId;
+    if (manualSwitchFlow.timer !== null) clearTimeout(manualSwitchFlow.timer);
+    manualSwitchFlow = null;
+    windowSwitchState.set({
+      windowId,
+      phase: "error",
+      message: "连接已断开，窗口切换未确认",
+    });
+  }
 }
 
 function handleSessionEvent(ev: { event: string; data: unknown }): void {
@@ -224,6 +735,9 @@ function handleSessionEvent(ev: { event: string; data: unknown }): void {
       const parsed = JSON.parse(ev.data) as SessionStats;
       if (parsed && typeof parsed.phase === "string") {
         sessionStats.set(parsed);
+        if (parsed.phase === "failed" || parsed.phase === "ended") {
+          abortActiveControlWork();
+        }
       }
     } catch {
       // ignore malformed state event
@@ -231,9 +745,21 @@ function handleSessionEvent(ev: { event: string; data: unknown }): void {
   } else if (ev.event === "windows" && typeof ev.data === "string") {
     try {
       const parsed = JSON.parse(ev.data) as WindowEntry[];
-      if (Array.isArray(parsed)) windowsList.set(parsed);
+      if (Array.isArray(parsed)) setWindowsList(parsed);
     } catch {
       // ignore
+    }
+  } else if (ev.event === "windows_error" && typeof ev.data === "string") {
+    // Arrives after the matching "windows" event, so a stale failure never
+    // survives a fresh successful list.
+    windowsListError.set(ev.data.length > 0 ? ev.data : null);
+  } else if (ev.event === "app_control" && typeof ev.data === "string") {
+    try {
+      const message = JSON.parse(ev.data) as Record<string, unknown>;
+      if (message.type === "app_list") handleAppListMessage(message);
+      if (message.type === "app_launch_result") handleAppLaunchResult(message);
+    } catch {
+      // Ignore malformed control messages.
     }
   } else if (ev.event === "clipboard" && typeof ev.data === "string") {
     remoteClipboard.set(ev.data);
@@ -244,13 +770,27 @@ let activeSessionGen = 0;
 
 export function startControlSession(hostItem: HostItem): void {
   const gen = ++activeSessionGen;
+  activeSession()?.disconnect();
   activeHostId.set(hostItem.hostId);
   activeHostName.set(hostItem.hostName);
+  activeHostPlatform.set(hostItem.targetPlatform ?? "mac_os");
   const s = openuuBridge.createSession(hostItem.hostId);
   activeSession.set(s);
-  s.startEventLoop?.(handleSessionEvent);
+  s.startEventLoop?.((event) => {
+    if (activeSessionGen === gen && activeSession() === s) handleSessionEvent(event);
+  });
 
   const isMobile = formFactor() !== "desktop";
+  virtualDisplayActive = isMobile && activeHostPlatform() !== "windows";
+  // A fresh (or replaced) session must not inherit any in-flight control work
+  // or stale window cache from the previous one.
+  cancelAppsRequest();
+  cancelAppLaunchFlow(appLaunchFlow);
+  cancelManualSwitchFlow();
+  appLaunchStatuses.set([]);
+  remoteAppList.set([]);
+  appListState.set({ phase: "idle", message: null });
+  setWindowsList([]);
   sessionStats.set({
     phase: "probing_direct",
     path: "direct",
@@ -263,7 +803,7 @@ export function startControlSession(hostItem: HostItem): void {
     if (activeSessionGen !== gen || activeSession() !== s) {
       return;
     }
-    s.connect(JSON.stringify(currentViewportPayload(isMobile)), {
+    s.connect(JSON.stringify(currentViewportPayload(virtualDisplayActive)), {
       signalUrl: hostItem.signalUrl ?? "",
       hostId: hostItem.hostId,
       hostPubkeyB64: verifiedPubkey,
@@ -323,6 +863,13 @@ export function endControlSession(): void {
   activeSession()?.focusIme(false);
   activeSession()?.disconnect();
   activeSession.set(null);
+  cancelAppLaunchFlow(appLaunchFlow);
+  cancelManualSwitchFlow();
+  appLaunchStatuses.set([]);
+  cancelAppsRequest();
+  remoteAppList.set([]);
+  appListState.set({ phase: "idle", message: null });
+  setWindowsList([]);
   drawerOpen.set(false);
   imeOpen.set(false);
   clipboardOpen.set(false);
@@ -338,7 +885,7 @@ export function endControlSession(): void {
 
 host.on<WindowEntry[]>("windows", (list) => {
   if (Array.isArray(list)) {
-    windowsList.set(list);
+    setWindowsList(list);
   }
 });
 
@@ -358,13 +905,23 @@ host.on<SessionStats>("sessionStatus", (next) => {
       bitrateKbps: Number(next.bitrateKbps ?? 0),
       reason: next.reason,
     });
+    if (next.phase === "failed" || next.phase === "ended") {
+      abortActiveControlWork();
+    }
   }
 });
 
 host.on<Record<string, unknown>>("remoteControl", (msg) => {
   if (!msg || typeof msg.type !== "string") return;
   if (msg.type === "window_list" && Array.isArray(msg.windows)) {
-    windowsList.set(msg.windows as WindowEntry[]);
+    setWindowsList(msg.windows as WindowEntry[]);
+    if (typeof msg.error === "string" && msg.error.length > 0) {
+      windowsListError.set(msg.error);
+    }
+  } else if (msg.type === "app_list") {
+    handleAppListMessage(msg);
+  } else if (msg.type === "app_launch_result") {
+    handleAppLaunchResult(msg);
   } else if (msg.type === "session_locked") {
     const locked = Boolean(msg.locked);
     const prev = sessionStats();
@@ -400,7 +957,7 @@ host.on<Record<string, unknown>>("viewportChanged", (vp) => {
   }
   const s = activeSession();
   if (s && formFactor() !== "desktop") {
-    s.connect(JSON.stringify(currentViewportPayload(true)));
+    s.connect(JSON.stringify(currentViewportPayload(virtualDisplayActive)));
   }
 });
 

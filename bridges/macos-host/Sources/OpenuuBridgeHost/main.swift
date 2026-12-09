@@ -8,6 +8,7 @@ import OpenuuSystem
 private struct BridgeRequest: Decodable {
     let id: UInt64
     let op: String
+    let appId: String?
     let displayID: UInt32?
     let name: String?
     let modes: [DisplayModeSpec]?
@@ -175,6 +176,7 @@ let helperURL = URL(fileURLWithPath: helperPath)
 
 let vdm = await MainActor.run { VirtualDisplayManager(helperURL: helperURL) }
 let axm = await MainActor.run { AXWindowManager() }
+let appCatalog = await MainActor.run { ApplicationCatalog() }
 let injector = await MainActor.run { InputInjector() }
 let media = MediaBridge(
     onVideoFrame: { data, ptsMicros in
@@ -228,6 +230,17 @@ while let line = readLine(strippingNewline: true) {
     case "list_windows":
         let list = await MainActor.run { axm.listWindows(virtualDisplayID: req.displayID) }
         writeJsonLine(BridgeResponse(id: req.id, ok: true, data: list, error: nil))
+    case "list_apps":
+        let apps = await MainActor.run { appCatalog.listApps() }
+        writeJsonLine(BridgeResponse(id: req.id, ok: true, data: apps, error: nil))
+    case "launch_app":
+        do {
+            guard let appId = req.appId else { throw ApplicationCatalogError.missingAppId }
+            let pid = try await appCatalog.launch(appId: appId)
+            writeJsonLine(BridgeResponse(id: req.id, ok: true, data: pid, error: nil))
+        } catch {
+            writeJsonLine(BridgeResponse<Int32>(id: req.id, ok: false, data: nil, error: error.localizedDescription))
+        }
     case "create_virtual_display":
         do {
             let did = try await vdm.createDisplay(
@@ -270,12 +283,12 @@ while let line = readLine(strippingNewline: true) {
                 fontSteps: req.fontSteps ?? 0
             )
         }
-        writeJsonLine(BridgeResponse(id: req.id, ok: moveOk, data: moveOk, error: moveOk ? nil : "move window failed"))
+        writeJsonLine(BridgeResponse(id: req.id, ok: true, data: moveOk, error: nil))
     case "undo_font":
-        await MainActor.run {
+        let fontOk = await MainActor.run {
             axm.sendFontDelta(pid: req.pid ?? 0, windowID: req.windowID, steps: req.fontSteps ?? 0)
         }
-        writeJsonLine(BridgeResponse(id: req.id, ok: true, data: true, error: nil))
+        writeJsonLine(BridgeResponse(id: req.id, ok: fontOk, data: fontOk, error: fontOk ? nil : "window unavailable"))
     case "restore_window":
         if let spec = req.restoreWindow {
             let restoreOk: Bool = await MainActor.run { axm.restoreWindow(spec) }

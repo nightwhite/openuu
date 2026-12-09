@@ -384,8 +384,28 @@ jobs:
             apps/android/app/build/test-results/
           retention-days: 7
 
+  windows-catalog:
+    needs: [rust-core, ui-and-nsh-ext]
+    if: (github.event_name == 'pull_request' || github.event.workflow_dispatch) && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
+    runs-on: windows-latest
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: true
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Test Windows application and window bridge
+        run: cargo test --manifest-path bridges/windows-host/Cargo.toml --locked
+      - name: Test Windows capture state and output format
+        run: cargo test --manifest-path bridges/windows-host/captures/Cargo.toml --locked
+      - name: Check the Windows native extension on its real target
+        # The extension carries the Windows Hello and named-pipe client code,
+        # which no other job compiles: the other jobs build it for Linux or
+        # macOS, where those modules are compiled out.
+        run: cargo check --manifest-path crates/openuu-nsh-ext/Cargo.toml --locked --lib
+
   ci-gate:
-    needs: [rust-core, ui-and-nsh-ext, signal-container, macos-app, ios-app, android-app]
+    needs: [rust-core, ui-and-nsh-ext, signal-container, macos-app, ios-app, android-app, windows-catalog]
     if: always()
     runs-on: ubuntu-24.04
     steps:
@@ -408,9 +428,10 @@ jobs:
             echo "| macos-app | ${{ needs.macos-app.result }} |"
             echo "| ios-app | ${{ needs.ios-app.result }} |"
             echo "| android-app | ${{ needs.android-app.result }} |"
+            echo "| windows-catalog | ${{ needs.windows-catalog.result }} |"
           } >> "$GITHUB_STEP_SUMMARY"
 
-          # platform jobs (macos/ios/android) are skipped on main pushes by design;
+          # Platform jobs are skipped on main pushes by design;
           # only actual failures or cancellations fail the gate.
           for r in \
             "${{ needs.rust-core.result }}" \
@@ -418,7 +439,8 @@ jobs:
             "${{ needs.signal-container.result }}" \
             "${{ needs.macos-app.result }}" \
             "${{ needs.ios-app.result }}" \
-            "${{ needs.android-app.result }}"; do
+            "${{ needs.android-app.result }}" \
+            "${{ needs.windows-catalog.result }}"; do
             if [[ "$r" != "success" && "$r" != "skipped" ]]; then
               echo "Upstream CI job failed or cancelled (result=$r)" >&2
               exit 1

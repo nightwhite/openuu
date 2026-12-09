@@ -5,6 +5,27 @@ use std::ffi::{CStr, CString, c_char, c_void};
 pub type ShortcutForwardFn =
     extern "C" fn(key_code: u16, modifiers: u64, down: bool, user_data: *mut c_void);
 
+/// Callback for one pointer/button/wheel/key event captured by a native video
+/// view. The event kind selects which of the scalar fields carry meaning:
+/// 1 = move, 2 = button, 3 = wheel, 4 = key.
+pub type ViewInputFn = extern "C" fn(
+    kind: u32,
+    x: f64,
+    y: f64,
+    dx: f64,
+    dy: f64,
+    button: u32,
+    down: u32,
+    precise: u32,
+    key_code: u16,
+    modifiers: u64,
+    user_data: *mut c_void,
+);
+
+/// Callback for one composed text event (IME commit) captured by a native
+/// video view. The text is UTF-8 and is not NUL terminated.
+pub type ViewTextFn = extern "C" fn(text: *const c_char, len: usize, user_data: *mut c_void);
+
 unsafe extern "C" {
     pub fn openuu_mac_video_view_create() -> *mut c_void;
     pub fn openuu_mac_video_view_get_nsview(ptr: *mut c_void) -> *mut c_void;
@@ -15,6 +36,12 @@ unsafe extern "C" {
         pts_us: i64,
     );
     pub fn openuu_mac_video_view_destroy(ptr: *mut c_void);
+    pub fn openuu_mac_video_view_set_input_handler(
+        ptr: *mut c_void,
+        input: Option<ViewInputFn>,
+        text: Option<ViewTextFn>,
+        user_data: *mut c_void,
+    );
 
     pub fn openuu_mac_audio_player_create() -> *mut c_void;
     pub fn openuu_mac_audio_player_feed_opus(ptr: *mut c_void, bytes: *const u8, len: usize);
@@ -23,6 +50,14 @@ unsafe extern "C" {
     pub fn openuu_mac_biometrics_authorize(reason: *const c_char) -> bool;
     pub fn openuu_mac_launch_agent_install(err_buf: *mut c_char, err_cap: usize) -> bool;
     pub fn openuu_mac_launch_agent_stop(err_buf: *mut c_char, err_cap: usize) -> bool;
+    pub fn openuu_mac_remote_app_target(out_buf: *mut c_char, out_cap: usize) -> bool;
+    pub fn openuu_mac_remote_app_open(
+        host_id: *const c_char,
+        app_id: *const c_char,
+        app_name: *const c_char,
+        err_buf: *mut c_char,
+        err_cap: usize,
+    ) -> bool;
     pub fn openuu_mac_shortcut_configure(
         enabled: bool,
         callback: Option<ShortcutForwardFn>,
@@ -68,15 +103,18 @@ pub fn authorize_owner(reason: &str) -> bool {
     let Ok(cstr) = CString::new(reason) else {
         return false;
     };
+    // SAFETY: `cstr` is a live NUL-terminated string for the duration of the call.
     unsafe { openuu_mac_biometrics_authorize(cstr.as_ptr()) }
 }
 
 pub fn install_launch_agent() -> Result<(), String> {
     let mut buf = vec![0i8; 512];
+    // SAFETY: `buf` is a live buffer of the length the callee is told about.
     let ok = unsafe { openuu_mac_launch_agent_install(buf.as_mut_ptr(), buf.len()) };
     if ok {
         Ok(())
     } else {
+        // SAFETY: the callee wrote a NUL-terminated message into `buf` on failure.
         let msg = unsafe { CStr::from_ptr(buf.as_ptr()) }
             .to_string_lossy()
             .into_owned();
@@ -90,10 +128,12 @@ pub fn install_launch_agent() -> Result<(), String> {
 
 pub fn stop_launch_agent() -> Result<(), String> {
     let mut buf = vec![0i8; 512];
+    // SAFETY: `buf` is a live buffer of the length the callee is told about.
     let ok = unsafe { openuu_mac_launch_agent_stop(buf.as_mut_ptr(), buf.len()) };
     if ok {
         Ok(())
     } else {
+        // SAFETY: the callee wrote a NUL-terminated message into `buf` on failure.
         let msg = unsafe { CStr::from_ptr(buf.as_ptr()) }
             .to_string_lossy()
             .into_owned();
@@ -105,11 +145,58 @@ pub fn stop_launch_agent() -> Result<(), String> {
     }
 }
 
+pub fn remote_app_target() -> Result<Option<String>, String> {
+    let mut buf = vec![0i8; 8192];
+    // SAFETY: `buf` is a live buffer of the length the callee is told about.
+    if !unsafe { openuu_mac_remote_app_target(buf.as_mut_ptr(), buf.len()) } {
+        return Err("invalid remote application launch metadata".into());
+    }
+    // SAFETY: the callee wrote a NUL-terminated JSON document into `buf`.
+    let json = unsafe { CStr::from_ptr(buf.as_ptr()) }
+        .to_str()
+        .map_err(|_| "invalid remote application launch metadata".to_string())?;
+    Ok((json != "null").then(|| json.to_string()))
+}
+
+pub fn open_remote_app(host_id: &str, app_id: &str, app_name: &str) -> Result<(), String> {
+    let host_id = CString::new(host_id).map_err(|_| "invalid host ID".to_string())?;
+    let app_id = CString::new(app_id).map_err(|_| "invalid application ID".to_string())?;
+    let app_name = CString::new(app_name).map_err(|_| "invalid application name".to_string())?;
+    let mut err = vec![0i8; 2048];
+    // SAFETY: the three `CString`s are NUL-terminated and live for the call;
+    // `err` is a live buffer of the length the callee is told about.
+    let ok = unsafe {
+        openuu_mac_remote_app_open(
+            host_id.as_ptr(),
+            app_id.as_ptr(),
+            app_name.as_ptr(),
+            err.as_mut_ptr(),
+            err.len(),
+        )
+    };
+    if ok {
+        Ok(())
+    } else {
+        // SAFETY: the callee wrote a NUL-terminated message into `err` on failure.
+        let message = unsafe { CStr::from_ptr(err.as_ptr()) }
+            .to_string_lossy()
+            .into_owned();
+        Err(if message.is_empty() {
+            "无法打开远程应用".into()
+        } else {
+            message
+        })
+    }
+}
+
 pub fn passkey_capability(rp_id: &str) -> Result<String, String> {
     let c_rp = CString::new(rp_id).map_err(|_| "invalid rp_id".to_string())?;
     let mut out = vec![0i8; 4096];
+    // SAFETY: `c_rp` is NUL-terminated and live; `out` is a live buffer of the
+    // length the callee is told about.
     let ok = unsafe { openuu_mac_passkey_capability(c_rp.as_ptr(), out.as_mut_ptr(), out.len()) };
     if ok {
+        // SAFETY: the callee wrote a NUL-terminated document into `out`.
         Ok(unsafe { CStr::from_ptr(out.as_ptr()) }
             .to_string_lossy()
             .into_owned())

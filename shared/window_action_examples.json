@@ -1,0 +1,8 @@
+[
+  { "type": "move", "x": 0.5, "y": 0.25 },
+  { "type": "button", "x": 0.5, "y": 0.25, "button": "left", "down": true },
+  { "type": "button", "x": 0.5, "y": 0.25, "button": "right", "down": false },
+  { "type": "wheel", "dx": 0.0, "dy": 3.0, "precise": true },
+  { "type": "key", "keyCode": 55, "modifiers": 1048576, "down": true },
+  { "type": "text", "text": "hello" }
+]

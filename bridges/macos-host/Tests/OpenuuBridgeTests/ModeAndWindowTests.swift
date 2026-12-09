@@ -1,6 +1,7 @@
 import CoreGraphics
 import Testing
 @testable import OpenuuBridgeCore
+@testable import OpenuuSystem
 
 @Test func cursorLeavesVirtualDisplayBeforeRetirement() {
     let gone = CGRect(x: 2560, y: 0, width: 540, height: 950)
@@ -38,6 +39,12 @@ import Testing
     #expect(!FontShortcutPlanner.keyCodes(forDelta: 0).contains(FontShortcutPlanner.kVKAnsi0))
 }
 
+@Test @MainActor func fontAdjustmentRejectsAnUnavailableWindow() {
+    let manager = AXWindowManager()
+    #expect(!manager.sendFontDelta(pid: -1, windowID: 101, steps: 1))
+    #expect(manager.sendFontDelta(pid: -1, windowID: 101, steps: 0))
+}
+
 @Test func helperCommandArgsSerializeExactMode() {
     let cmd = HelperCommand.setMode(displayID: 42, width: 540, height: 950, hiDPI: true)
     let args = cmd.toArguments()
@@ -63,4 +70,37 @@ import Testing
     #expect(DisplayIDResolver.resolve(nil, mainDisplayID: 1) == 1)
     #expect(DisplayIDResolver.resolve(0, mainDisplayID: 1) == 1)
     #expect(DisplayIDResolver.resolve(7, mainDisplayID: 1) == 7)
+}
+
+@Test func onVirtualDisplayFollowsTheWindowCentre() {
+    let virtualBounds = CGRect(x: 2560, y: 0, width: 1920, height: 1080)
+
+    // A window that fits entirely on the virtual display.
+    let inside = CGRect(x: 2600, y: 100, width: 800, height: 600)
+    #expect(AXWindowManager.isOnVirtualDisplay(windowBounds: inside, virtualBounds: virtualBounds))
+
+    // A window too large for the display overhangs its edges, but its centre
+    // is still on the virtual display: it counts as being on it.
+    let overhanging = CGRect(x: 2500, y: 0, width: 2000, height: 1080)
+    #expect(
+        AXWindowManager.isOnVirtualDisplay(windowBounds: overhanging, virtualBounds: virtualBounds)
+    )
+
+    // A window whose centre is elsewhere is not on the virtual display.
+    let elsewhere = CGRect(x: 0, y: 0, width: 800, height: 600)
+    #expect(
+        !AXWindowManager.isOnVirtualDisplay(windowBounds: elsewhere, virtualBounds: virtualBounds)
+    )
+
+    // A couple of points of slack at the edges absorb rounding.
+    let edge = CGRect(x: 2159, y: 240, width: 800, height: 600)
+    #expect(AXWindowManager.isOnVirtualDisplay(windowBounds: edge, virtualBounds: virtualBounds))
+
+    let pastEdge = CGRect(x: 2156, y: 240, width: 800, height: 600)
+    #expect(
+        !AXWindowManager.isOnVirtualDisplay(windowBounds: pastEdge, virtualBounds: virtualBounds)
+    )
+
+    // Without a virtual display no window is on one.
+    #expect(!AXWindowManager.isOnVirtualDisplay(windowBounds: inside, virtualBounds: nil))
 }

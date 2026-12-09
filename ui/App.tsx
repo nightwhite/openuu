@@ -1,4 +1,4 @@
-import { mount, View } from "nsh";
+import { mount, Text, View } from "nsh";
 import { Window } from "nsh/desktop";
 import { AccountSecurityScreen } from "./src/screens/AccountSecurityScreen";
 import { AuthScreen } from "./src/screens/AuthScreen";
@@ -7,11 +7,24 @@ import { DevicesScreen } from "./src/screens/DevicesScreen";
 import { HostMenuScreen } from "./src/screens/HostMenuScreen";
 import { MobileHud } from "./src/screens/MobileHud";
 import { PairingWalletScreen } from "./src/screens/PairingWalletScreen";
+import { openuuBridge, type RemoteApplicationTarget } from "./src/state/bridge";
+import { remoteApplicationNotice, startRemoteApplication } from "./src/state/remoteApplication";
 import { formFactor, screen } from "./src/state/sessionStore";
 
+let remoteTarget: RemoteApplicationTarget | null = null;
+try {
+  remoteTarget = openuuBridge.remoteApplicationTarget();
+} catch {
+  remoteApplicationNotice.set("远程应用启动信息无效");
+}
+
 function Root() {
+  if (remoteTarget) startRemoteApplication(remoteTarget);
   return (
     <View class="flex-1 bg-background text-foreground" style={{ flex: 1 }}>
+      {() => remoteApplicationNotice() ? (
+        <Text style={{ padding: 12, color: "#b91c1c" }}>{remoteApplicationNotice()}</Text>
+      ) : null}
       {() => {
         const current = screen();
         if (current === "auth") return <AuthScreen />;
@@ -31,9 +44,9 @@ function Root() {
 mount(() => (
   <Window
     id="main"
-    title="openuu"
+    title={remoteTarget?.appName ?? "openuu"}
     defaultSize={{ width: 980, height: 680 }}
-    minSize={{ width: 760, height: 520 }}
+    minSize={remoteTarget ? { width: 320, height: 240 } : { width: 760, height: 520 }}
   >
     {Root}
   </Window>
