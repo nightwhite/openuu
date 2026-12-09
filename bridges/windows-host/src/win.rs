@@ -621,7 +621,7 @@ impl HostPlatform for WindowsPlatform {
         // input and video always address the same window.
         let target = crate::input::WindowTarget::new(hwnd as usize, pid as u32)
             .map_err(|err| err.to_string())?;
-        let injector = crate::input::executor::WindowInputInjector::new(target)
+        let mut injector = crate::input::executor::WindowInputInjector::new(target)
             .map_err(|err| err.to_string())?;
         let first_frame = ready_rx.recv_timeout(Duration::from_secs(8));
         match first_frame {
