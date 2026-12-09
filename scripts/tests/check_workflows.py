@@ -443,6 +443,74 @@ def main() -> int:
             stdout=subprocess.DEVNULL,
         )
 
+    # cache-warm.yml keeps the caches of ci.yml's macOS and iOS jobs on main:
+    # a pull request can only restore the cache of its base branch or of the
+    # default branch, and those jobs do not run on main. The cache keys carry
+    # github.job (the job id), so the warm jobs must use the same ids, and
+    # every cache step of a job in ci.yml must exist here with the same path
+    # and key — otherwise the pull request restores nothing.
+    warm = load_yaml(".github/workflows/cache-warm.yml")
+    warm_on = warm.get("on") or warm.get("true")
+    assert isinstance(warm_on, dict), warm_on
+    assert warm_on.get("push", {}).get("branches") == ["main"], warm_on
+    for job_id in ("macos-app", "ios-app"):
+        assert job_id in warm["jobs"], f"cache-warm.yml must warm the {job_id} caches"
+        # The xcframework cache of ios-app is warmed by ios-native-shell-cache
+        # in ci.yml, so cache-warm.yml covers everything but that step.
+        ci_steps = [
+            s for s in jobs[job_id]["steps"]
+            if str(s.get("uses", "")).startswith("actions/cache")
+            or str(s.get("uses", "")).startswith("Swatinem/rust-cache")
+        ]
+        if job_id == "ios-app":
+            ci_steps = [
+                s for s in ci_steps
+                if "reference/nsh/dist/nsh/embed/ios" not in str((s.get("with", {}) or {}).get("path", ""))
+            ]
+        warm_steps = [
+            s for s in warm["jobs"][job_id]["steps"]
+            if str(s.get("uses", "")).startswith("actions/cache")
+            or str(s.get("uses", "")).startswith("Swatinem/rust-cache")
+        ]
+        assert len(ci_steps) == len(warm_steps), (
+            f"{job_id}: ci.yml has {len(ci_steps)} warmable cache steps but "
+            f"cache-warm.yml has {len(warm_steps)}; the caches must mirror each "
+            "other or the pull request restores nothing"
+        )
+        for ci_step, warm_step in zip(ci_steps, warm_steps):
+            assert str(ci_step.get("uses", "")).split("@")[0] == str(warm_step.get("uses", "")).split("@")[0], (
+                f"{job_id}: cache steps in different order or kinds"
+            )
+            ci_with = ci_step.get("with", {}) or {}
+            warm_with = warm_step.get("with", {}) or {}
+            for key in ("path", "key", "workspaces"):
+                if key in ci_with:
+                    assert str(ci_with.get(key)) == str(warm_with.get(key)), (
+                        f"{job_id}: the cache '{key}' differs between ci.yml and "
+                        f"cache-warm.yml ({ci_with.get(key)!r} != {warm_with.get(key)!r}); "
+                        "the pull request would restore nothing"
+                    )
+        # The warm job only writes the caches it was meant to when it saves on
+        # main. rust-cache must not keep its save-if guard from ci.yml.
+        for warm_step in warm_steps:
+            if str(warm_step.get("uses", "")).startswith("Swatinem/rust-cache"):
+                assert str((warm_step.get("with", {}) or {}).get("save-if", "")) == "true", (
+                    f"{job_id}: the warmer must save the cargo target on every run"
+                )
+    # The xcframework cache itself is warmed by ios-native-shell-cache in
+    # ci.yml, whose key the warm file must not duplicate.
+    warm_text = json.dumps(warm)
+    assert "ios-nativeshell-" not in warm_text, (
+        "the xcframework cache belongs to ios-native-shell-cache in ci.yml, "
+        "not to cache-warm.yml"
+    )
+    assert "build-ios-deps.sh" in job_scripts(warm["jobs"]["ios-app"]), (
+        "the iOS warmer must compile the release UI workspace through build-ios-deps.sh"
+    )
+    assert "--profile ci-macos --stage L0" in job_scripts(warm["jobs"]["macos-app"]), (
+        "the macOS warmer must compile the cold parts of the ci-macos profile"
+    )
+
     rel = load_yaml(".github/workflows/release-signal.yml")
     rel_on = rel.get("on") or rel.get("true")
     assert isinstance(rel_on, dict), rel_on

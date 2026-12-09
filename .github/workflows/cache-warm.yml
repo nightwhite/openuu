@@ -1,0 +1,129 @@
+name: cache-warm
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# actions/cache scopes an entry to the branch that wrote it, and a pull
+# request can only restore the cache of its base branch or of the default
+# branch. The macOS and iOS jobs of ci.yml do not run on main, so without
+# this workflow every pull request compiles the Rust workspace, the NSH and
+# the Swift packages from scratch — the cold runs measured on 2026-12-09
+# (more than 74 minutes in the macOS job).
+#
+# The cache keys of Swatinem/rust-cache and of the workflow's own keys carry
+# github.job, which is the job id. A job in this file that uses the same id
+# as the job in ci.yml therefore computes the same key, and the pull request
+# job restores what this one saved on main. The two files must not drift
+# apart: scripts/tests/check_workflows.py pins the ids, the cache steps and
+# the keys.
+jobs:
+  macos-app:
+    runs-on: macos-15
+    timeout-minutes: 120
+    env:
+      RUSTFLAGS: "-C debuginfo=0"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: true
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: ui/package-lock.json
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: "true"
+          workspaces: |
+            . -> target
+            crates/openuu-nsh-ext -> target
+            reference/nsh -> target
+
+      - name: Cache NSH UI Rust workspace target
+        uses: actions/cache@v4
+        with:
+          path: ui/target
+          key: ${{ runner.os }}-${{ github.job }}-nsh-ui-target-${{ hashFiles('crates/openuu-nsh-ext/Cargo.lock', 'reference/nsh/Cargo.lock', 'ui/nsh.json') }}
+          restore-keys: |
+            ${{ runner.os }}-${{ github.job }}-nsh-ui-target-
+
+      - name: Cache SwiftPM build directories
+        uses: actions/cache@v4
+        with:
+          path: |
+            bridges/macos-host/.build
+            apps/macos/.build
+          key: ${{ runner.os }}-swiftpm-${{ hashFiles('bridges/macos-host/Package.swift', 'apps/macos/Package.swift') }}
+
+      - name: Install UI dependencies
+        run: npm ci --prefix ui
+
+      - name: Start PostgreSQL for integration tests
+        run: bash scripts/start-test-postgres-macos.sh
+
+      # L0 compiles the Rust workspace, the NSH UI workspace and the Swift
+      # packages. L1/L2 are validation and packaging, which write nothing
+      # into the caches the pull request jobs restore.
+      - name: Compile the CI profile's cold parts
+        run: bash scripts/verify-e2e.sh --profile ci-macos --stage L0
+
+  ios-app:
+    runs-on: macos-15
+    timeout-minutes: 75
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: true
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: ui/package-lock.json
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-ios, aarch64-apple-ios-sim
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: "true"
+          workspaces: reference/nsh -> target
+
+      - name: Cache NSH UI Rust workspace target
+        uses: actions/cache@v4
+        with:
+          path: ui/target
+          key: ${{ runner.os }}-${{ github.job }}-nsh-ui-target-${{ hashFiles('crates/openuu-nsh-ext/Cargo.lock', 'reference/nsh/Cargo.lock', 'ui/nsh.json') }}
+          restore-keys: |
+            ${{ runner.os }}-${{ github.job }}-nsh-ui-target-
+
+      - name: Cache iOS WebRTC.xcframework
+        uses: actions/cache@v4
+        with:
+          path: apps/ios/Frameworks/WebRTC.xcframework
+          key: ios-webrtc-dd26ba28fb9c8dbc82f4be3085e8d112a4e2a4e654e1786a9977a748c24c4912
+
+      - name: Install UI dependencies
+        run: npm ci --prefix ui
+
+      # The xcframework of the NativeShell runtime is covered by
+      # ios-native-shell-cache in ci.yml. The L0 steps compile the Swift
+      # package and the NSH UI workspace, and the deps build compiles the
+      # UI workspace in release, both writing into the ui/target cache.
+      - name: Compile the CI profile's cold parts
+        run: bash scripts/verify-e2e.sh --profile ci-ios --stage L0
+
+      - name: Build the iOS dependencies
+        run: bash apps/ios/scripts/build-ios-deps.sh
