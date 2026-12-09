@@ -161,13 +161,16 @@ jobs:
           docker run -d --name "$pgname" --network "$netname" \
             -e POSTGRES_HOST_AUTH_METHOD=trust \
             postgres:16-alpine >/dev/null
+          # The alpine image initializes the database cluster on first start,
+          # which takes 15 to 35 seconds on a cold runner; the probe loop has
+          # to outlive that, not just the listen latency.
           pg_ready=0
-          for _ in $(seq 1 50); do
+          for _ in $(seq 1 200); do
             if docker exec "$pgname" pg_isready -h 127.0.0.1 -U postgres -q >/dev/null 2>&1; then
               pg_ready=1
               break
             fi
-            sleep 0.2
+            sleep 0.5
           done
           if [[ "$pg_ready" -ne 1 ]]; then
             echo "PostgreSQL sidecar failed to become ready" >&2
