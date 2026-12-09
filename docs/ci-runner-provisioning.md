@@ -83,9 +83,11 @@ account.
 
 The repository is public since 2026-12-09, and standard hosted runners are
 free for public repositories, so those minutes cost nothing any more. The
-label is still worth it: the platform matrix takes 15 to 30 minutes, and
-running it on every commit of a pull request that is still in progress slows
-the feedback down. It also makes the validation a gate instead of a hope.
+label is still worth it: the platform matrix takes 15 to 30 minutes when its
+caches are warm, and up to 90 minutes for the first run of a pull request,
+where every cache is cold. Running that on every commit of a pull request
+that is still in progress slows the feedback down. It also makes the
+validation a gate instead of a hope.
 
 The runs of every repository of the account start again. The hosted jobs of
 this public repository run as well, and their minutes are free: standard
@@ -146,14 +148,19 @@ these two rules are what keeps the bill small.
 
 The two hosted jobs are sized so that one run stays cheap:
 
-| Job | Before | After |
+| Job | Warm caches | Cold caches |
 | --- | --- | --- |
-| `macos-app` | 9.6 min | 9.6 min |
-| `ios-app` | 20.8 min | 6.2 min (the NativeShell cross build comes from the cache) |
+| `macos-app` | 9.6 min | about 90 min |
+| `ios-app` | 6.2 min (the NativeShell cross build comes from the cache) | 38 min |
 
-The durations are those of a full run (the log of the last successful pull
-request run, 48126783969, 2026-12-08); a month's bill is lower, because
-cancelled runs stop early. The iOS job's cross build of the NativeShell runtime
+The warm durations are those of a full run (the log of the last successful
+pull request run, 48126783969, 2026-12-08); a month's bill is lower, because
+cancelled runs stop early. The cold durations are what the first run of a
+pull request pays: the caches of a pull request live in its own scope, so the
+next pull request starts from nothing. Measured on 2026-12-09, the first run
+of a pull request spent 74 minutes in the macOS job and was still compiling
+the Swift packages when the job reached its timeout — the job now has 120
+minutes for that reason, and the iOS job of the same run took 38 minutes. The iOS job's cross build of the NativeShell runtime
 for the device and for the simulator was 14.7 of its 20.8 minutes: it never
 lands in the cargo target cache, because the NSH sources are always newer than
 the restored artifacts, so cargo rebuilds the cross build from scratch on every

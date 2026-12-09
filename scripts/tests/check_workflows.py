@@ -143,6 +143,15 @@ def main() -> int:
         comps = str(rust_steps[0].get("with", {}).get("components", ""))
         assert "rustfmt" in comps and "clippy" in comps, f"{lint_job} missing rustfmt/clippy: {comps}"
 
+    # The first run of a pull request builds the Rust workspace, the NSH and the
+    # Swift packages from scratch, because the caches of a pull request are
+    # invisible to the next one. Measured on 2026-12-09, the macOS job was
+    # still compiling the Swift packages after 74 minutes.
+    macos_timeout = jobs["macos-app"].get("timeout-minutes", 0)
+    assert macos_timeout >= 120, (
+        f"macos-app timeout-minutes={macos_timeout} is too low for a cold run "
+        "(need >= 120)"
+    )
     for nsh_job in ("ui-and-nsh-ext", "macos-app", "ios-app", "android-app"):
         timeout_min = jobs[nsh_job].get("timeout-minutes", 0)
         assert timeout_min >= 60, (
