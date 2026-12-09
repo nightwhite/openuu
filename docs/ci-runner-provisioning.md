@@ -109,11 +109,19 @@ Two rules:
 
   The gate enforces it: a pull request that changes platform code without the
   label fails the gate, because the platform jobs did not run. Its list covers
-  the platform-specific trees — the macOS app and its Swift bridge, the iOS
-  app, the Windows bridge, the native extension, the NSH submodule and the CI
-  scripts the platform jobs run. The shared Rust workspace and the UI sources
-  are not in the list: the Linux jobs compile and test them on every commit,
-  so a change there that breaks only the macOS target slips through the gate.
+  the platform-specific trees:
+
+  | Path | Covered by |
+  | --- | --- |
+  | `apps/macos/`, `bridges/macos-host/` | the macOS job (`macos-app`) |
+  | `apps/ios/` | the iOS job (`ios-app`) |
+  | `bridges/windows-host/` | the Windows catalog job |
+  | `crates/openuu-nsh-ext/`, `reference/nsh` | the native extension and the NSH runtime |
+  | `ui/nsh.json`, `scripts/verify-e2e.sh`, `scripts/lib/` | the CI scripts the platform jobs run |
+
+  The shared Rust workspace and the UI sources are not in the list: the Linux
+  jobs compile and test them on every commit, so a change there that breaks
+  only the macOS target slips through the gate.
 
   While the label is there, every later commit is validated again, so keep the
   label for as long as the pull request changes platform code. The gate

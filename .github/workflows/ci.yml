@@ -475,7 +475,7 @@ jobs:
         run: bash apps/ios/scripts/build-nativeshell.sh
 
   ci-gate:
-    needs: [rust-core, ui-and-nsh-ext, signal-container, macos-app, ios-app, android-app, ios-native-shell-cache]
+    needs: [rust-core, ui-and-nsh-ext, signal-container, macos-app, ios-app, android-app]
     if: always()
     runs-on: ubuntu-24.04
     steps:
@@ -534,7 +534,6 @@ jobs:
             echo "| macos-app | ${{ needs.macos-app.result }} |"
             echo "| ios-app | ${{ needs.ios-app.result }} |"
             echo "| android-app | ${{ needs.android-app.result }} |"
-            echo "| ios-native-shell-cache | ${{ needs.ios-native-shell-cache.result }} |"
           } >> "$GITHUB_STEP_SUMMARY"
 
           # platform jobs (macos/ios/android) are skipped on main pushes by design;
@@ -545,8 +544,7 @@ jobs:
             "${{ needs.signal-container.result }}" \
             "${{ needs.macos-app.result }}" \
             "${{ needs.ios-app.result }}" \
-            "${{ needs.android-app.result }}" \
-            "${{ needs.ios-native-shell-cache.result }}"; do
+            "${{ needs.android-app.result }}"; do
             if [[ "$r" != "success" && "$r" != "skipped" ]]; then
               echo "Upstream CI job failed or cancelled (result=$r)" >&2
               exit 1

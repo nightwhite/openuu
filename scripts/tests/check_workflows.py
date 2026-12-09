@@ -86,19 +86,18 @@ def main() -> int:
         hosted = [runs_on] if isinstance(runs_on, str) else list(runs_on)
         if "self-hosted" in hosted or name == "ci-gate" or name in cache_jobs:
             continue
-        cond = str(job.get("if", ""))
-        assert "contains(github.event.pull_request.labels.*.name, 'ci-platform')" in cond, (
-            f"{name} runs on a hosted runner ({hosted}) and must be gated on the "
-            f"ci-platform label, got if={cond!r}"
-        )
-        assert "github.event_name == 'workflow_dispatch'" in cond, (
-            f"{name} must stay reachable by a manual dispatch, got if={cond!r}"
-        )
-        assert "push" not in cond, (
-            f"{name} must never run on a push, hosted minutes are billed per run, got if={cond!r}"
-        )
-        assert "synchronize" not in cond, (
-            f"{name} must not run on every commit, the label decides, got if={cond!r}"
+        cond = " ".join(str(job.get("if", "")).split())
+        # The whole predicate, not just the label in it: a condition that says
+        # "the label or any pull request" would spend the minutes this policy
+        # exists to save while every assertion below still passed.
+        assert cond == (
+            "(github.event_name == 'pull_request' "
+            "&& github.event.pull_request.head.repo.full_name == github.repository "
+            "&& contains(github.event.pull_request.labels.*.name, 'ci-platform')) "
+            "|| github.event_name == 'workflow_dispatch'"
+        ), (
+            f"{name} runs on a hosted runner ({hosted}) and must run only for a "
+            f"labelled pull request or a manual dispatch, got if={cond!r}"
         )
 
     for name in phase_b:
@@ -109,7 +108,10 @@ def main() -> int:
 
     gate = jobs["ci-gate"]
     assert gate.get("if") == "always()", gate.get("if")
-    assert set(gate.get("needs", [])) == (phase_a | phase_b | cache_jobs), gate.get("needs")
+    # The cache job is maintenance, not validation: it runs on a hosted macOS
+    # runner on every push to main, and it must not be able to fail the gate
+    # of a pull request that it never validated.
+    assert set(gate.get("needs", [])) == (phase_a | phase_b), gate.get("needs")
     fork_guard = "github.event.pull_request.head.repo.full_name == github.repository"
     for name in phase_a | phase_b:
         cond = str(jobs[name].get("if", ""))
@@ -245,8 +247,10 @@ def main() -> int:
     assert "reference/nsh/Cargo.toml" in nativeshell_key, (
         f"the NativeShell cache key must carry the NSH manifest, got {nativeshell_key!r}"
     )
-    assert "apps/ios/scripts/build-ios-deps.sh" in nativeshell_key, (
-        f"the NativeShell cache key must carry the build flags, got {nativeshell_key!r}"
+    nativeshell_script = "apps/ios/scripts/build-nativeshell.sh"
+    assert nativeshell_script in nativeshell_key, (
+        "the NativeShell cache key must carry the build script, or a change of "
+        "its flags restores a framework built with the old ones"
     )
 
     # A skipped platform job counts as a pass, so the gate has to require the
@@ -262,6 +266,16 @@ def main() -> int:
         "ci-gate must diff without rename detection, or a platform file moved out of "
         "a platform tree is reported under its new path only and goes unnoticed"
     )
+    # The gate's platform paths and the documentation have to agree: a
+    # contributor who reads the table has to learn what the gate demands.
+    paths_match = re.search(r"platform_paths='\^\((.*)\)'", gate_scripts)
+    assert paths_match, "ci-gate must have a platform_paths list"
+    platform_path_list = [p.replace("\\.", ".") for p in paths_match.group(1).split("|")]
+    doc = open(os.path.join(ROOT, "docs/ci-runner-provisioning.md"), encoding="utf-8").read()
+    for path in platform_path_list:
+        assert path in doc, (
+            f"the platform path {path!r} of the gate is not in the documentation table"
+        )
 
     # The Android debug APK is 98 MB compressed and the artifact storage of the
     # account is a hard quota, so the upload follows the label like the hosted
@@ -306,21 +320,40 @@ def main() -> int:
         "the pull request job and the cache job must use the same cache key, "
         "or the pull request restores nothing"
     )
+    # The key carries the compiler and SDK versions at runtime, so the two jobs
+    # have to compute them the same way; a different script would give the two
+    # keys different versions and the pull request would restore nothing.
+    def toolchain_step(job: dict) -> dict:
+        for step in job.get("steps", []):
+            if str(step.get("id", "")) == "toolchain-versions":
+                return step
+        return {}
+
+    pr_versions = toolchain_step(jobs["ios-app"])
+    assert pr_versions, "ios-app must have the toolchain-versions step the cache key refers to"
+    warmer_versions = toolchain_step(warmer)
+    assert warmer_versions, "the NativeShell cache job must have the toolchain-versions step its key refers to"
+    assert warmer_versions.get("run") == pr_versions.get("run"), (
+        "the two jobs must compute the cache key version the same way, or the pull "
+        "request restores nothing"
+    )
     # One build command for the runtime: the cache job and the build script
     # must not drift apart, or the cached framework is built with other flags
     # than the script asks for.
-    nativeshell_script = "apps/ios/scripts/build-nativeshell.sh"
     assert nativeshell_script in job_scripts(warmer), (
         f"the NativeShell cache job must build the runtime through {nativeshell_script}"
     )
-    assert nativeshell_script in nativeshell_key, (
-        "the NativeShell cache key must carry the build script, or a change of "
-        "its flags restores a framework built with the old ones"
-    )
+    build_script = open(os.path.join(ROOT, nativeshell_script), encoding="utf-8").read()
     assert nativeshell_script in open(
         os.path.join(ROOT, "apps/ios/scripts/build-ios-deps.sh"), encoding="utf-8"
     ).read(), (
         f"build-ios-deps.sh must build the runtime through {nativeshell_script}"
+    )
+    # The cache must store the directory the build script looks at, or the
+    # cache looks healthy while every run rebuilds the runtime.
+    cache_path = str(nativeshell_caches[0].get("with", {}).get("path", ""))
+    assert cache_path in build_script, (
+        f"the cache path {cache_path!r} is not the directory {nativeshell_script} builds"
     )
 
     all_ci_text = "\n".join(job_scripts(j) for j in jobs.values())
