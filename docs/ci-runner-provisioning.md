@@ -129,9 +129,11 @@ Two rules:
   a pull request that drops the label while it still changes platform code
   fails its next run. Remove the label (`gh pr edit <number> --remove-label
   ci-platform`) once the pull request no longer changes platform code, or
-  after it is merged. Removing the label does not stop a run that is already
-  going — cancel that run instead — and adding any other label to a labelled
-  pull request starts the platform matrix again.
+  after it is merged. Removing the label starts a run of its own, and the gate
+  then fails if the pull request still changes platform code. Removing the
+  label does not stop a run that is already going — cancel that run instead —
+  and adding any other label to a labelled pull request starts the platform
+  matrix again.
 - **One billable run per commit.** `concurrency` cancels a superseded run, but
   the minutes it already spent are billed: do not push to a labelled pull
   request in a burst, and do not add labels while it runs — every label event

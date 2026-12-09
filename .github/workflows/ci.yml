@@ -14,7 +14,7 @@ on:
     # 'labeled' is the opt-in for the hosted platform matrix: the macOS and iOS
     # jobs below run only for pull requests that carry the ci-platform
     # label, so the label needs its own event to trigger a run.
-    types: [opened, synchronize, reopened, labeled]
+    types: [opened, synchronize, reopened, labeled, unlabeled]
   workflow_dispatch:
 
 permissions:

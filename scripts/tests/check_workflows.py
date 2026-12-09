@@ -46,7 +46,7 @@ def main() -> int:
     # so it is pinned: a pull request that never runs is worse than one that
     # runs late.
     assert set(on_block["pull_request"].get("types", [])) == {
-        "opened", "synchronize", "reopened", "labeled",
+        "opened", "synchronize", "reopened", "labeled", "unlabeled",
     }, on_block["pull_request"]
 
     jobs = ci["jobs"]
