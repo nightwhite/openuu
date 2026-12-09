@@ -206,7 +206,11 @@ jobs:
         && contains(github.event.pull_request.labels.*.name, 'ci-platform'))
       || github.event_name == 'workflow_dispatch'
     runs-on: macos-15
-    timeout-minutes: 75
+    # The first run of a pull request builds the Rust workspace, the NSH and
+    # the Swift packages from scratch: the caches of a pull request are
+    # invisible to the next one. Measured on 2026-12-09, such a run was still
+    # compiling the Swift packages after 74 minutes.
+    timeout-minutes: 120
     env:
       RUSTFLAGS: "-C debuginfo=0"
     steps:
