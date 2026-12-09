@@ -75,7 +75,7 @@ SELECT datname FROM pg_database WHERE datname LIKE 'openuu\_test\_%' OR datname 
 The platform matrix that runs on GitHub's hosted runners is billed per minute:
 a hosted macOS minute costs $0.062, a hosted Windows minute $0.012, and the
 self-hosted Linux runners above cost nothing. In December 2026 this repository
-burned 925 hosted macOS minutes, $54.92 after the free tier discount, and used
+burned 925 hosted macOS minutes, $54.92 after the discount, and used
 up the account's Actions budget — GitHub then refused to start any run at all,
 for this repository and for every other repository of the account.
 
@@ -164,7 +164,8 @@ moved.
 
 Pull request artifacts (the packaged macOS app, the unsigned iOS app and the
 Android APK) are kept for three days, not seven. Artifact storage is a hard
-quota on the account — 500 MB on the free plan — and the December runs filled
+quota on the account — the 3.5 GB of the December runs were over it — and
+the December runs filled
 it with 3.5 GB of artifacts of branches that were merged long before. Every
 job that uploads an artifact then fails with *"Artifact storage quota has
 been hit"*, so when that happens the artifacts of the closed branches have to
