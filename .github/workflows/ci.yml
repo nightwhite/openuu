@@ -315,7 +315,7 @@ jobs:
           path: apps/ios/Frameworks/WebRTC.xcframework
           key: ios-webrtc-dd26ba28fb9c8dbc82f4be3085e8d112a4e2a4e654e1786a9977a748c24c4912
 
-      - name: Record the toolchain versions
+      - name: Record toolchain versions
         id: toolchain-versions
         # The cached runtime links against the standard library it was built
         # with, and its Swift module against the iOS SDK of the runner image.
@@ -324,7 +324,7 @@ jobs:
           rustc_ver="$(rustc --version | cut -d' ' -f2)"
           echo "version=${rustc_ver}-sdk${sdk}" >> "$GITHUB_OUTPUT"
 
-      - name: Cache the NativeShell iOS runtime
+      - name: Cache NativeShell iOS runtime
         # The xtask cross build of the NativeShell runtime for the device and
         # for the simulator took 14.7 of the 20.8 minutes of this job: it is
         # never in the cargo target cache, because the in-tree sources are
@@ -357,46 +357,6 @@ jobs:
           name: openuu-ios-unsigned
           path: build/ios/openuu-ios-unsigned.tar.gz
           retention-days: 3
-
-  ios-native-shell-cache:
-    # The NativeShell runtime is cached in the scope of the branch that built
-    # it, and a pull request can only restore the cache of its base branch or
-    # of the default branch. This job keeps the cache of main current, so that
-    # the first platform run of a pull request does not rebuild the runtime
-    # from scratch. It runs on every push to main and rebuilds only when the
-    # NSH sources or the toolchain moved.
-    if: github.event_name == 'push'
-    runs-on: macos-15
-    timeout-minutes: 45
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          submodules: true
-
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: aarch64-apple-ios, aarch64-apple-ios-sim
-
-      - uses: Swatinem/rust-cache@v2
-        with:
-          save-if: true
-          workspaces: reference/nsh -> target
-
-      - name: Record the toolchain versions
-        id: toolchain-versions
-        run: |
-          sdk="$(xcrun --sdk iphoneos --show-sdk-version)"
-          rustc_ver="$(rustc --version | cut -d' ' -f2)"
-          echo "version=${rustc_ver}-sdk${sdk}" >> "$GITHUB_OUTPUT"
-
-      - name: Cache the NativeShell iOS runtime
-        uses: actions/cache@v4
-        with:
-          path: reference/nsh/dist/nsh/embed/ios
-          key: ios-nativeshell-${{ steps.toolchain-versions.outputs.version }}-${{ hashFiles('reference/nsh/Cargo.toml', 'reference/nsh/Cargo.lock', 'reference/nsh/.cargo/config.toml', 'reference/nsh/crates/nsh-*/**', 'reference/nsh/crates/xtask/**', 'apps/ios/scripts/build-nativeshell.sh', 'apps/ios/scripts/build-ios-deps.sh') }}
-
-      - name: Build the NativeShell iOS runtime
-        run: bash apps/ios/scripts/build-nativeshell.sh
 
   android-app:
     needs: [rust-core, ui-and-nsh-ext]
@@ -467,6 +427,46 @@ jobs:
             apps/android/app/build/test-results/
           retention-days: 3
 
+  ios-native-shell-cache:
+    # The NativeShell runtime is cached in the scope of the branch that built
+    # it, and a pull request can only restore the cache of its base branch or
+    # of the default branch. This job keeps the cache of main current, so that
+    # the first platform run of a pull request does not rebuild the runtime
+    # from scratch. It runs on every push to main and rebuilds only when the
+    # NSH sources or the toolchain moved.
+    if: github.event_name == 'push'
+    runs-on: macos-15
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: true
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-ios, aarch64-apple-ios-sim
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: true
+          workspaces: reference/nsh -> target
+
+      - name: Record toolchain versions
+        id: toolchain-versions
+        run: |
+          sdk="$(xcrun --sdk iphoneos --show-sdk-version)"
+          rustc_ver="$(rustc --version | cut -d' ' -f2)"
+          echo "version=${rustc_ver}-sdk${sdk}" >> "$GITHUB_OUTPUT"
+
+      - name: Cache NativeShell iOS runtime
+        uses: actions/cache@v4
+        with:
+          path: reference/nsh/dist/nsh/embed/ios
+          key: ios-nativeshell-${{ steps.toolchain-versions.outputs.version }}-${{ hashFiles('reference/nsh/Cargo.toml', 'reference/nsh/Cargo.lock', 'reference/nsh/.cargo/config.toml', 'reference/nsh/crates/nsh-*/**', 'reference/nsh/crates/xtask/**', 'apps/ios/scripts/build-nativeshell.sh', 'apps/ios/scripts/build-ios-deps.sh') }}
+
+      - name: Build NativeShell iOS runtime
+        run: bash apps/ios/scripts/build-nativeshell.sh
+
   ci-gate:
     needs: [rust-core, ui-and-nsh-ext, signal-container, macos-app, ios-app, android-app, ios-native-shell-cache]
     if: always()
@@ -478,7 +478,7 @@ jobs:
           echo "::error::CI does not run for pull requests from forks. A maintainer must push the branch into this repository to run CI on it." >&2
           exit 1
 
-      - name: Check out the pull request for the platform check
+      - name: Check out pull request for platform path check
         # The macOS and iOS jobs only run for pull requests that carry the
         # ci-platform label, so the gate has to know whether the pull request
         # changed platform code. The merge ref is a merge commit: its first
@@ -488,7 +488,7 @@ jobs:
         with:
           fetch-depth: 0
 
-      - name: Require the ci-platform label for platform changes
+      - name: Require ci-platform label for platform changes
         # A skipped platform job counts as a pass in the gate below, so without
         # this check a pull request that breaks the Swift build would merge
         # with a green gate. The list below covers the platform-specific trees;
@@ -503,7 +503,7 @@ jobs:
             exit 0
           fi
           changed="$(git diff --name-only HEAD^1 HEAD)"
-          if printf '%s\n' "$changed" | grep -E "$platform_paths" > /dev/null; then
+          if printf '%s\n' "$changed" | grep -E "$platform_paths" >/dev/null; then
             echo "::error::This pull request changes platform code but has no ci-platform label, so the macOS and iOS jobs did not run. Add the label to validate them." >&2
             printf '%s\n' "$changed" | grep -E "$platform_paths" >&2
             exit 1

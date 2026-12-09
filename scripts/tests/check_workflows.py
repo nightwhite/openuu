@@ -84,7 +84,7 @@ def main() -> int:
     for name, job in jobs.items():
         runs_on = job.get("runs-on", [])
         hosted = [runs_on] if isinstance(runs_on, str) else list(runs_on)
-        if "self-hosted" in hosted or name in {"ci-gate", "ios-native-shell-cache"}:
+        if "self-hosted" in hosted or name == "ci-gate" or name in cache_jobs:
             continue
         cond = str(job.get("if", ""))
         assert "contains(github.event.pull_request.labels.*.name, 'ci-platform')" in cond, (
@@ -290,8 +290,10 @@ def main() -> int:
     assert nativeshell_script in job_scripts(warmer), (
         f"the NativeShell cache job must build the runtime through {nativeshell_script}"
     )
-    with open(os.path.join(ROOT, nativeshell_script), encoding="utf-8") as fh:
-        build_script = fh.read()
+    assert nativeshell_script in nativeshell_key, (
+        "the NativeShell cache key must carry the build script, or a change of "
+        "its flags restores a framework built with the old ones"
+    )
     assert nativeshell_script in open(
         os.path.join(ROOT, "apps/ios/scripts/build-ios-deps.sh"), encoding="utf-8"
     ).read(), (

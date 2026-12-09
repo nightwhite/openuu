@@ -97,7 +97,7 @@ Windows job can run, on this repository or on any other.
 
 Two rules:
 
-* **The hosted matrix is opt-in.** Every job that runs on a GitHub-hosted
+- **The hosted matrix is opt-in.** Every job that runs on a GitHub-hosted
   runner (`macos-app`, `ios-app`) runs only for pull requests that carry the
   `ci-platform` label, or on a manual dispatch. Every commit is still
   validated by the self-hosted Linux jobs. Add the label when a pull request
@@ -124,7 +124,7 @@ Two rules:
   after it is merged. Removing the label does not stop a run that is already
   going — cancel that run instead — and adding any other label to a labelled
   pull request starts the platform matrix again.
-* **One billable run per commit.** `concurrency` cancels a superseded run, but
+- **One billable run per commit.** `concurrency` cancels a superseded run, but
   the minutes it already spent are billed: do not push to a labelled pull
   request in a burst, and do not add labels while it runs — every label event
   starts the platform matrix again.
@@ -155,10 +155,11 @@ moved.
 Pull request artifacts (the packaged macOS app, the unsigned iOS app and the
 Android APK) are kept for three days, not seven.
 
-Three hosted jobs do not follow the label rule: `ci-gate` has to report every
+Four hosted jobs do not follow the label rule: `ci-gate` has to report every
 run, `ios-native-shell-cache` keeps the cache of `main` current on every push
-to `main`, and the release workflow builds the macOS and iOS apps for every
-`v*` tag. They cost one minute, a cache rebuild and one release each.
+to `main`, and the release workflow builds the macOS and the iOS app for every
+`v*` tag. They cost one minute for the gate, a cache rebuild for the cache
+job, and one release each for the two release jobs.
 
 Moving the platform matrix to a self-hosted macOS runner would make it free,
 but it needs a Mac that stays awake for every run; the runners above are
