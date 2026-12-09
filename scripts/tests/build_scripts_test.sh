@@ -22,6 +22,7 @@ for s in \
   "$ROOT_DIR/apps/macos/scripts/package-macos.sh" \
   "$ROOT_DIR/apps/android/scripts/build-android-deps.sh" \
   "$ROOT_DIR/apps/ios/scripts/build-ios-deps.sh" \
+  "$ROOT_DIR/apps/ios/scripts/build-nativeshell.sh" \
   "$ROOT_DIR/apps/ios/scripts/verify-ios-build.sh"; do
   bash -n "$s"
 done
@@ -30,12 +31,18 @@ echo "[2/5] Verify --locked on every cargo invocation and zero silent SKIPPED...
 for s in \
   "$ROOT_DIR/apps/macos/scripts/package-macos.sh" \
   "$ROOT_DIR/apps/android/scripts/build-android-deps.sh" \
-  "$ROOT_DIR/apps/ios/scripts/build-ios-deps.sh"; do
+  "$ROOT_DIR/apps/ios/scripts/build-ios-deps.sh" \
+  "$ROOT_DIR/apps/ios/scripts/build-nativeshell.sh"; do
   while IFS= read -r line; do
     if [[ "$line" != *"--locked"* ]]; then
       fail "$s has unlocked cargo command: $line"
     fi
   done < <(grep -E 'cargo (build|run)' "$s")
+done
+for s in \
+  "$ROOT_DIR/apps/macos/scripts/package-macos.sh" \
+  "$ROOT_DIR/apps/android/scripts/build-android-deps.sh" \
+  "$ROOT_DIR/apps/ios/scripts/build-ios-deps.sh"; do
   if ! grep -q "ui/node_modules/lucide/dist/esm/lucide.mjs" "$s"; then
     fail "$s missing ui/node_modules/lucide preflight check"
   fi
