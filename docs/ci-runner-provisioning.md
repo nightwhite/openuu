@@ -153,7 +153,18 @@ every push to `main`, and rebuilds only when the NSH sources or the toolchain
 moved.
 
 Pull request artifacts (the packaged macOS app, the unsigned iOS app and the
-Android APK) are kept for three days, not seven.
+Android APK) are kept for three days, not seven. Artifact storage is a hard
+quota on the account — 500 MB on the free plan — and the December runs filled
+it with 3.5 GB of artifacts of branches that were merged long before. Every
+job that uploads an artifact then fails with *"Artifact storage quota has
+been hit"*, so when that happens the artifacts of the closed branches have to
+go:
+
+    gh api -X DELETE repos/nightwhite/openuu/actions/artifacts/<id>
+
+The Android debug APK is 223 MB (98 MB compressed) on its own, so it is
+uploaded only with the `ci-platform` label or on a manual dispatch. The
+Android job itself still runs on every commit: it is free.
 
 Four hosted jobs do not follow the label rule: `ci-gate` has to report every
 run, `ios-native-shell-cache` keeps the cache of `main` current on every push

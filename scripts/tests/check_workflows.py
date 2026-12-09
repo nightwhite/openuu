@@ -258,6 +258,29 @@ def main() -> int:
     assert "git diff --name-only" in gate_scripts, (
         "ci-gate must compare the pull request against its base to find platform changes"
     )
+    assert "--no-renames" in gate_scripts, (
+        "ci-gate must diff without rename detection, or a platform file moved out of "
+        "a platform tree is reported under its new path only and goes unnoticed"
+    )
+
+    # The Android debug APK is 98 MB compressed and the artifact storage of the
+    # account is a hard quota, so the upload follows the label like the hosted
+    # matrix does. The job itself stays on every commit: it is free.
+    android_uploads = [
+        s
+        for s in jobs["android-app"]["steps"]
+        if str(s.get("uses", "")).startswith("actions/upload-artifact")
+    ]
+    assert len(android_uploads) == 1, (
+        f"android-app must upload the debug APK exactly once, got {len(android_uploads)}"
+    )
+    upload_if = str(android_uploads[0].get("if", ""))
+    assert "contains(github.event.pull_request.labels.*.name, 'ci-platform')" in upload_if, (
+        f"the Android artifact must follow the ci-platform label, got if={upload_if!r}"
+    )
+    assert "workflow_dispatch" in upload_if, (
+        f"the Android artifact must stay reachable by a manual dispatch, got if={upload_if!r}"
+    )
 
     # The NativeShell cache has to live on the default branch: a pull request
     # can only restore the cache of its base branch or of the default branch,

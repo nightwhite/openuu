@@ -420,6 +420,13 @@ jobs:
         run: bash scripts/verify-e2e.sh --profile ci-android
 
       - uses: actions/upload-artifact@v4
+        # The debug APK is 223 MB (98 MB compressed), and the artifact storage
+        # of the account is a hard quota of 500 MB on the free plan. Uploading
+        # it on every pull request commit fills the quota within days, and
+        # then every job that uploads an artifact fails. The artifact comes
+        # with the label that asks for the platform matrix, or with a manual
+        # dispatch.
+        if: github.event_name == 'workflow_dispatch' || contains(github.event.pull_request.labels.*.name, 'ci-platform')
         with:
           name: openuu-android-debug
           path: |
@@ -502,7 +509,11 @@ jobs:
             echo "The pull request carries ci-platform: the platform matrix validated it."
             exit 0
           fi
-          changed="$(git diff --name-only HEAD^1 HEAD)"
+          # --no-renames: git reports a renamed file under its new path only,
+          # so a platform file moved out of a platform tree would be invisible
+          # here. Without it, the move out of apps/ios/ would not ask for the
+          # platform matrix.
+          changed="$(git diff --name-only --no-renames HEAD^1 HEAD)"
           if printf '%s\n' "$changed" | grep -E "$platform_paths" >/dev/null; then
             echo "::error::This pull request changes platform code but has no ci-platform label, so the macOS and iOS jobs did not run. Add the label to validate them." >&2
             printf '%s\n' "$changed" | grep -E "$platform_paths" >&2
