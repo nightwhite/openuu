@@ -115,6 +115,7 @@ Two rules:
 
   | Path | Covered by |
   | --- | --- |
+  | `.github/workflows/` | the definition of the platform jobs themselves |
   | `apps/macos/`, `bridges/macos-host/` | the macOS job (`macos-app`) |
   | `apps/ios/` | the iOS job (`ios-app`) |
   | `bridges/windows-host/` | the Windows catalog job |

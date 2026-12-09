@@ -514,7 +514,7 @@ jobs:
         if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository
         run: |
           set -euo pipefail
-          platform_paths='^(apps/macos/|bridges/macos-host/|apps/ios/|bridges/windows-host/|crates/openuu-nsh-ext/|reference/nsh|ui/nsh\.json|scripts/verify-e2e\.sh|scripts/lib/)'
+          platform_paths='^(\.github/workflows/|apps/macos/|bridges/macos-host/|apps/ios/|bridges/windows-host/|crates/openuu-nsh-ext/|reference/nsh|ui/nsh\.json|scripts/verify-e2e\.sh|scripts/lib/)'
           if [[ "${{ contains(github.event.pull_request.labels.*.name, 'ci-platform') }}" == "true" ]]; then
             echo "The pull request carries ci-platform: the platform matrix validated it."
             exit 0
