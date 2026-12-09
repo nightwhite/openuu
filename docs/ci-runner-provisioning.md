@@ -160,16 +160,17 @@ was built with instead. That cache has to live on `main`, because a pull
 request can only restore the cache of its base branch or of the default
 branch: the `ios-native-shell-cache` job keeps the entry of `main` current on
 every push to `main`, and rebuilds only when the NSH sources or the toolchain
-moved.
+moved. A pull request that changes the NSH sources builds the runtime itself
+and caches it in the scope of the pull request, where the next commit of that
+pull request reads it; the merge into `main` builds it once more, because an
+entry of a pull request is invisible to the default branch.
 
 Pull request artifacts (the packaged macOS app, the unsigned iOS app and the
 Android APK) are kept for three days, not seven. Artifact storage is a hard
-quota on the account — the 3.5 GB of the December runs were over it — and
-the December runs filled
-it with 3.5 GB of artifacts of branches that were merged long before. Every
-job that uploads an artifact then fails with *"Artifact storage quota has
-been hit"*, so when that happens the artifacts of the closed branches have to
-go:
+quota on the account, and the December runs filled it with 3.5 GB of artifacts
+of branches that were merged long before. Every job that uploads an artifact
+then fails with *"Artifact storage quota has been hit"*, so when that happens
+the artifacts of the closed branches have to go:
 
     gh api -X DELETE repos/nightwhite/openuu/actions/artifacts/<id>
 
