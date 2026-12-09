@@ -74,31 +74,35 @@ SELECT datname FROM pg_database WHERE datname LIKE 'openuu\_test\_%' OR datname 
 
 The platform matrix that runs on GitHub's hosted runners is billed per minute:
 a hosted macOS minute costs $0.062, a hosted Windows minute $0.012, and the
-self-hosted Linux runners above cost nothing. 41 of December 2026's 50 pull
-request runs reached the macOS jobs and cost $54.93, all of it hosted macOS
-minutes, and used up the account's Actions budget — GitHub then refused to
-start any run at all, for this repository and for every other repository of
-the account.
+self-hosted Linux runners above cost nothing. In December 2026 this repository
+burned 907 hosted macOS minutes, $54.57 after the free tier discount, and used
+up the account's Actions budget — GitHub then refused to start any run at all,
+for this repository and for every other repository of the account.
 
 Two rules keep that from happening again:
 
 * **The hosted matrix is opt-in.** Every job that runs on a GitHub-hosted
-  runner (`macos-app`, `ios-app`, and the Windows catalog job) runs only for
-  pull requests that carry the `ci-platform` label, or on a manual dispatch.
-  Every commit is still validated by the self-hosted Linux jobs. Add the label
-  when a pull request touches the Swift apps, the iOS app or the Windows
-  bridge:
+  runner (`macos-app`, `ios-app`) runs only for pull requests that carry the
+  `ci-platform` label, or on a manual dispatch. Every commit is still
+  validated by the self-hosted Linux jobs. Add the label when a pull request
+  changes the Swift apps, the iOS app or the native extension:
 
   ```bash
   gh pr edit <number> --add-label ci-platform
   ```
 
+  The gate enforces it: a pull request that changes platform code without the
+  label fails the gate, because the platform jobs did not run.
+
   While the label is there, every later commit is validated again and billed
   again, so remove it once the platform validation is done
-  (`gh pr edit <number> --remove-label ci-platform`).
-* **A labelled pull request is one billable run.** `concurrency` cancels a
-  superseded run, but the minutes it already spent are billed: do not push to a
-  labelled pull request in a burst.
+  (`gh pr edit <number> --remove-label ci-platform`). Removing the label does
+  not stop a run that is already going — cancel that run instead — and adding
+  any other label to a labelled pull request starts the platform matrix again.
+* **One billable run per commit.** `concurrency` cancels a superseded run, but
+  the minutes it already spent are billed: do not push to a labelled pull
+  request in a burst, and do not add labels while it runs — every label event
+  starts the platform matrix again.
 
 The two hosted jobs are sized so that one run stays cheap:
 
@@ -107,11 +111,21 @@ The two hosted jobs are sized so that one run stays cheap:
 | `macos-app` | 9.6 min | 9.6 min |
 | `ios-app` | 20.8 min | 6.2 min (the NativeShell cross build comes from the cache) |
 
-The iOS job's cross build of the NativeShell runtime for the device and for the
-simulator was 14.7 of its 20.8 minutes: it never lands in the cargo target
-cache, because the NSH sources are always newer than the restored artifacts,
-so cargo rebuilds the cross build from scratch on every run. The finished
-xcframework is cached under the compiler version it was built with instead.
+The durations are those of a full run (the log of the last successful pull
+request run, 48126783969, 2026-12-08); a month's bill is lower, because
+cancelled runs stop early. The iOS job's cross build of the NativeShell runtime
+for the device and for the simulator was 14.7 of its 20.8 minutes: it never
+lands in the cargo target cache, because the NSH sources are always newer than
+the restored artifacts, so cargo rebuilds the cross build from scratch on every
+run. The finished xcframework is cached under the compiler and SDK versions it
+was built with instead. That cache has to live on `main`, because a pull
+request can only restore the cache of its base branch or of the default
+branch: the `ios-native-shell-cache` job keeps the entry of `main` current on
+every push to `main`, and rebuilds only when the NSH sources or the toolchain
+moved.
+
+Pull request artifacts (the packaged macOS app, the unsigned iOS app and the
+Android APK) are kept for three days, not seven.
 
 The `ci-gate` job is the one hosted job that always runs: it has to report
 every run, and it costs one minute.
