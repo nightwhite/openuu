@@ -11,6 +11,10 @@ on:
     branches: [main]
   pull_request:
     branches: [main]
+    # 'labeled' is the opt-in for the hosted platform matrix: the macOS, iOS and
+    # Windows jobs below run only for pull requests that carry the ci-platform
+    # label, so the label needs its own event to trigger a run.
+    types: [opened, synchronize, reopened, labeled]
   workflow_dispatch:
 
 permissions:
@@ -192,9 +196,15 @@ jobs:
 
   macos-app:
     needs: [rust-core, ui-and-nsh-ext]
-    # hosted macos-15 bills at 10x on private repos — PR validation only, not every main push;
-    # release matrix covers main-line packaging on tags.
-    if: (github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch') && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
+    # The hosted platform matrix takes 15 to 30 minutes per pull request commit,
+    # so it runs only for pull requests that carry the ci-platform label, or on
+    # a manual dispatch; the self-hosted Linux jobs still validate every
+    # commit. The cost model is in docs/ci-runner-provisioning.md.
+    if: |
+      (github.event_name == 'pull_request'
+        && github.event.pull_request.head.repo.full_name == github.repository
+        && contains(github.event.pull_request.labels.*.name, 'ci-platform'))
+      || github.event_name == 'workflow_dispatch'
     runs-on: macos-15
     timeout-minutes: 75
     env:
@@ -258,7 +268,12 @@ jobs:
 
   ios-app:
     needs: [rust-core, ui-and-nsh-ext]
-    if: (github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch') && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
+    # Same label gate as macos-app: the hosted platform matrix is opt-in.
+    if: |
+      (github.event_name == 'pull_request'
+        && github.event.pull_request.head.repo.full_name == github.repository
+        && contains(github.event.pull_request.labels.*.name, 'ci-platform'))
+      || github.event_name == 'workflow_dispatch'
     runs-on: macos-15
     timeout-minutes: 75
     steps:
@@ -386,7 +401,13 @@ jobs:
 
   windows-catalog:
     needs: [rust-core, ui-and-nsh-ext]
-    if: (github.event_name == 'pull_request' || github.event.workflow_dispatch) && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
+    # Same label gate as macos-app and ios-app: the hosted runner minutes are
+    # billed.
+    if: |
+      (github.event_name == 'pull_request'
+        && github.event.pull_request.head.repo.full_name == github.repository
+        && contains(github.event.pull_request.labels.*.name, 'ci-platform'))
+      || github.event_name == 'workflow_dispatch'
     runs-on: windows-latest
     timeout-minutes: 35
     steps:
