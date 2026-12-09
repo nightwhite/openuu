@@ -267,6 +267,78 @@ private func avccBytes(for nalPayloads: [[UInt8]]) -> [UInt8] {
     #expect(after.dropFirst().allSatisfy { $0 == false })
 }
 
+@Test func requestKeyframeImmediatelyRefeedsRetainedFrameWhenStatic() throws {
+    final class Box: @unchecked Sendable {
+        let lock = OSAllocatedUnfairLock<[(isKeyframe: Bool, ptsUs: Int64)]>(initialState: [])
+        let sem = DispatchSemaphore(value: 0)
+    }
+    let box = Box()
+    let media = MediaBridge(
+        onVideoFrame: { _, _ in },
+        onAudioPcm: { _, _ in },
+        onError: { err in Issue.record("media error: \(err)") }
+    )
+
+    let encoder = try VideoToolboxH264Encoder(
+        width: 320,
+        height: 240,
+        fps: 60,
+        bitrateBps: 1_000_000,
+        metrics: media.metrics,
+        onFrame: { data, ptsUs in
+            let bytes = [UInt8](data)
+            let isKeyframe = bytes.count > 5 && bytes[4] & 0x1F == 7
+            box.lock.withLock { $0.append((isKeyframe, ptsUs)) }
+            box.sem.signal()
+        },
+        onError: { err in Issue.record("encoder error: \(err)") }
+    )
+    var buffer: CVPixelBuffer?
+    CVPixelBufferCreate(
+        nil, 320, 240, kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
+        [kCVPixelBufferIOSurfacePropertiesKey: [:]] as CFDictionary, &buffer
+    )
+    let buf = try #require(buffer)
+
+    // Drain initial keyframe and one P-frame so the pipeline is in steady state.
+    let initialPtsUs: Int64 = 100_000
+    encoder.encode(pixelBuffer: buf, pts: CMTime(value: initialPtsUs, timescale: 1_000_000), forceKeyframe: false)
+    try encoder.flush()
+    _ = box.sem.wait(timeout: .now() + .seconds(2))
+
+    let secondPtsUs: Int64 = 116_666
+    encoder.encode(pixelBuffer: buf, pts: CMTime(value: secondPtsUs, timescale: 1_000_000), forceKeyframe: false)
+    try encoder.flush()
+    _ = box.sem.wait(timeout: .now() + .seconds(2))
+
+    let beforeCount = box.lock.withLock { $0.count }
+    #expect(beforeCount == 2)
+
+    // Seed lastPtsUs above current host uptime so the refeed must take the
+    // monotonic `lastSubmittedPtsUs + 1` branch rather than raw uptime, and
+    // seed lastEncodeAgeNs past the live-stream threshold so recovery fires
+    // immediately without waiting for any periodic timer (start() is not called).
+    let futurePtsUs = Int64(DispatchTime.now().uptimeNanoseconds / 1_000) + 10_000_000
+    media.seedForKeyframeRefeedTest(
+        encoder: encoder,
+        lastFrame: buf,
+        lastPtsUs: futurePtsUs,
+        lastEncodeAgeNs: 1_000_000_000
+    )
+    media.requestKeyframe()
+
+    let waitResult = box.sem.wait(timeout: .now() + .seconds(2))
+    #expect(waitResult == .success)
+
+    let frames = box.lock.withLock { $0 }
+    #expect(frames.count >= beforeCount + 1)
+    let recovered = frames[beforeCount]
+    #expect(recovered.isKeyframe == true)
+    #expect(recovered.ptsUs == futurePtsUs + 1)
+    // PLI keyframe refeeds must not inflate static-screen idleRefeeds telemetry.
+    #expect(media.metrics.snapshot().idleRefeeds == 0)
+}
+
 // MARK: - Metrics
 
 @Test func metricsAccumulateAndSnapshot() {

@@ -163,6 +163,9 @@ impl SystemBridge for LoopbackBridge {
     fn stop_media(&self) -> Result<(), DaemonError> {
         Ok(())
     }
+    fn request_keyframe(&self) -> Result<(), DaemonError> {
+        Ok(())
+    }
     fn set_clipboard(&self, _t: &str) -> Result<(), DaemonError> {
         Ok(())
     }

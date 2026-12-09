@@ -9,9 +9,8 @@
 //!
 //! While closed, the gate asks upstream for a fresh keyframe (RTCP PLI in
 //! practice) — rate-limited, since PLI itself travels over lossy UDP and the
-//! first one may never arrive. The host must also consume PLI and request an
-//! IDR; the current host does not read PLI, so recovery is not guaranteed
-//! until that separate sender-side work is implemented.
+//! first one may never arrive. The host consumes RTCP PLI on its video sender
+//! and forwards the keyframe request to the capture encoder to emit an IDR.
 //!
 //! The gate is codec-agnostic: callers supply `is_keyframe` per frame, so
 //! H.265/AV1 depayloaders plug in the same way later. Open-with-keyframe is

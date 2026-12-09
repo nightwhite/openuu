@@ -492,6 +492,11 @@ impl SystemBridge for SubprocessSystemBridge {
         Ok(())
     }
 
+    fn request_keyframe(&self) -> Result<(), DaemonError> {
+        self.call(json!({"op": "request_keyframe"}))?;
+        Ok(())
+    }
+
     fn set_clipboard(&self, text: &str) -> Result<(), DaemonError> {
         self.call(json!({"op": "set_clipboard", "text": text}))?;
         Ok(())
@@ -500,5 +505,75 @@ impl SystemBridge for SubprocessSystemBridge {
     fn release_stuck_inputs_on_recovery(&self) -> Result<(), DaemonError> {
         self.call(json!({"op": "release_stuck_inputs"}))?;
         Ok(())
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    use super::*;
+
+    struct FakeBridgeFixture {
+        dir: PathBuf,
+        bridge: Option<SubprocessSystemBridge>,
+    }
+
+    impl Drop for FakeBridgeFixture {
+        fn drop(&mut self) {
+            if let Some(bridge) = self.bridge.take()
+                && let Ok(mut proc) = bridge.process.lock()
+            {
+                let _ = proc.child.kill();
+                let _ = proc.child.wait();
+            }
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    #[test]
+    fn request_keyframe_calls_bridge_and_surfaces_errors() {
+        let dir = std::env::temp_dir().join(format!(
+            "openuu-bridge-ipc-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut fixture = FakeBridgeFixture { dir, bridge: None };
+
+        let script = fixture.dir.join("fake-bridge.sh");
+        let log = fixture.dir.join("stdin.log");
+        let fail_flag = fixture.dir.join("fail-keyframe");
+        let body = format!(
+            "#!/bin/sh\nwhile IFS= read -r line; do\n  printf '%s\\n' \"$line\" >> '{}'\n  id=$(printf '%s' \"$line\" | sed -n 's/.*\"id\":\\([0-9]*\\).*/\\1/p')\n  if [ -f '{}' ] && printf '%s' \"$line\" | grep -q '\"op\":\"request_keyframe\"'; then\n    printf '{{\"id\":%s,\"ok\":false,\"data\":null,\"error\":\"unknown op\"}}\\n' \"${{id:-0}}\"\n  else\n    printf '{{\"id\":%s,\"ok\":true,\"data\":true,\"error\":null}}\\n' \"${{id:-0}}\"\n  fi\ndone\n",
+            log.display(),
+            fail_flag.display()
+        );
+        std::fs::write(&script, body).unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let bridge = SubprocessSystemBridge::spawn(&script, &script).unwrap();
+        fixture.bridge = Some(bridge);
+        let bridge = fixture.bridge.as_ref().unwrap();
+
+        bridge.request_keyframe().unwrap();
+        let recorded = std::fs::read_to_string(&log).unwrap();
+        assert!(
+            recorded.contains("\"op\":\"request_keyframe\""),
+            "expected request_keyframe line, got: {recorded}"
+        );
+
+        std::fs::write(&fail_flag, "1").unwrap();
+        let err = bridge
+            .request_keyframe()
+            .expect_err("ok:false bridge response must surface as error");
+        assert!(
+            err.to_string().contains("unknown op"),
+            "expected unknown op error, got: {err}"
+        );
+        assert!(bridge.pending.lock().unwrap().is_empty());
     }
 }

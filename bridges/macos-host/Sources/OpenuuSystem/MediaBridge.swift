@@ -223,8 +223,8 @@ func convertSampleToAnnexB(
 ///    acknowledgement protocol the API contract expects.
 ///  * MaxKeyFrameInterval=INT_MAX — LLRC implies infinite GOP; mirrored for
 ///    the fallback path per Sunshine (vt_encoder.mm:114). Recovery instead
-///    comes from explicit ForceKeyFrame requests (stream start, client PLI —
-///    hostd wiring is a documented follow-up).
+///    comes from explicit ForceKeyFrame requests (stream start and client RTCP
+///    PLI forwarded by hostd).
 ///  * ExpectedFrameRate — frame-pacing hint for rate control; capped to the
 ///    H.264 level 5.2 macroblock rate (Sunshine vt_encoder.mm:540-550).
 ///  * Colorspace tagging (709 primaries/transfer/matrix) — without tags the
@@ -595,8 +595,9 @@ public final class MediaBridge: NSObject, SCStreamOutput, SCStreamDelegate, @unc
     /// in the common case, and gives forced keyframes a frame to ride on.
     /// The retain is pointer-only — no copy (the pool depth of 8 absorbs the
     /// one extra held surface).
-    private var lastFrameImage: CVPixelBuffer?
+    private var lastFrame: (image: CVPixelBuffer, encoder: VideoToolboxH264Encoder)?
     private var lastEncodeUptimeNs: UInt64 = 0
+    private var lastSubmittedPtsUs: Int64 = 0
     private var idleTimer: DispatchSourceTimer?
     /// Re-feed interval. 1s matches crossdesk's kIdleRefreshInterval; it is a
     /// bandwidth/power tradeoff knob, not a latency path. Instance-settable
@@ -618,7 +619,87 @@ public final class MediaBridge: NSObject, SCStreamOutput, SCStreamDelegate, @unc
     }
 
     public func requestKeyframe() {
-        state.withLock { $0.encoder?.requestKeyframe() }
+        let encoder = state.withLock { $0.encoder }
+        guard let encoder else { return }
+        encoder.requestKeyframe()
+        // When the screen is static, ScreenCaptureKit delivers no new frames;
+        // re-submit the retained surface on videoQueue right away instead of
+        // waiting for the 1 Hz idle timer. On an actively updating screen,
+        // defer by ~2 frame intervals so the imminent live frame carries the
+        // IDR with fresh pixels (avoiding a redundant stale IDR), while a
+        // screen that just went static still recovers in ~33 ms.
+        let minIdleNs = 2 * (1_000_000_000 / UInt64(max(targetFPS, 1)))
+        videoQueue.async { [weak self] in
+            guard let self else { return }
+            let now = DispatchTime.now().uptimeNanoseconds
+            let elapsedNs = now >= self.lastEncodeUptimeNs ? now - self.lastEncodeUptimeNs : 0
+            if elapsedNs >= minIdleNs {
+                self.refeedLastFrameOnVideoQueue(
+                    expectedEncoder: encoder,
+                    requirePendingKeyframe: true,
+                    recordAsIdle: false
+                )
+            } else {
+                let remainingNs = minIdleNs - elapsedNs
+                self.videoQueue.asyncAfter(deadline: .now() + .nanoseconds(Int(remainingNs))) { [weak self] in
+                    self?.refeedLastFrameOnVideoQueue(
+                        expectedEncoder: encoder,
+                        requirePendingKeyframe: true,
+                        recordAsIdle: false
+                    )
+                }
+            }
+        }
+    }
+
+    /// Must execute on `videoQueue`. Re-submits the retained last captured
+    /// surface with a strictly advancing PTS, only if it belongs to the
+    /// currently active encoder.
+    private func refeedLastFrameOnVideoQueue(
+        expectedEncoder: VideoToolboxH264Encoder? = nil,
+        requirePendingKeyframe: Bool,
+        recordAsIdle: Bool
+    ) {
+        guard let frame = lastFrame,
+              let encoder = state.withLock({ $0.encoder }),
+              frame.encoder === encoder
+        else { return }
+        if let expectedEncoder, encoder !== expectedEncoder {
+            return
+        }
+        if requirePendingKeyframe && !encoder.hasPendingKeyframeRequest {
+            return
+        }
+        // Synthetic, monotonically advancing pts: downstream converts
+        // pts deltas into RTP timestamps, so a re-fed frame must not
+        // reuse the original pts (a zero delta would look like a
+        // duplicate). Only deltas matter, never the absolute epoch.
+        let now = DispatchTime.now().uptimeNanoseconds
+        let ptsUs = max(Int64(now / 1_000), lastSubmittedPtsUs + 1)
+        let pts = CMTime(value: ptsUs, timescale: 1_000_000)
+        guard encoder.encode(pixelBuffer: frame.image, pts: pts, forceKeyframe: false) else {
+            return
+        }
+        lastEncodeUptimeNs = now
+        lastSubmittedPtsUs = ptsUs
+        if recordAsIdle {
+            metrics.recordIdleRefeed()
+        }
+    }
+
+    internal func seedForKeyframeRefeedTest(
+        encoder: VideoToolboxH264Encoder,
+        lastFrame: CVPixelBuffer,
+        lastPtsUs: Int64,
+        lastEncodeAgeNs: UInt64 = 1_000_000_000
+    ) {
+        state.withLock { $0.encoder = encoder }
+        videoQueue.sync {
+            let now = DispatchTime.now().uptimeNanoseconds
+            self.lastFrame = (lastFrame, encoder)
+            self.lastEncodeUptimeNs = now > lastEncodeAgeNs ? now - lastEncodeAgeNs : 0
+            self.lastSubmittedPtsUs = lastPtsUs
+        }
     }
 
     public func start(displayID: CGDirectDisplayID, encodeWidth: Int, encodeHeight: Int, bitrateBps: Int = 4_000_000, fps: Int32 = 60) async throws {
@@ -664,12 +745,15 @@ public final class MediaBridge: NSObject, SCStreamOutput, SCStreamDelegate, @unc
 
     /// Arm the 1 Hz idle re-feed on the capture queue. Fires only when no
     /// frame has been encoded for a full interval — i.e. exactly when the
-    /// screen is static and the pipeline would otherwise go silent.
+    /// screen is static and the pipeline would otherwise go silent — or when a
+    /// pending keyframe request could not be submitted immediately (for example
+    /// if the encoder slot was momentarily busy when PLI arrived).
     private func startIdleRefeedTimer() {
         videoQueue.async {
             self.idleTimer?.cancel()
-            self.lastFrameImage = nil
-            self.lastEncodeUptimeNs = DispatchTime.now().uptimeNanoseconds
+            if self.lastFrame == nil {
+                self.lastEncodeUptimeNs = DispatchTime.now().uptimeNanoseconds
+            }
             let timer = DispatchSource.makeTimerSource(queue: self.videoQueue)
             timer.schedule(
                 deadline: .now() + .nanoseconds(Int(self.idleRefeedIntervalNs)),
@@ -678,19 +762,12 @@ public final class MediaBridge: NSObject, SCStreamOutput, SCStreamDelegate, @unc
             timer.setEventHandler { [weak self] in
                 guard let self else { return }
                 let now = DispatchTime.now().uptimeNanoseconds
-                guard now - self.lastEncodeUptimeNs >= self.idleRefeedIntervalNs,
-                      let image = self.lastFrameImage,
-                      let encoder = self.state.withLock({ $0.encoder })
-                else { return }
-                // Synthetic, monotonically advancing pts: downstream converts
-                // pts deltas into RTP timestamps, so a re-fed frame must not
-                // reuse the original pts (a zero delta would look like a
-                // duplicate). Only deltas matter, never the absolute epoch.
-                let pts = CMTime(value: CMTimeValue(now / 1_000), timescale: 1_000_000)
-                if encoder.encode(pixelBuffer: image, pts: pts, forceKeyframe: false) {
-                    self.lastEncodeUptimeNs = now
-                    self.metrics.recordIdleRefeed()
-                }
+                let elapsedNs = now >= self.lastEncodeUptimeNs ? now - self.lastEncodeUptimeNs : 0
+                let isIdle = elapsedNs >= self.idleRefeedIntervalNs
+                self.refeedLastFrameOnVideoQueue(
+                    requirePendingKeyframe: !isIdle,
+                    recordAsIdle: isIdle
+                )
             }
             self.idleTimer = timer
             timer.resume()
@@ -723,10 +800,11 @@ public final class MediaBridge: NSObject, SCStreamOutput, SCStreamDelegate, @unc
         try await existing.updateConfiguration(config)
         state.withLock { $0.encoder = nextEncoder }
         nextEncoder.requestKeyframe()
-        // The retained idle frame belongs to the old encoder's dimensions —
-        // feeding it to the reconfigured session would submit a size mismatch.
+        // Drop the retained buffer promptly; encoder identity tagging on
+        // `lastFrame` already prevents refeed from feeding it to `nextEncoder`
+        // before this block executes.
         videoQueue.async {
-            self.lastFrameImage = nil
+            self.lastFrame = nil
             self.lastEncodeUptimeNs = DispatchTime.now().uptimeNanoseconds
         }
     }
@@ -738,8 +816,12 @@ public final class MediaBridge: NSObject, SCStreamOutput, SCStreamDelegate, @unc
             s.encoder = nil
             return prev
         }
-        idleTimer?.cancel()
-        idleTimer = nil
+        videoQueue.async {
+            self.idleTimer?.cancel()
+            self.idleTimer = nil
+            self.lastFrame = nil
+            self.lastSubmittedPtsUs = 0
+        }
         if let active {
             try? await active.stopCapture()
         }
@@ -806,6 +888,11 @@ public final class MediaBridge: NSObject, SCStreamOutput, SCStreamDelegate, @unc
                 break
             }
 
+            let rawPtsUs = CMTimeConvertScale(
+                sample.presentationTimeStamp,
+                timescale: 1_000_000,
+                method: .default
+            ).value
             let submitted = activeEncoder.encode(
                 pixelBuffer: image,
                 pts: sample.presentationTimeStamp,
@@ -813,10 +900,12 @@ public final class MediaBridge: NSObject, SCStreamOutput, SCStreamDelegate, @unc
             )
             if submitted {
                 metrics.recordSubmit(captureToSubmitUs: MediaPipelineMetrics.nowUs() &- captureEntryUs)
-                // Retain for idle re-feed (pointer-only, no copy) and stamp
-                // liveness for the timer. Both live on videoQueue — no lock.
-                lastFrameImage = image
+                // Retain for idle/PLI re-feed (pointer-only, no copy) tagged
+                // with its encoder and stamp liveness for the timer. All live
+                // on videoQueue — no lock.
+                lastFrame = (image, activeEncoder)
                 lastEncodeUptimeNs = DispatchTime.now().uptimeNanoseconds
+                lastSubmittedPtsUs = max(lastSubmittedPtsUs, rawPtsUs)
             }
         case .audio:
             guard let block = sample.dataBuffer else { return }
