@@ -109,6 +109,17 @@ _is_pid_alive() {
   if ! kill -0 "$pid" 2>/dev/null; then
     return 1
   fi
+  # kill -0 still succeeds for a zombie, so check the process state. On Linux
+  # /proc answers with shell built-ins; spawning ps costs 20 to 150 ms per
+  # call, which is what the readiness loop pays on every iteration.
+  if [[ -r "/proc/$pid/stat" ]]; then
+    local stat_fields state
+    read -r stat_fields <"/proc/$pid/stat" 2>/dev/null || return 1
+    state="${stat_fields##*) }"
+    state="${state%% *}"
+    [[ "$state" != "Z" && "$state" != "X" ]]
+    return
+  fi
   local stat_val
   stat_val="$(ps -o stat= -p "$pid" 2>/dev/null | tr -d '[:space:]' || true)"
   [[ -n "$stat_val" && "${stat_val#Z}" == "$stat_val" ]]
@@ -148,6 +159,12 @@ wait_for_condition_or_die() {
 
   local i=0
   while [[ "$i" -lt "$max_iters" ]]; do
+    if ! _is_pid_alive "$pid"; then
+      echo "FATAL: $name exited early (pid=$pid)" >&2
+      dump_log_file "$name" "$log_file"
+      wait "$pid" 2>/dev/null || true
+      return 1
+    fi
     if "$@" >/dev/null 2>&1; then
       return 0
     fi
