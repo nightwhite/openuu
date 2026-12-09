@@ -75,7 +75,7 @@ SELECT datname FROM pg_database WHERE datname LIKE 'openuu\_test\_%' OR datname 
 The platform matrix that runs on GitHub's hosted runners is billed per minute:
 a hosted macOS minute costs $0.062, a hosted Windows minute $0.012, and the
 self-hosted Linux runners above cost nothing. In December 2026 this repository
-burned 907 hosted macOS minutes, $54.57 after the free tier discount, and used
+burned 925 hosted macOS minutes, $54.92 after the free tier discount, and used
 up the account's Actions budget — GitHub then refused to start any run at all,
 for this repository and for every other repository of the account.
 
