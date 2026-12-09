@@ -75,9 +75,11 @@ SELECT datname FROM pg_database WHERE datname LIKE 'openuu\_test\_%' OR datname 
 The platform matrix that runs on GitHub's hosted runners is billed per minute:
 a hosted macOS minute costs $0.062, a hosted Windows minute $0.012, and the
 self-hosted Linux runners above cost nothing. In December 2026 this repository
-burned 925 hosted macOS minutes, $54.92 after the discount, and used
-up the account's Actions budget — GitHub then refused to start any run at all,
-for this repository and for every other repository of the account.
+burned 958 hosted macOS minutes and 71 hosted Linux minutes. The allowance of
+the plan was gone by then, so $54.57 of the macOS minutes was charged and the
+Actions bill of the repository came to $54.92 — GitHub then refused to start
+any run at all, for this repository and for every other repository of the
+account.
 
 The repository is public since 2026-12-09, and standard hosted runners are
 free for public repositories, so those minutes cost nothing any more. The
@@ -121,7 +123,9 @@ Two rules:
 
   The shared Rust workspace and the UI sources are not in the list: the Linux
   jobs compile and test them on every commit, so a change there that breaks
-  only the macOS target slips through the gate.
+  only the macOS target slips through the gate. The macOS job compiles them
+  as well — it packages the host and verifies the UI — but only for a
+  labelled pull request.
 
   While the label is there, every later commit is validated again, so keep the
   label for as long as the pull request changes platform code. The gate

@@ -337,7 +337,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: reference/nsh/dist/nsh/embed/ios/NativeShell.xcframework
-          key: ios-nativeshell-${{ steps.toolchain-versions.outputs.version }}-${{ hashFiles('reference/nsh/Cargo.toml', 'reference/nsh/Cargo.lock', 'reference/nsh/.cargo/config.toml', 'reference/nsh/crates/nsh-*/**', 'reference/nsh/crates/xtask/**', 'apps/ios/scripts/build-nativeshell.sh', 'apps/ios/scripts/build-ios-deps.sh') }}
+          key: ios-nativeshell-${{ steps.toolchain-versions.outputs.version }}-${{ hashFiles('reference/nsh/Cargo.toml', 'reference/nsh/Cargo.lock', 'reference/nsh/.cargo/config.toml', 'reference/nsh/rust-toolchain.toml', 'reference/nsh/crates/nsh-*/**', 'reference/nsh/crates/xtask/**', 'apps/ios/scripts/build-nativeshell.sh', 'apps/ios/scripts/build-ios-deps.sh') }}
 
       - name: Install UI dependencies
         run: npm ci --prefix ui
@@ -422,11 +422,12 @@ jobs:
 
       - uses: actions/upload-artifact@v4
         # The debug APK is 223 MB (98 MB compressed), and the artifact storage
-        # of the account is a hard quota of 500 MB on the free plan. Uploading
-        # it on every pull request commit fills the quota within days, and
-        # then every job that uploads an artifact fails. The artifact comes
-        # with the label that asks for the platform matrix, or with a manual
-        # dispatch.
+        # of the account is a hard quota: the December runs filled it with
+        # 3.5 GB of artifacts of branches that were merged long before.
+        # Uploading it on every pull request commit fills the quota within
+        # days, and then every job that uploads an artifact fails. The
+        # artifact comes with the label that asks for the platform matrix, or
+        # with a manual dispatch.
         if: github.event_name == 'workflow_dispatch' || contains(github.event.pull_request.labels.*.name, 'ci-platform')
         with:
           name: openuu-android-debug
@@ -467,7 +468,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: reference/nsh/dist/nsh/embed/ios/NativeShell.xcframework
-          key: ios-nativeshell-${{ steps.toolchain-versions.outputs.version }}-${{ hashFiles('reference/nsh/Cargo.toml', 'reference/nsh/Cargo.lock', 'reference/nsh/.cargo/config.toml', 'reference/nsh/crates/nsh-*/**', 'reference/nsh/crates/xtask/**', 'apps/ios/scripts/build-nativeshell.sh', 'apps/ios/scripts/build-ios-deps.sh') }}
+          key: ios-nativeshell-${{ steps.toolchain-versions.outputs.version }}-${{ hashFiles('reference/nsh/Cargo.toml', 'reference/nsh/Cargo.lock', 'reference/nsh/.cargo/config.toml', 'reference/nsh/rust-toolchain.toml', 'reference/nsh/crates/nsh-*/**', 'reference/nsh/crates/xtask/**', 'apps/ios/scripts/build-nativeshell.sh', 'apps/ios/scripts/build-ios-deps.sh') }}
 
       # The cargo target of the NSH workspace is only needed to build the
       # runtime. On a push to main that changed nothing, the cache above hits

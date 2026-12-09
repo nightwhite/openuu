@@ -118,10 +118,20 @@ def main() -> int:
         assert fork_guard in cond, (
             f"{name} must not run for pull requests from forks, got if={cond!r}"
         )
-    assert any(
-        "head.repo.full_name != github.repository" in str(step.get("if", ""))
+    fork_steps = [
+        step
         for step in gate.get("steps", [])
-    ), "ci-gate must report that CI does not run for fork pull requests"
+        if "head.repo.full_name != github.repository" in str(step.get("if", ""))
+    ]
+    assert len(fork_steps) == 1, (
+        f"ci-gate must have exactly one step that reports a fork pull request, "
+        f"got {len(fork_steps)}"
+    )
+    fork_step_if = str(fork_steps[0].get("if", ""))
+    assert "github.event_name == 'pull_request'" in fork_step_if, (
+        "the fork step must run for pull requests only, or it fails every push to "
+        f"the default branch, got if={fork_step_if!r}"
+    )
 
     assert "scripts/tests/verify_runner_test.sh" in job_scripts(jobs["rust-core"])
     assert "scripts/start-test-postgres-macos.sh" in job_scripts(jobs["macos-app"])
@@ -246,6 +256,11 @@ def main() -> int:
     )
     assert "reference/nsh/Cargo.toml" in nativeshell_key, (
         f"the NativeShell cache key must carry the NSH manifest, got {nativeshell_key!r}"
+    )
+    assert "reference/nsh/rust-toolchain.toml" in nativeshell_key, (
+        "the NativeShell cache key must carry the toolchain of the NSH workspace, "
+        "or a submodule that pins another compiler restores a runtime built with "
+        f"the old one, got {nativeshell_key!r}"
     )
     nativeshell_script = "apps/ios/scripts/build-nativeshell.sh"
     assert nativeshell_script in nativeshell_key, (
