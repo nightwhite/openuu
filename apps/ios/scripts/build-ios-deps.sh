@@ -22,7 +22,7 @@ fi
 
 if [[ ! -d "$IOS_EMBED_DIR" ]]; then
   echo "[1/3] Building NativeShell.xcframework via nsh xtask..."
-  cargo run --manifest-path "$ROOT_DIR/reference/nsh/Cargo.toml" --locked -p xtask -- ios-embed --no-catalyst --no-dev
+  bash "$ROOT_DIR/apps/ios/scripts/build-nativeshell.sh"
 fi
 
 mkdir -p "$DEST_FRAMEWORKS"

@@ -127,8 +127,10 @@ moved.
 Pull request artifacts (the packaged macOS app, the unsigned iOS app and the
 Android APK) are kept for three days, not seven.
 
-The `ci-gate` job is the one hosted job that always runs: it has to report
-every run, and it costs one minute.
+Three hosted jobs do not follow the label rule: `ci-gate` has to report every
+run, `ios-native-shell-cache` keeps the cache of `main` current on every push
+to `main`, and the release workflow builds the macOS and iOS apps for every
+`v*` tag. They cost one minute, a cache rebuild and one release each.
 
 Moving the platform matrix to a self-hosted macOS runner would make it free,
 but it needs a Mac that stays awake for every run; the runners above are

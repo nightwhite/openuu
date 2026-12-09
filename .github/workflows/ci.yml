@@ -334,7 +334,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: reference/nsh/dist/nsh/embed/ios
-          key: ios-nativeshell-${{ steps.toolchain-versions.outputs.version }}-${{ hashFiles('reference/nsh/Cargo.toml', 'reference/nsh/Cargo.lock', 'reference/nsh/.cargo/config.toml', 'reference/nsh/crates/nsh-*/**', 'reference/nsh/crates/xtask/**', 'apps/ios/scripts/build-ios-deps.sh') }}
+          key: ios-nativeshell-${{ steps.toolchain-versions.outputs.version }}-${{ hashFiles('reference/nsh/Cargo.toml', 'reference/nsh/Cargo.lock', 'reference/nsh/.cargo/config.toml', 'reference/nsh/crates/nsh-*/**', 'reference/nsh/crates/xtask/**', 'apps/ios/scripts/build-nativeshell.sh', 'apps/ios/scripts/build-ios-deps.sh') }}
 
       - name: Install UI dependencies
         run: npm ci --prefix ui
@@ -391,16 +391,10 @@ jobs:
         uses: actions/cache@v4
         with:
           path: reference/nsh/dist/nsh/embed/ios
-          key: ios-nativeshell-${{ steps.toolchain-versions.outputs.version }}-${{ hashFiles('reference/nsh/Cargo.toml', 'reference/nsh/Cargo.lock', 'reference/nsh/.cargo/config.toml', 'reference/nsh/crates/nsh-*/**', 'reference/nsh/crates/xtask/**', 'apps/ios/scripts/build-ios-deps.sh') }}
+          key: ios-nativeshell-${{ steps.toolchain-versions.outputs.version }}-${{ hashFiles('reference/nsh/Cargo.toml', 'reference/nsh/Cargo.lock', 'reference/nsh/.cargo/config.toml', 'reference/nsh/crates/nsh-*/**', 'reference/nsh/crates/xtask/**', 'apps/ios/scripts/build-nativeshell.sh', 'apps/ios/scripts/build-ios-deps.sh') }}
 
       - name: Build the NativeShell iOS runtime
-        run: |
-          set -euo pipefail
-          if [[ -d reference/nsh/dist/nsh/embed/ios/NativeShell.xcframework ]]; then
-            echo "The NativeShell runtime is cached for this toolchain and these sources."
-            exit 0
-          fi
-          cargo run --manifest-path reference/nsh/Cargo.toml --locked -p xtask -- ios-embed --no-catalyst --no-dev
+        run: bash apps/ios/scripts/build-nativeshell.sh
 
   android-app:
     needs: [rust-core, ui-and-nsh-ext]
@@ -472,7 +466,7 @@ jobs:
           retention-days: 3
 
   ci-gate:
-    needs: [rust-core, ui-and-nsh-ext, signal-container, macos-app, ios-app, android-app]
+    needs: [rust-core, ui-and-nsh-ext, signal-container, macos-app, ios-app, android-app, ios-native-shell-cache]
     if: always()
     runs-on: ubuntu-24.04
     steps:
@@ -499,7 +493,7 @@ jobs:
         if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository
         run: |
           set -euo pipefail
-          platform_paths='^(apps/macos/|bridges/macos-host/|apps/ios/|bridges/windows-host/|crates/openuu-nsh-ext/|scripts/verify-e2e\.sh|scripts/lib/)'
+          platform_paths='^(apps/macos/|bridges/macos-host/|apps/ios/|bridges/windows-host/|crates/openuu-nsh-ext/|reference/nsh|ui/nsh\.json|scripts/verify-e2e\.sh|scripts/lib/)'
           if [[ "${{ contains(github.event.pull_request.labels.*.name, 'ci-platform') }}" == "true" ]]; then
             echo "The pull request carries ci-platform: the platform matrix validated it."
             exit 0
@@ -525,6 +519,7 @@ jobs:
             echo "| macos-app | ${{ needs.macos-app.result }} |"
             echo "| ios-app | ${{ needs.ios-app.result }} |"
             echo "| android-app | ${{ needs.android-app.result }} |"
+            echo "| ios-native-shell-cache | ${{ needs.ios-native-shell-cache.result }} |"
           } >> "$GITHUB_STEP_SUMMARY"
 
           # platform jobs (macos/ios/android) are skipped on main pushes by design;
@@ -535,7 +530,8 @@ jobs:
             "${{ needs.signal-container.result }}" \
             "${{ needs.macos-app.result }}" \
             "${{ needs.ios-app.result }}" \
-            "${{ needs.android-app.result }}"; do
+            "${{ needs.android-app.result }}" \
+            "${{ needs.ios-native-shell-cache.result }}"; do
             if [[ "$r" != "success" && "$r" != "skipped" ]]; then
               echo "Upstream CI job failed or cancelled (result=$r)" >&2
               exit 1

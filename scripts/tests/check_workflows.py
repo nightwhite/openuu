@@ -52,7 +52,8 @@ def main() -> int:
     jobs = ci["jobs"]
     phase_a = {"rust-core", "ui-and-nsh-ext", "signal-container"}
     phase_b = {"macos-app", "ios-app", "android-app"}
-    for name in phase_a | phase_b | {"ci-gate"}:
+    cache_jobs = {"ios-native-shell-cache"}
+    for name in phase_a | phase_b | cache_jobs | {"ci-gate"}:
         assert name in jobs, f"Missing job '{name}' in ci.yml"
 
     # Linux phase-A jobs run on the self-hosted openuu runners (runner-1/runner-2, PVE VMs);
@@ -108,7 +109,7 @@ def main() -> int:
 
     gate = jobs["ci-gate"]
     assert gate.get("if") == "always()", gate.get("if")
-    assert set(gate.get("needs", [])) == (phase_a | phase_b), gate.get("needs")
+    assert set(gate.get("needs", [])) == (phase_a | phase_b | cache_jobs), gate.get("needs")
     fork_guard = "github.event.pull_request.head.repo.full_name == github.repository"
     for name in phase_a | phase_b:
         cond = str(jobs[name].get("if", ""))
@@ -281,6 +282,20 @@ def main() -> int:
     assert warmer_caches[0].get("with", {}).get("key") == nativeshell_caches[0].get("with", {}).get("key"), (
         "the pull request job and the cache job must use the same cache key, "
         "or the pull request restores nothing"
+    )
+    # One build command for the runtime: the cache job and the build script
+    # must not drift apart, or the cached framework is built with other flags
+    # than the script asks for.
+    nativeshell_script = "apps/ios/scripts/build-nativeshell.sh"
+    assert nativeshell_script in job_scripts(warmer), (
+        f"the NativeShell cache job must build the runtime through {nativeshell_script}"
+    )
+    with open(os.path.join(ROOT, nativeshell_script), encoding="utf-8") as fh:
+        build_script = fh.read()
+    assert nativeshell_script in open(
+        os.path.join(ROOT, "apps/ios/scripts/build-ios-deps.sh"), encoding="utf-8"
+    ).read(), (
+        f"build-ios-deps.sh must build the runtime through {nativeshell_script}"
     )
 
     all_ci_text = "\n".join(job_scripts(j) for j in jobs.values())
