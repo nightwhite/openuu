@@ -290,6 +290,28 @@ def main() -> int:
         "ci-gate must diff without rename detection, or a platform file moved out of "
         "a platform tree is reported under its new path only and goes unnoticed"
     )
+    # A labelled pull request must have been validated by the matrix: a
+    # skipped platform job means the matrix never ran, not that it passed.
+    validate_step = next(
+        (s for s in gate.get("steps", []) if s.get("name") == "Validate all CI jobs passed"),
+        {},
+    )
+    validate_script = str(validate_step.get("run", ""))
+    assert "contains(github.event.pull_request.labels.*.name, 'ci-platform')" in validate_script, (
+        "the gate must require the platform matrix to have succeeded when the "
+        f"label is present, got run={validate_script!r}"
+    )
+    assert "needs.macos-app.result" in validate_script, (
+        "the gate must look at the result of the macOS job"
+    )
+    assert "needs.ios-app.result" in validate_script, (
+        "the gate must look at the result of the iOS job"
+    )
+    assert '"$r" != "success"' in validate_script, (
+        "a labelled pull request must fail the gate when a platform job did not "
+        f"succeed, got run={validate_script!r}"
+    )
+
     # The gate's platform paths and the documentation have to agree: a
     # contributor who reads the table has to learn what the gate demands.
     paths_match = re.search(r"platform_paths='\^\((.*)\)'", gate_scripts)

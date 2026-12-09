@@ -109,8 +109,10 @@ Two rules:
   ```
 
   The gate enforces it: a pull request that changes platform code without the
-  label fails the gate, because the platform jobs did not run. Its list covers
-  the platform-specific trees:
+  label fails the gate, because the platform jobs did not run. A pull request
+  that carries the label must have been validated by the matrix, so a skipped
+  platform job fails the gate as well. Its list covers the platform-specific
+  trees:
 
   | Path | Covered by |
   | --- | --- |
