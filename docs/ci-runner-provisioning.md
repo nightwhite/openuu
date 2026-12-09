@@ -85,6 +85,16 @@ label is still worth it: the platform matrix takes 15 to 30 minutes, and
 running it on every commit of a pull request that is still in progress slows
 the feedback down. It also makes the validation a gate instead of a hope.
 
+The account itself is still locked. The runs of this public repository start
+again — the private repositories of the account still fail with
+`startup_failure` — but a hosted job refuses to start with *"The job was not
+started because your account is locked due to a billing issue"*, while the
+self-hosted Linux jobs run. The lock came with the December bill and does not
+lift with the repository becoming public; it lifts when the account settles
+the outstanding amount and raises its Actions spending limit, both under
+**Settings → Billing and licensing**. Until then no hosted macOS, iOS or
+Windows job can run, on this repository or on any other.
+
 Two rules:
 
 * **The hosted matrix is opt-in.** Every job that runs on a GitHub-hosted
