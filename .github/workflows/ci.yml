@@ -320,6 +320,7 @@ jobs:
         # The cached runtime links against the standard library it was built
         # with, and its Swift module against the iOS SDK of the runner image.
         run: |
+          set -euo pipefail
           sdk="$(xcrun --sdk iphoneos --show-sdk-version)"
           rustc_ver="$(rustc --version | cut -d' ' -f2)"
           echo "version=${rustc_ver}-sdk${sdk}" >> "$GITHUB_OUTPUT"
@@ -461,6 +462,7 @@ jobs:
       - name: Record toolchain versions
         id: toolchain-versions
         run: |
+          set -euo pipefail
           sdk="$(xcrun --sdk iphoneos --show-sdk-version)"
           rustc_ver="$(rustc --version | cut -d' ' -f2)"
           echo "version=${rustc_ver}-sdk${sdk}" >> "$GITHUB_OUTPUT"

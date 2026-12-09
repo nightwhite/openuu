@@ -256,13 +256,13 @@ def main() -> int:
     # A skipped platform job counts as a pass, so the gate has to require the
     # label when the pull request changes platform code.
     gate_scripts = job_scripts(gate)
-    assert "ci-platform" in gate_scripts, (
+    assert "contains(github.event.pull_request.labels.*.name, 'ci-platform')" in gate_scripts, (
         "ci-gate must require the ci-platform label for pull requests that change platform code"
     )
     assert "git diff --name-only" in gate_scripts, (
         "ci-gate must compare the pull request against its base to find platform changes"
     )
-    assert "--no-renames" in gate_scripts, (
+    assert "git diff --name-only --no-renames" in gate_scripts, (
         "ci-gate must diff without rename detection, or a platform file moved out of "
         "a platform tree is reported under its new path only and goes unnoticed"
     )
