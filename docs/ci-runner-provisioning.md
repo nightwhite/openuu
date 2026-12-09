@@ -98,13 +98,22 @@ Two rules:
   ```
 
   The gate enforces it: a pull request that changes platform code without the
-  label fails the gate, because the platform jobs did not run.
+  label fails the gate, because the platform jobs did not run. Its list covers
+  the platform-specific trees — the macOS app and its Swift bridge, the iOS
+  app, the Windows bridge, the native extension, the NSH submodule and the CI
+  scripts the platform jobs run. The shared Rust workspace and the UI sources
+  are not in the list: the Linux jobs compile and test them on every commit,
+  so a change there that breaks only the macOS target slips through the gate.
 
-  While the label is there, every later commit is validated again, so remove it
-  once the platform validation is done
-  (`gh pr edit <number> --remove-label ci-platform`). Removing the label does
-  not stop a run that is already going — cancel that run instead — and adding
-  any other label to a labelled pull request starts the platform matrix again.
+  While the label is there, every later commit is validated again, so keep the
+  label for as long as the pull request changes platform code. The gate
+  compares the pull request with its base branch, not with its last commit, so
+  a pull request that drops the label while it still changes platform code
+  fails its next run. Remove the label (`gh pr edit <number> --remove-label
+  ci-platform`) once the pull request no longer changes platform code, or
+  after it is merged. Removing the label does not stop a run that is already
+  going — cancel that run instead — and adding any other label to a labelled
+  pull request starts the platform matrix again.
 * **One billable run per commit.** `concurrency` cancels a superseded run, but
   the minutes it already spent are billed: do not push to a labelled pull
   request in a burst, and do not add labels while it runs — every label event

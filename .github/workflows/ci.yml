@@ -491,7 +491,9 @@ jobs:
       - name: Require the ci-platform label for platform changes
         # A skipped platform job counts as a pass in the gate below, so without
         # this check a pull request that breaks the Swift build would merge
-        # with a green gate.
+        # with a green gate. The list below covers the platform-specific trees;
+        # the shared Rust workspace and the UI sources are not in it, because
+        # the Linux jobs compile and test them on every commit.
         if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository
         run: |
           set -euo pipefail
