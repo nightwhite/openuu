@@ -31,6 +31,8 @@ jobs:
     timeout-minutes: 120
     env:
       RUSTFLAGS: "-C debuginfo=0"
+      CARGO_BUILD_JOBS: "2"
+      OPENUU_SWIFT_JOBS: "2"
     steps:
       - uses: actions/checkout@v4
         with:
@@ -85,6 +87,9 @@ jobs:
   ios-app:
     runs-on: macos-15
     timeout-minutes: 75
+    env:
+      CARGO_BUILD_JOBS: "2"
+      OPENUU_SWIFT_JOBS: "2"
     steps:
       - uses: actions/checkout@v4
         with:

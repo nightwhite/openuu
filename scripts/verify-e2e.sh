@@ -182,8 +182,8 @@ ensure_nsh_cli() {
 
 ensure_bridge_bins() {
   if [[ -z "$BRIDGE_BIN_DIR" ]]; then
-    swift build --package-path "$ROOT_DIR/bridges/macos-host" --product openuu-bridge-host
-    swift build --package-path "$ROOT_DIR/bridges/macos-host" --product openuu-helper
+    swift build --package-path "$ROOT_DIR/bridges/macos-host" --product openuu-bridge-host -j "${OPENUU_SWIFT_JOBS:-8}"
+    swift build --package-path "$ROOT_DIR/bridges/macos-host" --product openuu-helper -j "${OPENUU_SWIFT_JOBS:-8}"
     BRIDGE_BIN_DIR="$(swift build --package-path "$ROOT_DIR/bridges/macos-host" --show-bin-path)"
   fi
 }
@@ -256,12 +256,12 @@ step_ui_verify() {
 }
 
 step_swift_macos_unit() {
-  swift test --package-path "$ROOT_DIR/bridges/macos-host"
-  swift test --package-path "$ROOT_DIR/apps/macos"
+  swift test --package-path "$ROOT_DIR/bridges/macos-host" -j "${OPENUU_SWIFT_JOBS:-8}"
+  swift test --package-path "$ROOT_DIR/apps/macos" -j "${OPENUU_SWIFT_JOBS:-8}"
 }
 
 step_swift_ios_unit() {
-  swift test --package-path "$ROOT_DIR/apps/ios"
+  swift test --package-path "$ROOT_DIR/apps/ios" -j "${OPENUU_SWIFT_JOBS:-8}"
 }
 
 _ephemeral_port() {

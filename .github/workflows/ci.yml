@@ -220,6 +220,12 @@ jobs:
     timeout-minutes: 120
     env:
       RUSTFLAGS: "-C debuginfo=0"
+      # macos-15 is 3 vCPUs with 7 GB: a full-width cold build starves the
+      # runner agent until the job is reaped as cancelled. Two parallel cargo
+      # jobs keep the peak inside memory; warm runs do not pay for it, because
+      # they compile little.
+      CARGO_BUILD_JOBS: "2"
+      OPENUU_SWIFT_JOBS: "2"
     steps:
       - uses: actions/checkout@v4
         with:
@@ -288,6 +294,9 @@ jobs:
       || github.event_name == 'workflow_dispatch'
     runs-on: macos-15
     timeout-minutes: 75
+    env:
+      CARGO_BUILD_JOBS: "2"
+      OPENUU_SWIFT_JOBS: "2"
     steps:
       - uses: actions/checkout@v4
         with:
