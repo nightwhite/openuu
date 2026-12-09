@@ -99,11 +99,12 @@ Windows job can run, on this repository or on any other.
 
 Two rules:
 
-- **The hosted matrix is opt-in.** Every job that runs on a GitHub-hosted
+- **The hosted matrix is opt-in.** Every job that runs on a hosted macOS
   runner (`macos-app`, `ios-app`) runs only for pull requests that carry the
   `ci-platform` label, or on a manual dispatch. Every commit is still
   validated by the self-hosted Linux jobs. Add the label when a pull request
-  changes the Swift apps, the iOS app or the native extension:
+  changes the Swift apps, the iOS app, the native extension or the workflow
+  that defines them:
 
   ```bash
   gh pr edit <number> --add-label ci-platform
@@ -181,7 +182,8 @@ the artifacts of the closed branches have to go:
 
 The Android debug APK is 223 MB (98 MB compressed) on its own, so it is
 uploaded only with the `ci-platform` label or on a manual dispatch. The
-Android job itself still runs on every commit: it is free.
+Android job itself still runs on every commit: it runs on a hosted ubuntu
+runner, where a minute costs $0.006, a tenth of a macOS minute.
 
 Four hosted jobs do not follow the label rule: `ci-gate` has to report every
 run, `ios-native-shell-cache` keeps the cache of `main` current on every push
