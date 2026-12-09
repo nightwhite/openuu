@@ -41,6 +41,9 @@ def main() -> int:
     assert set(on_block.keys()) == {"push", "pull_request", "workflow_dispatch"}, on_block
     assert on_block["push"].get("branches") == ["main"], on_block["push"]
     assert on_block["pull_request"].get("branches") == ["main"], on_block["pull_request"]
+    # The hosted platform matrix is opt-in through a label, and the label needs
+    # its own event to start a run.
+    assert "labeled" in on_block["pull_request"].get("types", []), on_block["pull_request"]
 
     jobs = ci["jobs"]
     phase_a = {"rust-core", "ui-and-nsh-ext", "signal-container"}
@@ -64,6 +67,25 @@ def main() -> int:
         cond = str(jobs[name].get("if", ""))
         assert "pull_request" in cond, (
             f"{name} must be gated to pull_request/manual to control hosted-minutes cost, got if={cond!r}"
+        )
+
+    # Every job on a hosted runner costs money per minute, ten times the Linux
+    # rate for macOS. The macOS, iOS and Windows jobs therefore run only for
+    # pull requests that carry the ci-platform label, or on a manual dispatch;
+    # the self-hosted Linux jobs still validate every commit. ci-gate is the
+    # exception: it has to report every run, and it costs one minute.
+    for name, job in jobs.items():
+        runs_on = job.get("runs-on", [])
+        hosted = [runs_on] if isinstance(runs_on, str) else list(runs_on)
+        if "self-hosted" in hosted or name == "ci-gate":
+            continue
+        cond = str(job.get("if", ""))
+        assert "contains(github.event.pull_request.labels.*.name, 'ci-platform')" in cond, (
+            f"{name} runs on a hosted runner ({hosted}) and must be gated on the "
+            f"ci-platform label, got if={cond!r}"
+        )
+        assert "github.event_name == 'workflow_dispatch'" in cond, (
+            f"{name} must stay reachable by a manual dispatch, got if={cond!r}"
         )
 
     for name in phase_b:
@@ -184,6 +206,26 @@ def main() -> int:
 
     ios_yaml = json.dumps(jobs["ios-app"])
     assert "dd26ba28fb9c8dbc82f4be3085e8d112a4e2a4e654e1786a9977a748c24c4912" in ios_yaml
+
+    # The NativeShell cross build is 14.7 of the 20.8 minutes of the iOS job and
+    # is never in the cargo target cache, so the finished xcframework is cached
+    # under the compiler version it was built with.
+    nativeshell_caches = [
+        s
+        for s in jobs["ios-app"]["steps"]
+        if str(s.get("uses", "")).startswith("actions/cache")
+        and "reference/nsh/dist/nsh/embed/ios" in str(s.get("with", {}).get("path", ""))
+    ]
+    assert len(nativeshell_caches) == 1, (
+        f"ios-app must cache the NativeShell xcframework exactly once, got {len(nativeshell_caches)}"
+    )
+    nativeshell_key = str(nativeshell_caches[0].get("with", {}).get("key", ""))
+    assert "steps.rustc-version.outputs.version" in nativeshell_key, (
+        f"the NativeShell cache key must carry the compiler version, got {nativeshell_key!r}"
+    )
+    assert "reference/nsh/crates" in nativeshell_key, (
+        f"the NativeShell cache key must carry the NSH sources, got {nativeshell_key!r}"
+    )
 
     all_ci_text = "\n".join(job_scripts(j) for j in jobs.values())
     assert not re.search(r"\b(?:find|ls)\b[^\n]*\|\s*head\b", all_ci_text), (

@@ -254,7 +254,12 @@ resolve_profile_steps() {
       fi
       ;;
     ci-macos)
-      steps=("L0:preflight-ui" "L0:ext-lint" "L0:ext-unit" "L0:ui-verify" "L0:swift-macos-unit" "L1:bridge-ipc-contract" "L2:package-macos")
+      # ui-verify belongs to the ci-ui profile, which the self-hosted Linux
+      # runner runs for every commit: the UI checks do not depend on the host,
+      # and repeating them here spent 139 s of a $0.062/min runner. ext-lint
+      # and ext-unit stay, because the extension's macOS-only modules are
+      # compiled out on Linux.
+      steps=("L0:preflight-ui" "L0:ext-lint" "L0:ext-unit" "L0:swift-macos-unit" "L1:bridge-ipc-contract" "L2:package-macos")
       ;;
     ci-ios)
       steps=("L0:preflight-ui" "L0:swift-ios-unit" "L2:ios-build")

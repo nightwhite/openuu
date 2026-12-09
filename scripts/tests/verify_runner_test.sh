@@ -283,6 +283,9 @@ plan_mac="$(bash "$VERIFY_SH" --profile ci-macos --plan)"
 printf '%s\n' "$plan_mac" | grep -q "^L1:bridge-ipc-contract$" || fail "ci-macos --plan missing L1:bridge-ipc-contract"
 printf '%s\n' "$plan_mac" | grep -q "^L2:package-macos$" || fail "ci-macos --plan missing L2:package-macos"
 printf '%s\n' "$plan_mac" | grep -q "NOT IN PROFILE" || fail "ci-macos --plan must explicitly report L3 NOT IN PROFILE"
+if printf '%s\n' "$plan_mac" | grep -q "^L0:ui-verify$"; then
+  fail "ci-macos --plan must not repeat L0:ui-verify: the self-hosted ci-ui job runs it on every commit"
+fi
 
 plan_android="$(bash "$VERIFY_SH" --profile ci-android --plan)"
 printf '%s\n' "$plan_android" | grep -q "^L0:preflight-android$" || fail "ci-android --plan missing L0:preflight-android"

@@ -69,3 +69,52 @@ removing one, confirm that its creating run has finished and no other run uses i
 SELECT datname FROM pg_database WHERE datname LIKE 'openuu\_test\_%' OR datname LIKE 'openuu\_smoke\_%';
 -- then DROP DATABASE "<name>" WITH (FORCE); for each
 ```
+
+## Hosted macOS and Windows minutes (the expensive part)
+
+The platform matrix that runs on GitHub's hosted runners is billed per minute:
+a hosted macOS minute costs $0.062, a hosted Windows minute $0.012, and the
+self-hosted Linux runners above cost nothing. The 41 pull request runs of
+December 2026 cost $54.93, all of it hosted macOS minutes, and used up the
+account's Actions budget — GitHub then refused to start any run at all, for
+this repository and for every other repository of the account.
+
+Two rules keep that from happening again:
+
+* **The hosted matrix is opt-in.** Every job that runs on a GitHub-hosted
+  runner (`macos-app`, `ios-app`, and the Windows catalog job) runs only for
+  pull requests that carry the `ci-platform` label, or on a manual dispatch.
+  Every commit is still validated by the self-hosted Linux jobs. Add the label
+  when a pull request touches the Swift apps, the iOS app or the Windows
+  bridge:
+
+  ```bash
+  gh pr edit <number> --add-label ci-platform
+  ```
+
+  While the label is there, every later commit is validated again and billed
+  again, so remove it once the platform validation is done
+  (`gh pr edit <number> --remove-label ci-platform`).
+* **A labelled pull request is one billable run.** `concurrency` cancels a
+  superseded run, but the minutes it already spent are billed: do not push to a
+  labelled pull request in a burst.
+
+The two hosted jobs are sized so that one run stays cheap:
+
+| Job | Before | After |
+| --- | --- | --- |
+| `macos-app` | 9.6 min | 7.2 min (the UI verification moved to the self-hosted runner) |
+| `ios-app` | 20.8 min | 6.2 min (the NativeShell cross build comes from the cache) |
+
+The iOS job's cross build of the NativeShell runtime for the device and for the
+simulator was 14.7 of its 20.8 minutes: it never lands in the cargo target
+cache, because the NSH sources are always newer than the restored artifacts,
+so cargo rebuilds the cross build from scratch on every run. The finished
+xcframework is cached under the compiler version it was built with instead.
+
+The `ci-gate` job is the one hosted job that always runs: it has to report
+every run, and it costs one minute.
+
+Moving the platform matrix to a self-hosted macOS runner would make it free,
+but it needs a Mac that stays awake for every run; the runners above are
+Linux.

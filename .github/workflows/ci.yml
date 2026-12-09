@@ -11,6 +11,10 @@ on:
     branches: [main]
   pull_request:
     branches: [main]
+    # 'labeled' is the opt-in for the hosted platform matrix: the macOS and iOS
+    # jobs below run only for pull requests that carry the ci-platform
+    # label, so the label needs its own event to trigger a run.
+    types: [opened, synchronize, reopened, labeled]
   workflow_dispatch:
 
 permissions:
@@ -192,9 +196,17 @@ jobs:
 
   macos-app:
     needs: [rust-core, ui-and-nsh-ext]
-    # hosted macos-15 bills at 10x on private repos — PR validation only, not every main push;
-    # release matrix covers main-line packaging on tags.
-    if: (github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch') && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
+    # Hosted macOS minutes bill at $0.062/min, ten times the Linux rate, and
+    # this repository runs one macOS job and one iOS job per pull request
+    # commit: the 41 pull request runs of December 2026 cost $54.93 and used
+    # up the account's Actions budget. The hosted platform matrix therefore
+    # runs only for pull requests that carry the ci-platform label, or on a
+    # manual dispatch; the self-hosted Linux jobs still validate every commit.
+    if: |
+      (github.event_name == 'pull_request'
+        && github.event.pull_request.head.repo.full_name == github.repository
+        && contains(github.event.pull_request.labels.*.name, 'ci-platform'))
+      || github.event_name == 'workflow_dispatch'
     runs-on: macos-15
     timeout-minutes: 75
     env:
@@ -254,11 +266,17 @@ jobs:
         with:
           name: openuu-macos-app
           path: build/macos/openuu-macos-arm64.tar.gz
-          retention-days: 7
+          retention-days: 3
 
   ios-app:
     needs: [rust-core, ui-and-nsh-ext]
-    if: (github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch') && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
+    # Same label gate as macos-app: hosted macOS minutes are the most
+    # expensive thing in this workflow.
+    if: |
+      (github.event_name == 'pull_request'
+        && github.event.pull_request.head.repo.full_name == github.repository
+        && contains(github.event.pull_request.labels.*.name, 'ci-platform'))
+      || github.event_name == 'workflow_dispatch'
     runs-on: macos-15
     timeout-minutes: 75
     steps:
@@ -295,6 +313,24 @@ jobs:
           path: apps/ios/Frameworks/WebRTC.xcframework
           key: ios-webrtc-dd26ba28fb9c8dbc82f4be3085e8d112a4e2a4e654e1786a9977a748c24c4912
 
+      - name: Record the Rust compiler version
+        id: rustc-version
+        run: echo "version=$(rustc --version | cut -d' ' -f2)" >> "$GITHUB_OUTPUT"
+
+      - name: Cache the NativeShell iOS runtime
+        # The xtask cross build of the NativeShell runtime for the device and
+        # for the simulator took 14.7 of the 20.8 minutes of this job: it is
+        # never in the cargo target cache, because the in-tree sources are
+        # always newer than the restored artifacts, so cargo rebuilds the
+        # cross build from scratch every run. Caching the finished xcframework
+        # skips that build; build-ios-deps.sh reuses the directory when it is
+        # there. The compiler version is part of the key: the runtime links
+        # against the standard library it was built with.
+        uses: actions/cache@v4
+        with:
+          path: reference/nsh/dist/nsh/embed/ios
+          key: ios-nativeshell-${{ steps.rustc-version.outputs.version }}-${{ hashFiles('reference/nsh/Cargo.lock', 'reference/nsh/crates/nsh-*/**', 'reference/nsh/crates/xtask/**') }}
+
       - name: Install UI dependencies
         run: npm ci --prefix ui
 
@@ -313,7 +349,7 @@ jobs:
         with:
           name: openuu-ios-unsigned
           path: build/ios/openuu-ios-unsigned.tar.gz
-          retention-days: 7
+          retention-days: 3
 
   android-app:
     needs: [rust-core, ui-and-nsh-ext]
@@ -382,7 +418,7 @@ jobs:
           path: |
             apps/android/app/build/outputs/apk/debug/app-debug.apk
             apps/android/app/build/test-results/
-          retention-days: 7
+          retention-days: 3
 
   ci-gate:
     needs: [rust-core, ui-and-nsh-ext, signal-container, macos-app, ios-app, android-app]
