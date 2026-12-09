@@ -74,10 +74,11 @@ SELECT datname FROM pg_database WHERE datname LIKE 'openuu\_test\_%' OR datname 
 
 The platform matrix that runs on GitHub's hosted runners is billed per minute:
 a hosted macOS minute costs $0.062, a hosted Windows minute $0.012, and the
-self-hosted Linux runners above cost nothing. The 41 pull request runs of
-December 2026 cost $54.93, all of it hosted macOS minutes, and used up the
-account's Actions budget — GitHub then refused to start any run at all, for
-this repository and for every other repository of the account.
+self-hosted Linux runners above cost nothing. 41 of December 2026's 50 pull
+request runs reached the macOS jobs and cost $54.93, all of it hosted macOS
+minutes, and used up the account's Actions budget — GitHub then refused to
+start any run at all, for this repository and for every other repository of
+the account.
 
 Two rules keep that from happening again:
 
@@ -103,7 +104,7 @@ The two hosted jobs are sized so that one run stays cheap:
 
 | Job | Before | After |
 | --- | --- | --- |
-| `macos-app` | 9.6 min | 7.2 min (the UI verification moved to the self-hosted runner) |
+| `macos-app` | 9.6 min | 9.6 min |
 | `ios-app` | 20.8 min | 6.2 min (the NativeShell cross build comes from the cache) |
 
 The iOS job's cross build of the NativeShell runtime for the device and for the

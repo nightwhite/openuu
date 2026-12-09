@@ -198,10 +198,11 @@ jobs:
     needs: [rust-core, ui-and-nsh-ext]
     # Hosted macOS minutes bill at $0.062/min, ten times the Linux rate, and
     # this repository runs one macOS job and one iOS job per pull request
-    # commit: the 41 pull request runs of December 2026 cost $54.93 and used
-    # up the account's Actions budget. The hosted platform matrix therefore
-    # runs only for pull requests that carry the ci-platform label, or on a
-    # manual dispatch; the self-hosted Linux jobs still validate every commit.
+    # commit: 41 of December 2026's 50 pull request runs reached them and cost
+    # $54.93, which used up the account's Actions budget. The hosted platform
+    # matrix therefore runs only for pull requests that carry the ci-platform
+    # label, or on a manual dispatch; the self-hosted Linux jobs still validate
+    # every commit.
     if: |
       (github.event_name == 'pull_request'
         && github.event.pull_request.head.repo.full_name == github.repository
