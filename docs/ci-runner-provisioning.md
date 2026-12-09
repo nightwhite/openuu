@@ -70,7 +70,7 @@ SELECT datname FROM pg_database WHERE datname LIKE 'openuu\_test\_%' OR datname 
 -- then DROP DATABASE "<name>" WITH (FORCE); for each
 ```
 
-## Hosted macOS and Windows minutes (the expensive part)
+## The hosted platform matrix
 
 The platform matrix that runs on GitHub's hosted runners is billed per minute:
 a hosted macOS minute costs $0.062, a hosted Windows minute $0.012, and the
@@ -79,7 +79,13 @@ burned 907 hosted macOS minutes, $54.57 after the free tier discount, and used
 up the account's Actions budget — GitHub then refused to start any run at all,
 for this repository and for every other repository of the account.
 
-Two rules keep that from happening again:
+The repository is public since 2026-12-09, and standard hosted runners are
+free for public repositories, so those minutes cost nothing any more. The
+label is still worth it: the platform matrix takes 15 to 30 minutes, and
+running it on every commit of a pull request that is still in progress slows
+the feedback down. It also makes the validation a gate instead of a hope.
+
+Two rules:
 
 * **The hosted matrix is opt-in.** Every job that runs on a GitHub-hosted
   runner (`macos-app`, `ios-app`) runs only for pull requests that carry the
@@ -94,8 +100,8 @@ Two rules keep that from happening again:
   The gate enforces it: a pull request that changes platform code without the
   label fails the gate, because the platform jobs did not run.
 
-  While the label is there, every later commit is validated again and billed
-  again, so remove it once the platform validation is done
+  While the label is there, every later commit is validated again, so remove it
+  once the platform validation is done
   (`gh pr edit <number> --remove-label ci-platform`). Removing the label does
   not stop a run that is already going — cancel that run instead — and adding
   any other label to a labelled pull request starts the platform matrix again.
@@ -103,6 +109,9 @@ Two rules keep that from happening again:
   the minutes it already spent are billed: do not push to a labelled pull
   request in a burst, and do not add labels while it runs — every label event
   starts the platform matrix again.
+
+If the repository ever goes private again, the minutes cost $0.062 each, and
+these two rules are what keeps the bill small.
 
 The two hosted jobs are sized so that one run stays cheap:
 

@@ -196,11 +196,13 @@ jobs:
 
   macos-app:
     needs: [rust-core, ui-and-nsh-ext]
-    # Hosted macOS minutes bill at $0.062/min, ten times the Linux rate, and
-    # this repository runs one macOS job and one iOS job per pull request
-    # commit. The hosted platform matrix therefore runs only for pull requests
-    # that carry the ci-platform label, or on a manual dispatch; the
-    # self-hosted Linux jobs still validate every commit. The cost model is in
+    # The hosted platform matrix takes 15 to 30 minutes per pull request
+    # commit, and running it on every commit of a pull request that is still
+    # in progress slows the feedback down. It therefore runs only for pull
+    # requests that carry the ci-platform label, or on a manual dispatch; the
+    # self-hosted Linux jobs still validate every commit. The hosted macOS
+    # minutes are free while the repository is public, and $0.062 each if it
+    # ever goes private again; the cost model is in
     # docs/ci-runner-provisioning.md.
     if: |
       (github.event_name == 'pull_request'
