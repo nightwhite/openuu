@@ -336,7 +336,7 @@ jobs:
         # sources: a manifest change alone does not move the lock file.
         uses: actions/cache@v4
         with:
-          path: reference/nsh/dist/nsh/embed/ios
+          path: reference/nsh/dist/nsh/embed/ios/NativeShell.xcframework
           key: ios-nativeshell-${{ steps.toolchain-versions.outputs.version }}-${{ hashFiles('reference/nsh/Cargo.toml', 'reference/nsh/Cargo.lock', 'reference/nsh/.cargo/config.toml', 'reference/nsh/crates/nsh-*/**', 'reference/nsh/crates/xtask/**', 'apps/ios/scripts/build-nativeshell.sh', 'apps/ios/scripts/build-ios-deps.sh') }}
 
       - name: Install UI dependencies
@@ -454,11 +454,6 @@ jobs:
         with:
           targets: aarch64-apple-ios, aarch64-apple-ios-sim
 
-      - uses: Swatinem/rust-cache@v2
-        with:
-          save-if: true
-          workspaces: reference/nsh -> target
-
       - name: Record toolchain versions
         id: toolchain-versions
         run: |
@@ -468,10 +463,22 @@ jobs:
           echo "version=${rustc_ver}-sdk${sdk}" >> "$GITHUB_OUTPUT"
 
       - name: Cache NativeShell iOS runtime
+        id: nativeshell-cache
         uses: actions/cache@v4
         with:
-          path: reference/nsh/dist/nsh/embed/ios
+          path: reference/nsh/dist/nsh/embed/ios/NativeShell.xcframework
           key: ios-nativeshell-${{ steps.toolchain-versions.outputs.version }}-${{ hashFiles('reference/nsh/Cargo.toml', 'reference/nsh/Cargo.lock', 'reference/nsh/.cargo/config.toml', 'reference/nsh/crates/nsh-*/**', 'reference/nsh/crates/xtask/**', 'apps/ios/scripts/build-nativeshell.sh', 'apps/ios/scripts/build-ios-deps.sh') }}
+
+      # The cargo target of the NSH workspace is only needed to build the
+      # runtime. On a push to main that changed nothing, the cache above hits
+      # and the build is skipped, so the restore is skipped too: it is a
+      # download of hundreds of megabytes that nothing reads.
+      - name: Cache the NSH cargo target
+        if: steps.nativeshell-cache.outputs.cache-hit != 'true'
+        uses: Swatinem/rust-cache@v2
+        with:
+          save-if: true
+          workspaces: reference/nsh -> target
 
       - name: Build NativeShell iOS runtime
         run: bash apps/ios/scripts/build-nativeshell.sh

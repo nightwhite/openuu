@@ -349,11 +349,39 @@ def main() -> int:
     ).read(), (
         f"build-ios-deps.sh must build the runtime through {nativeshell_script}"
     )
-    # The cache must store the directory the build script looks at, or the
-    # cache looks healthy while every run rebuilds the runtime.
+    # The cache must store exactly the framework the build script guards on:
+    # a cache that misses it restores nothing and every run rebuilds the
+    # runtime, and a cache that covers more than the framework stores
+    # whatever else lands next to it.
     cache_path = str(nativeshell_caches[0].get("with", {}).get("path", ""))
-    assert cache_path in build_script, (
-        f"the cache path {cache_path!r} is not the directory {nativeshell_script} builds"
+    framework = re.search(r'IOS_EMBED_DIR="\$ROOT_DIR/([^"]+)"', build_script)
+    assert framework, f"{nativeshell_script} must name the framework directory it builds"
+    assert cache_path == framework.group(1), (
+        f"the cache path {cache_path!r} must be the framework {framework.group(1)!r} "
+        f"that {nativeshell_script} builds and guards on"
+    )
+    warmer_cache_path = str(warmer_caches[0].get("with", {}).get("path", ""))
+    assert warmer_cache_path == cache_path, (
+        f"the cache job stores {warmer_cache_path!r} while the pull request job "
+        f"stores {cache_path!r}; they have to be the same artifact"
+    )
+    # The cache job restores the cargo target of the NSH workspace only when
+    # it has to build the runtime: on a push to main that changed nothing the
+    # xcframework cache hits, and the restore is a download of hundreds of
+    # megabytes that nothing reads.
+    warmer_rust_caches = [
+        s for s in warmer["steps"] if str(s.get("uses", "")).startswith("Swatinem/rust-cache")
+    ]
+    assert len(warmer_rust_caches) == 1, (
+        f"the cache job must restore the NSH cargo target exactly once, got {len(warmer_rust_caches)}"
+    )
+    assert any(
+        str(s.get("id", "")) == "nativeshell-cache" for s in warmer["steps"]
+    ), "the cache job must give the xcframework cache the id its cargo restore guard refers to"
+    cargo_guard = str(warmer_rust_caches[0].get("if", ""))
+    assert "cache-hit" in cargo_guard and "!= 'true'" in cargo_guard, (
+        f"the cargo target of the cache job must be restored only when the runtime "
+        f"has to be built, got if={cargo_guard!r}"
     )
 
     all_ci_text = "\n".join(job_scripts(j) for j in jobs.values())
