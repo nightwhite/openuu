@@ -100,16 +100,22 @@ DEAD_LOG="$TMP_DIR/dead.log"
 start_supervised_bg DEAD_PID "$DEAD_LOG" bash -c 'echo "boom fatal error"; exit 1'
 START_TS="$(python3 -c 'import time; print(time.monotonic())')"
 set +e
-OUT_DEAD="$(wait_for_condition_or_die "$DEAD_PID" "fake-daemon" "$DEAD_LOG" 50 0.1 false 2>&1)"
+OUT_DEAD="$(wait_for_condition_or_die "$DEAD_PID" "fake-daemon" "$DEAD_LOG" 100 0.1 false 2>&1)"
 RC_DEAD=$?
 set -e
 END_TS="$(python3 -c 'import time; print(time.monotonic())')"
 [[ "$RC_DEAD" -ne 0 ]] || fail "wait_for_condition_or_die succeeded for exited child"
 [[ "$OUT_DEAD" == *"boom fatal error"* ]] || fail "wait_for_condition_or_die did not dump daemon log: $OUT_DEAD"
+# The point of the deadline is "detects the dead child instead of waiting for
+# the full timeout", not a wall-clock microbenchmark: every loop iteration
+# pays the shell's process-spawn weather, which on a loaded host is tens of
+# milliseconds and drifts with nothing but the machine's mood. 100 iterations
+# of 0.1s is a ten-second full timeout, so anything under four seconds still
+# proves the loop bailed out early.
 python3 - "$START_TS" "$END_TS" <<'PY'
 import sys
 elapsed = float(sys.argv[2]) - float(sys.argv[1])
-assert elapsed < 1.5, f"took {elapsed:.2f}s instead of failing fast on dead pid"
+assert elapsed < 4, f"took {elapsed:.2f}s instead of failing fast on dead pid"
 PY
 
 echo "[5/6] Testing stop_bg_clean exits quietly without Killed or Terminated noise..."

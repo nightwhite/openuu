@@ -182,8 +182,8 @@ ensure_nsh_cli() {
 
 ensure_bridge_bins() {
   if [[ -z "$BRIDGE_BIN_DIR" ]]; then
-    swift build --package-path "$ROOT_DIR/bridges/macos-host" --product openuu-bridge-host
-    swift build --package-path "$ROOT_DIR/bridges/macos-host" --product openuu-helper
+    swift build --package-path "$ROOT_DIR/bridges/macos-host" --product openuu-bridge-host -j "${OPENUU_SWIFT_JOBS:-8}"
+    swift build --package-path "$ROOT_DIR/bridges/macos-host" --product openuu-helper -j "${OPENUU_SWIFT_JOBS:-8}"
     BRIDGE_BIN_DIR="$(swift build --package-path "$ROOT_DIR/bridges/macos-host" --show-bin-path)"
   fi
 }
@@ -256,12 +256,12 @@ step_ui_verify() {
 }
 
 step_swift_macos_unit() {
-  swift test --package-path "$ROOT_DIR/bridges/macos-host"
-  swift test --package-path "$ROOT_DIR/apps/macos"
+  swift test --package-path "$ROOT_DIR/bridges/macos-host" -j "${OPENUU_SWIFT_JOBS:-8}"
+  swift test --package-path "$ROOT_DIR/apps/macos" -j "${OPENUU_SWIFT_JOBS:-8}"
 }
 
 step_swift_ios_unit() {
-  swift test --package-path "$ROOT_DIR/apps/ios"
+  swift test --package-path "$ROOT_DIR/apps/ios" -j "${OPENUU_SWIFT_JOBS:-8}"
 }
 
 _ephemeral_port() {
@@ -379,12 +379,19 @@ step_signal_docker_smoke() {
     -e POSTGRES_HOST_AUTH_METHOD=trust \
     postgres:16-alpine >/dev/null
   local pg_ready=0 i
-  for i in $(seq 1 50); do
+  for i in $(seq 1 200); do
+    if [[ "$(docker inspect -f '{{.State.Running}}' "$pgname" 2>/dev/null || echo false)" != "true" ]]; then
+      echo "PostgreSQL sidecar exited unexpectedly" >&2
+      docker logs "$pgname" >&2 || true
+      docker rm -f "$pgname" >/dev/null 2>&1 || true
+      docker network rm "$netname" >/dev/null 2>&1 || true
+      return 1
+    fi
     if docker exec "$pgname" pg_isready -h 127.0.0.1 -U postgres -q >/dev/null 2>&1; then
       pg_ready=1
       break
     fi
-    sleep 0.2
+    sleep 0.5
   done
   if [[ "$pg_ready" -ne 1 ]]; then
     echo "PostgreSQL sidecar failed to become ready" >&2
@@ -401,12 +408,19 @@ step_signal_docker_smoke() {
     openuu-server:verify >/dev/null
 
   local ok=0 i
-  for i in $(seq 1 40); do
+  for i in $(seq 1 120); do
+    if [[ "$(docker inspect -f '{{.State.Running}}' "$cname" 2>/dev/null || echo false)" != "true" ]]; then
+      echo "openuu-server container exited unexpectedly" >&2
+      docker logs "$cname" >&2 || true
+      docker rm -f "$cname" "$pgname" >/dev/null 2>&1 || true
+      docker network rm "$netname" >/dev/null 2>&1 || true
+      return 1
+    fi
     if check_http_ok "http://127.0.0.1:$port/healthz"; then
       ok=1
       break
     fi
-    sleep 0.1
+    sleep 0.5
   done
   if [[ "$ok" -ne 1 ]]; then
     docker logs "$cname" >&2 || true
