@@ -27,6 +27,8 @@ function platformLabel(platform: string): string {
   switch (platform) {
     case "mac_os":
       return "macOS";
+    case "windows":
+      return "Windows";
     case "ios":
       return "iPhone";
     case "ipad_os":
@@ -39,7 +41,10 @@ function platformLabel(platform: string): string {
 }
 
 function deviceRoleLabel(device: AccountDevice): string {
-  if (isComputerDevice(device)) return "Mac 电脑";
+  if (isComputerDevice(device)) {
+    if (device.platform === "windows") return "Windows 电脑";
+    return device.platform === "mac_os" ? "Mac 电脑" : "电脑";
+  }
   if (device.platform === "ipad_os") return "iPad 平板";
   if (device.platform === "ios") return "iPhone 手机";
   if (device.platform === "android") return "Android 设备";
@@ -55,10 +60,11 @@ function shortDeviceCode(deviceId: string): string {
 
 export function connectAccountMac(device: AccountDevice): void {
   const acct = accountState();
-  if (!acct) return;
+  if (!acct || !device.canBeControlled || !device.online || !device.sharingEnabled) return;
   startControlSession({
     hostId: device.deviceId,
     hostName: device.displayName,
+    targetPlatform: device.platform,
     fingerprint: shortDeviceCode(device.deviceId),
     hostPubkeyB64: device.hostPubkeyB64,
     signalUrl: acct.signalUrl,
@@ -165,9 +171,9 @@ export function DeviceDetailPanel(props: {
             </Card>
           );
         }
-        const isMac = isComputerDevice(dev);
-        const isLocalMac = isMac && dev.isCurrentDevice;
-        const isRemoteMac = isMac && !dev.isCurrentDevice;
+        const isComputer = isComputerDevice(dev);
+        const isLocalMac = dev.platform === "mac_os" && dev.isCurrentDevice;
+        const isRemoteComputer = isComputer && !dev.isCurrentDevice;
         const isLastDevice = devices().length <= 1;
 
         return (
@@ -185,23 +191,27 @@ export function DeviceDetailPanel(props: {
               </Text>
             </View>
 
-            {isRemoteMac ? (
+            {isRemoteComputer ? (
               <Card>
                 <CardPanel>
                   <View style={{ gap: 12 }}>
                     <View style={{ flexDirection: "row", alignItems: "center", gap: 12, flexWrap: "wrap" }}>
                       <Button
-                        disabled={!dev.online || !dev.sharingEnabled || busy()}
+                        disabled={!dev.canBeControlled || !dev.online || !dev.sharingEnabled || busy()}
                         onPress={() => connectAccountMac(dev)}
                       >
-                        连接桌面
+                        {dev.platform === "windows" ? "连接应用" : "连接桌面"}
                       </Button>
                       <Text class="text-muted-foreground" style={{ fontSize: 13 }}>
-                        {!dev.online
-                          ? "该电脑当前离线，联网后可直接发起连接。"
-                          : !dev.sharingEnabled
-                            ? "该电脑已暂停远程连接。"
-                            : "已与当前账户自动互信，点击即可直连桌面。"}
+                        {!dev.canBeControlled
+                          ? "该电脑未启用被控功能。"
+                          : !dev.online
+                            ? "该电脑当前离线，联网后可直接发起连接。"
+                            : !dev.sharingEnabled
+                              ? "该电脑已暂停远程连接。"
+                              : dev.platform === "windows"
+                                ? "已与当前账户自动互信，连接后可选择应用窗口。"
+                                : "已与当前账户自动互信，点击即可直连桌面。"}
                       </Text>
                     </View>
                   </View>
@@ -223,7 +233,7 @@ export function DeviceDetailPanel(props: {
                   <View style={{ gap: 12 }}>
                     <Text class="text-muted-foreground" style={{ fontSize: 13 }}>
                       {dev.sharingEnabled
-                        ? "同一账户下的其他 Mac、手机和平板可直接连接此电脑。"
+                        ? "同一账户下的其他电脑、手机和平板可直接连接此电脑。"
                         : "已暂停接收远程连接，需要时可随时重新开启。"}
                     </Text>
                     <View style={{ flexDirection: "row", gap: 10, flexWrap: "wrap" }}>
@@ -248,11 +258,11 @@ export function DeviceDetailPanel(props: {
               </Card>
             ) : null}
 
-            {!isMac ? (
+            {!isComputer ? (
               <Card>
                 <CardPanel>
                   <Text class="text-muted-foreground" style={{ fontSize: 13 }}>
-                    此设备用于远程控制您账户下的 Mac 电脑，已自动同步全部电脑列表。
+                    此设备用于远程控制您账户下的电脑，已自动同步全部电脑列表。
                   </Text>
                 </CardPanel>
               </Card>

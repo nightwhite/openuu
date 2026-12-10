@@ -34,12 +34,11 @@ public final class WebRtcClient: NSObject {
     private var fetchedIce: FetchedIceConfig?
     private var probeTimer: Timer?
     private var statsTimer: Timer?
-    private var activeSignalURL: URL?
-    private var activeHostId: String = ""
+    private var sessionTarget: IOSSessionTarget?
+    private var activeHostId: String { sessionTarget?.hostId ?? "" }
     private var activeDeviceId: String = ""
-    private var activeStreamId: String = ""
+    private var activeStreamId: String { sessionTarget?.streamId ?? "" }
     private var activePinnedHostPubkey: Data = Data()
-    private var activeViewportJson: String = "{}"
     private var keyStore: DeviceKeyStore?
     private var previousVideoBytes: UInt64 = 0
     private var previousStatsTimestampUs: Double = 0
@@ -71,11 +70,8 @@ public final class WebRtcClient: NSObject {
             return
         }
         let gen = sessionGen
-        activeSignalURL = wsURL
-        activeHostId = hostId
+        sessionTarget = IOSSessionTarget(hostId: hostId, streamId: streamId, viewportJson: viewportJson)
         activeDeviceId = deviceId
-        activeStreamId = streamId
-        activeViewportJson = viewportJson
         self.keyStore = keyStore
         activePinnedHostPubkey = Data(base64Encoded: hostPubkeyB64) ?? Data()
         let isAccountMode = !(deviceCertJson?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
@@ -119,7 +115,9 @@ public final class WebRtcClient: NSObject {
                     turnUrls: ice.turnEntries.flatMap(\.urls)
                 )
 
-                let ws = URLSession(configuration: .default).webSocketTask(with: wsURL)
+                var request = URLRequest(url: wsURL)
+                request.setValue("1", forHTTPHeaderField: "x-openuu-windows-platform")
+                let ws = URLSession(configuration: .default).webSocketTask(with: request)
                 self.socketTask = ws
                 ws.resume()
                 self.receiveSignalLoop()
@@ -168,6 +166,7 @@ public final class WebRtcClient: NSObject {
         if !activeStreamId.isEmpty {
             OpenuuVideoRegistry.shared.detach(streamId: activeStreamId)
         }
+        sessionTarget = nil
         controlChannel?.close()
         pointerChannel?.close()
         controlChannel = nil
@@ -178,13 +177,38 @@ public final class WebRtcClient: NSObject {
         socketTask = nil
     }
 
-    public func sendControl(_ payload: [String: Any]) {
+    @discardableResult
+    public func updateViewport(hostId: String, streamId: String, viewportJson: String) -> Bool {
+        guard (try? JSONSerialization.jsonObject(with: Data(viewportJson.utf8))) is [String: Any],
+              sessionTarget?.updateViewport(hostId: hostId, streamId: streamId, viewportJson: viewportJson) == true else {
+            return false
+        }
+        sendHandshakeOverControlChannel()
+        return true
+    }
+
+    private func sendHandshakeOverControlChannel() {
+        guard let target = sessionTarget,
+              let viewport = try? JSONSerialization.jsonObject(with: Data(target.viewportJson.utf8)) as? [String: Any] else {
+            return
+        }
+        let platform = UIDevice.current.userInterfaceIdiom == .pad ? "ipad_os" : "ios"
+        sendControl([
+            "type": "handshake",
+            "device_id": activeDeviceId,
+            "platform": platform,
+            "viewport": viewport,
+        ])
+    }
+
+    @discardableResult
+    public func sendControl(_ payload: [String: Any]) -> Bool {
         guard let channel = controlChannel,
               channel.readyState == .open,
               let data = try? JSONSerialization.data(withJSONObject: payload, options: []) else {
-            return
+            return false
         }
-        channel.sendData(RTCDataBuffer(data: data, isBinary: false))
+        return channel.sendData(RTCDataBuffer(data: data, isBinary: false))
     }
 
     public func sendTextCommit(_ text: String) throws {
@@ -650,29 +674,19 @@ extension WebRtcClient: RTCPeerConnectionDelegate {
 extension WebRtcClient: RTCDataChannelDelegate {
     nonisolated public func dataChannelDidChangeState(_ dataChannel: RTCDataChannel) {
         guard dataChannel.label == "control", dataChannel.readyState == .open else { return }
-        Task { @MainActor [weak self] in
-            guard let self,
-                  let vpData = self.activeViewportJson.data(using: .utf8),
-                  let vpObj = try? JSONSerialization.jsonObject(with: vpData) else {
-                return
-            }
-            let platform = UIDevice.current.userInterfaceIdiom == .pad ? "ipad_os" : "ios"
-            self.sendControl([
-                "type": "handshake",
-                "device_id": self.activeDeviceId,
-                "platform": platform,
-                "viewport": vpObj,
-            ])
+        Task { @MainActor [weak self, dataChannel] in
+            guard let self, self.controlChannel === dataChannel else { return }
+            self.sendHandshakeOverControlChannel()
         }
     }
 
     nonisolated public func dataChannel(_ dataChannel: RTCDataChannel, didReceiveMessageWith buffer: RTCDataBuffer) {
-        guard !buffer.isBinary,
+        guard dataChannel.label == "control", !buffer.isBinary,
               let json = try? JSONSerialization.jsonObject(with: buffer.data) as? [String: Any] else {
             return
         }
-        Task { @MainActor [weak self] in
-            guard let self else { return }
+        Task { @MainActor [weak self, dataChannel] in
+            guard let self, self.controlChannel === dataChannel else { return }
             self.delegate?.webRtcClient(self, didReceiveControl: json)
         }
     }

@@ -4,9 +4,14 @@ mod host_ipc;
 pub mod jbuf;
 #[cfg(target_os = "macos")]
 pub mod mac_ffi;
+/// Platform-independent owner-verification policy (fail-closed rules).
+pub mod owner_consent;
 pub mod video_receiver;
 #[cfg(target_os = "macos")]
 mod video_view;
+pub mod view_input;
+#[cfg(windows)]
+pub mod windows_ffi;
 
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, OnceLock};
@@ -30,6 +35,59 @@ static SHORTCUT_OUTBOUND: OnceLock<Mutex<Option<mpsc::UnboundedSender<OutboundPa
 
 fn shortcut_slot() -> &'static Mutex<Option<mpsc::UnboundedSender<OutboundPacket>>> {
     SHORTCUT_OUTBOUND.get_or_init(|| Mutex::new(None))
+}
+
+/// Routes the input events of a native video view to the session's outbound
+/// channel.
+///
+/// The remote-application window captures its own pointer and keyboard
+/// activity; without this sink the events would stop at the native view.
+fn register_view_input_sink(stream_id: &str, outbound: mpsc::UnboundedSender<OutboundPacket>) {
+    crate::view_input::set_input_sink(
+        stream_id,
+        Arc::new(move |event| {
+            let packet = match event {
+                crate::view_input::ViewInputEvent::PointerMove { x, y } => {
+                    OutboundPacket::Pointer(PointerMessage::MouseMove {
+                        x: x.clamp(0.0, 1.0),
+                        y: y.clamp(0.0, 1.0),
+                    })
+                }
+                crate::view_input::ViewInputEvent::Wheel { dx, dy, precise } => {
+                    OutboundPacket::Pointer(PointerMessage::Wheel { dx, dy, precise })
+                }
+                crate::view_input::ViewInputEvent::Button { x, y, button, down } => {
+                    let kind = match button.as_str() {
+                        "right" => MouseButtonKind::Right,
+                        "middle" => MouseButtonKind::Middle,
+                        _ => MouseButtonKind::Left,
+                    };
+                    OutboundPacket::Control(ControlMessage::MouseButton {
+                        x: x.clamp(0.0, 1.0),
+                        y: y.clamp(0.0, 1.0),
+                        button: kind,
+                        action: if down { KeyAction::Down } else { KeyAction::Up },
+                    })
+                }
+                crate::view_input::ViewInputEvent::Key {
+                    key_code,
+                    modifiers,
+                    down,
+                } => OutboundPacket::Control(ControlMessage::KeyEvent {
+                    key_code,
+                    modifiers,
+                    action: if down { KeyAction::Down } else { KeyAction::Up },
+                }),
+                crate::view_input::ViewInputEvent::Text { text } => {
+                    if text.len() > MAX_TEXT_COMMIT_BYTES {
+                        return;
+                    }
+                    OutboundPacket::Control(ControlMessage::TextCommit { text })
+                }
+            };
+            let _ = outbound.send(packet);
+        }),
+    );
 }
 
 #[cfg(target_os = "macos")]
@@ -129,6 +187,49 @@ impl OpenuuAuth {
     }
 }
 
+/// Launch information for a dedicated remote-application bundle.
+#[module]
+pub struct RemoteApplication;
+
+#[module]
+impl RemoteApplication {
+    /// Whether this desktop can create resident remote-application bundles.
+    pub fn supported() -> bool {
+        cfg!(target_os = "macos")
+    }
+
+    /// Returns the bundle's remote target as JSON, or null for the main app.
+    pub fn current_target() -> Result<Option<String>, String> {
+        #[cfg(target_os = "macos")]
+        {
+            mac_ffi::remote_app_target()
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            Ok(None)
+        }
+    }
+
+    /// Opens a resident macOS app bundle for one remote application.
+    pub async fn open(host_id: String, app_id: String, app_name: String) -> Result<bool, String> {
+        #[cfg(target_os = "macos")]
+        {
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            std::thread::spawn(move || {
+                let _ = tx.send(mac_ffi::open_remote_app(&host_id, &app_id, &app_name));
+            });
+            rx.await
+                .map_err(|_| "远程应用启动任务已取消".to_string())??;
+            Ok(true)
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = (host_id, app_id, app_name);
+            Err("独立远程应用仅支持 macOS".into())
+        }
+    }
+}
+
 /// HiDPI virtual display mode planning helpers.
 #[module]
 pub struct VirtualScreenPresets;
@@ -143,6 +244,7 @@ impl VirtualScreenPresets {
             "ipad_os" | "ipados" => DevicePlatform::IpadOs,
             "android" => DevicePlatform::Android,
             "mac_os" | "macos" => DevicePlatform::MacOs,
+            "windows" => DevicePlatform::Windows,
             other => return Err(format!("unsupported platform: {other}")),
         };
         let plan = compute_mode_plan(&vp, plat, None).map_err(|e| e.to_string())?;
@@ -204,7 +306,8 @@ impl HostControl {
         }
     }
 
-    /// Prompts macOS Touch ID / owner authentication for sensitive host actions.
+    /// Prompts the platform's owner authentication (macOS Touch ID, Windows
+    /// Hello) for sensitive host actions.
     pub async fn authorize_owner(reason: String) -> Result<bool, String> {
         #[cfg(target_os = "macos")]
         {
@@ -215,10 +318,16 @@ impl HostControl {
             });
             rx.await.map_err(|_| "biometrics cancelled".to_string())
         }
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(target_os = "windows")]
+        {
+            crate::windows_ffi::authorize_owner(reason, crate::windows_ffi::main_window_handle())
+                .await?;
+            Ok(true)
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
         {
             let _ = reason;
-            Err("macOS owner authentication is only available on macOS".into())
+            Err("owner authentication is only available on macOS and Windows".into())
         }
     }
 }
@@ -271,7 +380,7 @@ impl OpenuuSession {
 impl OpenuuSession {
     /// Creates a new remote control session handle targeting `host_id`.
     pub fn new(host_id: String) -> Self {
-        let stream_id = format!("stream-{host_id}");
+        let stream_id = format!("stream-{}", uuid::Uuid::new_v4());
         let (event_tx, event_rx) = mpsc::unbounded_channel();
         Self {
             host_id,
@@ -330,6 +439,7 @@ impl OpenuuSession {
                 Arc::clone(&self.state_json),
             );
             *shortcut_slot().lock().unwrap() = Some(handle.outbound_tx.clone());
+            register_view_input_sink(&self.stream_id, handle.outbound_tx.clone());
             #[cfg(target_os = "macos")]
             unsafe {
                 mac_ffi::openuu_mac_shortcut_configure(
@@ -342,7 +452,7 @@ impl OpenuuSession {
         } else if let Some(viewport) = vp {
             self.enqueue_control(&ControlMessage::Handshake {
                 device_id: self.host_id.clone(),
-                platform: DevicePlatform::MacOs,
+                platform: account_client::current_platform(),
                 viewport,
             });
         }
@@ -358,6 +468,7 @@ impl OpenuuSession {
             live.stop_notify.notify_waiters();
         }
         *shortcut_slot().lock().unwrap() = None;
+        crate::view_input::clear_input_sink(&self.stream_id);
         #[cfg(target_os = "macos")]
         unsafe {
             mac_ffi::openuu_mac_shortcut_configure(false, None, std::ptr::null_mut());
@@ -465,6 +576,26 @@ impl OpenuuSession {
         }
         #[cfg(not(target_os = "macos"))]
         let _ = enabled;
+    }
+
+    /// Sends an application catalog, launch, or window-list request to the host.
+    pub fn send_app_control(&self, payload_json: String) -> Result<(), String> {
+        let message = ControlMessage::decode_checked(payload_json.as_bytes())
+            .map_err(|err| err.to_string())?;
+        if !matches!(
+            &message,
+            ControlMessage::RequestApps { .. }
+                | ControlMessage::LaunchApp { .. }
+                | ControlMessage::RequestWindows
+        ) {
+            return Err("unsupported application control request".into());
+        }
+        self.live
+            .as_ref()
+            .ok_or("session is not connected")?
+            .outbound_tx
+            .send(OutboundPacket::Control(message))
+            .map_err(|_| "session control channel closed".to_string())
     }
 
     /// Moves and fills the chosen macOS window on the virtual display.
@@ -804,6 +935,7 @@ fn native(registry: &mut Registry) {
     registry
         .module::<OpenuuAuth>()
         .module::<OpenuuAccount>()
+        .module::<RemoteApplication>()
         .module::<VirtualScreenPresets>()
         .module::<HostControl>()
         .class::<OpenuuSession>()

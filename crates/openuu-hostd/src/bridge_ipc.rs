@@ -9,13 +9,13 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use openuu_core::input::{DisplayRect, InjectedAction};
 use openuu_core::ledger::{PlacedWindowRecord, SavedDisplayModeRecord};
-use openuu_core::protocol::MouseButtonKind;
+use openuu_core::protocol::{AppSummary, MouseButtonKind};
 use openuu_core::virtual_display::DisplayModePlan;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::sync::broadcast;
 
-use crate::{BridgePermissions, DaemonError, SystemBridge, WindowSnapshot};
+use crate::{BridgePermissions, DaemonError, SystemBridge, WINDOW_INPUT_EXTENT, WindowSnapshot};
 
 #[derive(Debug, Clone)]
 pub enum MediaEvent {
@@ -233,6 +233,41 @@ impl SubprocessSystemBridge {
     }
 }
 
+fn window_action_request(pid: i32, window_id: u32, action: &InjectedAction) -> Value {
+    let normalized = |coordinate: f64| (coordinate / WINDOW_INPUT_EXTENT).clamp(0.0, 1.0);
+    let action = match action {
+        InjectedAction::Move { x, y, .. } => json!({
+            "type": "move", "x": normalized(*x), "y": normalized(*y),
+        }),
+        InjectedAction::Button {
+            x,
+            y,
+            button,
+            pressed,
+        } => json!({
+            "type": "button", "x": normalized(*x), "y": normalized(*y),
+            "button": match button {
+                MouseButtonKind::Left => "left",
+                MouseButtonKind::Right => "right",
+                MouseButtonKind::Middle => "middle",
+            },
+            "down": pressed,
+        }),
+        InjectedAction::Wheel { dx, dy, precise } => json!({
+            "type": "wheel", "dx": dx, "dy": dy, "precise": precise,
+        }),
+        InjectedAction::Key {
+            key_code,
+            modifiers,
+            down,
+        } => json!({
+            "type": "key", "keyCode": key_code, "modifiers": modifiers, "down": down,
+        }),
+        InjectedAction::UnicodeText(text) => json!({"type": "text", "text": text}),
+    };
+    json!({"op": "inject_window_action", "pid": pid, "windowID": window_id, "action": action})
+}
+
 fn modes_from_plan(plan: &DisplayModePlan) -> (Vec<BridgeModeSpec>, i64, u32, u32) {
     let modes: Vec<BridgeModeSpec> = plan
         .registration_order
@@ -281,6 +316,24 @@ impl SystemBridge for SubprocessSystemBridge {
                 saved_at: 0,
             })
             .collect())
+    }
+
+    fn list_apps(&self) -> Result<Vec<AppSummary>, DaemonError> {
+        let value = self
+            .call(json!({"op": "list_apps"}))?
+            .ok_or_else(|| DaemonError::Bridge("missing application list".into()))?;
+        serde_json::from_value(value).map_err(|e| DaemonError::Bridge(e.to_string()))
+    }
+
+    fn launch_app(&self, app_id: &str) -> Result<i32, DaemonError> {
+        let value = self
+            .call(json!({"op": "launch_app", "appId": app_id}))?
+            .ok_or_else(|| DaemonError::Bridge("missing application PID".into()))?;
+        value
+            .as_i64()
+            .and_then(|pid| i32::try_from(pid).ok())
+            .filter(|pid| *pid > 0)
+            .ok_or_else(|| DaemonError::Bridge("invalid application PID".into()))
     }
 
     fn list_windows(
@@ -462,6 +515,36 @@ impl SystemBridge for SubprocessSystemBridge {
         }
     }
 
+    fn captures_windows(&self) -> bool {
+        cfg!(target_os = "windows")
+    }
+
+    fn start_window_media(&self, pid: i32, window_id: u32) -> Result<(), DaemonError> {
+        let ready = self.call(json!({
+            "op": "start_window_media",
+            "pid": pid,
+            "windowID": window_id,
+        }))?;
+        if ready.as_ref().and_then(Value::as_bool) != Some(true) {
+            return Err(DaemonError::Bridge(
+                "window capture did not become ready".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    fn inject_window_action(
+        &self,
+        pid: i32,
+        window_id: u32,
+        action: &InjectedAction,
+    ) -> Result<(), DaemonError> {
+        // Like the macOS path, input injection is fire-and-forget: waiting for
+        // the bridge's reply would block the daemon lock for the whole
+        // round trip on every click, wheel tick and key press.
+        self.send_fire_and_forget(window_action_request(pid, window_id, action))
+    }
+
     fn start_media(&self, display_id: u32, width: u32, height: u32) -> Result<(), DaemonError> {
         self.call(json!({
             "op": "start_media",
@@ -508,12 +591,14 @@ impl SystemBridge for SubprocessSystemBridge {
     }
 }
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
 mod tests {
-    use std::os::unix::fs::PermissionsExt as _;
-
     use super::*;
 
+    #[cfg(unix)]
+    use std::os::unix::fs::PermissionsExt as _;
+
+    #[cfg(unix)]
     struct FakeBridgeFixture {
         dir: PathBuf,
         bridge: Option<SubprocessSystemBridge>,
@@ -531,6 +616,53 @@ mod tests {
         }
     }
 
+    /// The canonical window-action wire shapes, shared with the Windows
+    /// bridge.
+    const EXAMPLES: &str = include_str!("../../../shared/window_action_examples.json");
+
+    /// Every action this daemon sends must be one of the canonical shapes the
+    /// bridge decodes.
+    ///
+    /// The bridge is a separate crate, so the shared file is the only thing
+    /// that keeps the two field names in step: a rename on one side would
+    /// otherwise make every key press fail to decode there.
+    #[test]
+    fn sent_window_actions_match_the_shared_wire_contract() {
+        let examples: Vec<Value> = serde_json::from_str(EXAMPLES).unwrap();
+        let actions = [
+            InjectedAction::Move {
+                x: WINDOW_INPUT_EXTENT / 2.0,
+                y: WINDOW_INPUT_EXTENT / 4.0,
+                dragged_button: None,
+            },
+            InjectedAction::Button {
+                x: WINDOW_INPUT_EXTENT / 2.0,
+                y: WINDOW_INPUT_EXTENT / 4.0,
+                button: MouseButtonKind::Left,
+                pressed: true,
+            },
+            InjectedAction::Wheel {
+                dx: 0.0,
+                dy: 3.0,
+                precise: true,
+            },
+            InjectedAction::Key {
+                key_code: 55,
+                modifiers: 1 << 20,
+                down: true,
+            },
+            InjectedAction::UnicodeText("hello".into()),
+        ];
+        for action in actions {
+            let sent = window_action_request(91, 42, &action)["action"].clone();
+            assert!(
+                examples.contains(&sent),
+                "the action {sent} is not one of the canonical shapes {examples:?}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
     #[test]
     fn request_keyframe_calls_bridge_and_surfaces_errors() {
         let dir = std::env::temp_dir().join(format!(
@@ -575,5 +707,32 @@ mod tests {
             "expected unknown op error, got: {err}"
         );
         assert!(bridge.pending.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn window_input_preserves_target_and_normalizes_coordinates() {
+        let button = InjectedAction::Button {
+            x: WINDOW_INPUT_EXTENT / 2.0,
+            y: WINDOW_INPUT_EXTENT - 1.0,
+            button: MouseButtonKind::Right,
+            pressed: true,
+        };
+        assert_eq!(
+            window_action_request(91, 42, &button),
+            json!({
+                "op": "inject_window_action", "pid": 91, "windowID": 42,
+                "action": {"type": "button", "x": 0.5,
+                    "y": 65535.0 / 65536.0, "button": "right", "down": true},
+            })
+        );
+        let key = InjectedAction::Key {
+            key_code: 55,
+            modifiers: 1 << 20,
+            down: false,
+        };
+        assert_eq!(
+            window_action_request(91, 42, &key)["action"],
+            json!({"type": "key", "keyCode": 55, "modifiers": 1 << 20, "down": false})
+        );
     }
 }

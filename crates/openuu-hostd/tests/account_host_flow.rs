@@ -18,7 +18,8 @@ use openuu_core::ledger::{
     HostAccountBinding, LedgerStore, PlacedWindowRecord, SavedDisplayModeRecord,
 };
 use openuu_core::protocol::{
-    ControlMessage, DeviceActor, DevicePlatform, Orientation, SignalMessage, ViewportSpec,
+    AppSummary, ControlMessage, DeviceActor, DevicePlatform, Orientation, SignalMessage,
+    ViewportSpec,
 };
 use openuu_core::virtual_display::DisplayModePlan;
 use openuu_hostd::bridge_ipc::MediaEvent;
@@ -85,6 +86,14 @@ impl SystemBridge for MockBridge {
 
     fn list_display_modes(&self) -> Result<Vec<SavedDisplayModeRecord>, DaemonError> {
         Ok(self.modes.clone())
+    }
+
+    fn list_apps(&self) -> Result<Vec<AppSummary>, DaemonError> {
+        Ok(Vec::new())
+    }
+
+    fn launch_app(&self, _app_id: &str) -> Result<i32, DaemonError> {
+        Err(DaemonError::Bridge("application not found".into()))
     }
 
     fn list_windows(

@@ -36,6 +36,25 @@ public struct IOSIcePolicyController: Sendable {
     }
 }
 
+public struct IOSSessionTarget: Sendable {
+    public let hostId: String
+    public let streamId: String
+    public private(set) var viewportJson: String
+
+    public init(hostId: String, streamId: String, viewportJson: String) {
+        self.hostId = hostId
+        self.streamId = streamId
+        self.viewportJson = viewportJson
+    }
+
+    @discardableResult
+    public mutating func updateViewport(hostId: String, streamId: String, viewportJson: String) -> Bool {
+        guard self.hostId == hostId, self.streamId == streamId else { return false }
+        self.viewportJson = viewportJson
+        return true
+    }
+}
+
 public enum IOSTextCommitError: Error, Equatable, Sendable {
     case empty
     case exceedsMaxUtf8Bytes(Int)

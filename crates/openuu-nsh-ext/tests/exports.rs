@@ -9,7 +9,7 @@ use openuu_core::virtual_display::DisplayModePlan;
 use openuu_hostd::{
     BridgePermissions, DaemonError, HostDaemon, HostDaemonConfig, SystemBridge, WindowSnapshot,
 };
-use openuu_nsh_ext::{HostControl, OpenuuAuth, OpenuuSession};
+use openuu_nsh_ext::{HostControl, OpenuuAuth, OpenuuSession, VirtualScreenPresets};
 use openuu_server::{AppState, SignalConfig, build_router};
 use tokio::sync::broadcast;
 
@@ -18,6 +18,15 @@ fn declarations_include_openuu_exports_and_exclude_video_buffers() {
     let ts = nsh_core::element::declarations(&openuu_nsh_ext::registry(), &[]);
     assert!(ts.contains("export interface OpenuuAuthModule"), "{ts}");
     assert!(ts.contains("export interface OpenuuAccountModule"), "{ts}");
+    assert!(
+        ts.contains("export interface RemoteApplicationModule"),
+        "{ts}"
+    );
+    assert!(ts.contains("supported(): boolean;"), "{ts}");
+    assert!(
+        ts.contains("open(hostId: string, appId: string, appName: string): Promise<boolean>;"),
+        "{ts}"
+    );
     assert!(
         ts.contains("export declare class AccountDirectorySession"),
         "{ts}"
@@ -30,6 +39,10 @@ fn declarations_include_openuu_exports_and_exclude_video_buffers() {
     assert!(ts.contains("export declare class OpenuuSession"), "{ts}");
     assert!(ts.contains("sendTextCommit(text: string): void;"), "{ts}");
     assert!(ts.contains("sendClipboard(text: string): void;"), "{ts}");
+    assert!(
+        ts.contains("sendAppControl(payloadJson: string): void;"),
+        "{ts}"
+    );
     assert!(
         ts.contains("setAudioEnabled(enabled: boolean): void;"),
         "{ts}"
@@ -48,6 +61,22 @@ fn declarations_include_openuu_exports_and_exclude_video_buffers() {
 }
 
 #[test]
+fn sessions_to_the_same_host_have_distinct_video_streams() {
+    let first = OpenuuSession::new("windows-1".into());
+    let second = OpenuuSession::new("windows-1".into());
+    assert_ne!(first.stream_id(), second.stream_id());
+}
+
+#[test]
+fn windows_desktop_viewport_uses_the_desktop_display_plan() {
+    let viewport = r#"{"width":2560,"height":1440,"scale":2.0,"orientation":"landscape","virtual_display":true}"#;
+    let windows =
+        VirtualScreenPresets::compute_plan_json(viewport.into(), "windows".into()).unwrap();
+    let mac = VirtualScreenPresets::compute_plan_json(viewport.into(), "mac_os".into()).unwrap();
+    assert_eq!(windows, mac);
+}
+
+#[test]
 fn auth_and_session_validation_enforce_wallet_and_text_limits() {
     let secret = OpenuuAuth::create_wallet_secret();
     assert!(secret.starts_with("rsdesk-rk1:"));
@@ -58,6 +87,23 @@ fn auth_and_session_validation_enforce_wallet_and_text_limits() {
     assert!(session.send_text_commit("你好".into()).is_ok());
     let too_long = "字".repeat(171); // 513 bytes > 512
     assert!(session.send_text_commit(too_long).is_err());
+    assert!(
+        session
+            .send_app_control(
+                r#"{"type":"key_event","key_code":1,"modifiers":0,"action":"down"}"#.into()
+            )
+            .is_err()
+    );
+    assert!(
+        session
+            .send_app_control(r#"{"type":"launch_app","request_id":1,"app_id":""}"#.into())
+            .is_err()
+    );
+    assert!(
+        session
+            .send_app_control(r#"{"type":"request_apps","request_id":1}"#.into())
+            .is_err()
+    );
 }
 
 #[tokio::test]
@@ -99,6 +145,20 @@ impl SystemBridge for LoopbackBridge {
     }
     fn list_display_modes(&self) -> Result<Vec<SavedDisplayModeRecord>, DaemonError> {
         Ok(vec![])
+    }
+    fn list_apps(&self) -> Result<Vec<openuu_core::protocol::AppSummary>, DaemonError> {
+        Ok(vec![openuu_core::protocol::AppSummary {
+            app_id: "test.finder".into(),
+            name: "Finder".into(),
+            running: true,
+        }])
+    }
+    fn launch_app(&self, app_id: &str) -> Result<i32, DaemonError> {
+        if app_id == "test.finder" {
+            Ok(900)
+        } else {
+            Err(DaemonError::Bridge("application not found".into()))
+        }
     }
     fn list_windows(&self, _v: Option<u32>) -> Result<Vec<WindowSnapshot>, DaemonError> {
         Ok(vec![WindowSnapshot {
@@ -288,10 +348,44 @@ async fn mac_controller_pairs_authenticates_and_connects_over_webrtc() {
     let st = session.state_json();
     assert!(!st.contains("\"failed\""), "{st}");
 
+    session
+        .send_app_control(r#"{"type":"request_apps","request_id":41}"#.into())
+        .unwrap();
+    let apps = wait_for_app_event(&session, "app_list").await;
+    assert_eq!(apps["request_id"], 41);
+    assert_eq!(apps["apps"][0]["app_id"], "test.finder");
+    session
+        .send_app_control(r#"{"type":"launch_app","request_id":42,"app_id":"test.finder"}"#.into())
+        .unwrap();
+    let launch = wait_for_app_event(&session, "app_launch_result").await;
+    assert_eq!(launch["request_id"], 42);
+    assert_eq!(launch["pid"], 900);
+
     session.disconnect();
     loop_task.abort();
     signal_task.abort();
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+async fn wait_for_app_event(session: &OpenuuSession, message_type: &str) -> serde_json::Value {
+    tokio::time::timeout(std::time::Duration::from_secs(8), async {
+        loop {
+            let raw = session
+                .recv_event()
+                .await
+                .expect("session event stream closed");
+            let event: serde_json::Value = serde_json::from_str(&raw).unwrap();
+            if event["event"] == "app_control" {
+                let data: serde_json::Value =
+                    serde_json::from_str(event["data"].as_str().unwrap()).unwrap();
+                if data["type"] == message_type {
+                    return data;
+                }
+            }
+        }
+    })
+    .await
+    .expect("application control response timed out")
 }
 
 fn chrono_now() -> i64 {

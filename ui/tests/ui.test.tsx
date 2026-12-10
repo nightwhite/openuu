@@ -1,5 +1,628 @@
 import { expect, open, test } from "nsh/test";
 
+test("app catalog batches aggregate, launch resolves by pid, and drawer closes only after window is confirmed on virtual display", async () => {
+  const sentControls: any[] = [];
+  const app = await open("../App.tsx", {
+    host: {
+      params: {
+        formFactor: "phone",
+        initialScreen: "control",
+        hostName: "Mac Studio",
+      },
+      handlers: {
+        "openuu.attachSession": () => ({ ok: true }),
+        "openuu.sendControl": (data: unknown) => {
+          sentControls.push(data);
+          return { ok: true };
+        },
+        "openuu.disconnectSession": () => ({ ok: true }),
+        "openuu.focusIme": () => ({ focused: true }),
+      },
+    },
+  });
+
+  await app.press("窗口");
+  await app.waitFor("启动应用");
+  const requestAppsCall = sentControls.find((c) => c && c.type === "request_apps");
+  expect(Boolean(requestAppsCall)).toBe(true);
+
+  // Empty intermediate batch with malformed entries must not crash or add rows.
+  await app.host.send("remoteControl", {
+    type: "app_list",
+    request_id: requestAppsCall.request_id,
+    apps: [
+      { app_id: "", name: "Bad" },
+      { name: "NoId" },
+      42,
+      null,
+    ],
+    done: false,
+  });
+  await new Promise((r) => setTimeout(r, 30));
+  expect(app.shows("Bad")).toBe(false);
+  expect(app.shows("NoId")).toBe(false);
+
+  // First real batch, still not done.
+  await app.host.send("remoteControl", {
+    type: "app_list",
+    request_id: requestAppsCall.request_id,
+    apps: [{ app_id: "com.apple.Safari", name: "Safari", running: true }],
+    done: false,
+  });
+  await app.waitFor("Safari");
+  expect(app.shows("运行中")).toBe(true);
+
+  // A stale batch from a superseded request id must be ignored.
+  await app.host.send("remoteControl", {
+    type: "app_list",
+    request_id: Number(requestAppsCall.request_id) + 99,
+    apps: [{ app_id: "com.evil.Ghost", name: "幽灵应用", running: false }],
+    done: true,
+  });
+  await new Promise((r) => setTimeout(r, 30));
+  expect(app.shows("幽灵应用")).toBe(false);
+  // Not done yet: still in loading state.
+  expect(app.shows("正在获取应用列表…")).toBe(true);
+
+  // Final batch completes the catalog.
+  await app.host.send("remoteControl", {
+    type: "app_list",
+    request_id: requestAppsCall.request_id,
+    apps: [
+      { app_id: "com.microsoft.Word", name: "Microsoft Word", running: false },
+      { app_id: "com.apple.finder", name: "访达", running: true },
+    ],
+    done: true,
+  });
+  await app.waitFor("Microsoft Word");
+  expect(app.shows("正在获取应用列表…")).toBe(false);
+
+  // Case-insensitive search filters the list.
+  await app.type("搜索应用", "word");
+  await new Promise((r) => setTimeout(r, 30));
+  expect(app.shows("Safari")).toBe(false);
+  expect(app.shows("访达")).toBe(false);
+  expect(app.shows("Microsoft Word")).toBe(true);
+
+  // Tap to launch.
+  await app.press("Microsoft Word");
+  await app.waitFor("正在启动…");
+  const launchCall = sentControls.find((c) => c && c.type === "launch_app");
+  expect(Boolean(launchCall)).toBe(true);
+  expect(launchCall.app_id).toBe("com.microsoft.Word");
+
+  // A reply for a foreign request id is ignored.
+  await app.host.send("remoteControl", {
+    type: "app_launch_result",
+    request_id: Number(launchCall.request_id) + 99,
+    app_id: "com.microsoft.Word",
+    pid: 999,
+  });
+  await new Promise((r) => setTimeout(r, 30));
+  expect(sentControls.some((c) => c && c.type === "switch_window")).toBe(false);
+
+  // Correct reply carries the pid; window polling starts.
+  await app.host.send("remoteControl", {
+    type: "app_launch_result",
+    request_id: launchCall.request_id,
+    app_id: "com.microsoft.Word",
+    pid: 4242,
+  });
+  await app.waitFor("正在打开窗口…");
+  expect(sentControls.some((c) => c && c.type === "request_windows")).toBe(true);
+
+  // The new window appears but is NOT yet on the virtual display: switch_window
+  // must be sent, yet the drawer must stay open because there is no explicit
+  // success receipt for switch_window — only the next window_list confirms it.
+  await app.host.send("remoteControl", {
+    type: "window_list",
+    windows: [
+      {
+        window_id: 909,
+        pid: 4242,
+        app_name: "Microsoft Word",
+        title: "文档1",
+        is_on_virtual_display: false,
+      },
+    ],
+  });
+  await new Promise((r) => setTimeout(r, 700));
+  const switchCalls = sentControls.filter(
+    (c) => c && c.type === "switch_window" && c.window_id === 909,
+  );
+  expect(switchCalls.length >= 1).toBe(true);
+  expect(switchCalls[0].font_delta).toBe(2);
+  expect(app.shows("切换窗口")).toBe(true);
+
+  // Confirmation arrives: the window is now on the virtual display.
+  await app.host.send("remoteControl", {
+    type: "window_list",
+    windows: [
+      {
+        window_id: 909,
+        pid: 4242,
+        app_name: "Microsoft Word",
+        title: "文档1",
+        is_on_virtual_display: true,
+      },
+    ],
+  });
+  await new Promise((r) => setTimeout(r, 700));
+  expect(app.shows("切换窗口")).toBe(false);
+  // switch_window must not be sent repeatedly after success.
+  const switchCallsAfter = sentControls.filter(
+    (c) => c && c.type === "switch_window" && c.window_id === 909,
+  );
+  expect(switchCallsAfter.length).toBe(1);
+});
+
+test("a launched app with several windows requires an explicit window choice", async () => {
+  const sent: any[] = [];
+  const app = await open("../App.tsx", {
+    host: {
+      params: { formFactor: "phone", initialScreen: "control" },
+      handlers: {
+        "openuu.attachSession": () => ({ ok: true }),
+        "openuu.sendControl": (data: unknown) => { sent.push(data); return { ok: true }; },
+      },
+    },
+  });
+
+  await app.press("窗口");
+  await app.waitFor("启动应用");
+  const request = sent.find((message) => message?.type === "request_apps");
+  await app.host.send("remoteControl", {
+    type: "app_list",
+    request_id: request.request_id,
+    apps: [{ app_id: "app.writer", name: "Writer", running: true }],
+    done: true,
+  });
+  await app.waitFor("Writer");
+  await app.press("Writer");
+  const launch = sent.find((message) => message?.type === "launch_app");
+  await app.host.send("remoteControl", {
+    type: "app_launch_result",
+    request_id: launch.request_id,
+    app_id: "app.writer",
+    pid: 404,
+  });
+  const windows = [
+    { window_id: 11, pid: 404, app_name: "Writer", title: "文稿 A", is_on_virtual_display: false },
+    { window_id: 12, pid: 404, app_name: "Writer", title: "文稿 B", is_on_virtual_display: false },
+  ];
+  await app.host.send("remoteControl", {
+    type: "window_list",
+    windows: [null, { window_id: -1, pid: 404 }, ...windows],
+  });
+  await app.waitFor("该应用有多个窗口，请在上方选择要打开的窗口");
+  expect(sent.some((message) => message?.type === "switch_window")).toBe(false);
+
+  await app.press("文稿 B");
+  await app.waitFor("正在切换…");
+  expect(sent.filter((message) => message?.type === "switch_window").map((message) => message.window_id)).toEqual([12]);
+  await app.host.send("remoteControl", {
+    type: "window_list",
+    windows: [windows[0], { ...windows[1], is_on_virtual_display: true }],
+  });
+  await app.wait(30);
+  expect(app.shows("切换窗口")).toBe(false);
+});
+
+test("launch error surfaces user-readable message and ignores unrelated device replies", async () => {
+  const sentControls: any[] = [];
+  const app = await open("../App.tsx", {
+    host: {
+      params: {
+        formFactor: "phone",
+        initialScreen: "control",
+        hostName: "Mac Studio",
+      },
+      handlers: {
+        "openuu.attachSession": () => ({ ok: true }),
+        "openuu.sendControl": (data: unknown) => {
+          sentControls.push(data);
+          return { ok: true };
+        },
+        "openuu.disconnectSession": () => ({ ok: true }),
+        "openuu.focusIme": () => ({ focused: true }),
+      },
+    },
+  });
+
+  await app.press("窗口");
+  await app.waitFor("启动应用");
+  const requestAppsCall = sentControls.find((c) => c && c.type === "request_apps");
+  await app.host.send("remoteControl", {
+    type: "app_list",
+    request_id: requestAppsCall.request_id,
+    apps: [{ app_id: "com.broken.App", name: "Broken App", running: false }],
+    done: true,
+  });
+  await app.waitFor("Broken App");
+
+  // A launch result for an app that was never launched is ignored entirely.
+  await app.host.send("remoteControl", {
+    type: "app_launch_result",
+    request_id: 777,
+    app_id: "com.broken.App",
+    error: "不应出现",
+  });
+  await new Promise((r) => setTimeout(r, 30));
+  expect(app.shows("不应出现")).toBe(false);
+
+  await app.press("Broken App");
+  await app.waitFor("正在启动…");
+  const launchCall = sentControls.find(
+    (c) => c && c.type === "launch_app" && c.app_id === "com.broken.App",
+  );
+  expect(Boolean(launchCall)).toBe(true);
+
+  // Host reports failure for the correct request id: honest error, drawer stays open.
+  await app.host.send("remoteControl", {
+    type: "app_launch_result",
+    request_id: launchCall.request_id,
+    app_id: "com.broken.App",
+    error: "应用已损坏",
+  });
+  await app.waitFor("启动失败：应用已损坏");
+  expect(app.shows("切换窗口")).toBe(true);
+
+  // After the error the flow is finished: late window_list updates must not
+  // resurrect a switch, and tapping again issues a fresh launch request.
+  await app.host.send("remoteControl", {
+    type: "window_list",
+    windows: [
+      {
+        window_id: 555,
+        pid: 31337,
+        app_name: "Other Window",
+        title: "",
+        is_on_virtual_display: false,
+      },
+    ],
+  });
+  await new Promise((r) => setTimeout(r, 30));
+  expect(sentControls.some((c) => c && c.type === "switch_window")).toBe(false);
+
+  const launchesBefore = sentControls.filter((c) => c && c.type === "launch_app").length;
+  await app.press("Broken App");
+  await new Promise((r) => setTimeout(r, 30));
+  const launchesAfter = sentControls.filter((c) => c && c.type === "launch_app").length;
+  expect(launchesAfter).toBe(launchesBefore + 1);
+
+  // Settle the retried flow so no timer outlives the test.
+  const retryCall = sentControls
+    .filter((c) => c && c.type === "launch_app")
+    .at(-1);
+  await app.host.send("remoteControl", {
+    type: "app_launch_result",
+    request_id: retryCall.request_id,
+    app_id: "com.broken.App",
+    error: "应用已损坏",
+  });
+  await app.waitFor("启动失败：应用已损坏");
+});
+
+test("manual window switch closes the drawer only after a confirming window_list", async () => {
+  const sentControls: any[] = [];
+  const app = await open("../App.tsx", {
+    host: {
+      params: {
+        formFactor: "phone",
+        initialScreen: "control",
+        hostName: "Mac Studio",
+      },
+      handlers: {
+        "openuu.attachSession": () => ({ ok: true }),
+        "openuu.sendControl": (data: unknown) => {
+          sentControls.push(data);
+          return { ok: true };
+        },
+        "openuu.disconnectSession": () => ({ ok: true }),
+        "openuu.focusIme": () => ({ focused: true }),
+      },
+    },
+  });
+
+  await app.host.send("windows", [
+    {
+      window_id: 101,
+      pid: 500,
+      app_name: "Safari",
+      title: "设计文档",
+      is_on_virtual_display: false,
+    },
+  ]);
+  await app.press("窗口");
+  await app.waitFor("切回 Mac 物理屏");
+
+  // Tapping a window sends switch_window but must NOT close the drawer:
+  // switch_window has no receipt, only a later window_list confirms.
+  await app.press("Safari");
+  await app.waitFor("正在切换…");
+  expect(sentControls.some((c) => c && c.type === "switch_window" && c.window_id === 101)).toBe(true);
+  expect(app.shows("切换窗口")).toBe(true);
+
+  // A list without confirmation (same content) keeps the drawer open and
+  // must not trigger a duplicate switch.
+  await app.host.send("windows", [
+    {
+      window_id: 101,
+      pid: 500,
+      app_name: "Safari",
+      title: "设计文档",
+      is_on_virtual_display: false,
+    },
+  ]);
+  await new Promise((r) => setTimeout(r, 700));
+  expect(app.shows("切换窗口")).toBe(true);
+  expect(sentControls.filter((c) => c && c.type === "switch_window").length).toBe(1);
+
+  // The confirming list arrives: drawer closes, still exactly one switch.
+  await app.host.send("windows", [
+    {
+      window_id: 101,
+      pid: 500,
+      app_name: "Safari",
+      title: "设计文档",
+      is_on_virtual_display: true,
+    },
+  ]);
+  await new Promise((r) => setTimeout(r, 700));
+  expect(app.shows("切换窗口")).toBe(false);
+  expect(sentControls.filter((c) => c && c.type === "switch_window").length).toBe(1);
+});
+
+test("launch uses only window lists newer than the receipt and keeps only the newest launch", async () => {
+  const sentControls: any[] = [];
+  const app = await open("../App.tsx", {
+    host: {
+      params: {
+        formFactor: "phone",
+        initialScreen: "control",
+        hostName: "Mac Studio",
+      },
+      handlers: {
+        "openuu.attachSession": () => ({ ok: true }),
+        "openuu.sendControl": (data: unknown) => {
+          sentControls.push(data);
+          return { ok: true };
+        },
+        "openuu.disconnectSession": () => ({ ok: true }),
+        "openuu.focusIme": () => ({ focused: true }),
+      },
+    },
+  });
+
+  await app.press("窗口");
+  await app.waitFor("启动应用");
+  const requestAppsCall = sentControls.find((c) => c && c.type === "request_apps");
+  await app.host.send("remoteControl", {
+    type: "app_list",
+    request_id: requestAppsCall.request_id,
+    apps: [
+      { app_id: "app.a", name: "AppA", running: false },
+      { app_id: "app.b", name: "AppB", running: false },
+    ],
+    done: true,
+  });
+  await app.waitFor("AppA");
+
+  await app.press("AppA");
+  await app.waitFor("正在启动…");
+  const launchA = sentControls.filter((c) => c && c.type === "launch_app").at(-1);
+
+  // Launching AppB supersedes AppA's flow: only the newest launch survives.
+  await app.press("AppB");
+  await new Promise((r) => setTimeout(r, 30));
+  const launchB = sentControls.filter((c) => c && c.type === "launch_app").at(-1);
+  expect(Number(launchB.request_id)).toBeGreaterThan(Number(launchA.request_id));
+
+  // AppA's correct-request-id reply arrives after its flow was superseded:
+  // it must be ignored entirely.
+  await app.host.send("remoteControl", {
+    type: "app_launch_result",
+    request_id: launchA.request_id,
+    app_id: "app.a",
+    pid: 111,
+  });
+  await new Promise((r) => setTimeout(r, 30));
+  expect(sentControls.some((c) => c && c.type === "switch_window")).toBe(false);
+
+  // A window_list that predates AppB's launch receipt is stale cache and
+  // must never be used to pick or confirm the window.
+  await app.host.send("remoteControl", {
+    type: "window_list",
+    windows: [
+      { window_id: 990, pid: 808, app_name: "AppB", title: "", is_on_virtual_display: true },
+    ],
+  });
+  await new Promise((r) => setTimeout(r, 30));
+  expect(sentControls.some((c) => c && c.type === "switch_window")).toBe(false);
+
+  // AppB's receipt arrives; the pre-receipt list still must not select.
+  await app.host.send("remoteControl", {
+    type: "app_launch_result",
+    request_id: launchB.request_id,
+    app_id: "app.b",
+    pid: 808,
+  });
+  await new Promise((r) => setTimeout(r, 30));
+  expect(sentControls.some((c) => c && c.type === "switch_window")).toBe(false);
+  expect(app.shows("正在打开窗口…")).toBe(true);
+
+  // First post-receipt list: switch is sent once, drawer stays open.
+  await app.host.send("remoteControl", {
+    type: "window_list",
+    windows: [
+      { window_id: 990, pid: 808, app_name: "AppB", title: "", is_on_virtual_display: false },
+    ],
+  });
+  await new Promise((r) => setTimeout(r, 700));
+  const switchCalls = sentControls.filter(
+    (c) => c && c.type === "switch_window" && c.window_id === 990,
+  );
+  expect(switchCalls.length).toBe(1);
+  expect(switchCalls[0].font_delta).toBe(2);
+  expect(app.shows("切换窗口")).toBe(true);
+
+  // Repeating the same (unconfirmed) list must not resend the switch.
+  await app.host.send("remoteControl", {
+    type: "window_list",
+    windows: [
+      { window_id: 990, pid: 808, app_name: "AppB", title: "", is_on_virtual_display: false },
+    ],
+  });
+  await new Promise((r) => setTimeout(r, 700));
+  expect(sentControls.filter((c) => c && c.type === "switch_window").length).toBe(1);
+  expect(app.shows("切换窗口")).toBe(true);
+
+  // A different window of the same process cannot confirm the selected one.
+  await app.host.send("remoteControl", {
+    type: "window_list",
+    windows: [
+      { window_id: 991, pid: 808, app_name: "AppB", title: "Other", is_on_virtual_display: true },
+      { window_id: 990, pid: 808, app_name: "AppB", title: "", is_on_virtual_display: false },
+    ],
+  });
+  await app.wait(30);
+  expect(app.shows("切换窗口")).toBe(true);
+
+  // Confirmation: the window is on the virtual display in a later list.
+  await app.host.send("remoteControl", {
+    type: "window_list",
+    windows: [
+      { window_id: 990, pid: 808, app_name: "AppB", title: "", is_on_virtual_display: true },
+    ],
+  });
+  await new Promise((r) => setTimeout(r, 700));
+  expect(app.shows("切换窗口")).toBe(false);
+  expect(sentControls.filter((c) => c && c.type === "switch_window").length).toBe(1);
+});
+
+test("choosing another window or physical display cancels a pending app launch", async () => {
+  const sent: any[] = [];
+  const app = await open("../App.tsx", {
+    host: {
+      params: { formFactor: "phone", initialScreen: "control" },
+      handlers: {
+        "openuu.sendControl": (data: unknown) => { sent.push(data); return { ok: true }; },
+        "openuu.attachSession": () => ({ ok: true }),
+      },
+    },
+  });
+  await app.host.send("windows", [
+    { window_id: 101, pid: 501, app_name: "手动窗口", title: "", is_on_virtual_display: false },
+  ]);
+  await app.press("窗口");
+  await app.waitFor("正在获取应用列表…");
+  const request = sent.find((item) => item.type === "request_apps");
+  await app.host.send("remoteControl", {
+    type: "app_list", request_id: request.request_id,
+    apps: [{ app_id: "app.late", name: "待启动应用", running: false }], done: true,
+  });
+  await app.waitFor("待启动应用");
+  await app.press("待启动应用");
+  const first = sent.find((item) => item.type === "launch_app");
+  await app.press("手动窗口");
+  await app.host.send("remoteControl", { type: "app_launch_result", request_id: first.request_id, app_id: "app.late", pid: 777 });
+  await app.host.send("remoteControl", {
+    type: "window_list", windows: [
+      { window_id: 101, pid: 501, app_name: "手动窗口", title: "", is_on_virtual_display: true },
+      { window_id: 102, pid: 777, app_name: "待启动应用", title: "", is_on_virtual_display: false },
+    ],
+  });
+  await app.wait(30);
+  expect(sent.filter((item) => item.type === "switch_window").length).toBe(1);
+  expect(sent.find((item) => item.type === "switch_window").window_id).toBe(101);
+
+  await app.press("窗口");
+  await app.waitFor("待启动应用");
+  await app.press("待启动应用 >> nth=1");
+  const launches = sent.filter((item) => item.type === "launch_app");
+  await app.press("切回 Mac 物理屏");
+  await app.host.send("remoteControl", { type: "app_launch_result", request_id: launches[1].request_id, app_id: "app.late", pid: 777 });
+  await app.host.send("remoteControl", {
+    type: "window_list", windows: [
+      { window_id: 102, pid: 777, app_name: "待启动应用", title: "", is_on_virtual_display: false },
+    ],
+  });
+  await app.wait(30);
+  expect(sent.filter((item) => item.type === "switch_window").length).toBe(1);
+});
+
+test("sessionStatus failure ends in-flight app list and launch work with visible errors", async () => {
+  const sentControls: any[] = [];
+  const app = await open("../App.tsx", {
+    host: {
+      params: {
+        formFactor: "phone",
+        initialScreen: "control",
+        hostName: "Mac Studio",
+      },
+      handlers: {
+        "openuu.attachSession": () => ({ ok: true }),
+        "openuu.sendControl": (data: unknown) => {
+          sentControls.push(data);
+          return { ok: true };
+        },
+        "openuu.disconnectSession": () => ({ ok: true }),
+        "openuu.focusIme": () => ({ focused: true }),
+      },
+    },
+  });
+
+  // App list request gets no reply, then the session fails: loading must end
+  // in an honest error instead of spinning forever.
+  await app.press("窗口");
+  await app.waitFor("正在获取应用列表…");
+  await app.host.send("sessionStatus", {
+    phase: "failed",
+    path: "direct",
+    rttMs: 0,
+    fps: 0,
+    bitrateKbps: 0,
+    reason: "信令断开",
+  });
+  await app.waitFor("连接已断开，请重新连接后刷新应用列表");
+  expect(app.shows("正在获取应用列表…")).toBe(false);
+
+  // Retry the list, launch an app, then fail the session again: the launch
+  // flow must end with an error and late window lists must not switch.
+  await app.press("刷新");
+  await app.waitFor("正在获取应用列表…");
+  const requestAppsCall = sentControls.filter((c) => c && c.type === "request_apps").at(-1);
+  await app.host.send("remoteControl", {
+    type: "app_list",
+    request_id: requestAppsCall.request_id,
+    apps: [{ app_id: "app.solo", name: "Solo App", running: false }],
+    done: true,
+  });
+  await app.waitFor("Solo App");
+  await app.press("Solo App");
+  await app.waitFor("正在启动…");
+  await app.host.send("sessionStatus", {
+    phase: "failed",
+    path: "direct",
+    rttMs: 0,
+    fps: 0,
+    bitrateKbps: 0,
+    reason: "信令断开",
+  });
+  await app.waitFor("连接已断开，无法确认应用是否启动");
+
+  await app.host.send("remoteControl", {
+    type: "window_list",
+    windows: [
+      { window_id: 700, pid: 4321, app_name: "Solo App", title: "", is_on_virtual_display: true },
+    ],
+  });
+  await new Promise((r) => setTimeout(r, 30));
+  expect(sentControls.some((c) => c && c.type === "switch_window")).toBe(false);
+  expect(app.shows("正在启动…")).toBe(false);
+});
+
+
 test("mobile HUD renders virtual mouse buttons, drag lock, edge scroll wheel, and window drawer", async () => {
   const app = await open("../App.tsx", {
     host: {
@@ -41,6 +664,27 @@ test("mobile HUD renders virtual mouse buttons, drag lock, edge scroll wheel, an
   await app.press("窗口");
   await app.waitFor("切回 Mac 物理屏");
   expect(app.shows("Safari")).toBe(true);
+});
+
+test("desktop viewer exposes the remote application catalog", async () => {
+  const sent: any[] = [];
+  const app = await open("../App.tsx", {
+    host: {
+      params: { formFactor: "desktop", initialScreen: "control" },
+      handlers: { "openuu.sendControl": (data: unknown) => { sent.push(data); return { ok: true }; } },
+    },
+  });
+  await app.press("窗口与应用");
+  await app.waitFor("正在获取应用列表…");
+  const request = sent.find((item) => item.type === "request_apps");
+  await app.host.send("remoteControl", {
+    type: "app_list", request_id: request.request_id,
+    apps: [{ app_id: "test.finder", name: "Finder", running: true }], done: true,
+  });
+  await app.waitFor("Finder");
+  await app.press("Finder");
+  const launch = sent.find((item) => item.type === "launch_app");
+  expect(launch.app_id).toBe("test.finder");
 });
 
 test("mac viewer renders display switcher and shortcut passthrough without mobile bar", async () => {

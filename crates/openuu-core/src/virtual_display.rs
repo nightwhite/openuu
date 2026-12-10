@@ -100,10 +100,10 @@ pub fn compute_mode_plan(
                 (DevicePlatform::IpadOs, Orientation::Landscape) => {
                     Some(((long / viewport.scale) / TABLET_SCALE_FACTOR).round() as u32)
                 }
-                (DevicePlatform::MacOs, Orientation::Portrait) => {
+                (DevicePlatform::MacOs | DevicePlatform::Windows, Orientation::Portrait) => {
                     Some((short / viewport.scale).round() as u32)
                 }
-                (DevicePlatform::MacOs, Orientation::Landscape) => {
+                (DevicePlatform::MacOs | DevicePlatform::Windows, Orientation::Landscape) => {
                     Some((long / viewport.scale).round() as u32)
                 }
                 _ => None,

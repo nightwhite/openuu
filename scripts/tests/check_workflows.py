@@ -101,7 +101,7 @@ def main() -> int:
 
     jobs = ci["jobs"]
     phase_a = {"rust-core", "ui-and-nsh-ext", "signal-container"}
-    phase_b = {"macos-app", "ios-app", "android-app"}
+    phase_b = {"macos-app", "ios-app", "android-app", "windows-catalog"}
     cache_jobs = {"ios-native-shell-cache"}
     for name in phase_a | phase_b | cache_jobs | {"ci-gate"}:
         assert name in jobs, f"Missing job '{name}' in ci.yml"
@@ -137,7 +137,7 @@ def main() -> int:
     for name, job in jobs.items():
         runs_on = job.get("runs-on", [])
         hosted = [runs_on] if isinstance(runs_on, str) else list(runs_on)
-        if not any(str(label).startswith("macos") for label in hosted) or name in cache_jobs:
+        if not any(str(label).startswith(("macos", "windows")) for label in hosted) or name in cache_jobs:
             continue
         cond = " ".join(str(job.get("if", "")).split())
         # The whole predicate, not just the label in it: a condition that says
@@ -149,7 +149,7 @@ def main() -> int:
             "&& contains(github.event.pull_request.labels.*.name, 'ci-platform')) "
             "|| github.event_name == 'workflow_dispatch'"
         ), (
-            f"{name} runs on a hosted macOS runner ({hosted}) and must run only for a "
+            f"{name} runs on a hosted macOS/Windows runner ({hosted}) and must run only for a "
             f"labelled pull request or a manual dispatch, got if={cond!r}"
         )
 
@@ -191,6 +191,12 @@ def main() -> int:
 
     assert "scripts/tests/verify_runner_test.sh" in job_scripts(jobs["rust-core"])
     assert "scripts/start-test-postgres-macos.sh" in job_scripts(jobs["macos-app"])
+    windows_steps = job_scripts(jobs["windows-catalog"])
+    assert "bridges/windows-host/Cargo.toml --locked" in windows_steps
+    assert "bridges/windows-host/captures/Cargo.toml --locked" in windows_steps
+    assert "crates/openuu-nsh-ext/Cargo.toml --locked --lib" in windows_steps, (
+        "the Windows-only code of the native extension must be compiled on Windows"
+    )
 
     for lint_job in ("ui-and-nsh-ext", "macos-app"):
         steps = jobs[lint_job]["steps"]
@@ -207,6 +213,9 @@ def main() -> int:
     assert macos_timeout >= 120, (
         f"macos-app timeout-minutes={macos_timeout} is too low for a cold run "
         "(need >= 120)"
+    )
+    assert jobs["macos-app"].get("runs-on") == "macos-26", (
+        "macos-app must use the pinned macos-26 runner shared with cache-warm.yml"
     )
     for nsh_job in ("ui-and-nsh-ext", "macos-app", "ios-app", "android-app"):
         timeout_min = jobs[nsh_job].get("timeout-minutes", 0)
@@ -471,6 +480,9 @@ def main() -> int:
     )
     assert "needs.ios-app.result" in validate_script, (
         "the gate must look at the result of the iOS job"
+    )
+    assert "needs.windows-catalog.result" in validate_script, (
+        "the gate must look at the result of the Windows job"
     )
     assert '"$r" != "success"' in validate_script, (
         "a labelled pull request must fail the gate when a platform job did not "

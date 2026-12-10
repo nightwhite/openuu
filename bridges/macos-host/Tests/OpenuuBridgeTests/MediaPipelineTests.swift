@@ -185,10 +185,37 @@ private func avccBytes(for nalPayloads: [[UInt8]]) -> [UInt8] {
 
 // MARK: - Encoder integration
 
+// VideoToolbox's first session creation initializes AVFoundation/CoreMediaIO.
+// Concurrent first-time initialization can deadlock on hosted macOS runners, so
+// serialize only session construction; frame encoding remains concurrent.
+private let encoderInitializationLock = NSLock()
+
+private func makeHardwareEncoder(
+    width: Int32,
+    height: Int32,
+    fps: Int32 = 60,
+    bitrateBps: Int,
+    metrics: MediaPipelineMetrics? = nil,
+    onFrame: @escaping @Sendable (Data, Int64) -> Void,
+    onError: @escaping @Sendable (Error) -> Void
+) throws -> VideoToolboxH264Encoder {
+    try encoderInitializationLock.withLock {
+        try VideoToolboxH264Encoder(
+            width: width,
+            height: height,
+            fps: fps,
+            bitrateBps: bitrateBps,
+            metrics: metrics,
+            onFrame: onFrame,
+            onError: onError
+        )
+    }
+}
+
 @Test func encoderEmitsValidAnnexBWithSPSOnFirstFrame() throws {
     final class Box: @unchecked Sendable { var frames: [Data] = [] }
     let box = Box()
-    let encoder = try VideoToolboxH264Encoder(
+    let encoder = try makeHardwareEncoder(
         width: 320,
         height: 240,
         fps: 60,
@@ -217,7 +244,7 @@ private func avccBytes(for nalPayloads: [[UInt8]]) -> [UInt8] {
 }
 
 @Test func encoderUsesLowLatencyRateControlWhenAvailable() throws {
-    let encoder = try VideoToolboxH264Encoder(
+    let encoder = try makeHardwareEncoder(
         width: 320, height: 240, fps: 60, bitrateBps: 1_000_000,
         onFrame: { _, _ in },
         onError: { _ in }
@@ -231,7 +258,7 @@ private func avccBytes(for nalPayloads: [[UInt8]]) -> [UInt8] {
 @Test func keyframeRequestSurvivesBusyDrop() throws {
     final class Box: @unchecked Sendable { var keyframeFlags: [Bool] = [] }
     let box = Box()
-    let encoder = try VideoToolboxH264Encoder(
+    let encoder = try makeHardwareEncoder(
         width: 320, height: 240, fps: 60, bitrateBps: 1_000_000,
         onFrame: { data, _ in
             // Keyframe outputs carry SPS as the first NAL after the start code.
@@ -279,7 +306,7 @@ private func avccBytes(for nalPayloads: [[UInt8]]) -> [UInt8] {
         onError: { err in Issue.record("media error: \(err)") }
     )
 
-    let encoder = try VideoToolboxH264Encoder(
+    let encoder = try makeHardwareEncoder(
         width: 320,
         height: 240,
         fps: 60,

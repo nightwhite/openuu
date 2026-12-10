@@ -42,6 +42,9 @@ public enum DisplayModeNative {
             guard let target = modes.first(where: { m in
                 m.width == width && m.height == height && (!hiDPI || m.pixelWidth == 2 * width)
             }) else {
+                let sameSize = modes.filter { $0.width == width && $0.height == height }
+                    .map { "\($0.width)x\($0.height)@\($0.pixelWidth)x\($0.pixelHeight)" }
+                NSLog("openuu-helper: requested \(width)x\(height) HiDPI=\(hiDPI) unavailable; modes=\(modes.count), sameSize=\(sameSize)")
                 return -1
             }
             return completeConfiguration(displayID: displayID, mode: target, scope: .forSession)
@@ -69,14 +72,19 @@ public enum DisplayModeNative {
     ) -> Int32 {
         var config: CGDisplayConfigRef?
         let begin = CGBeginDisplayConfiguration(&config)
-        guard begin == .success else { return begin.rawValue }
+        guard begin == .success else {
+            NSLog("openuu-helper: begin display configuration failed: \(begin.rawValue)")
+            return begin.rawValue
+        }
         let stage = CGConfigureDisplayWithDisplayMode(config, displayID, mode, nil)
         guard stage == .success else {
+            NSLog("openuu-helper: stage display mode failed: \(stage.rawValue)")
             CGCancelDisplayConfiguration(config)
             return stage.rawValue
         }
         let done = CGCompleteDisplayConfiguration(config, scope)
         if done != .success {
+            NSLog("openuu-helper: complete display configuration failed: \(done.rawValue); target usable=\(mode.isUsableForDesktopGUI()), size=\(mode.width)x\(mode.height)@\(mode.pixelWidth)x\(mode.pixelHeight)")
             CGCancelDisplayConfiguration(config)
             return done.rawValue
         }
@@ -87,6 +95,7 @@ public enum DisplayModeNative {
 @MainActor
 public final class VirtualDisplayManager {
     private var displays: [CGDirectDisplayID: CGVirtualDisplay] = [:]
+    private var pendingRetirement: Set<CGDirectDisplayID> = []
     private let helperURL: URL
     private let standbySerials: [UInt32] = [0x5253_0001, 0x5253_0002, 0x5253_0003]
 
@@ -104,7 +113,7 @@ public final class VirtualDisplayManager {
     ) async throws -> CGDirectDisplayID {
         var createdAny = false
         for serial in standbySerials {
-            guard let display = makeVirtualDisplay(
+            guard let displayID = registerDisplay(
                 name: name,
                 serial: serial,
                 modesDescending: modesDescending,
@@ -114,17 +123,24 @@ public final class VirtualDisplayManager {
                 continue
             }
             createdAny = true
-            let displayID = display.displayID
-            displays[displayID] = display
             guard await waitOnline(displayID, online: true, timeoutSeconds: 6.0) else {
                 _ = await retireDisplay(displayID)
                 continue
             }
             try? await Task.sleep(for: .milliseconds(800))
-            let modeOk = try await runHelper(.setMode(displayID: displayID, width: targetWidth, height: targetHeight, hiDPI: true))
-            if !modeOk {
+            let modeStatus: Int32
+            do {
+                modeStatus = try await runHelper(.setMode(displayID: displayID, width: targetWidth, height: targetHeight, hiDPI: true))
+            } catch {
                 _ = await retireDisplay(displayID)
-                throw VirtualDisplayError.helperFailed(-1)
+                throw error
+            }
+            if modeStatus != 0 {
+                if let mode = CGDisplayCopyDisplayMode(displayID) {
+                    NSLog("openuu: virtual display mode after failure is \(mode.width)x\(mode.height)@\(mode.pixelWidth)x\(mode.pixelHeight); requested \(targetWidth)x\(targetHeight)")
+                }
+                _ = await retireDisplay(displayID)
+                throw VirtualDisplayError.helperFailed(modeStatus)
             }
             return displayID
         }
@@ -142,15 +158,19 @@ public final class VirtualDisplayManager {
         let ok = autoreleasepool { display.apply(settings) }
         guard ok else { return false }
         try? await Task.sleep(for: .milliseconds(400))
-        return (try? await runHelper(.setMode(displayID: displayID, width: targetWidth, height: targetHeight, hiDPI: true))) == true
+        return (try? await runHelper(.setMode(displayID: displayID, width: targetWidth, height: targetHeight, hiDPI: true))) == 0
     }
 
     public func restorePhysicalDisplayMode(_ saved: SavedModePayload) async -> Bool {
-        (try? await runHelper(.restoreMode(saved))) == true
+        (try? await runHelper(.restoreMode(saved))) == 0
     }
 
     public func retireDisplay(_ displayID: CGDirectDisplayID) async -> Bool {
-        if let cursor = CGEvent(source: nil)?.location {
+        let ownsDisplay = displays[displayID] != nil
+        guard ownsDisplay || pendingRetirement.contains(displayID) else {
+            return !DisplayModeNative.onlineDisplayIDs().contains(displayID)
+        }
+        if ownsDisplay, let cursor = CGEvent(source: nil)?.location {
             let goneBounds = CGDisplayBounds(displayID)
             let remaining = DisplayModeNative.onlineDisplayIDs()
                 .filter { $0 != displayID }
@@ -167,10 +187,37 @@ public final class VirtualDisplayManager {
             }
         }
 
-        autoreleasepool {
-            displays[displayID] = nil
+        if ownsDisplay {
+            pendingRetirement.insert(displayID)
+            autoreleasepool {
+                displays[displayID] = nil
+            }
         }
-        return await waitOnline(displayID, online: false, timeoutSeconds: 10.0)
+        let retired = await waitOnline(displayID, online: false, timeoutSeconds: 10.0)
+        if retired {
+            pendingRetirement.remove(displayID)
+        }
+        return retired
+    }
+
+    // Keep the owning reference in `displays` so retirement can release it before waiting.
+    private func registerDisplay(
+        name: String,
+        serial: Swift.UInt32,
+        modesDescending: [DisplayModeSpec],
+        maxPixelsWide: UInt32,
+        maxPixelsHigh: UInt32
+    ) -> CGDirectDisplayID? {
+        guard let display = makeVirtualDisplay(
+            name: name,
+            serial: serial,
+            modesDescending: modesDescending,
+            maxPixelsWide: maxPixelsWide,
+            maxPixelsHigh: maxPixelsHigh
+        ) else { return nil }
+        let displayID = display.displayID
+        displays[displayID] = display
+        return displayID
     }
 
     private func makeVirtualDisplay(
@@ -194,9 +241,9 @@ public final class VirtualDisplayManager {
         descriptor.bluePrimary = NSPoint(x: 0.1500, y: 0.0600)
         descriptor.queue = DispatchQueue.main
 
-        guard let display = CGVirtualDisplay(descriptor: descriptor) else { return nil }
+        guard let display = autoreleasepool(invoking: { CGVirtualDisplay(descriptor: descriptor) }) else { return nil }
         let settings = buildSettings(modesDescending: modesDescending)
-        guard display.apply(settings) else { return nil }
+        guard autoreleasepool(invoking: { display.apply(settings) }) else { return nil }
         return display
     }
 
@@ -221,7 +268,7 @@ public final class VirtualDisplayManager {
         return DisplayModeNative.onlineDisplayIDs().contains(displayID) == online
     }
 
-    private func runHelper(_ command: HelperCommand) async throws -> Bool {
+    private func runHelper(_ command: HelperCommand) async throws -> Int32 {
         let args = command.toArguments()
         let url = helperURL
         return try await Task.detached(priority: .userInitiated) {
@@ -230,7 +277,7 @@ public final class VirtualDisplayManager {
             proc.arguments = args
             try proc.run()
             proc.waitUntilExit()
-            return proc.terminationStatus == 0
+            return proc.terminationStatus
         }.value
     }
 }

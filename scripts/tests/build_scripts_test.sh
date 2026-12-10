@@ -160,7 +160,15 @@ RC_IOS_SIGN=$?
 set -e
 [[ "$RC_IOS_SIGN" -ne 0 ]] || fail "verify-ios-build.sh accepted invalid OPENUU_IOS_CODESIGNING"
 
-echo "[5/5] Verify scripts fail fast on missing ui/node_modules/lucide..."
+echo "[5/7] Verify the command watchdog preserves exit codes and kills hung process trees..."
+python3 "$ROOT_DIR/scripts/tests/run_with_timeout_test.py" "$ROOT_DIR/scripts/lib/run_with_timeout.py"
+
+echo "[6/7] Verify Swift Testing is the only framework before disabling the empty XCTest runner..."
+if grep -RInE 'import XCTest|XCTestCase' "$ROOT_DIR/apps/macos/Tests" "$ROOT_DIR/bridges/macos-host/Tests" --include='*.swift'; then
+  fail "macOS tests now use XCTest; stop passing --disable-xctest in verify-e2e.sh"
+fi
+
+echo "[7/7] Verify scripts fail fast on missing ui/node_modules/lucide..."
 mkdir -p "$TMP_DIR/apps/macos/scripts" "$TMP_DIR/apps/android/scripts" "$TMP_DIR/apps/ios/scripts" "$TMP_DIR/ui"
 cp "$ROOT_DIR/apps/macos/scripts/package-macos.sh" "$TMP_DIR/apps/macos/scripts/"
 cp "$ROOT_DIR/apps/android/scripts/build-android-deps.sh" "$TMP_DIR/apps/android/scripts/"

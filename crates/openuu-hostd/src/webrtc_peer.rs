@@ -12,7 +12,10 @@ use openuu_core::auth::{
     DeviceSubkeyVerifyingKey, HostIdentity, SignedChallenge, verify_device_challenge,
 };
 use openuu_core::ledger::TrustedDeviceRecord;
-use openuu_core::protocol::{ControlMessage, DeviceActor, PointerMessage, SignalMessage};
+use openuu_core::protocol::{
+    AppSummary, ControlMessage, DeviceActor, PointerMessage, SignalMessage,
+    WINDOWS_PLATFORM_CAPABILITY_HEADER, WindowSummary, is_valid_app_id,
+};
 use openuu_core::session::SessionDirective;
 use rand::RngCore as _;
 use serde::Deserialize;
@@ -20,6 +23,7 @@ use serde_json::{Value, json};
 use tokio::sync::{broadcast, mpsc, watch};
 use tokio::time::{interval, timeout};
 use tokio_tungstenite::tungstenite::Message;
+use tokio_tungstenite::tungstenite::client::IntoClientRequest as _;
 use webrtc::api::APIBuilder;
 use webrtc::api::interceptor_registry::register_default_interceptors;
 use webrtc::api::media_engine::MediaEngine;
@@ -590,7 +594,11 @@ pub async fn run_signaling_loop(
             (config.signal_url.clone(), config.host_id.clone(), None)
         };
 
-    let (ws, _) = tokio_tungstenite::connect_async(&effective_signal_url).await?;
+    let mut request = effective_signal_url.as_str().into_client_request()?;
+    request
+        .headers_mut()
+        .insert(WINDOWS_PLATFORM_CAPABILITY_HEADER, "1".parse()?);
+    let (ws, _) = tokio_tungstenite::connect_async(request).await?;
     let (mut ws_sink, mut ws_stream) = ws.split();
     let (out_tx, mut out_rx) = mpsc::channel::<String>(128);
 
@@ -1579,6 +1587,7 @@ pub async fn run_signaling_loop(
                         if let Some(alive) = active_peer_alive.take() {
                             alive.store(false, Ordering::SeqCst);
                         }
+                        let peer_generation = daemon.lock().unwrap().begin_peer();
                         if let Some(prev) = active_pc.take() {
                             if let Some(prev_dev) = active_device.take()
                                 && prev_dev != device_id
@@ -1606,6 +1615,7 @@ pub async fn run_signaling_loop(
                                 device_id: device_id.clone(),
                                 out_tx: out_tx.clone(),
                                 peer_alive: Arc::clone(&peer_alive),
+                                peer_generation,
                                 audio_enabled: Arc::clone(&audio_enabled),
                                 telemetry: Arc::clone(&telemetry),
                             },
@@ -1665,6 +1675,100 @@ pub async fn run_signaling_loop(
     Ok(())
 }
 
+const APP_LIST_BATCH_SIZE: usize = 32;
+const MAX_APP_NAME_BYTES: usize = 512;
+
+fn app_list_responses(
+    request_id: u64,
+    result: Result<Vec<AppSummary>, DaemonError>,
+) -> Vec<ControlMessage> {
+    let apps = match result {
+        Ok(apps) => apps,
+        Err(_) => {
+            return vec![ControlMessage::AppList {
+                request_id,
+                apps: Vec::new(),
+                done: true,
+                error: Some("无法获取应用列表".into()),
+            }];
+        }
+    };
+    let mut responses = Vec::new();
+    let mut batch = Vec::with_capacity(APP_LIST_BATCH_SIZE);
+    let mut omitted = false;
+    for app in apps {
+        if !is_valid_app_id(&app.app_id)
+            || app.name.is_empty()
+            || app.name.len() > MAX_APP_NAME_BYTES
+            || app.name.chars().any(char::is_control)
+        {
+            omitted = true;
+            continue;
+        }
+        if batch.len() == APP_LIST_BATCH_SIZE {
+            responses.push(ControlMessage::AppList {
+                request_id,
+                apps: std::mem::take(&mut batch),
+                done: false,
+                error: None,
+            });
+        }
+        batch.push(app);
+    }
+    responses.push(ControlMessage::AppList {
+        request_id,
+        apps: batch,
+        done: true,
+        error: omitted.then(|| "部分应用名称或标识无效，未显示".into()),
+    });
+    responses
+}
+
+fn window_list_response(result: Result<Vec<WindowSummary>, DaemonError>) -> ControlMessage {
+    match result {
+        Ok(windows) => ControlMessage::WindowList {
+            windows,
+            error: None,
+        },
+        // Never leak bridge internals to the controller, but always answer:
+        // a silent host would leave the controller waiting for a frame that
+        // never arrives.
+        Err(_) => ControlMessage::WindowList {
+            windows: Vec::new(),
+            error: Some("无法获取窗口列表".into()),
+        },
+    }
+}
+
+fn process_app_control(
+    daemon: &mut HostDaemon,
+    controller_id: &str,
+    message: ControlMessage,
+) -> Vec<ControlMessage> {
+    match message {
+        ControlMessage::RequestApps { request_id } => {
+            app_list_responses(request_id, daemon.list_apps_for_controller(controller_id))
+        }
+        ControlMessage::LaunchApp { request_id, app_id } => {
+            let result = daemon.launch_app_for_controller(controller_id, &app_id);
+            let (pid, error) = match result {
+                Ok(pid) => (Some(pid), None),
+                Err(_) => (None, Some("无法启动应用".into())),
+            };
+            vec![ControlMessage::AppLaunchResult {
+                request_id,
+                app_id,
+                pid,
+                error,
+            }]
+        }
+        ControlMessage::RequestWindows => vec![window_list_response(
+            daemon.list_windows_for_controller(controller_id),
+        )],
+        _ => Vec::new(),
+    }
+}
+
 struct OfferContext {
     daemon: Arc<Mutex<HostDaemon>>,
     bridge: Arc<dyn crate::SystemBridge>,
@@ -1673,6 +1777,7 @@ struct OfferContext {
     device_id: String,
     out_tx: mpsc::Sender<String>,
     peer_alive: Arc<AtomicBool>,
+    peer_generation: u64,
     audio_enabled: Arc<AtomicBool>,
     telemetry: Arc<MediaTelemetry>,
 }
@@ -1694,6 +1799,7 @@ async fn accept_webrtc_offer(
         device_id,
         out_tx,
         peer_alive,
+        peer_generation,
         audio_enabled,
         telemetry,
     } = ctx;
@@ -1771,11 +1877,16 @@ async fn accept_webrtc_offer(
     let ice_out = out_tx.clone();
     let ice_host = host_id.clone();
     let ice_dev = device_id.clone();
+    let ice_alive = Arc::clone(&peer_alive);
     pc.on_ice_candidate(Box::new(move |cand| {
         let tx = ice_out.clone();
         let h = ice_host.clone();
         let d = ice_dev.clone();
+        let alive = Arc::clone(&ice_alive);
         Box::pin(async move {
+            if !alive.load(Ordering::Acquire) {
+                return;
+            }
             if let Some(c) = cand
                 && let Ok(json_cand) = c.to_json()
             {
@@ -1797,10 +1908,12 @@ async fn accept_webrtc_offer(
         Arc::new(Mutex::new(None));
     let ctrl_dc_register = Arc::clone(&ctrl_dc_slot);
     let daemon_dc = Arc::clone(&daemon);
+    let alive_dc = Arc::clone(&peer_alive);
     let authenticated_dev = device_id.clone();
 
     pc.on_data_channel(Box::new(move |dc| {
         let daemon = Arc::clone(&daemon_dc);
+        let alive = Arc::clone(&alive_dc);
         let ctrl_dc_register = Arc::clone(&ctrl_dc_register);
         let expected_dev = authenticated_dev.clone();
         Box::pin(async move {
@@ -1811,14 +1924,63 @@ async fn accept_webrtc_offer(
             let dc_reply = Arc::clone(&dc);
             dc.on_message(Box::new(move |msg| {
                 let daemon = Arc::clone(&daemon);
+                let alive = Arc::clone(&alive);
                 let dc_reply = Arc::clone(&dc_reply);
                 let expected_dev = expected_dev.clone();
                 let label = label.clone();
                 Box::pin(async move {
+                    if !alive.load(Ordering::Acquire) {
+                        return;
+                    }
                     if label == "control" {
                         if let Ok(ctrl) = ControlMessage::decode_checked(&msg.data) {
+                            if matches!(
+                                &ctrl,
+                                ControlMessage::RequestApps { .. }
+                                    | ControlMessage::LaunchApp { .. }
+                                    | ControlMessage::RequestWindows
+                            ) {
+                                let worker_daemon = Arc::clone(&daemon);
+                                let worker_device = expected_dev.clone();
+                                let worker_alive = Arc::clone(&alive);
+                                let responses = tokio::task::spawn_blocking(move || {
+                                    let mut d = worker_daemon.lock().unwrap();
+                                    if !worker_alive.load(Ordering::Acquire) || !d.is_current_peer(peer_generation) {
+                                        return Vec::new();
+                                    }
+                                    process_app_control(&mut d, &worker_device, ctrl)
+                                })
+                                .await
+                                .unwrap_or_default();
+                                for response in responses {
+                                    if !alive.load(Ordering::Acquire) {
+                                        return;
+                                    }
+                                    let check_daemon = Arc::clone(&daemon);
+                                    let check_device = expected_dev.clone();
+                                    let authorized = tokio::task::spawn_blocking(move || {
+                                        let d = check_daemon.lock().unwrap();
+                                        d.is_current_peer(peer_generation)
+                                            && d.require_current_controller(&check_device).is_ok()
+                                    })
+                                    .await
+                                    .unwrap_or(false);
+                                    if !authorized || !alive.load(Ordering::Acquire) {
+                                        return;
+                                    }
+                                    if let Ok(json) = serde_json::to_vec(&response)
+                                        && dc_reply.send(&json.into()).await.is_err()
+                                    {
+                                        return;
+                                    }
+                                }
+                                return;
+                            }
                             let (reply_windows, reply_locked) = {
                                 let mut d = daemon.lock().unwrap();
+                                if !alive.load(Ordering::Acquire) || !d.is_current_peer(peer_generation) {
+                                    return;
+                                }
                                 match ctrl {
                                     ControlMessage::Handshake { device_id, platform, viewport } => {
                                         if device_id == expected_dev {
@@ -1841,11 +2003,15 @@ async fn accept_webrtc_offer(
                                         }
                                     }
                                     other => {
-                                        let _ = d.handle_control_message(&other);
-                                        if matches!(other, ControlMessage::SwitchWindow { .. } | ControlMessage::RestorePhysicalDisplay { .. }) {
-                                            (d.list_window_summaries().ok(), None)
-                                        } else {
+                                        if d.active_controller_id.as_deref() != Some(expected_dev.as_str()) {
                                             (None, None)
+                                        } else {
+                                            let _ = d.handle_control_message(&other);
+                                            if matches!(other, ControlMessage::SwitchWindow { .. } | ControlMessage::RestorePhysicalDisplay { .. }) {
+                                                (d.list_window_summaries().ok(), None)
+                                            } else {
+                                                (None, None)
+                                            }
                                         }
                                     }
                                 }
@@ -1856,8 +2022,10 @@ async fn accept_webrtc_offer(
                                 let _ = dc_reply.send(&json.into()).await;
                             }
                             if let Some(windows) = reply_windows
-                                && let Ok(json) =
-                                    serde_json::to_vec(&ControlMessage::WindowList { windows })
+                                && let Ok(json) = serde_json::to_vec(&ControlMessage::WindowList {
+                                    windows,
+                                    error: None,
+                                })
                             {
                                 let _ = dc_reply.send(&json.into()).await;
                             }
@@ -1866,7 +2034,12 @@ async fn accept_webrtc_offer(
                         && let Ok(ptr_msg) = PointerMessage::decode_checked(&msg.data)
                     {
                         let mut d = daemon.lock().unwrap();
-                        let _ = d.handle_pointer_message(&ptr_msg);
+                        if alive.load(Ordering::Acquire)
+                            && d.is_current_peer(peer_generation)
+                            && d.active_controller_id.as_deref() == Some(expected_dev.as_str())
+                        {
+                            let _ = d.handle_pointer_message(&ptr_msg);
+                        }
                     }
                 })
             }));
@@ -1892,7 +2065,7 @@ async fn accept_webrtc_offer(
                     return;
                 }
                 let mut d = daemon.lock().unwrap();
-                let _ = d.on_peer_disconnected(now_millis());
+                let _ = d.on_peer_disconnected_for(peer_generation, now_millis());
             }
         })
     }));
@@ -2048,6 +2221,12 @@ mod tests {
         }
         fn list_display_modes(&self) -> Result<Vec<SavedDisplayModeRecord>, DaemonError> {
             Ok(vec![])
+        }
+        fn list_apps(&self) -> Result<Vec<crate::AppSummary>, DaemonError> {
+            Ok(vec![])
+        }
+        fn launch_app(&self, _: &str) -> Result<i32, DaemonError> {
+            Ok(1)
         }
         fn list_windows(&self, _: Option<u32>) -> Result<Vec<WindowSnapshot>, DaemonError> {
             Ok(vec![])
@@ -2324,6 +2503,7 @@ mod tests {
             Vec::new(),
             OfferContext {
                 daemon,
+                peer_generation: 0,
                 bridge: Arc::clone(&bridge) as Arc<dyn SystemBridge>,
                 media_rx: media_tx.subscribe(),
                 host_id: "host-test".into(),
@@ -2574,5 +2754,78 @@ mod tests {
         sender_pc.close().await?;
         receiver_pc.close().await?;
         Ok(())
+    }
+
+    mod app_catalog_tests {
+        use super::*;
+        use openuu_core::protocol::MAX_CONTROL_FRAME_BYTES;
+
+    #[test]
+    fn application_catalog_batches_fit_the_control_frame_limit() {
+        let mut apps: Vec<_> = (0..65)
+            .map(|index| AppSummary {
+                app_id: format!("{index}{}", "\\".repeat(250)),
+                name: "\"".repeat(MAX_APP_NAME_BYTES),
+                running: false,
+            })
+            .collect();
+        apps.push(AppSummary {
+            app_id: "invalid\nidentifier".into(),
+            name: "Invalid".into(),
+            running: false,
+        });
+        let responses = app_list_responses(42, Ok(apps));
+        assert_eq!(responses.len(), 3);
+        let mut total = 0;
+        for (index, response) in responses.iter().enumerate() {
+            assert!(serde_json::to_vec(response).unwrap().len() <= MAX_CONTROL_FRAME_BYTES);
+            let ControlMessage::AppList {
+                request_id,
+                apps,
+                done,
+                error,
+            } = response
+            else {
+                panic!("unexpected catalog response");
+            };
+            assert_eq!(*request_id, 42);
+            assert_eq!(*done, index == 2);
+            assert_eq!(error.is_some(), index == 2);
+            total += apps.len();
+        }
+        assert_eq!(total, 65);
+    }
+
+    #[test]
+    fn application_catalog_hides_bridge_error_details() {
+        let responses = app_list_responses(7, Err(DaemonError::Bridge("private detail".into())));
+        assert!(matches!(
+            &responses[..],
+            [ControlMessage::AppList { request_id: 7, apps, done: true, error: Some(message) }]
+                if apps.is_empty() && !message.contains("private detail")
+        ));
+    }
+
+    #[test]
+    fn window_listing_failure_still_answers_with_an_error_frame() {
+        let failure = window_list_response(Err(DaemonError::Bridge("private detail".into())));
+        assert!(matches!(
+            failure,
+            ControlMessage::WindowList { windows, error: Some(message) }
+                if windows.is_empty() && !message.contains("private detail")
+        ));
+
+        let success = window_list_response(Ok(vec![WindowSummary {
+            window_id: 42,
+            pid: 1001,
+            app_name: "Safari".into(),
+            title: "Docs".into(),
+            is_on_virtual_display: true,
+        }]));
+        assert!(matches!(
+            success,
+            ControlMessage::WindowList { error: None, .. }
+        ));
+        }
     }
 }
