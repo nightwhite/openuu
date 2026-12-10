@@ -992,14 +992,8 @@ private let safariIdentity = OpenuuRemoteAppIdentity(
     #expect(FileManager.default.fileExists(atPath: installed.path))
 
     // Prove the signature actually landed on the copied Mach-O.
-    let verify = Process()
-    verify.executableURL = URL(fileURLWithPath: "/usr/bin/codesign")
-    verify.arguments = ["--verify", installed.path]
-    verify.standardOutput = Pipe()
-    verify.standardError = Pipe()
-    try verify.run()
-    verify.waitUntilExit()
-    #expect(verify.terminationStatus == 0)
+    let verify = try RemoteAppBundleManager.runCodesign(["--verify", installed.path])
+    #expect(verify.status == 0, "codesign --verify failed: \(verify.stderr)")
 }
 
 @Test func defaultAdHocCodesignFailureSurfacesAsSigningFailed() throws {
@@ -1041,50 +1035,28 @@ private let safariIdentity = OpenuuRemoteAppIdentity(
 
 // MARK: - Entitlement preservation (real codesign)
 
-/// Independent extraction helper for tests: runs the same documented
-/// `codesign -d --entitlements - --xml` query, reads both pipes to EOF before
-/// waiting on the process (never after), and returns the XML from stdout or
-/// nil when the bundle carries no entitlements. Raw output is returned to the
-/// caller for assertions.
+/// Runs the documented `codesign -d --entitlements - --xml` query through the
+/// production runner and returns nil when the bundle carries no entitlements.
 private func extractedEntitlements(of bundleURL: URL) throws -> String? {
-    let process = Process()
-    process.executableURL = URL(fileURLWithPath: "/usr/bin/codesign")
-    process.arguments = ["-d", "--entitlements", "-", "--xml", bundleURL.path]
-    let outPipe = Pipe()
-    let errPipe = Pipe()
-    process.standardOutput = outPipe
-    process.standardError = errPipe
-    try process.run()
-    let outData = outPipe.fileHandleForReading.readDataToEndOfFile()
-    let errData = errPipe.fileHandleForReading.readDataToEndOfFile()
-    process.waitUntilExit()
-    #expect(process.terminationStatus == 0, "codesign -d failed: \(String(data: errData, encoding: .utf8) ?? "")")
-    guard let stdout = String(data: outData, encoding: .utf8),
-          let xmlStart = stdout.range(of: "<?xml") else {
+    let result = try RemoteAppBundleManager.runCodesign([
+        "-d", "--entitlements", "-", "--xml", bundleURL.path,
+    ])
+    #expect(result.status == 0, "codesign -d failed: \(result.stderr)")
+    guard let xmlStart = result.stdout.range(of: "<?xml") else {
         return nil
     }
-    return String(stdout[xmlStart.lowerBound...])
+    return String(result.stdout[xmlStart.lowerBound...])
 }
 
 private func adHocSign(_ bundleURL: URL, entitlementsFile: URL?) throws {
-    let process = Process()
-    process.executableURL = URL(fileURLWithPath: "/usr/bin/codesign")
     var args = ["--force", "--deep"]
     if let entitlementsFile {
         args += ["--entitlements", entitlementsFile.path]
     }
     args += ["--sign", "-", bundleURL.path]
-    process.arguments = args
-    let errPipe = Pipe()
-    process.standardOutput = Pipe()
-    process.standardError = errPipe
-    try process.run()
-    let errData = errPipe.fileHandleForReading.readDataToEndOfFile()
-    process.waitUntilExit()
-    if process.terminationStatus != 0 {
-        throw FixtureError.setupFailed(
-            "codesign failed: \(String(data: errData, encoding: .utf8) ?? "")"
-        )
+    let result = try RemoteAppBundleManager.runCodesign(args)
+    if result.status != 0 {
+        throw FixtureError.setupFailed("codesign failed: \(result.stderr)")
     }
 }
 

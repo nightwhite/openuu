@@ -157,9 +157,9 @@ jobs:
         && contains(github.event.pull_request.labels.*.name, 'ci-platform'))
       || github.event_name == 'workflow_dispatch'
     runs-on: macos-26
-    # macos-15's default Xcode 16.4 repeatedly hangs after compiling the Swift
-    # test bundle, before any test starts. macos-26 uses Xcode 26.6, matching
-    # the toolchain on which both Swift test packages pass locally.
+    # Xcode 26.6 matches the local Swift toolchain. Post-build silence alone
+    # did not identify the failing phase; the watchdog traced one hang to a
+    # codesign pipe wait inside apps/macos tests, fixed in RemoteAppBundleManager.
     # The first run of a pull request builds the Rust workspace, the NSH and
     # the Swift packages from scratch: the caches of a pull request are
     # invisible to the next one. Measured on 2026-12-09, such a run was still

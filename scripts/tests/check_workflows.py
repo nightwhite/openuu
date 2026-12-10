@@ -212,8 +212,7 @@ def main() -> int:
         "(need >= 120)"
     )
     assert jobs["macos-app"].get("runs-on") == "macos-26", (
-        "macos-app must use macos-26; the macos-15 default toolchain hangs "
-        "during Swift Testing discovery after compilation"
+        "macos-app must use the pinned macos-26 runner shared with cache-warm.yml"
     )
     for nsh_job in ("ui-and-nsh-ext", "macos-app", "ios-app", "android-app"):
         timeout_min = jobs[nsh_job].get("timeout-minutes", 0)

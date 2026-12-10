@@ -1,6 +1,5 @@
 import Foundation
 import OpenuuMacCore
-import os
 
 public enum RemoteAppBundleError: Error, LocalizedError {
     /// The identity violates validation rules; nothing was written.
@@ -211,67 +210,83 @@ public struct RemoteAppBundleManager: Sendable {
         return (objectA as? NSDictionary) == (objectB as? NSDictionary)
     }
 
-    /// Launches `/usr/bin/codesign` and collects both output pipes to EOF
-    /// BEFORE waiting for exit. Reading only after `waitUntilExit` deadlocks
-    /// as soon as the child writes more than the 64 KiB kernel pipe buffer
-    /// (the child blocks writing, the parent blocks waiting). A dedicated
-    /// concurrent reader per pipe removes that failure class.
-    private static func runCodesign(
+    /// Launches `/usr/bin/codesign` and collects its output in temporary files.
+    /// The CI watchdog caught concurrent signers blocked in the pipe-reader
+    /// group wait after compilation. Regular files tie completion to process
+    /// exit, not EOF, and cannot fill a pipe and block the child.
+    static func runCodesign(
         _ arguments: [String]
     ) throws -> (status: Int32, stdout: String, stderr: String) {
         let process = Process()
         process.executableURL = URL(fileURLWithPath: "/usr/bin/codesign")
         process.arguments = arguments
-        let outPipe = Pipe()
-        let errPipe = Pipe()
-        process.standardOutput = outPipe
-        process.standardError = errPipe
         process.standardInput = FileHandle.nullDevice
+
+        let outputDirectory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("openuu-codesign-\(UUID().uuidString)", isDirectory: true)
+        do {
+            try FileManager.default.createDirectory(
+                at: outputDirectory, withIntermediateDirectories: false
+            )
+        } catch {
+            throw RemoteAppBundleError.signingFailed(
+                "cannot create codesign output directory: \(error.localizedDescription)"
+            )
+        }
+        defer { try? FileManager.default.removeItem(at: outputDirectory) }
+
+        let stdoutURL = outputDirectory.appendingPathComponent("stdout")
+        let stderrURL = outputDirectory.appendingPathComponent("stderr")
+        do {
+            try Data().write(to: stdoutURL)
+            try Data().write(to: stderrURL)
+        } catch {
+            throw RemoteAppBundleError.signingFailed(
+                "cannot create codesign output files: \(error.localizedDescription)"
+            )
+        }
+        let stdoutHandle: FileHandle
+        do {
+            stdoutHandle = try FileHandle(forWritingTo: stdoutURL)
+        } catch {
+            throw RemoteAppBundleError.signingFailed(
+                "cannot open codesign stdout: \(error.localizedDescription)"
+            )
+        }
+        defer { try? stdoutHandle.close() }
+        let stderrHandle: FileHandle
+        do {
+            stderrHandle = try FileHandle(forWritingTo: stderrURL)
+        } catch {
+            throw RemoteAppBundleError.signingFailed(
+                "cannot open codesign stderr: \(error.localizedDescription)"
+            )
+        }
+        defer { try? stderrHandle.close() }
+        process.standardOutput = stdoutHandle
+        process.standardError = stderrHandle
         do {
             try process.run()
         } catch {
             throw RemoteAppBundleError.signingFailed(
-                "failed to launch codesign: \(error.localizedDescription)"
+                "failed to run codesign: \(error.localizedDescription)"
             )
         }
-
-        final class PipeSink: @unchecked Sendable {
-            private let lock = OSAllocatedUnfairLock<(Data, Data)>(
-                initialState: (Data(), Data())
-            )
-            func append(_ data: Data, isStdout: Bool) {
-                lock.withLock { state in
-                    if isStdout {
-                        state.0.append(data)
-                    } else {
-                        state.1.append(data)
-                    }
-                }
-            }
-            func strings() -> (stdout: String, stderr: String) {
-                let (out, err) = lock.withLock { $0 }
-                return (
-                    String(data: out, encoding: .utf8) ?? "",
-                    String(data: err, encoding: .utf8) ?? ""
-                )
-            }
-        }
-        let sink = PipeSink()
-        let group = DispatchGroup()
-        group.enter()
-        DispatchQueue.global().async {
-            sink.append(outPipe.fileHandleForReading.readDataToEndOfFile(), isStdout: true)
-            group.leave()
-        }
-        group.enter()
-        DispatchQueue.global().async {
-            sink.append(errPipe.fileHandleForReading.readDataToEndOfFile(), isStdout: false)
-            group.leave()
-        }
-        group.wait()
         process.waitUntilExit()
-        let (stdout, stderr) = sink.strings()
-        return (process.terminationStatus, stdout, stderr)
+
+        do {
+            let stdout = try Data(contentsOf: stdoutURL)
+            let stderr = try Data(contentsOf: stderrURL)
+            return (
+                process.terminationStatus,
+                String(data: stdout, encoding: .utf8) ?? "",
+                String(data: stderr, encoding: .utf8) ?? ""
+            )
+        } catch {
+            throw RemoteAppBundleError.signingFailed(
+                "cannot read codesign output: \(error.localizedDescription)"
+            )
+        }
     }
 
     // MARK: - Path resolution (read-only, no side effects)

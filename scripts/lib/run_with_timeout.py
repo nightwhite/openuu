@@ -8,36 +8,36 @@ import subprocess
 import sys
 
 
-def process_tree(root_pid):
+def process_tree(root_pid, limit=4):
     result = subprocess.run(
-        ["ps", "-axo", "pid=,ppid=,command="],
+        ["ps", "-axo", "pid=,ppid=,pgid=,command="],
         check=False,
         capture_output=True,
         text=True,
     )
     children = {}
-    commands = {}
+    processes = {}
     for line in result.stdout.splitlines():
-        fields = line.strip().split(None, 2)
-        if len(fields) < 3:
+        fields = line.strip().split(None, 3)
+        if len(fields) < 4:
             continue
-        pid, ppid = int(fields[0]), int(fields[1])
+        pid, ppid, pgid = map(int, fields[:3])
         children.setdefault(ppid, []).append(pid)
-        commands[pid] = fields[2]
+        processes[pid] = (pgid, fields[3])
     ordered = []
     pending = [root_pid]
-    while pending and len(ordered) < 4:
+    while pending and len(ordered) < limit:
         pid = pending.pop(0)
         if pid in ordered:
             continue
         ordered.append(pid)
         pending.extend(children.get(pid, []))
-    return [(pid, commands.get(pid, "")) for pid in ordered]
+    return [(pid, *processes.get(pid, (pid, ""))) for pid in ordered]
 
 
 def dump_samples(root_pid):
     sample = shutil.which("sample")
-    for pid, command in process_tree(root_pid):
+    for pid, _pgid, command in process_tree(root_pid):
         print(f"--- process {pid}: {command} ---", file=sys.stderr, flush=True)
         if sample and sys.platform == "darwin":
             try:
@@ -53,18 +53,27 @@ def dump_samples(root_pid):
 
 
 def terminate(process):
-    try:
-        os.killpg(process.pid, signal.SIGTERM)
-    except ProcessLookupError:
-        pass
-    try:
-        process.wait(timeout=5)
-    except subprocess.TimeoutExpired:
+    # Foundation and SwiftPM can start helpers in their own process groups.
+    # Signal each observed group as well as the wrapper's direct child group.
+    groups = {pgid for _pid, pgid, _command in process_tree(process.pid, limit=4096)}
+    groups.add(process.pid)
+    for pgid in groups:
         try:
-            os.killpg(process.pid, signal.SIGKILL)
+            os.killpg(pgid, signal.SIGTERM)
         except ProcessLookupError:
             pass
-        process.wait()
+    try:
+        process.wait(timeout=2)
+    except subprocess.TimeoutExpired:
+        pass
+    # Always escalate: the direct child may have exited on SIGTERM while a
+    # helper in another group ignored it.
+    for pgid in groups:
+        try:
+            os.killpg(pgid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+    process.wait()
 
 
 def main():
