@@ -12,8 +12,8 @@ VERIFY_SUMMARY_ROWS=()
 # SQLite to PostgreSQL; the signal binary refuses to start without OPENUU_DATABASE_URL).
 # Resolution order for an admin/maintenance connection URL:
 #   1. $OPENUU_TEST_DATABASE_URL (explicit override, e.g. remote/cluster PG)
-#   2. postgres://postgres@127.0.0.1/postgres — matches the shared dev container and the
-#      self-hosted CI runner provisioning (Ubuntu postgresql + loopback trust).
+#   2. postgres://postgres@127.0.0.1/postgres — matches the shared dev container and
+#      ephemeral CI runner PostgreSQL instances (loopback trust auth).
 verify_pg_admin_url() {
   if [[ -n "${OPENUU_TEST_DATABASE_URL:-}" ]]; then
     printf '%s' "$OPENUU_TEST_DATABASE_URL"
@@ -34,7 +34,10 @@ verify_psql_bin() {
     return 0
   fi
   local candidate
-  for candidate in /opt/homebrew/opt/postgresql@17/bin/psql /usr/lib/postgresql/*/bin/psql; do
+  for candidate in \
+    /opt/homebrew/opt/postgresql@17/bin/psql \
+    /opt/homebrew/opt/postgresql@16/bin/psql \
+    /usr/lib/postgresql/*/bin/psql; do
     if [[ -x "$candidate" ]]; then
       printf '%s' "$candidate"
       return 0

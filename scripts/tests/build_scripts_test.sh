@@ -19,6 +19,11 @@ assert_contains() {
 
 echo "[1/5] Syntax check all build scripts..."
 for s in \
+  "$ROOT_DIR/scripts/ci-free-disk-space.sh" \
+  "$ROOT_DIR/scripts/ci-ensure-android-sdk.sh" \
+  "$ROOT_DIR/scripts/ci-verify-server-container.sh" \
+  "$ROOT_DIR/scripts/start-test-postgres-linux.sh" \
+  "$ROOT_DIR/scripts/start-test-postgres-macos.sh" \
   "$ROOT_DIR/apps/macos/scripts/package-macos.sh" \
   "$ROOT_DIR/apps/android/scripts/build-android-deps.sh" \
   "$ROOT_DIR/apps/ios/scripts/build-ios-deps.sh" \
@@ -26,6 +31,24 @@ for s in \
   "$ROOT_DIR/apps/ios/scripts/verify-ios-build.sh"; do
   bash -n "$s"
 done
+/bin/bash -n "$ROOT_DIR/scripts/start-test-postgres-macos.sh" || fail "start-test-postgres-macos.sh syntax invalid under /bin/bash"
+
+# Verify ci-ensure-android-sdk.sh reuses any preinstalled NDK 27.* without calling sdkmanager.
+FAKE_SDK="$TMP_DIR/fake-android-sdk"
+FAKE_ENV="$TMP_DIR/fake-github-env"
+mkdir -p \
+  "$FAKE_SDK/cmdline-tools/latest/bin" \
+  "$FAKE_SDK/platforms/android-35" \
+  "$FAKE_SDK/build-tools/35.0.0" \
+  "$FAKE_SDK/ndk/27.3.13750724/toolchains/llvm/prebuilt"
+touch "$FAKE_SDK/platforms/android-35/android.jar"
+printf '#!/usr/bin/env bash\necho "sdkmanager should not be called when r27 NDK exists" >&2\nexit 99\n' \
+  > "$FAKE_SDK/cmdline-tools/latest/bin/sdkmanager"
+chmod +x "$FAKE_SDK/cmdline-tools/latest/bin/sdkmanager"
+: > "$FAKE_ENV"
+ANDROID_HOME="$FAKE_SDK" GITHUB_ENV="$FAKE_ENV" bash "$ROOT_DIR/scripts/ci-ensure-android-sdk.sh" >/dev/null
+grep -qx "ANDROID_HOME=$FAKE_SDK" "$FAKE_ENV" || fail "ci-ensure-android-sdk.sh did not export ANDROID_HOME"
+grep -qx "ANDROID_NDK_HOME=$FAKE_SDK/ndk/27.3.13750724" "$FAKE_ENV" || fail "ci-ensure-android-sdk.sh did not reuse preinstalled 27.* NDK"
 
 echo "[2/5] Verify --locked on every cargo invocation and zero silent SKIPPED..."
 for s in \

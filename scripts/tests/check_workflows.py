@@ -8,6 +8,35 @@ import subprocess
 import sys
 
 ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "../.."))
+FORBIDDEN_SELF_HOSTED = (
+    "self-hosted",
+    "/home/ci",
+    "/opt/android-sdk",
+    "Add cargo to PATH",
+)
+
+
+def read_repo_file(rel_path: str) -> str:
+    full = os.path.join(ROOT, rel_path)
+    if not os.path.isfile(full):
+        raise FileNotFoundError(f"Missing required file: {rel_path}")
+    with open(full, encoding="utf-8") as fh:
+        return fh.read()
+
+
+def assert_wait_budget(script_path: str, text: str, marker: str, min_seconds: float) -> None:
+    """Assert that a `for ... in $(seq 1 N); do ... marker ... sleep S` loop waits >= min_seconds."""
+    pattern = re.compile(
+        r"\$\(seq\s+1\s+(\d+)\).*?" + re.escape(marker) + r".*?sleep\s+([0-9]+(?:\.[0-9]+)?)",
+        flags=re.S,
+    )
+    match = pattern.search(text)
+    assert match, f"{script_path} missing bounded readiness loop covering {marker!r}"
+    total_s = int(match.group(1)) * float(match.group(2))
+    assert total_s >= min_seconds, (
+        f"{script_path} readiness loop for {marker!r} waits only {total_s:.1f}s "
+        f"(need >= {min_seconds:.0f}s)"
+    )
 
 
 def load_yaml(rel_path: str) -> dict:
@@ -56,35 +85,38 @@ def main() -> int:
     for name in phase_a | phase_b | cache_jobs | {"ci-gate"}:
         assert name in jobs, f"Missing job '{name}' in ci.yml"
 
-    # Linux phase-A jobs run on the self-hosted openuu runners (runner-1/runner-2, PVE VMs);
-    # the heavy platform matrix stays on hosted runners but only for PR/manual validation.
-    for name in phase_a:
-        runs_on = jobs[name].get("runs-on", [])
-        assert "self-hosted" in runs_on and "openuu" in runs_on, (
-            f"{name} must run on [self-hosted, linux, x64, openuu], got {runs_on}"
+    # All Linux jobs run on GitHub's hosted ubuntu-24.04 runners (pinned, not
+    # ubuntu-latest, so image rolls cannot shift tools under a run). Because
+    # every Linux job runs on pushes to main too, main's caches stay warm for
+    # incremental PR builds.
+    linux_jobs = phase_a | {"android-app"}
+    for name in linux_jobs:
+        runs_on = jobs[name].get("runs-on", "")
+        assert runs_on == "ubuntu-24.04", (
+            f"{name} must run on ubuntu-24.04, got {runs_on!r}"
         )
-    assert "openuu-container" in jobs["signal-container"].get("runs-on", [])
+        cond = " ".join(str(jobs[name].get("if", "")).split())
+        assert cond == (
+            "github.event_name != 'pull_request' "
+            "|| github.event.pull_request.head.repo.full_name == github.repository"
+        ), (
+            f"{name} must run on main pushes and non-fork PRs to keep main caches warm, "
+            f"got if={cond!r}"
+        )
     assert jobs["signal-container"].get("timeout-minutes", 0) >= 45, (
         "signal-container timeout-minutes is too low for a cold image build"
     )
-    assert "openuu-android" in jobs["android-app"].get("runs-on", [])
-    for name in phase_b:
-        cond = str(jobs[name].get("if", ""))
-        assert "pull_request" in cond, (
-            f"{name} must be gated to pull_request/manual to control hosted-minutes cost, got if={cond!r}"
-        )
 
-    # Every job on a hosted runner costs money per minute, ten times the Linux
-    # rate for macOS. Every hosted job therefore runs only for pull requests
-    # that carry the ci-platform label, or on a manual dispatch; the
-    # self-hosted Linux jobs still validate every commit. Two hosted jobs are
-    # exempt: ci-gate has to report every run, and the NativeShell cache job
-    # has to run on every push to main, because a pull request can only
-    # restore the cache of its base branch.
+    # Every job on a hosted macOS runner takes 15-90 minutes (and bills 10x the
+    # Linux rate if the repository ever goes private again), so it runs only
+    # for pull requests that carry the ci-platform label or on a manual
+    # dispatch; the hosted Linux jobs still validate every commit. The one
+    # macOS job exempt here is ios-native-shell-cache, which runs on every push
+    # to main so pull requests can restore the xcframework cache of main.
     for name, job in jobs.items():
         runs_on = job.get("runs-on", [])
         hosted = [runs_on] if isinstance(runs_on, str) else list(runs_on)
-        if "self-hosted" in hosted or name == "ci-gate" or name in cache_jobs:
+        if not any(str(label).startswith("macos") for label in hosted) or name in cache_jobs:
             continue
         cond = " ".join(str(job.get("if", "")).split())
         # The whole predicate, not just the label in it: a condition that says
@@ -96,7 +128,7 @@ def main() -> int:
             "&& contains(github.event.pull_request.labels.*.name, 'ci-platform')) "
             "|| github.event_name == 'workflow_dispatch'"
         ), (
-            f"{name} runs on a hosted runner ({hosted}) and must run only for a "
+            f"{name} runs on a hosted macOS runner ({hosted}) and must run only for a "
             f"labelled pull request or a manual dispatch, got if={cond!r}"
         )
 
@@ -192,30 +224,101 @@ def main() -> int:
             f"to override generated ui/.nsh/rust/Cargo.toml per-package debug=true (got {rustflags!r})"
         )
 
-    # ui-and-nsh-ext runs on the persistent self-hosted runner: the hosted-runner
-    # disk-cleanup step does not apply there (and must not delete the shared ci-target cache).
-    ui_steps = jobs["ui-and-nsh-ext"]["steps"]
-    assert not any(
-        "rm -rf" in str(s.get("run", "")) and "/usr/share/dotnet" in str(s.get("run", ""))
-        for s in ui_steps
-    ), "ui-and-nsh-ext must not run hosted-runner disk cleanup on the self-hosted runner"
+    # Every Linux job that runs Rust tests against PostgreSQL must start its
+    # own ephemeral instance on the disposable hosted runner.
+    pg_linux_script = "scripts/start-test-postgres-linux.sh"
+    assert os.path.isfile(os.path.join(ROOT, pg_linux_script)), f"Missing {pg_linux_script}"
+    for pg_job in ("rust-core", "ui-and-nsh-ext"):
+        assert pg_linux_script in job_scripts(jobs[pg_job]), (
+            f"{pg_job} must start its own PostgreSQL instance via {pg_linux_script}"
+        )
 
-    # android-app also runs on the self-hosted runner with a pre-provisioned SDK at
-    # /opt/android-sdk; it must verify (not install) the SDK and must not run hosted cleanup.
-    android_steps = jobs["android-app"]["steps"]
-    assert not any(
-        "rm -rf" in str(s.get("run", "")) and "/usr/share/dotnet" in str(s.get("run", ""))
-        for s in android_steps
-    ), "android-app must not run hosted-runner disk cleanup on the self-hosted runner"
-    assert not any("sdkmanager" in str(s.get("run", "")) for s in android_steps), (
-        "android-app must not install the SDK per-job; provision it on the runner image instead"
-    )
+    # rust-core must cache cargo artifacts on the stateless hosted runner.
     assert any(
-        "/opt/android-sdk" in str(s.get("run", "")) for s in android_steps
-    ), "android-app must verify the pre-provisioned SDK at /opt/android-sdk"
-    android_runs_on = jobs["android-app"].get("runs-on", [])
-    assert "self-hosted" in android_runs_on and "openuu" in android_runs_on, (
-        f"android-app must run on the self-hosted openuu runner, got {android_runs_on}"
+        str(s.get("uses", "")).startswith("Swatinem/rust-cache")
+        for s in jobs["rust-core"]["steps"]
+    ), "rust-core must use Swatinem/rust-cache on hosted runners"
+
+    # Nothing in ci.yml may depend on retired self-hosted runner state.
+    ci_text = json.dumps(ci)
+    for forbidden in FORBIDDEN_SELF_HOSTED:
+        assert forbidden not in ci_text, (
+            f"ci.yml must not reference retired self-hosted state ({forbidden!r})"
+        )
+
+    # Verify shared hosted-runner helper scripts carry their invariants.
+    disk_script = read_repo_file("scripts/ci-free-disk-space.sh")
+    assert "/usr/share/dotnet" in disk_script and "/usr/local/lib/android" in disk_script
+    assert "--keep-android" in disk_script
+
+    android_sdk_script = read_repo_file("scripts/ci-ensure-android-sdk.sh")
+    for token in ("android-35", "35.0.0", "27.*", "ndk;27.2.12479018", "ANDROID_HOME", "ANDROID_NDK_HOME"):
+        assert token in android_sdk_script, (
+            f"scripts/ci-ensure-android-sdk.sh missing required token {token!r}"
+        )
+
+    container_verify_script = read_repo_file("scripts/ci-verify-server-container.sh")
+    assert_wait_budget("scripts/ci-verify-server-container.sh", container_verify_script, "pg_isready", 60.0)
+    assert_wait_budget("scripts/ci-verify-server-container.sh", container_verify_script, "/healthz", 30.0)
+    verify_e2e_script = read_repo_file("scripts/verify-e2e.sh")
+    assert_wait_budget("scripts/verify-e2e.sh", verify_e2e_script, "pg_isready", 60.0)
+    assert_wait_budget("scripts/verify-e2e.sh", verify_e2e_script, "/healthz", 30.0)
+
+    def assert_hosted_disk_cleanup(job_name: str, job: dict, *, keep_android: bool) -> None:
+        steps = job["steps"]
+        cleanup_idx = next(
+            (
+                i
+                for i, s in enumerate(steps)
+                if "scripts/ci-free-disk-space.sh" in str(s.get("run", ""))
+            ),
+            None,
+        )
+        assert cleanup_idx is not None, (
+            f"{job_name} must free disk space via scripts/ci-free-disk-space.sh before building"
+        )
+        cleanup_run = str(steps[cleanup_idx].get("run", ""))
+        if keep_android:
+            assert "--keep-android" in cleanup_run, (
+                f"{job_name} disk cleanup must pass --keep-android"
+            )
+        else:
+            assert "--keep-android" not in cleanup_run, (
+                f"{job_name} disk cleanup should also reclaim /usr/local/lib/android"
+            )
+        build_idx = next(
+            (
+                i
+                for i, s in enumerate(steps)
+                if "verify-e2e.sh" in str(s.get("run", ""))
+                or "cargo build" in str(s.get("run", ""))
+                or str(s.get("uses", "")).startswith("docker/build-push-action")
+            ),
+            None,
+        )
+        assert build_idx is not None and cleanup_idx < build_idx, (
+            f"{job_name} must free disk space before compiling/building "
+            f"(cleanup_idx={cleanup_idx}, build_idx={build_idx})"
+        )
+
+    assert_hosted_disk_cleanup("rust-core", jobs["rust-core"], keep_android=False)
+    assert_hosted_disk_cleanup("ui-and-nsh-ext", jobs["ui-and-nsh-ext"], keep_android=False)
+    assert_hosted_disk_cleanup("signal-container", jobs["signal-container"], keep_android=False)
+    assert_hosted_disk_cleanup("android-app", jobs["android-app"], keep_android=True)
+
+    # signal-container must verify the built image via the shared helper and
+    # avoid writing multi-GB BuildKit cache-to blobs from PR branches.
+    assert "scripts/ci-verify-server-container.sh" in job_scripts(jobs["signal-container"]), (
+        "signal-container must verify the built image via scripts/ci-verify-server-container.sh"
+    )
+    sig_build_steps = [
+        s for s in jobs["signal-container"]["steps"]
+        if str(s.get("uses", "")).startswith("docker/build-push-action")
+    ]
+    assert sig_build_steps, "signal-container missing docker/build-push-action step"
+    sig_cache_to = str((sig_build_steps[0].get("with", {}) or {}).get("cache-to", ""))
+    assert "refs/heads/main" in sig_cache_to, (
+        f"signal-container must gate BuildKit cache-to on refs/heads/main, got {sig_cache_to!r}"
     )
 
     for job_name, job in jobs.items():
@@ -231,12 +334,47 @@ def main() -> int:
                             f"target is relative to workspace (use '{ws} -> target')"
                         )
 
-    # JDK 17 is pre-provisioned on the runner via apt (openjdk-17), no setup-java step.
-    assert not any(
-        str(s.get("uses", "")).startswith("actions/setup-java") for s in android_steps
-    ), "android-app must use the runner's pre-provisioned JDK, not actions/setup-java"
-    gradle_steps = [s for s in android_steps if str(s.get("uses", "")).startswith("gradle/actions/setup-gradle")]
-    assert gradle_steps and str(gradle_steps[0].get("with", {}).get("gradle-version")) == "8.10.2", gradle_steps
+    def assert_hosted_android_setup(job_name: str, job: dict) -> None:
+        steps = job["steps"]
+        assert "libclang-dev" in job_scripts(job), (
+            f"{job_name} must install bindgen clang dependencies (libclang-dev)"
+        )
+        java_idx = next(
+            (
+                i
+                for i, s in enumerate(steps)
+                if str(s.get("uses", "")).startswith("actions/setup-java")
+                and str((s.get("with", {}) or {}).get("java-version")) == "17"
+            ),
+            None,
+        )
+        sdk_idx = next(
+            (
+                i
+                for i, s in enumerate(steps)
+                if "scripts/ci-ensure-android-sdk.sh" in str(s.get("run", ""))
+            ),
+            None,
+        )
+        build_idx = next(
+            (i for i, s in enumerate(steps) if "verify-e2e.sh" in str(s.get("run", ""))),
+            None,
+        )
+        assert java_idx is not None, f"{job_name} must install JDK 17 via actions/setup-java"
+        assert sdk_idx is not None, (
+            f"{job_name} must ensure Android SDK/NDK via scripts/ci-ensure-android-sdk.sh"
+        )
+        assert build_idx is not None, f"{job_name} missing verify-e2e.sh Android build step"
+        assert java_idx < sdk_idx < build_idx, (
+            f"{job_name} must run actions/setup-java before ci-ensure-android-sdk.sh before build "
+            f"(java_idx={java_idx}, sdk_idx={sdk_idx}, build_idx={build_idx})"
+        )
+        gradle_steps = [
+            s for s in steps if str(s.get("uses", "")).startswith("gradle/actions/setup-gradle")
+        ]
+        assert gradle_steps and str(gradle_steps[0].get("with", {}).get("gradle-version")) == "8.10.2", gradle_steps
+
+    assert_hosted_android_setup("android-app", jobs["android-app"])
 
     ios_yaml = json.dumps(jobs["ios-app"])
     assert "dd26ba28fb9c8dbc82f4be3085e8d112a4e2a4e654e1786a9977a748c24c4912" in ios_yaml
@@ -290,6 +428,9 @@ def main() -> int:
         "ci-gate must diff without rename detection, or a platform file moved out of "
         "a platform tree is reported under its new path only and goes unnoticed"
     )
+    assert "HEAD^1 HEAD" not in gate_scripts and "${BASE_SHA}...${HEAD_SHA}" in gate_scripts, (
+        "ci-gate must diff BASE_SHA...HEAD_SHA instead of assuming a synthetic merge commit (HEAD^1 HEAD)"
+    )
     # A labelled pull request must have been validated by the matrix: a
     # skipped platform job means the matrix never ran, not that it passed.
     validate_step = next(
@@ -324,22 +465,34 @@ def main() -> int:
         )
 
     # The Android debug APK is 98 MB compressed and the artifact storage of the
-    # account is a hard quota, so the upload follows the label like the hosted
-    # matrix does. The job itself stays on every commit: it is free.
+    # account is a hard quota, so the APK upload follows the label like the
+    # hosted matrix does. Failure-only JUnit XML test results stay uploaded on
+    # any run so unlabelled PR failures remain diagnosable.
     android_uploads = [
         s
         for s in jobs["android-app"]["steps"]
         if str(s.get("uses", "")).startswith("actions/upload-artifact")
     ]
-    assert len(android_uploads) == 1, (
-        f"android-app must upload the debug APK exactly once, got {len(android_uploads)}"
+    apk_uploads = [
+        s for s in android_uploads
+        if "app-debug.apk" in str((s.get("with", {}) or {}).get("path", ""))
+    ]
+    assert len(apk_uploads) == 1, (
+        f"android-app must upload the debug APK exactly once, got {len(apk_uploads)}"
     )
-    upload_if = str(android_uploads[0].get("if", ""))
+    upload_if = str(apk_uploads[0].get("if", ""))
     assert "contains(github.event.pull_request.labels.*.name, 'ci-platform')" in upload_if, (
-        f"the Android artifact must follow the ci-platform label, got if={upload_if!r}"
+        f"the Android APK artifact must follow the ci-platform label, got if={upload_if!r}"
     )
     assert "workflow_dispatch" in upload_if, (
-        f"the Android artifact must stay reachable by a manual dispatch, got if={upload_if!r}"
+        f"the Android APK artifact must stay reachable by a manual dispatch, got if={upload_if!r}"
+    )
+    result_uploads = [
+        s for s in android_uploads
+        if "test-results" in str((s.get("with", {}) or {}).get("path", ""))
+    ]
+    assert len(result_uploads) == 1 and str(result_uploads[0].get("if", "")).strip() == "failure()", (
+        f"android-app must upload test-results/ on failure(), got {result_uploads}"
     )
 
     # The NativeShell cache has to live on the default branch: a pull request
@@ -536,11 +689,48 @@ def main() -> int:
     assert "scripts/start-test-postgres-macos.sh" in job_scripts(rel_jobs["macos-app"])
     for name in ("version", "server", "macos-app", "ios-app", "android-app", "publish"):
         assert name in rel_jobs, f"Missing release job '{name}'"
-    assert "openuu-android" in rel_jobs["android-app"].get("runs-on", [])
-    server_runs_on = rel_jobs["server"].get("runs-on", [])
-    assert "self-hosted" in server_runs_on and "openuu" in server_runs_on, (
-        f"release server job must run on the self-hosted openuu runner, got {server_runs_on}"
+    for forbidden in FORBIDDEN_SELF_HOSTED:
+        assert forbidden not in rel_text, (
+            f"release-signal.yml must not reference retired self-hosted state ({forbidden!r})"
+        )
+    for rel_linux in ("version", "server", "android-app", "publish"):
+        assert rel_jobs[rel_linux].get("runs-on") == "ubuntu-24.04", (
+            f"release {rel_linux} job must run on ubuntu-24.04, got {rel_jobs[rel_linux].get('runs-on')!r}"
+        )
+    assert rel_jobs["server"].get("timeout-minutes", 0) >= 90, (
+        "release server job timeout-minutes is too low for cold musl + Docker builds (need >= 90)"
     )
+    assert_hosted_disk_cleanup("release/server", rel_jobs["server"], keep_android=False)
+    assert_hosted_disk_cleanup("release/android-app", rel_jobs["android-app"], keep_android=True)
+    assert_hosted_android_setup("release/android-app", rel_jobs["android-app"])
+    server_scripts = job_scripts(rel_jobs["server"])
+    assert "musl-tools" in server_scripts, (
+        "release server job must install musl-tools on hosted ubuntu-24.04"
+    )
+    assert "$CARGO_TARGET_DIR" not in server_scripts, (
+        "release server job must not reference unset $CARGO_TARGET_DIR"
+    )
+    assert "target/x86_64-unknown-linux-musl/release/openuu-server" in server_scripts, (
+        "release server job must copy musl binaries from target/"
+    )
+    assert "scripts/ci-verify-server-container.sh" in server_scripts, (
+        "release server job must verify the built image via scripts/ci-verify-server-container.sh"
+    )
+    for step in rel_jobs["server"]["steps"]:
+        if str(step.get("uses", "")).startswith("docker/build-push-action"):
+            assert not (step.get("with", {}) or {}).get("cache-to"), (
+                "release server must not export unreachable tag-scoped BuildKit cache-to blobs"
+            )
+        if str(step.get("uses", "")).startswith("Swatinem/rust-cache"):
+            assert str((step.get("with", {}) or {}).get("save-if", "")) == "false", (
+                "release server must not save unreachable tag-scoped rust-cache blobs"
+            )
+    for rel_name in ("macos-app", "ios-app", "android-app"):
+        for step in rel_jobs[rel_name]["steps"]:
+            if str(step.get("uses", "")).startswith("Swatinem/rust-cache"):
+                assert str((step.get("with", {}) or {}).get("save-if", "")) == "false", (
+                    f"release {rel_name} must not save unreachable tag-scoped rust-cache blobs"
+                )
     assert "x86_64-unknown-linux-musl" in json.dumps(rel_jobs["server"]), (
         "release server job must build static musl binaries"
     )
