@@ -61,8 +61,29 @@ def job_scripts(job: dict) -> str:
     return "\n".join(str(step.get("run", "")) for step in job.get("steps", []))
 
 
+def assert_scalar_env_values(wf_path: str, wf: dict) -> None:
+    """Reject accidental YAML flow mappings/lists in env blocks (which Ruby parses as hashes)."""
+    for scope, env_map in [("workflow", wf.get("env") or {})]:
+        for k, v in env_map.items():
+            assert isinstance(v, (str, int, float, bool)), (
+                f"{wf_path} {scope} env.{k} must be a scalar, got {type(v).__name__}: {v!r}"
+            )
+    for job_name, job in (wf.get("jobs") or {}).items():
+        for k, v in (job.get("env") or {}).items():
+            assert isinstance(v, (str, int, float, bool)), (
+                f"{wf_path} job '{job_name}' env.{k} must be a scalar, got {type(v).__name__}: {v!r}"
+            )
+        for step in job.get("steps") or []:
+            for k, v in (step.get("env") or {}).items():
+                assert isinstance(v, (str, int, float, bool)), (
+                    f"{wf_path} job '{job_name}' step env.{k} must be a scalar, "
+                    f"got {type(v).__name__}: {v!r}"
+                )
+
+
 def main() -> int:
     ci = load_yaml(".github/workflows/ci.yml")
+    assert_scalar_env_values(".github/workflows/ci.yml", ci)
     assert ci.get("permissions") == {"contents": "read"}, ci.get("permissions")
     assert ci.get("concurrency", {}).get("cancel-in-progress") is True, ci.get("concurrency")
     on_block = ci.get("on") or ci.get("true")
@@ -603,6 +624,7 @@ def main() -> int:
     # every cache step of a job in ci.yml must exist here with the same path
     # and key — otherwise the pull request restores nothing.
     warm = load_yaml(".github/workflows/cache-warm.yml")
+    assert_scalar_env_values(".github/workflows/cache-warm.yml", warm)
     warm_on = warm.get("on") or warm.get("true")
     assert isinstance(warm_on, dict), warm_on
     assert warm_on.get("push", {}).get("branches") == ["main"], warm_on
@@ -665,6 +687,7 @@ def main() -> int:
     )
 
     rel = load_yaml(".github/workflows/release-signal.yml")
+    assert_scalar_env_values(".github/workflows/release-signal.yml", rel)
     rel_on = rel.get("on") or rel.get("true")
     assert isinstance(rel_on, dict), rel_on
     assert set(rel_on.keys()) == {"push", "workflow_dispatch"}, rel_on

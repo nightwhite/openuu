@@ -4,7 +4,7 @@
 set -euo pipefail
 
 image="${1:?Usage: $0 <image-tag>}"
-turn_secret="${OPENUU_TURN_SECRET:?OPENUU_TURN_SECRET is required}"
+turn_secret="${OPENUU_TURN_SECRET:-ci-verify-ephemeral-turn-secret}"
 suffix="${GITHUB_RUN_ID:-$$}"
 cname="openuu-server-verify-${suffix}"
 pgname="openuu-server-pg-${suffix}"

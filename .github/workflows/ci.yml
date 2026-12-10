@@ -139,8 +139,6 @@ jobs:
           cache-to: ${{ github.ref == 'refs/heads/main' && 'type=gha,mode=max' || '' }}
 
       - name: Verify openuu-server container /healthz
-        env:
-          OPENUU_TURN_SECRET: smoke-turn-secret
         run: bash scripts/ci-verify-server-container.sh openuu-server:ci
 
   macos-app:

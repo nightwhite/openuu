@@ -108,8 +108,6 @@ jobs:
           cache-from: type=gha
 
       - name: Verify /healthz on built container before pushing
-        env:
-          OPENUU_TURN_SECRET: {{SECRET_iqaus5dy}}
         run: bash scripts/ci-verify-server-container.sh openuu-server:verify
 
       - name: Log in to GitHub Container Registry
