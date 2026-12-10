@@ -2756,9 +2756,12 @@ mod tests {
         Ok(())
     }
 
-    mod app_catalog_tests {
-        use super::*;
-        use openuu_core::protocol::MAX_CONTROL_FRAME_BYTES;
+}
+
+#[cfg(test)]
+mod app_catalog_tests {
+    use super::*;
+    use openuu_core::protocol::MAX_CONTROL_FRAME_BYTES;
 
     #[test]
     fn application_catalog_batches_fit_the_control_frame_limit() {
@@ -2826,6 +2829,5 @@ mod tests {
             success,
             ControlMessage::WindowList { error: None, .. }
         ));
-        }
     }
 }
