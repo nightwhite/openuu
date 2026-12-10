@@ -2755,7 +2755,6 @@ mod tests {
         receiver_pc.close().await?;
         Ok(())
     }
-
 }
 
 #[cfg(test)]
