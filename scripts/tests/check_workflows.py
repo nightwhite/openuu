@@ -153,10 +153,13 @@ def main() -> int:
             f"labelled pull request or a manual dispatch, got if={cond!r}"
         )
 
-    for name in phase_b:
-        needs = set(jobs[name].get("needs", []))
-        assert needs == {"rust-core", "ui-and-nsh-ext"}, (
-            f"{name} must need ['rust-core', 'ui-and-nsh-ext'], got {needs}"
+    # All six check jobs have zero data dependencies on one another and run on
+    # free public-repo hosted runners, so they start in parallel at t=0 rather
+    # than serializing macOS/iOS/Android behind ui-and-nsh-ext.
+    for name in phase_a | phase_b:
+        needs = jobs[name].get("needs")
+        assert not needs, (
+            f"{name} must start in parallel at t=0 without upstream needs, got {needs!r}"
         )
 
     gate = jobs["ci-gate"]
@@ -270,7 +273,7 @@ def main() -> int:
     # Verify shared hosted-runner helper scripts carry their invariants.
     disk_script = read_repo_file("scripts/ci-free-disk-space.sh")
     assert "/usr/share/dotnet" in disk_script and "/usr/local/lib/android" in disk_script
-    assert "--keep-android" in disk_script
+    assert "--keep-android" in disk_script and "OPENUU_MIN_FREE_DISK_GB" in disk_script
 
     android_sdk_script = read_repo_file("scripts/ci-ensure-android-sdk.sh")
     for token in ("android-35", "35.0.0", "27.*", "ndk;27.2.12479018", "ANDROID_HOME", "ANDROID_NDK_HOME"):

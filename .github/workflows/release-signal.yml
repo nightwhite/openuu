@@ -62,7 +62,7 @@ jobs:
         run: bash scripts/ci-free-disk-space.sh
 
       - name: Install musl build tools
-        run: sudo apt-get update -qq && sudo DEBIAN_FRONTEND=noninteractive apt-get install -y musl-tools
+        run: sudo apt-get update -qq && sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends musl-tools
 
       - uses: dtolnay/rust-toolchain@stable
         with:
@@ -266,7 +266,7 @@ jobs:
         run: bash scripts/ci-free-disk-space.sh --keep-android
 
       - name: Install bindgen clang dependencies
-        run: sudo apt-get update -qq && sudo DEBIAN_FRONTEND=noninteractive apt-get install -y clang libclang-dev pkg-config
+        run: sudo apt-get update -qq && sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends clang libclang-dev pkg-config
 
       - uses: actions/setup-java@v4
         with:

@@ -8,16 +8,16 @@ self-hosted runner machines are required.
 
 | Workflow / Job | Runner | Spec | Key per-job setup |
 | --- | --- | --- | --- |
-| `ci.yml`: `rust-core` | `ubuntu-24.04` | 4 vCPU, 16 GB RAM, ~14 GB free | Disk cleanup (`scripts/ci-free-disk-space.sh`), ephemeral PostgreSQL (`scripts/start-test-postgres-linux.sh`), `Swatinem/rust-cache` |
-| `ci.yml`: `ui-and-nsh-ext` | `ubuntu-24.04` | 4 vCPU, 16 GB RAM | Disk cleanup (`scripts/ci-free-disk-space.sh`), ephemeral PostgreSQL, `clang`/`libclang-dev`/`pkg-config`, `rust-cache` + `ui/target` cache |
-| `ci.yml`: `signal-container` | `ubuntu-24.04` | 4 vCPU, 16 GB RAM | Disk cleanup (`scripts/ci-free-disk-space.sh`), BuildKit GHA cache (writes on `main` only), `scripts/ci-verify-server-container.sh` |
-| `ci.yml`: `android-app` | `ubuntu-24.04` | 4 vCPU, 16 GB RAM | Disk cleanup (`--keep-android`), `clang`/`libclang-dev`/`pkg-config`, Temurin JDK 17, `scripts/ci-ensure-android-sdk.sh`, `rust-cache` + `ui/target` + Gradle cache |
+| `ci.yml`: `rust-core` | `ubuntu-24.04` | 4 vCPU, 16 GB RAM | Threshold disk guard (`scripts/ci-free-disk-space.sh`), ephemeral PostgreSQL (`scripts/start-test-postgres-linux.sh`), `Swatinem/rust-cache` |
+| `ci.yml`: `ui-and-nsh-ext` | `ubuntu-24.04` | 4 vCPU, 16 GB RAM | Threshold disk guard (`scripts/ci-free-disk-space.sh`), ephemeral PostgreSQL, `clang`/`libclang-dev`/`pkg-config`, `rust-cache` + `ui/target` cache |
+| `ci.yml`: `signal-container` | `ubuntu-24.04` | 4 vCPU, 16 GB RAM | Threshold disk guard (`scripts/ci-free-disk-space.sh`), BuildKit GHA cache (writes on `main` only), `scripts/ci-verify-server-container.sh` |
+| `ci.yml`: `android-app` | `ubuntu-24.04` | 4 vCPU, 16 GB RAM | Threshold disk guard (`--keep-android`), `clang`/`libclang-dev`/`pkg-config`, Temurin JDK 17, `scripts/ci-ensure-android-sdk.sh`, `rust-cache` + `ui/target` + Gradle cache |
 | `ci.yml`: `macos-app`, `ios-app` | `macos-15` | 3 vCPU, 7 GB RAM | `CARGO_BUILD_JOBS=2`, `OPENUU_SWIFT_JOBS=2`, ephemeral PostgreSQL (`scripts/start-test-postgres-macos.sh`), opt-in via `ci-platform` label |
 | `ci.yml`: `ios-native-shell-cache` | `macos-15` | 3 vCPU, 7 GB RAM | Runs on `push` to `main`; keeps `NativeShell.xcframework` cached in `main` scope |
 | `ci.yml`: `ci-gate` | `ubuntu-24.04` | 4 vCPU, 16 GB RAM | Enforces fork rejection, `ci-platform` label on platform paths, and upstream results |
 | `cache-warm.yml`: `macos-app`, `ios-app` | `macos-15` | 3 vCPU, 7 GB RAM | Runs on `push` to `main`; mirrors `ci.yml` cache keys so PR platform runs start warm |
-| `release-signal.yml`: `server` | `ubuntu-24.04` | 4 vCPU, 16 GB RAM | Disk cleanup, `musl-tools`, static `x86_64-unknown-linux-musl` binaries, restore-only BuildKit GHA cache from `main`, `scripts/ci-verify-server-container.sh` (90 min timeout) |
-| `release-signal.yml`: `android-app` | `ubuntu-24.04` | 4 vCPU, 16 GB RAM | Disk cleanup (`--keep-android`), `clang`/`libclang-dev`/`pkg-config`, Temurin JDK 17, `scripts/ci-ensure-android-sdk.sh` |
+| `release-signal.yml`: `server` | `ubuntu-24.04` | 4 vCPU, 16 GB RAM | Threshold disk guard, `musl-tools`, static `x86_64-unknown-linux-musl` binaries, restore-only BuildKit GHA cache from `main`, `scripts/ci-verify-server-container.sh` (90 min timeout) |
+| `release-signal.yml`: `android-app` | `ubuntu-24.04` | 4 vCPU, 16 GB RAM | Threshold disk guard (`--keep-android`), `clang`/`libclang-dev`/`pkg-config`, Temurin JDK 17, `scripts/ci-ensure-android-sdk.sh` |
 
 Linux jobs pin the Ubuntu LTS major version (`ubuntu-24.04`) rather than
 `ubuntu-latest` so OS major upgrades happen explicitly. GitHub still rolls
@@ -25,12 +25,20 @@ preinstalled tool updates within the `ubuntu-24.04` image series, so the
 Android SDK helper (`scripts/ci-ensure-android-sdk.sh`) reuses any preinstalled
 NDK r27 (`27.*`) before falling back to `sdkmanager`.
 
-Disk space on standard `ubuntu-24.04` runners starts around 14 GB free on `/`.
-Heavy Rust, Docker, and Android jobs call `scripts/ci-free-disk-space.sh`
-(with `--keep-android` for Android jobs) to remove preinstalled toolchains
-(`/usr/share/dotnet`, `/opt/ghc`, `/usr/local/.ghcup`, `/usr/local/share/boost`,
-`/opt/hostedtoolcache/CodeQL`, and `/usr/local/lib/android` for non-Android
-jobs) before compiling, freeing ~10–22 GB.
+All six check jobs (`rust-core`, `ui-and-nsh-ext`, `signal-container`,
+`android-app`, plus label-gated `macos-app` and `ios-app`) have no cross-job
+data dependencies and start in parallel at `t=0`; `ci-gate` aggregates all six
+results.
+
+Current `ubuntu-24.04` runners start with ~85 GB free on `/` (145 GB root
+volume), though older runner images had as little as ~14 GB free. Heavy Rust,
+Docker, and Android jobs call `scripts/ci-free-disk-space.sh` (with
+`--keep-android` for Android jobs), which checks available space first and
+skips cleanup in <1 s whenever at least `OPENUU_MIN_FREE_DISK_GB` (default
+`25` GiB) is already free; if a smaller runner is assigned, it removes
+preinstalled toolchains (`/usr/share/dotnet`, `/opt/ghc`, `/usr/local/.ghcup`,
+`/usr/local/share/boost`, `/opt/hostedtoolcache/CodeQL`, and
+`/usr/local/lib/android` for non-Android jobs), freeing ~10–22 GB.
 
 ## PostgreSQL in CI and local development
 
