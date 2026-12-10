@@ -156,7 +156,10 @@ jobs:
         && github.event.pull_request.head.repo.full_name == github.repository
         && contains(github.event.pull_request.labels.*.name, 'ci-platform'))
       || github.event_name == 'workflow_dispatch'
-    runs-on: macos-15
+    runs-on: macos-26
+    # macos-15's default Xcode 16.4 repeatedly hangs after compiling the Swift
+    # test bundle, before any test starts. macos-26 uses Xcode 26.6, matching
+    # the toolchain on which both Swift test packages pass locally.
     # The first run of a pull request builds the Rust workspace, the NSH and
     # the Swift packages from scratch: the caches of a pull request are
     # invisible to the next one. Measured on 2026-12-09, such a run was still
@@ -164,10 +167,8 @@ jobs:
     timeout-minutes: 120
     env:
       RUSTFLAGS: "-C debuginfo=0"
-      # macos-15 is 3 vCPUs with 7 GB: a full-width cold build starves the
-      # runner agent until the job is reaped as cancelled. Two parallel cargo
-      # jobs keep the peak inside memory; warm runs do not pay for it, because
-      # they compile little.
+      # Full-width cold builds can starve the runner agent. Two parallel cargo
+      # jobs keep the peak inside memory; warm runs compile little.
       CARGO_BUILD_JOBS: "2"
       OPENUU_SWIFT_JOBS: "2"
     steps:
@@ -207,7 +208,7 @@ jobs:
           path: |
             bridges/macos-host/.build
             apps/macos/.build
-          key: ${{ runner.os }}-swiftpm-${{ hashFiles('bridges/macos-host/Package.swift', 'apps/macos/Package.swift') }}
+          key: ${{ runner.os }}-swiftpm-xcode26.6-${{ hashFiles('bridges/macos-host/Package.swift', 'apps/macos/Package.swift') }}
 
       - name: Install UI dependencies
         run: npm ci --prefix ui

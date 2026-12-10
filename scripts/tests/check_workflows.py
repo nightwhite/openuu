@@ -211,6 +211,10 @@ def main() -> int:
         f"macos-app timeout-minutes={macos_timeout} is too low for a cold run "
         "(need >= 120)"
     )
+    assert jobs["macos-app"].get("runs-on") == "macos-26", (
+        "macos-app must use macos-26; the macos-15 default toolchain hangs "
+        "during Swift Testing discovery after compilation"
+    )
     for nsh_job in ("ui-and-nsh-ext", "macos-app", "ios-app", "android-app"):
         timeout_min = jobs[nsh_job].get("timeout-minutes", 0)
         assert timeout_min >= 60, (
