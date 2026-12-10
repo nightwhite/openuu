@@ -19,23 +19,61 @@ assert_contains() {
 
 echo "[1/5] Syntax check all build scripts..."
 for s in \
+  "$ROOT_DIR/scripts/ci-free-disk-space.sh" \
+  "$ROOT_DIR/scripts/ci-ensure-android-sdk.sh" \
+  "$ROOT_DIR/scripts/ci-verify-server-container.sh" \
+  "$ROOT_DIR/scripts/start-test-postgres-linux.sh" \
+  "$ROOT_DIR/scripts/start-test-postgres-macos.sh" \
   "$ROOT_DIR/apps/macos/scripts/package-macos.sh" \
   "$ROOT_DIR/apps/android/scripts/build-android-deps.sh" \
   "$ROOT_DIR/apps/ios/scripts/build-ios-deps.sh" \
+  "$ROOT_DIR/apps/ios/scripts/build-nativeshell.sh" \
   "$ROOT_DIR/apps/ios/scripts/verify-ios-build.sh"; do
   bash -n "$s"
 done
+/bin/bash -n "$ROOT_DIR/scripts/start-test-postgres-macos.sh" || fail "start-test-postgres-macos.sh syntax invalid under /bin/bash"
+
+# Verify ci-ensure-android-sdk.sh reuses any preinstalled NDK 27.* without calling sdkmanager.
+FAKE_SDK="$TMP_DIR/fake-android-sdk"
+FAKE_ENV="$TMP_DIR/fake-github-env"
+mkdir -p \
+  "$FAKE_SDK/cmdline-tools/latest/bin" \
+  "$FAKE_SDK/platforms/android-35" \
+  "$FAKE_SDK/build-tools/35.0.0" \
+  "$FAKE_SDK/ndk/27.3.13750724/toolchains/llvm/prebuilt"
+touch "$FAKE_SDK/platforms/android-35/android.jar"
+printf '#!/usr/bin/env bash\necho "sdkmanager should not be called when r27 NDK exists" >&2\nexit 99\n' \
+  > "$FAKE_SDK/cmdline-tools/latest/bin/sdkmanager"
+chmod +x "$FAKE_SDK/cmdline-tools/latest/bin/sdkmanager"
+: > "$FAKE_ENV"
+ANDROID_HOME="$FAKE_SDK" GITHUB_ENV="$FAKE_ENV" bash "$ROOT_DIR/scripts/ci-ensure-android-sdk.sh" >/dev/null
+grep -qx "ANDROID_HOME=$FAKE_SDK" "$FAKE_ENV" || fail "ci-ensure-android-sdk.sh did not export ANDROID_HOME"
+grep -qx "ANDROID_NDK_HOME=$FAKE_SDK/ndk/27.3.13750724" "$FAKE_ENV" || fail "ci-ensure-android-sdk.sh did not reuse preinstalled 27.* NDK"
+
+# Verify ci-free-disk-space.sh short-circuits cleanly when free space meets threshold
+# and rejects non-numeric OPENUU_MIN_FREE_DISK_GB values.
+DISK_OUT="$(OPENUU_MIN_FREE_DISK_GB=0 bash "$ROOT_DIR/scripts/ci-free-disk-space.sh" 2>&1)"
+assert_contains "$DISK_OUT" "skipping cleanup" "ci-free-disk-space.sh threshold skip"
+if OPENUU_MIN_FREE_DISK_GB=abc bash "$ROOT_DIR/scripts/ci-free-disk-space.sh" >/dev/null 2>&1; then
+  fail "ci-free-disk-space.sh accepted non-numeric OPENUU_MIN_FREE_DISK_GB"
+fi
 
 echo "[2/5] Verify --locked on every cargo invocation and zero silent SKIPPED..."
 for s in \
   "$ROOT_DIR/apps/macos/scripts/package-macos.sh" \
   "$ROOT_DIR/apps/android/scripts/build-android-deps.sh" \
-  "$ROOT_DIR/apps/ios/scripts/build-ios-deps.sh"; do
+  "$ROOT_DIR/apps/ios/scripts/build-ios-deps.sh" \
+  "$ROOT_DIR/apps/ios/scripts/build-nativeshell.sh"; do
   while IFS= read -r line; do
     if [[ "$line" != *"--locked"* ]]; then
       fail "$s has unlocked cargo command: $line"
     fi
   done < <(grep -E 'cargo (build|run)' "$s")
+done
+for s in \
+  "$ROOT_DIR/apps/macos/scripts/package-macos.sh" \
+  "$ROOT_DIR/apps/android/scripts/build-android-deps.sh" \
+  "$ROOT_DIR/apps/ios/scripts/build-ios-deps.sh"; do
   if ! grep -q "ui/node_modules/lucide/dist/esm/lucide.mjs" "$s"; then
     fail "$s missing ui/node_modules/lucide preflight check"
   fi

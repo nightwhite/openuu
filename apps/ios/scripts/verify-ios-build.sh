@@ -28,7 +28,7 @@ case "$CODESIGNING" in
     ;;
 esac
 
-swift test --package-path "$IOS_DIR"
+swift test --package-path "$IOS_DIR" -j "${OPENUU_SWIFT_JOBS:-8}"
 
 SDK="$(xcrun --sdk iphoneos --show-sdk-path)"
 OUT="$(mktemp -d)"

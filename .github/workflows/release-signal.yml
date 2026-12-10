@@ -1,7 +1,7 @@
 name: Release
 
 # Tag push v* (e.g. v0.2.0) or manual dispatch → full-platform release build:
-#   - server: static musl binary + GHCR container image (self-hosted runner, mbx warmed)
+#   - server: static musl binary + GHCR container image (hosted ubuntu-24.04)
 #   - macos/ios/android client artifacts (hosted matrix, same build logic as CI)
 #   - GitHub Release with all artifacts attached
 # Cost note: macos-15 hosted minutes bill 10x on private repos — release tags only, never per-push.
@@ -48,20 +48,21 @@ jobs:
 
   server:
     needs: version
-    runs-on: [self-hosted, linux, x64, openuu]
-    timeout-minutes: 40
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
     permissions:
       contents: read
       packages: write
-    env:
-      CARGO_TARGET_DIR: /home/ci/ci-target/openuu-release-server
     outputs:
       version: ${{ needs.version.outputs.version }}
     steps:
       - uses: actions/checkout@v4
 
-      - name: Add cargo to PATH
-        run: echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+      - name: Free disk space on runner
+        run: bash scripts/ci-free-disk-space.sh
+
+      - name: Install musl build tools
+        run: sudo apt-get update -qq && sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends musl-tools
 
       - uses: dtolnay/rust-toolchain@stable
         with:
@@ -79,8 +80,8 @@ jobs:
           ver="${{ needs.version.outputs.version }}"
           stage="dist/openuu-server-v${ver}-linux-amd64"
           mkdir -p "$stage"
-          cp "$CARGO_TARGET_DIR/x86_64-unknown-linux-musl/release/openuu-server" "$stage/"
-          cp "$CARGO_TARGET_DIR/x86_64-unknown-linux-musl/release/openuu-hostd" "$stage/"
+          cp "target/x86_64-unknown-linux-musl/release/openuu-server" "$stage/"
+          cp "target/x86_64-unknown-linux-musl/release/openuu-hostd" "$stage/"
           cp deploy/coturn/signal-account.env.example "$stage/signal.env.example"
           tar -czf "dist/openuu-server-v${ver}-linux-amd64.tar.gz" -C dist "openuu-server-v${ver}-linux-amd64"
           ls -la dist/
@@ -93,6 +94,8 @@ jobs:
 
       - uses: docker/setup-buildx-action@v3
 
+      # Restore main's warm BuildKit cache without writing unreachable tag-ref
+      # cache blobs back into the shared 10 GB repository cache quota.
       - name: Build verification image and probe /healthz
         uses: docker/build-push-action@v6
         with:
@@ -102,45 +105,10 @@ jobs:
           load: true
           push: false
           tags: openuu-server:verify
+          cache-from: type=gha
 
       - name: Verify /healthz on built container before pushing
-        run: |
-          set -euo pipefail
-          cname="openuu-server-verify-${GITHUB_RUN_ID}"
-          pgname="openuu-server-verify-pg-${GITHUB_RUN_ID}"
-          netname="openuu-server-verify-net-${GITHUB_RUN_ID}"
-          trap 'docker rm -f "$cname" "$pgname" >/dev/null 2>&1 || true; docker network rm "$netname" >/dev/null 2>&1 || true' EXIT
-          docker network create "$netname" >/dev/null
-          # PostgreSQL sidecar: required since storage moved off embedded SQLite.
-          docker run -d --name "$pgname" --network "$netname"             -e POSTGRES_HOST_AUTH_METHOD=trust             postgres:16-alpine >/dev/null
-          pg_ready=0
-          for _ in $(seq 1 50); do
-            if docker exec "$pgname" pg_isready -h 127.0.0.1 -U postgres -q >/dev/null 2>&1; then
-              pg_ready=1
-              break
-            fi
-            sleep 0.2
-          done
-          [[ "$pg_ready" -eq 1 ]] || { echo "PostgreSQL sidecar not ready" >&2; exit 1; }
-          docker run -d --name "$cname" --network "$netname" -p 127.0.0.1::8443 \
-            -e OPENUU_SERVER_BIND=0.0.0.0:8443 \
-            -e OPENUU_DATABASE_URL="postgres://postgres@${pgname}:5432/postgres" \
-            -e OPENUU_TURN_SECRET={{SECRET_iqaus5dy}} \
-            -e OPENUU_STUN_URLS=stun:127.0.0.1:3478 \
-            openuu-server:verify
-          address="$(docker port "$cname" 8443/tcp)"
-          ok=0
-          for _ in $(seq 1 40); do
-            if curl -sf --connect-timeout 1 --max-time 2 "http://$address/healthz" | grep -q "ok"; then
-              ok=1
-              break
-            fi
-            sleep 0.2
-          done
-          if [[ "$ok" -ne 1 ]]; then
-            docker logs "$cname" || true
-            exit 1
-          fi
+        run: bash scripts/ci-verify-server-container.sh openuu-server:verify
 
       - name: Log in to GitHub Container Registry
         uses: docker/login-action@v3
@@ -156,6 +124,7 @@ jobs:
           file: deploy/coturn/Dockerfile.signal
           platforms: linux/amd64
           push: true
+          cache-from: type=gha
           tags: |
             ghcr.io/nightwhite/openuu-server:v${{ needs.version.outputs.version }}
             ghcr.io/nightwhite/openuu-server:sha-${{ github.sha }}
@@ -184,6 +153,7 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
         with:
+          save-if: "false"
           workspaces: |
             . -> target
             crates/openuu-nsh-ext -> target
@@ -244,6 +214,7 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
         with:
+          save-if: "false"
           workspaces: reference/nsh -> target
 
       - name: Cache NSH UI Rust workspace target
@@ -282,29 +253,28 @@ jobs:
 
   android-app:
     needs: version
-    runs-on: [self-hosted, linux, x64, openuu, openuu-android]
+    runs-on: ubuntu-24.04
     timeout-minutes: 75
     env:
       RUSTFLAGS: "-C debuginfo=0"
-      CARGO_TARGET_DIR: /home/ci/ci-target/openuu-release-android
     steps:
       - uses: actions/checkout@v4
         with:
           submodules: true
 
-      - name: Add cargo to PATH
-        run: echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+      - name: Free disk space on runner
+        run: bash scripts/ci-free-disk-space.sh --keep-android
 
-      - name: Verify Android SDK platform, build-tools, and NDK
-        run: |
-          set -euo pipefail
-          SDK_ROOT="/opt/android-sdk"
-          test -f "$SDK_ROOT/platforms/android-35/android.jar"
-          test -d "$SDK_ROOT/build-tools/35.0.0"
-          test -d "$SDK_ROOT/ndk/27.2.12479018"
-          echo "ANDROID_HOME=$SDK_ROOT" >> "$GITHUB_ENV"
-          echo "ANDROID_NDK_HOME=$SDK_ROOT/ndk/27.2.12479018" >> "$GITHUB_ENV"
-          java -version 2>&1 | head -1
+      - name: Install bindgen clang dependencies
+        run: sudo apt-get update -qq && sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends clang libclang-dev pkg-config
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Ensure Android SDK platform, build-tools, and NDK
+        run: bash scripts/ci-ensure-android-sdk.sh
 
       - uses: actions/setup-node@v4
         with:
@@ -318,6 +288,7 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
         with:
+          save-if: "false"
           workspaces: reference/nsh -> target
 
       - name: Cache NSH UI Rust workspace target

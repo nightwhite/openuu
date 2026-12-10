@@ -20,10 +20,8 @@ if ! rustup target list --installed | grep -q "^aarch64-apple-ios-sim$"; then
   rustup target add aarch64-apple-ios-sim
 fi
 
-if [[ ! -d "$IOS_EMBED_DIR" ]]; then
-  echo "[1/3] Building NativeShell.xcframework via nsh xtask..."
-  cargo run --manifest-path "$ROOT_DIR/reference/nsh/Cargo.toml" --locked -p xtask -- ios-embed --no-catalyst --no-dev
-fi
+echo "[1/3] Building NativeShell.xcframework via nsh xtask..."
+bash "$ROOT_DIR/apps/ios/scripts/build-nativeshell.sh"
 
 mkdir -p "$DEST_FRAMEWORKS"
 rm -rf "$DEST_FRAMEWORKS/NativeShell.xcframework"
