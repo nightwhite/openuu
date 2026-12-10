@@ -28,7 +28,7 @@ else
 fi
 
 echo "[2/4] Building macOS Swift bridge binaries (openuu-bridge-host, openuu-helper)..."
-swift build --package-path "$ROOT_DIR/bridges/macos-host" -c "$PROFILE" --product openuu-bridge-host
+swift build --package-path "$ROOT_DIR/bridges/macos-host" -c "$PROFILE" --product openuu-bridge-host -j "${OPENUU_SWIFT_JOBS:-8}"
 swift build --package-path "$ROOT_DIR/bridges/macos-host" -c "$PROFILE" --product openuu-helper
 SWIFT_BIN_DIR="$(swift build --package-path "$ROOT_DIR/bridges/macos-host" -c "$PROFILE" --show-bin-path)"
 

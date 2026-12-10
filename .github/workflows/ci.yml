@@ -1,20 +1,20 @@
 name: CI
 
-# Fork pull requests do not run. For a pull_request event GitHub uses the workflow
-# file from the PR branch, so a fork could otherwise point jobs at the self-hosted
-# runners. Every job is gated on the head repository being this one, and ci-gate
-# fails with an explanation instead of reporting green. The repository setting
-# that requires approval before a fork's workflow runs is the actual gate.
+# Fork pull requests do not run. Every job is gated on the head repository
+# being this one so forks cannot run untrusted workflows against repository
+# caches or quotas, and ci-gate fails with an explanation instead of reporting
+# green. The repository setting that requires approval before a fork's workflow
+# runs is the actual gate.
 
 on:
   push:
     branches: [main]
   pull_request:
     branches: [main]
-    # 'labeled' is the opt-in for the hosted platform matrix: the macOS, iOS and
-    # Windows jobs below run only for pull requests that carry the ci-platform
-    # label, so the label needs its own event to trigger a run.
-    types: [opened, synchronize, reopened, labeled]
+    # 'labeled' is the opt-in for the hosted platform matrix: the macOS, iOS,
+    # and Windows jobs below run only for pull requests that carry the
+    # ci-platform label, so the label needs its own event to trigger a run.
+    types: [opened, synchronize, reopened, labeled, unlabeled]
   workflow_dispatch:
 
 permissions:
@@ -31,31 +31,11 @@ env:
 
 jobs:
   rust-core:
-    runs-on: [self-hosted, linux, x64, openuu]
+    runs-on: ubuntu-24.04
     if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
-    timeout-minutes: 20
-    env:
-      # target outside workspace: checkout's git clean -ffdx wipes untracked files incl. target/;
-      # runner disk persists across builds. Per-repo dir avoids cargo lock contention.
-      CARGO_TARGET_DIR: /home/ci/ci-target/openuu-core
+    timeout-minutes: 40
     steps:
       - uses: actions/checkout@v4
-
-      - name: Add cargo to PATH
-        run: echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
-
-      # Runner dependency: openuu-server tests create/drop scratch PostgreSQL
-      # databases per test process (OPENUU_TEST_DATABASE_URL, default
-      # postgres://postgres@127.0.0.1/postgres). The openuu runners are pre-provisioned
-      # with Ubuntu postgresql + loopback trust — see docs/ci-runner-provisioning.md.
-      - name: Verify runner PostgreSQL is reachable
-        run: |
-          # The provisioned local cluster may be down after a runner restart or crash.
-          if [[ -z "${OPENUU_TEST_DATABASE_URL:-}" ]] && ! pg_isready -h 127.0.0.1 -q; then
-            sudo systemctl start postgresql@16-main
-          fi
-          source scripts/lib/verify_common.sh
-          verify_psql_admin -c 'select 1' | grep -q 1
 
       - name: Verify test orchestrator, build scripts, and workflow contracts
         run: |
@@ -63,39 +43,47 @@ jobs:
           bash scripts/tests/build_scripts_test.sh
           python3 scripts/tests/check_workflows.py
 
+      - name: Free disk space on runner
+        run: bash scripts/ci-free-disk-space.sh
+
+      # The tests create and drop scratch PostgreSQL databases per process
+      # against a loopback trust instance; the hosted runner is disposable,
+      # so an isolated instance is started per job.
+      - name: Start PostgreSQL for integration tests
+        run: bash scripts/start-test-postgres-linux.sh
+
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' || github.event_name == 'pull_request' }}
+          workspaces: |
+            . -> target
 
       - name: Run Rust core lint, unit tests, and signal live smoke
         run: bash scripts/verify-e2e.sh --profile ci-linux-core
 
   ui-and-nsh-ext:
-    runs-on: [self-hosted, linux, x64, openuu]
+    runs-on: ubuntu-24.04
     if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
-    timeout-minutes: 60
+    timeout-minutes: 75
     env:
       RUSTFLAGS: "-C debuginfo=0"
-      CARGO_TARGET_DIR: /home/ci/ci-target/openuu-ui
     steps:
       - uses: actions/checkout@v4
         with:
           submodules: true
 
-      - name: Add cargo to PATH
-        run: echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+      - name: Free disk space on runner
+        run: bash scripts/ci-free-disk-space.sh
 
-      - name: Verify runner PostgreSQL is reachable
-        run: |
-          # The provisioned local cluster may be down after a runner restart or crash.
-          if [[ -z "${OPENUU_TEST_DATABASE_URL:-}" ]] && ! pg_isready -h 127.0.0.1 -q; then
-            sudo systemctl start postgresql@16-main
-          fi
-          source scripts/lib/verify_common.sh
-          verify_psql_admin -c 'select 1' | grep -q 1
+      - name: Start PostgreSQL for integration tests
+        run: bash scripts/start-test-postgres-linux.sh
 
       - name: Install bindgen clang dependencies
-        run: sudo apt-get update && sudo apt-get install -y clang libclang-dev pkg-config
+        run: sudo apt-get update -qq && sudo DEBIAN_FRONTEND=noninteractive apt-get install -y clang libclang-dev pkg-config
 
       - uses: actions/setup-node@v4
         with:
@@ -109,7 +97,7 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
         with:
-          save-if: ${{ github.ref == 'refs/heads/main' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository) }}
+          save-if: ${{ github.ref == 'refs/heads/main' || github.event_name == 'pull_request' }}
           workspaces: |
             crates/openuu-nsh-ext -> target
             reference/nsh -> target
@@ -129,11 +117,14 @@ jobs:
         run: bash scripts/verify-e2e.sh --profile ci-ui
 
   signal-container:
-    runs-on: [self-hosted, linux, x64, openuu, openuu-container]
+    runs-on: ubuntu-24.04
     if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
+
+      - name: Free disk space on runner
+        run: bash scripts/ci-free-disk-space.sh
 
       - uses: docker/setup-buildx-action@v3
 
@@ -145,61 +136,21 @@ jobs:
           load: true
           tags: openuu-server:ci
           cache-from: type=gha
-          cache-to: type=gha,mode=max
+          cache-to: ${{ github.ref == 'refs/heads/main' && 'type=gha,mode=max' || '' }}
 
       - name: Verify openuu-server container /healthz
-        run: |
-          set -euo pipefail
-          cname="openuu-server-ci-${GITHUB_RUN_ID}"
-          pgname="openuu-server-pg-${GITHUB_RUN_ID}"
-          netname="openuu-server-net-${GITHUB_RUN_ID}"
-          trap 'docker rm -f "$cname" "$pgname" >/dev/null 2>&1 || true; docker network rm "$netname" >/dev/null 2>&1 || true' EXIT
-          docker network create "$netname" >/dev/null
-          # PostgreSQL sidecar (trust auth, private throwaway network only):
-          # the signal server requires OPENUU_DATABASE_URL since the SQLite removal
-          # and migrates its own schema at boot.
-          docker run -d --name "$pgname" --network "$netname" \
-            -e POSTGRES_HOST_AUTH_METHOD=trust \
-            postgres:16-alpine >/dev/null
-          pg_ready=0
-          for _ in $(seq 1 50); do
-            if docker exec "$pgname" pg_isready -h 127.0.0.1 -U postgres -q >/dev/null 2>&1; then
-              pg_ready=1
-              break
-            fi
-            sleep 0.2
-          done
-          if [[ "$pg_ready" -ne 1 ]]; then
-            echo "PostgreSQL sidecar failed to become ready" >&2
-            docker logs "$pgname" || true
-            exit 1
-          fi
-          docker run -d --name "$cname" --network "$netname" -p 127.0.0.1::8443 \
-            -e OPENUU_SERVER_BIND=0.0.0.0:8443 \
-            -e OPENUU_DATABASE_URL="postgres://postgres@${pgname}:5432/postgres" \
-            -e OPENUU_TURN_SECRET=smoke-turn-secret \
-            -e OPENUU_STUN_URLS=stun:127.0.0.1:3478 \
-            openuu-server:ci
-          address="$(docker port "$cname" 8443/tcp)"
-          ok=0
-          for _ in $(seq 1 40); do
-            if curl -sf --connect-timeout 1 --max-time 2 "http://$address/healthz" | grep -q "ok"; then
-              ok=1
-              break
-            fi
-            sleep 0.2
-          done
-          if [[ "$ok" -ne 1 ]]; then
-            docker logs "$cname" || true
-            exit 1
-          fi
+        run: bash scripts/ci-verify-server-container.sh openuu-server:ci
 
   macos-app:
     needs: [rust-core, ui-and-nsh-ext]
-    # The hosted platform matrix takes 15 to 30 minutes per pull request commit,
-    # so it runs only for pull requests that carry the ci-platform label, or on
-    # a manual dispatch; the self-hosted Linux jobs still validate every
-    # commit. The cost model is in docs/ci-runner-provisioning.md.
+    # The hosted platform matrix takes 15 to 30 minutes per pull request
+    # commit, and running it on every commit of a pull request that is still
+    # in progress slows the feedback down. It therefore runs only for pull
+    # requests that carry the ci-platform label, or on a manual dispatch; the
+    # hosted Linux jobs still validate every commit. The hosted macOS
+    # minutes are free while the repository is public, and $0.062 each if it
+    # ever goes private again; the cost model is in
+    # docs/ci-runner-provisioning.md.
     if: |
       (github.event_name == 'pull_request'
         && github.event.pull_request.head.repo.full_name == github.repository
@@ -213,6 +164,12 @@ jobs:
     timeout-minutes: 120
     env:
       RUSTFLAGS: "-C debuginfo=0"
+      # macos-15 is 3 vCPUs with 7 GB: a full-width cold build starves the
+      # runner agent until the job is reaped as cancelled. Two parallel cargo
+      # jobs keep the peak inside memory; warm runs do not pay for it, because
+      # they compile little.
+      CARGO_BUILD_JOBS: "2"
+      OPENUU_SWIFT_JOBS: "2"
     steps:
       - uses: actions/checkout@v4
         with:
@@ -230,7 +187,7 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
         with:
-          save-if: ${{ github.ref == 'refs/heads/main' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository) }}
+          save-if: ${{ github.ref == 'refs/heads/main' || github.event_name == 'pull_request' }}
           workspaces: |
             . -> target
             crates/openuu-nsh-ext -> target
@@ -268,11 +225,12 @@ jobs:
         with:
           name: openuu-macos-app
           path: build/macos/openuu-macos-arm64.tar.gz
-          retention-days: 7
+          retention-days: 3
 
   ios-app:
     needs: [rust-core, ui-and-nsh-ext]
-    # Same label gate as macos-app: the hosted platform matrix is opt-in.
+    # Same label gate as macos-app: hosted macOS minutes are the most
+    # expensive thing in this workflow.
     if: |
       (github.event_name == 'pull_request'
         && github.event.pull_request.head.repo.full_name == github.repository
@@ -280,6 +238,9 @@ jobs:
       || github.event_name == 'workflow_dispatch'
     runs-on: macos-15
     timeout-minutes: 75
+    env:
+      CARGO_BUILD_JOBS: "2"
+      OPENUU_SWIFT_JOBS: "2"
     steps:
       - uses: actions/checkout@v4
         with:
@@ -297,7 +258,7 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
         with:
-          save-if: ${{ github.ref == 'refs/heads/main' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository) }}
+          save-if: ${{ github.ref == 'refs/heads/main' || github.event_name == 'pull_request' }}
           workspaces: reference/nsh -> target
 
       - name: Cache NSH UI Rust workspace target
@@ -313,6 +274,30 @@ jobs:
         with:
           path: apps/ios/Frameworks/WebRTC.xcframework
           key: ios-webrtc-dd26ba28fb9c8dbc82f4be3085e8d112a4e2a4e654e1786a9977a748c24c4912
+
+      - name: Record toolchain versions
+        id: toolchain-versions
+        # The cached runtime links against the standard library it was built
+        # with, and its Swift module against the iOS SDK of the runner image.
+        run: |
+          set -euo pipefail
+          sdk="$(xcrun --sdk iphoneos --show-sdk-version)"
+          rustc_ver="$(rustc --version | cut -d' ' -f2)"
+          echo "version=${rustc_ver}-sdk${sdk}" >> "$GITHUB_OUTPUT"
+
+      - name: Cache NativeShell iOS runtime
+        # The xtask cross build of the NativeShell runtime for the device and
+        # for the simulator took 14.7 of the 20.8 minutes of this job: it is
+        # never in the cargo target cache, because the in-tree sources are
+        # always newer than the restored artifacts, so cargo rebuilds the
+        # cross build from scratch every run. Caching the finished xcframework
+        # skips that build; build-ios-deps.sh reuses the directory when it is
+        # there. The key carries the compiler and SDK versions, and the NSH
+        # sources: a manifest change alone does not move the lock file.
+        uses: actions/cache@v4
+        with:
+          path: reference/nsh/dist/nsh/embed/ios/NativeShell.xcframework
+          key: ios-nativeshell-${{ steps.toolchain-versions.outputs.version }}-${{ hashFiles('reference/nsh/Cargo.toml', 'reference/nsh/Cargo.lock', 'reference/nsh/.cargo/config.toml', 'reference/nsh/rust-toolchain.toml', 'reference/nsh/crates/nsh-*/**', 'reference/nsh/crates/xtask/**', 'apps/ios/scripts/build-nativeshell.sh', 'apps/ios/scripts/build-ios-deps.sh') }}
 
       - name: Install UI dependencies
         run: npm ci --prefix ui
@@ -332,35 +317,35 @@ jobs:
         with:
           name: openuu-ios-unsigned
           path: build/ios/openuu-ios-unsigned.tar.gz
-          retention-days: 7
+          retention-days: 3
 
   android-app:
     needs: [rust-core, ui-and-nsh-ext]
-    # The openuu-android label identifies runners with the pre-provisioned SDK and JDK.
-    if: (github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch') && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
-    runs-on: [self-hosted, linux, x64, openuu, openuu-android]
+    # Runs on push to main as well as non-fork PRs so main's rust-cache,
+    # ui/target, and Gradle caches stay warm for incremental PR builds.
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-24.04
     timeout-minutes: 75
     env:
       RUSTFLAGS: "-C debuginfo=0"
-      CARGO_TARGET_DIR: /home/ci/ci-target/openuu-android
     steps:
       - uses: actions/checkout@v4
         with:
           submodules: true
 
-      - name: Add cargo to PATH
-        run: echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+      - name: Free disk space on runner
+        run: bash scripts/ci-free-disk-space.sh --keep-android
 
-      - name: Verify Android SDK platform, build-tools, and NDK
-        run: |
-          set -euo pipefail
-          SDK_ROOT="/opt/android-sdk"
-          test -f "$SDK_ROOT/platforms/android-35/android.jar"
-          test -d "$SDK_ROOT/build-tools/35.0.0"
-          test -d "$SDK_ROOT/ndk/27.2.12479018"
-          echo "ANDROID_HOME=$SDK_ROOT" >> "$GITHUB_ENV"
-          echo "ANDROID_NDK_HOME=$SDK_ROOT/ndk/27.2.12479018" >> "$GITHUB_ENV"
-          java -version 2>&1 | head -1
+      - name: Install bindgen clang dependencies
+        run: sudo apt-get update -qq && sudo DEBIAN_FRONTEND=noninteractive apt-get install -y clang libclang-dev pkg-config
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Ensure Android SDK platform, build-tools, and NDK
+        run: bash scripts/ci-ensure-android-sdk.sh
 
       - uses: actions/setup-node@v4
         with:
@@ -374,7 +359,7 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
         with:
-          save-if: ${{ github.ref == 'refs/heads/main' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository) }}
+          save-if: ${{ github.ref == 'refs/heads/main' || github.event_name == 'pull_request' }}
           workspaces: reference/nsh -> target
 
       - name: Cache NSH UI Rust workspace target
@@ -396,12 +381,75 @@ jobs:
         run: bash scripts/verify-e2e.sh --profile ci-android
 
       - uses: actions/upload-artifact@v4
+        # The debug APK is 223 MB (98 MB compressed), and the artifact storage
+        # of the account is a hard quota: the December runs filled it with
+        # 3.5 GB of artifacts of branches that were merged long before.
+        # Uploading it on every pull request commit fills the quota within
+        # days, and then every job that uploads an artifact fails. The
+        # artifact comes with the label that asks for the platform matrix, or
+        # with a manual dispatch.
+        if: github.event_name == 'workflow_dispatch' || contains(github.event.pull_request.labels.*.name, 'ci-platform')
         with:
           name: openuu-android-debug
-          path: |
-            apps/android/app/build/outputs/apk/debug/app-debug.apk
-            apps/android/app/build/test-results/
-          retention-days: 7
+          path: apps/android/app/build/outputs/apk/debug/app-debug.apk
+          retention-days: 3
+
+      - name: Upload Android unit test results on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: openuu-android-test-results
+          path: apps/android/app/build/test-results/
+          retention-days: 3
+          if-no-files-found: ignore
+
+  ios-native-shell-cache:
+    # The NativeShell runtime is cached in the scope of the branch that built
+    # it, and a pull request can only restore the cache of its base branch or
+    # of the default branch. This job keeps the cache of main current, so that
+    # the first platform run of a pull request does not rebuild the runtime
+    # from scratch. It runs on every push to main and rebuilds only when the
+    # NSH sources or the toolchain moved.
+    if: github.event_name == 'push'
+    runs-on: macos-15
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: true
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-ios, aarch64-apple-ios-sim
+
+      - name: Record toolchain versions
+        id: toolchain-versions
+        run: |
+          set -euo pipefail
+          sdk="$(xcrun --sdk iphoneos --show-sdk-version)"
+          rustc_ver="$(rustc --version | cut -d' ' -f2)"
+          echo "version=${rustc_ver}-sdk${sdk}" >> "$GITHUB_OUTPUT"
+
+      - name: Cache NativeShell iOS runtime
+        id: nativeshell-cache
+        uses: actions/cache@v4
+        with:
+          path: reference/nsh/dist/nsh/embed/ios/NativeShell.xcframework
+          key: ios-nativeshell-${{ steps.toolchain-versions.outputs.version }}-${{ hashFiles('reference/nsh/Cargo.toml', 'reference/nsh/Cargo.lock', 'reference/nsh/.cargo/config.toml', 'reference/nsh/rust-toolchain.toml', 'reference/nsh/crates/nsh-*/**', 'reference/nsh/crates/xtask/**', 'apps/ios/scripts/build-nativeshell.sh', 'apps/ios/scripts/build-ios-deps.sh') }}
+
+      # The cargo target of the NSH workspace is only needed to build the
+      # runtime. On a push to main that changed nothing, the cache above hits
+      # and the build is skipped, so the restore is skipped too: it is a
+      # download of hundreds of megabytes that nothing reads.
+      - name: Cache the NSH cargo target
+        if: steps.nativeshell-cache.outputs.cache-hit != 'true'
+        uses: Swatinem/rust-cache@v2
+        with:
+          save-if: true
+          workspaces: reference/nsh -> target
+
+      - name: Build NativeShell iOS runtime
+        run: bash apps/ios/scripts/build-nativeshell.sh
 
   windows-catalog:
     needs: [rust-core, ui-and-nsh-ext]
@@ -440,6 +488,51 @@ jobs:
           echo "::error::CI does not run for pull requests from forks. A maintainer must push the branch into this repository to run CI on it." >&2
           exit 1
 
+      - name: Check out pull request for platform path check
+        # The macOS and iOS jobs only run for pull requests that carry the
+        # ci-platform label, so the gate has to know whether the pull request
+        # changed platform code. Full history ensures base and head commits are
+        # available even when the checkout is not a synthetic merge commit.
+        if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Require ci-platform label for platform changes
+        # A skipped platform job counts as a pass in the gate below, so without
+        # this check a pull request that breaks the Swift build would merge
+        # with a green gate. The list below covers the platform-specific trees;
+        # the shared Rust workspace and the UI sources are not in it, because
+        # the Linux jobs compile and test them on every commit.
+        if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          platform_paths='^(\.github/workflows/|apps/macos/|bridges/macos-host/|apps/ios/|bridges/windows-host/|crates/openuu-nsh-ext/|reference/nsh|ui/nsh\.json|scripts/verify-e2e\.sh|scripts/lib/|scripts/start-test-postgres-macos\.sh)'
+          if [[ "${{ contains(github.event.pull_request.labels.*.name, 'ci-platform') }}" == "true" ]]; then
+            echo "The pull request carries ci-platform: the platform matrix validated it."
+            exit 0
+          fi
+          if ! git cat-file -e "${BASE_SHA}^{commit}" 2>/dev/null; then
+            git fetch --no-tags --depth=0 origin "$BASE_SHA"
+          fi
+          if ! git cat-file -e "${HEAD_SHA}^{commit}" 2>/dev/null; then
+            git fetch --no-tags --depth=0 origin "$HEAD_SHA"
+          fi
+          # --no-renames: git reports a renamed file under its new path only,
+          # so a platform file moved out of a platform tree would be invisible
+          # here. Without it, the move out of apps/ios/ would not ask for the
+          # platform matrix.
+          changed="$(git diff --name-only --no-renames "${BASE_SHA}...${HEAD_SHA}")"
+          if printf '%s\n' "$changed" | grep -E "$platform_paths" >/dev/null; then
+            echo "::error::This pull request changes platform code but has no ci-platform label, so the macOS and iOS jobs did not run. Add the label to validate them." >&2
+            printf '%s\n' "$changed" | grep -E "$platform_paths" >&2
+            exit 1
+          fi
+          echo "The pull request changes no platform code: the platform matrix was not needed."
+
       - name: Validate all CI jobs passed
         run: |
           set -euo pipefail
@@ -456,7 +549,23 @@ jobs:
             echo "| windows-catalog | ${{ needs.windows-catalog.result }} |"
           } >> "$GITHUB_STEP_SUMMARY"
 
-          # Platform jobs are skipped on main pushes by design;
+          # A labelled pull request has to be validated by the platform matrix.
+          # A skipped platform job means the matrix never ran, not that it
+          # passed: the jobs skip when one of their needs fails, and the gate
+          # has to say so instead of going green.
+          if [[ "${{ github.event_name }}" == "pull_request" && "${{ contains(github.event.pull_request.labels.*.name, 'ci-platform') }}" == "true" ]]; then
+            for r in \
+              "${{ needs.macos-app.result }}" \
+              "${{ needs.ios-app.result }}" \
+              "${{ needs.windows-catalog.result }}"; do
+              if [[ "$r" != "success" ]]; then
+                echo "The pull request carries ci-platform, but the platform matrix did not succeed (result=$r)" >&2
+                exit 1
+              fi
+            done
+          fi
+
+          # macOS, iOS, and Windows platform jobs are skipped on main pushes and unlabelled PRs by design;
           # only actual failures or cancellations fail the gate.
           for r in \
             "${{ needs.rust-core.result }}" \
