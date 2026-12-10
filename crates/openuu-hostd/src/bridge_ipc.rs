@@ -604,6 +604,7 @@ mod tests {
         bridge: Option<SubprocessSystemBridge>,
     }
 
+    #[cfg(unix)]
     impl Drop for FakeBridgeFixture {
         fn drop(&mut self) {
             if let Some(bridge) = self.bridge.take()
