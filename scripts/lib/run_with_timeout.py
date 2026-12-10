@@ -60,6 +60,7 @@ def terminate(process, sample=False):
     groups.add(process.pid)
     if sample:
         dump_samples(process.pid)
+    groups.update(pgid for _pid, pgid, _command in process_tree(process.pid, limit=4096))
     for pgid in groups:
         try:
             os.killpg(pgid, signal.SIGTERM)
@@ -72,7 +73,8 @@ def terminate(process, sample=False):
     except subprocess.TimeoutExpired:
         pass
     # Always escalate: the direct child may have exited on SIGTERM while a
-    # helper in another group ignored it.
+    # helper in another group ignored it or was spawned during the grace period.
+    groups.update(pgid for _pid, pgid, _command in process_tree(process.pid, limit=4096))
     for pgid in groups:
         try:
             os.killpg(pgid, signal.SIGKILL)

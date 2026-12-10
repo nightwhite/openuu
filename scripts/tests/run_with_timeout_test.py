@@ -69,11 +69,16 @@ finally:
 process = Mock(pid=4242)
 calls = []
 order = []
+snapshots = iter([
+    [(1, 1001, "one"), (2, 1002, "two"), (3, 1003, "three")],
+    [(4, 1004, "spawned-during-sample")],
+    [(5, 1005, "spawned-during-term-grace")],
+])
 
 
 def process_groups(*_args, **_kwargs):
     order.append("snapshot")
-    return [(1, 1001, "one"), (2, 1002, "two"), (3, 1003, "three")]
+    return next(snapshots)
 
 
 def signal_group(pgid, signum):
@@ -86,10 +91,11 @@ with patch.object(watchdog, "process_tree", side_effect=process_groups), patch.o
 ), patch.object(watchdog.os, "killpg", side_effect=signal_group):
     watchdog.terminate(process, sample=True)
 
-assert order == ["snapshot", "sample"]
+assert order == ["snapshot", "sample", "snapshot", "snapshot"]
 process.wait.assert_has_calls([call(timeout=2), call()])
-expected_groups = {1001, 1002, 1003, process.pid}
-assert {pgid for pgid, signum in calls if signum == signal.SIGTERM} == expected_groups
+expected_groups = {1001, 1002, 1003, 1004, 1005, process.pid}
+expected_term_groups = expected_groups - {1005}
+assert {pgid for pgid, signum in calls if signum == signal.SIGTERM} == expected_term_groups
 assert {pgid for pgid, signum in calls if signum == signal.SIGKILL} == expected_groups
 
 print("run_with_timeout.py: ALL PASSED")
