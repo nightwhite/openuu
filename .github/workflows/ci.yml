@@ -83,7 +83,7 @@ jobs:
         run: bash scripts/start-test-postgres-linux.sh
 
       - name: Install bindgen clang dependencies
-        run: sudo apt-get update -qq && sudo DEBIAN_FRONTEND=noninteractive apt-get install -y clang libclang-dev pkg-config
+        run: sudo apt-get update -qq && sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends clang libclang-dev pkg-config
 
       - uses: actions/setup-node@v4
         with:
@@ -142,15 +142,9 @@ jobs:
         run: bash scripts/ci-verify-server-container.sh openuu-server:ci
 
   macos-app:
-    needs: [rust-core, ui-and-nsh-ext]
-    # The hosted platform matrix takes 15 to 30 minutes per pull request
-    # commit, and running it on every commit of a pull request that is still
-    # in progress slows the feedback down. It therefore runs only for pull
-    # requests that carry the ci-platform label, or on a manual dispatch; the
-    # hosted Linux jobs still validate every commit. The hosted macOS
-    # minutes are free while the repository is public, and $0.062 each if it
-    # ever goes private again; the cost model is in
-    # docs/ci-runner-provisioning.md.
+    # Starts in parallel with Linux jobs (zero data dependency; standard hosted
+    # runners are free on public repos). Still opt-in via the ci-platform label
+    # so non-platform PR commits do not wait on 10-30 min macOS builds.
     if: |
       (github.event_name == 'pull_request'
         && github.event.pull_request.head.repo.full_name == github.repository
@@ -228,9 +222,7 @@ jobs:
           retention-days: 3
 
   ios-app:
-    needs: [rust-core, ui-and-nsh-ext]
-    # Same label gate as macos-app: hosted macOS minutes are the most
-    # expensive thing in this workflow.
+    # Same label gate as macos-app; runs in parallel from t=0 when enabled.
     if: |
       (github.event_name == 'pull_request'
         && github.event.pull_request.head.repo.full_name == github.repository
@@ -320,9 +312,9 @@ jobs:
           retention-days: 3
 
   android-app:
-    needs: [rust-core, ui-and-nsh-ext]
-    # Runs on push to main as well as non-fork PRs so main's rust-cache,
-    # ui/target, and Gradle caches stay warm for incremental PR builds.
+    # Runs in parallel from t=0 on push to main and non-fork PRs so main's
+    # rust-cache, ui/target, and Gradle caches stay warm without blocking on
+    # ui-and-nsh-ext.
     if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     runs-on: ubuntu-24.04
     timeout-minutes: 75
@@ -337,7 +329,7 @@ jobs:
         run: bash scripts/ci-free-disk-space.sh --keep-android
 
       - name: Install bindgen clang dependencies
-        run: sudo apt-get update -qq && sudo DEBIAN_FRONTEND=noninteractive apt-get install -y clang libclang-dev pkg-config
+        run: sudo apt-get update -qq && sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends clang libclang-dev pkg-config
 
       - uses: actions/setup-java@v4
         with:
@@ -524,8 +516,7 @@ jobs:
 
           # A labelled pull request has to be validated by the platform matrix.
           # A skipped platform job means the matrix never ran, not that it
-          # passed: the jobs skip when one of their needs fails, and the gate
-          # has to say so instead of going green.
+          # passed, so the gate requires strict success instead of going green.
           if [[ "${{ github.event_name }}" == "pull_request" && "${{ contains(github.event.pull_request.labels.*.name, 'ci-platform') }}" == "true" ]]; then
             for r in \
               "${{ needs.macos-app.result }}" \

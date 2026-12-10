@@ -50,6 +50,14 @@ ANDROID_HOME="$FAKE_SDK" GITHUB_ENV="$FAKE_ENV" bash "$ROOT_DIR/scripts/ci-ensur
 grep -qx "ANDROID_HOME=$FAKE_SDK" "$FAKE_ENV" || fail "ci-ensure-android-sdk.sh did not export ANDROID_HOME"
 grep -qx "ANDROID_NDK_HOME=$FAKE_SDK/ndk/27.3.13750724" "$FAKE_ENV" || fail "ci-ensure-android-sdk.sh did not reuse preinstalled 27.* NDK"
 
+# Verify ci-free-disk-space.sh short-circuits cleanly when free space meets threshold
+# and rejects non-numeric OPENUU_MIN_FREE_DISK_GB values.
+DISK_OUT="$(OPENUU_MIN_FREE_DISK_GB=0 bash "$ROOT_DIR/scripts/ci-free-disk-space.sh" 2>&1)"
+assert_contains "$DISK_OUT" "skipping cleanup" "ci-free-disk-space.sh threshold skip"
+if OPENUU_MIN_FREE_DISK_GB=abc bash "$ROOT_DIR/scripts/ci-free-disk-space.sh" >/dev/null 2>&1; then
+  fail "ci-free-disk-space.sh accepted non-numeric OPENUU_MIN_FREE_DISK_GB"
+fi
+
 echo "[2/5] Verify --locked on every cargo invocation and zero silent SKIPPED..."
 for s in \
   "$ROOT_DIR/apps/macos/scripts/package-macos.sh" \
