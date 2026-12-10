@@ -12,12 +12,16 @@ use openuu_core::account::{
     x25519_public_from_secret,
 };
 use openuu_core::auth::{DeviceSubkeyVerifyingKey, MasterIdentity};
-use openuu_core::protocol::{DeviceActor, DevicePlatform, DirectoryDeviceSummary, SignalMessage};
+use openuu_core::protocol::{
+    DeviceActor, DevicePlatform, DirectoryDeviceSummary, SignalMessage,
+    WINDOWS_PLATFORM_CAPABILITY_HEADER,
+};
 use rand::RngCore as _;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::sync::{Mutex as AsyncMutex, mpsc, watch};
 use tokio_tungstenite::tungstenite::Message;
+use tokio_tungstenite::tungstenite::client::IntoClientRequest as _;
 use uuid::Uuid;
 
 use crate::client::load_or_create_controller_identity;
@@ -26,6 +30,17 @@ use crate::client::load_or_create_controller_identity;
 // migration cover exactly the same files.
 use openuu_core::migration::{ACCOUNT_STATE_FILE, MASTER_SEED_FILE};
 
+pub(crate) fn windows_capable_ws_request(
+    url: &str,
+) -> Result<tokio_tungstenite::tungstenite::http::Request<()>, tokio_tungstenite::tungstenite::Error>
+{
+    let mut request = url.into_client_request()?;
+    request
+        .headers_mut()
+        .insert(WINDOWS_PLATFORM_CAPABILITY_HEADER, "1".parse().unwrap());
+    Ok(request)
+}
+
 fn now_unix() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -33,12 +48,12 @@ fn now_unix() -> i64 {
         .as_secs() as i64
 }
 
-fn current_platform() -> DevicePlatform {
-    #[cfg(target_os = "macos")]
+pub(crate) fn current_platform() -> DevicePlatform {
+    #[cfg(target_os = "windows")]
     {
-        DevicePlatform::MacOs
+        DevicePlatform::Windows
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(not(target_os = "windows"))]
     {
         DevicePlatform::MacOs
     }
@@ -50,6 +65,7 @@ fn platform_str(p: DevicePlatform) -> &'static str {
         DevicePlatform::IpadOs => "ipad_os",
         DevicePlatform::Android => "android",
         DevicePlatform::MacOs => "mac_os",
+        DevicePlatform::Windows => "windows",
     }
 }
 
@@ -196,8 +212,33 @@ pub fn write_atomic_private(path: &Path, bytes: &[u8]) -> Result<(), String> {
     Ok(())
 }
 
+/// The lock file that guards `account_state.json` inside `data_dir`.
+///
+/// The lock file is persistent: deleting it would let two processes lock two
+/// different files, which is the race the lock exists to prevent.
+fn account_state_lock_path(data_dir: &Path) -> std::path::PathBuf {
+    openuu_core::file_lock::lock_path_for(&data_dir.join(ACCOUNT_STATE_FILE))
+}
+
+/// Take the cross-process lock that guards `account_state.json`.
+///
+/// A failure to lock is reported instead of being ignored: continuing without
+/// the lock would let another process overwrite the revocation sequence or
+/// resurrect an account that was just signed out.
+fn lock_account_state(data_dir: &Path) -> Result<openuu_core::file_lock::FileLock, String> {
+    openuu_core::file_lock::FileLock::acquire_with_timeout(
+        &account_state_lock_path(data_dir),
+        std::time::Duration::from_secs(5),
+    )
+    .map_err(|e| format!("无法锁定账户状态文件: {e}"))
+}
+
 pub fn save_account_state(data_dir: &Path, state: &AccountStateDisk) -> Result<(), String> {
     let _guard = account_state_io_lock().lock().unwrap();
+    // Saving creates the data directory when it is missing, as before; the
+    // lock can only be taken once the directory exists.
+    std::fs::create_dir_all(data_dir).map_err(|e| e.to_string())?;
+    let _file_guard = lock_account_state(data_dir)?;
     let raw = serde_json::to_vec_pretty(state).map_err(|e| e.to_string())?;
     write_atomic_private(&data_dir.join(ACCOUNT_STATE_FILE), &raw)
 }
@@ -205,6 +246,11 @@ pub fn save_account_state(data_dir: &Path, state: &AccountStateDisk) -> Result<(
 /// Atomically loads the latest on-disk `account_state.json`, applies `mutator` under a
 /// process-wide lock, and writes back. Returns `Ok(None)` without recreating the file if
 /// the local account was signed out / wiped concurrently.
+///
+/// The whole read-modify-write runs under the cross-process lock as well, so a
+/// second openuu process cannot interleave its own read-modify-write and lose
+/// a revocation, and cannot write a stale state back after another process
+/// signed out.
 fn update_existing_account_state<F>(
     data_dir: &Path,
     mutator: F,
@@ -213,6 +259,11 @@ where
     F: FnOnce(&mut AccountStateDisk),
 {
     let _guard = account_state_io_lock().lock().unwrap();
+    // A plain read must not create the account directory.
+    if !data_dir.is_dir() {
+        return Ok(None);
+    }
+    let _file_guard = lock_account_state(data_dir)?;
     let path = data_dir.join(ACCOUNT_STATE_FILE);
     if !path.exists() {
         return Ok(None);
@@ -235,6 +286,12 @@ where
 
 pub fn load_account_state(data_dir: &Path) -> Result<Option<AccountStateDisk>, String> {
     let _guard = account_state_io_lock().lock().unwrap();
+    // A plain read of a missing data directory must not create it, and must
+    // not create an account.
+    if !data_dir.is_dir() {
+        return Ok(None);
+    }
+    let _file_guard = lock_account_state(data_dir)?;
     let path = data_dir.join(ACCOUNT_STATE_FILE);
     if !path.exists() {
         return Ok(None);
@@ -245,17 +302,69 @@ pub fn load_account_state(data_dir: &Path) -> Result<Option<AccountStateDisk>, S
 }
 
 pub fn save_master_seed(data_dir: &Path, seed: &[u8; 32]) -> Result<(), String> {
+    write_master_seed_file(data_dir, seed)
+}
+
+/// Store the account master seed.
+///
+/// On Windows the seed is stored as a DPAPI-protected blob so the file never
+/// holds the seed in the clear.
+#[cfg(not(target_os = "windows"))]
+fn write_master_seed_file(data_dir: &Path, seed: &[u8; 32]) -> Result<(), String> {
     write_atomic_private(&data_dir.join(MASTER_SEED_FILE), seed)
 }
 
+/// Store the account master seed.
+///
+/// On Windows the seed is stored as a DPAPI-protected blob so the file never
+/// holds the seed in the clear.
+#[cfg(target_os = "windows")]
+fn write_master_seed_file(data_dir: &Path, seed: &[u8; 32]) -> Result<(), String> {
+    use openuu_core::secure_seed_file::{Protection, SeedFile};
+
+    let store = SeedFile::new(data_dir.join(MASTER_SEED_FILE));
+    store
+        .write(&Protection::dpapi(), seed)
+        .map_err(|e| e.to_string())
+}
+
 pub fn load_master_identity(data_dir: &Path) -> Result<MasterIdentity, String> {
-    let path = data_dir.join(MASTER_SEED_FILE);
-    let bytes =
-        std::fs::read(&path).map_err(|_| "当前设备未保存账户主密钥，请重新登录".to_string())?;
-    let seed: [u8; 32] = bytes
-        .try_into()
-        .map_err(|_| "本地账户主密钥已损坏".to_string())?;
+    let seed = read_master_seed_file(data_dir)?;
     Ok(MasterIdentity::from_seed(seed))
+}
+
+/// Read the account master seed.
+#[cfg(not(target_os = "windows"))]
+fn read_master_seed_file(data_dir: &Path) -> Result<[u8; 32], String> {
+    use openuu_core::secure_seed_file::{Protection, SeedFile, SeedFileError};
+
+    let store = SeedFile::new(data_dir.join(MASTER_SEED_FILE));
+    match store.read(&Protection::plaintext()) {
+        Ok(seed) => Ok(seed),
+        Err(SeedFileError::Io(err)) if err.kind() == std::io::ErrorKind::NotFound => {
+            Err("当前设备未保存账户主密钥，请重新登录".to_string())
+        }
+        Err(err) => Err(format!("本地账户主密钥已损坏: {err}")),
+    }
+}
+
+/// Read the account master seed.
+///
+/// On Windows a legacy raw seed is migrated to a DPAPI-protected blob the
+/// first time it is read; a file that cannot be read is an error and is never
+/// replaced by a fresh identity.
+#[cfg(target_os = "windows")]
+fn read_master_seed_file(data_dir: &Path) -> Result<[u8; 32], String> {
+    use openuu_core::secure_seed_file::{Protection, SeedFile, SeedFileError};
+
+    let store = SeedFile::new(data_dir.join(MASTER_SEED_FILE));
+    match store.read(&Protection::dpapi()) {
+        Ok(seed) => Ok(seed),
+        Err(SeedFileError::Io(err)) if err.kind() == std::io::ErrorKind::NotFound => {
+            Err("当前设备未保存账户主密钥，请重新登录".to_string())
+        }
+        Err(err) => Err(format!("本地账户主密钥已损坏: {err}")),
+    }
 }
 
 pub fn wipe_local_account_files(data_dir: &Path) {
@@ -264,6 +373,10 @@ pub fn wipe_local_account_files(data_dir: &Path) {
     // hold the same account files under the pre-rename directory; signing out
     // must wipe both, or the next start's migration retry would resurrect the
     // account the user just removed.
+    //
+    // The wipe runs under the cross-process lock of every file it removes, so
+    // another openuu process cannot re-create the account state right after
+    // it was deleted.
     openuu_core::migration::wipe_account_files_everywhere(data_dir);
 }
 
@@ -418,7 +531,17 @@ impl AccountClient {
                 return Err("身份验证已取消".into());
             }
         }
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(target_os = "windows")]
+        {
+            if std::env::var("OPENUU_SKIP_BIOMETRIC_IN_TEST").as_deref() != Ok("1") {
+                crate::windows_ffi::authorize_owner_blocking(
+                    reason,
+                    crate::windows_ffi::main_window_handle(),
+                )
+                .map_err(|e| e.user_message())?;
+            }
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
         let _ = reason;
         Ok(())
     }
@@ -677,6 +800,7 @@ impl AccountClient {
         let dir_body: Value = self
             .http
             .get(devices_url)
+            .header(WINDOWS_PLATFORM_CAPABILITY_HEADER, "1")
             .bearer_auth(owner_token)
             .send()
             .await
@@ -1129,7 +1253,8 @@ impl AccountClient {
             .await?;
 
         if enabled {
-            let status_raw = crate::host_ipc::call_hostd(json!({ "op": "status" }))?;
+            let status_raw =
+                crate::host_ipc::call_hostd_in_dir(&self.data_dir, json!({ "op": "status" }))?;
             let status: Value = serde_json::from_str(&status_raw).map_err(|e| e.to_string())?;
             let host_pubkey_b64 = status["host_pubkey_b64"]
                 .as_str()
@@ -1151,7 +1276,7 @@ impl AccountClient {
                             controller_id.public_key_bytes(),
                         ),
                         host_pubkey_b64: Some(host_pubkey_b64.clone()),
-                        platform: DevicePlatform::MacOs,
+                        platform: current_platform(),
                         capabilities: DeviceCapabilities {
                             can_be_controlled: true,
                             can_control: true,
@@ -1673,7 +1798,10 @@ async fn run_directory_stream_loop(
 
         let ws_res = tokio::select! {
             _ = wait_stream_stopped(&mut stop_rx) => break,
-            res = tokio_tungstenite::connect_async(&state.signal_url) => res,
+            res = async {
+                let request = windows_capable_ws_request(&state.signal_url)?;
+                tokio_tungstenite::connect_async(request).await
+            } => res,
         };
         let Ok((ws, _)) = ws_res else {
             let _ = event_tx
@@ -1905,5 +2033,111 @@ async fn run_directory_stream_loop(
             _ = wait_stream_stopped(&mut stop_rx) => break,
             _ = tokio::time::sleep(Duration::from_secs(2)) => {}
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const CHILD_DIR_ENV: &str = "OPENUU_TEST_ACCOUNT_STATE_CHILD_DIR";
+    const CHILD_GO_ENV: &str = "OPENUU_TEST_ACCOUNT_STATE_CHILD_GO";
+    const ROUNDS: usize = 40;
+
+    fn sample_state() -> AccountStateDisk {
+        AccountStateDisk {
+            owner_id: "owner".to_string(),
+            owner_short_id: "owner".to_string(),
+            owner_pubkey_b64: String::new(),
+            display_name: "test".to_string(),
+            device_id: "device".to_string(),
+            signal_url: "ws://127.0.0.1:1/".to_string(),
+            cert_version: 1,
+            device_cert_json: "{}".to_string(),
+            sharing_enabled: false,
+            can_be_controlled: false,
+            host_pubkey_b64: None,
+            max_revocation_seq: 0,
+            cached_devices: Vec::new(),
+            revoked_device_ids: Vec::new(),
+        }
+    }
+
+    /// Bump the revocation sequence `rounds` times, one read-modify-write per
+    /// round.
+    fn bump_revocation_seq(data_dir: &Path, rounds: usize) {
+        for _ in 0..rounds {
+            update_existing_account_state(data_dir, |state| {
+                state.max_revocation_seq += 1;
+            })
+            .unwrap();
+        }
+    }
+
+    /// Two openuu processes that update the account state at the same time
+    /// must not lose each other's revocation updates: the read-modify-write
+    /// runs under a cross-process lock, so every increment survives.
+    #[test]
+    fn two_processes_do_not_lose_revocation_updates() {
+        // Child mode: wait for the start signal, then bump the sequence.
+        if let Ok(child_dir) = std::env::var(CHILD_DIR_ENV) {
+            let go = std::env::var(CHILD_GO_ENV).unwrap();
+            for _ in 0..600 {
+                if Path::new(&go).exists() {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            bump_revocation_seq(Path::new(&child_dir), ROUNDS);
+            return;
+        }
+
+        let dir = std::env::temp_dir().join(format!(
+            "openuu-account-state-race-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        save_account_state(&dir, &sample_state()).unwrap();
+
+        let go_path = dir.join("go");
+        let exe = std::env::current_exe().unwrap();
+        let mut child = std::process::Command::new(exe)
+            .arg("--exact")
+            .arg("account_client::tests::two_processes_do_not_lose_revocation_updates")
+            .env(CHILD_DIR_ENV, &dir)
+            .env(CHILD_GO_ENV, &go_path)
+            .spawn()
+            .unwrap();
+        // Release both processes at the same time.
+        std::fs::write(&go_path, b"go").unwrap();
+
+        bump_revocation_seq(&dir, ROUNDS);
+        let status = child.wait().unwrap();
+        assert!(status.success(), "the child process must succeed");
+
+        let state = load_account_state(&dir).unwrap().unwrap();
+        assert_eq!(
+            state.max_revocation_seq,
+            (ROUNDS as u64) * 2,
+            "a concurrent update must not be lost"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A plain read of a data directory that does not exist must not create
+    /// it, and must not create an account.
+    #[test]
+    fn reading_a_missing_account_does_not_create_it() {
+        let dir = std::env::temp_dir().join(format!(
+            "openuu-account-state-missing-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(load_account_state(&dir).unwrap().is_none());
+        assert!(!dir.exists(), "a plain read must not create the data dir");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

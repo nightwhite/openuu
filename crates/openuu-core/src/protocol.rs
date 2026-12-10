@@ -6,6 +6,8 @@ pub const MAX_CONTROL_FRAME_BYTES: usize = 65_536;
 pub const MAX_POINTER_FRAME_BYTES: usize = 256;
 pub const MAX_WHEEL_DELTA: f64 = 10_000.0;
 pub const MAX_MAC_KEY_CODE: u16 = 0xFF;
+pub const MAX_APP_ID_BYTES: usize = 255;
+pub const WINDOWS_PLATFORM_CAPABILITY_HEADER: &str = "x-openuu-windows-platform";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -14,6 +16,7 @@ pub enum DevicePlatform {
     IpadOs,
     Android,
     MacOs,
+    Windows,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -54,6 +57,14 @@ pub struct WindowSummary {
     pub app_name: String,
     pub title: String,
     pub is_on_virtual_display: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AppSummary {
+    #[serde(alias = "appId")]
+    pub app_id: String,
+    pub name: String,
+    pub running: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -194,6 +205,31 @@ pub enum ControlMessage {
     },
     WindowList {
         windows: Vec<WindowSummary>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        error: Option<String>,
+    },
+    RequestWindows,
+    RequestApps {
+        request_id: u64,
+    },
+    AppList {
+        request_id: u64,
+        apps: Vec<AppSummary>,
+        done: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        error: Option<String>,
+    },
+    LaunchApp {
+        request_id: u64,
+        app_id: String,
+    },
+    AppLaunchResult {
+        request_id: u64,
+        app_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pid: Option<i32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        error: Option<String>,
     },
     SwitchWindow {
         window_id: u32,
@@ -254,10 +290,16 @@ pub enum ProtocolError {
     InvalidWheelDelta,
     #[error("key code outside valid macOS virtual key range")]
     InvalidKeyCode,
+    #[error("application identifier is empty, too long, or contains control characters")]
+    InvalidAppId,
 }
 
 fn is_valid_unit_coord(v: f64) -> bool {
     v.is_finite() && (0.0..=1.0).contains(&v)
+}
+
+pub fn is_valid_app_id(app_id: &str) -> bool {
+    !app_id.is_empty() && app_id.len() <= MAX_APP_ID_BYTES && !app_id.chars().any(char::is_control)
 }
 
 impl ControlMessage {
@@ -284,6 +326,9 @@ impl ControlMessage {
             }
             Self::KeyEvent { key_code, .. } if *key_code > MAX_MAC_KEY_CODE => {
                 return Err(ProtocolError::InvalidKeyCode);
+            }
+            Self::LaunchApp { app_id, .. } if !is_valid_app_id(app_id) => {
+                return Err(ProtocolError::InvalidAppId);
             }
             _ => {}
         }
@@ -324,6 +369,53 @@ mod tests {
     use super::*;
 
     #[test]
+    fn application_catalog_messages_roundtrip_and_reject_invalid_ids() {
+        let bridge_app: AppSummary = serde_json::from_str(
+            r#"{"appId":"org.example.Editor","name":"Editor","running":false}"#,
+        )
+        .unwrap();
+        let messages = [
+            ControlMessage::RequestWindows,
+            ControlMessage::RequestApps { request_id: 3 },
+            ControlMessage::AppList {
+                request_id: 3,
+                apps: vec![bridge_app],
+                done: true,
+                error: None,
+            },
+            ControlMessage::LaunchApp {
+                request_id: 4,
+                app_id: "org.example.Editor".into(),
+            },
+            ControlMessage::AppLaunchResult {
+                request_id: 4,
+                app_id: "org.example.Editor".into(),
+                pid: Some(500),
+                error: None,
+            },
+        ];
+        for message in messages {
+            let bytes = serde_json::to_vec(&message).unwrap();
+            assert_eq!(ControlMessage::decode_checked(&bytes).unwrap(), message);
+        }
+        for app_id in [
+            String::new(),
+            "x".repeat(MAX_APP_ID_BYTES + 1),
+            "bad\napp".into(),
+        ] {
+            let bytes = serde_json::to_vec(&ControlMessage::LaunchApp {
+                request_id: 5,
+                app_id,
+            })
+            .unwrap();
+            assert_eq!(
+                ControlMessage::decode_checked(&bytes),
+                Err(ProtocolError::InvalidAppId)
+            );
+        }
+    }
+
+    #[test]
     fn roundtrips_signal_and_control_messages() {
         let sig = SignalMessage::Offer {
             host_id: "mac-studio".into(),
@@ -357,6 +449,7 @@ mod tests {
                 title: "Docs".into(),
                 is_on_virtual_display: true,
             }],
+            error: None,
         };
         let encoded_list = serde_json::to_vec(&list).unwrap();
         assert_eq!(ControlMessage::decode_checked(&encoded_list).unwrap(), list);
@@ -385,6 +478,40 @@ mod tests {
             serde_json::from_slice::<SignalMessage>(&encoded_ch).unwrap(),
             challenge
         );
+    }
+
+    #[test]
+    fn window_list_error_field_roundtrips_and_stays_wire_compatible() {
+        let with_error = ControlMessage::WindowList {
+            windows: vec![WindowSummary {
+                window_id: 7,
+                pid: 321,
+                app_name: "Finder".into(),
+                title: "Home".into(),
+                is_on_virtual_display: false,
+            }],
+            error: Some("无法获取窗口列表".into()),
+        };
+        let bytes = serde_json::to_vec(&with_error).unwrap();
+        assert_eq!(ControlMessage::decode_checked(&bytes).unwrap(), with_error);
+
+        // A frame from an old sender without the field decodes with no error.
+        let legacy = br#"{"type":"window_list","windows":[]}"#;
+        assert_eq!(
+            ControlMessage::decode_checked(legacy).unwrap(),
+            ControlMessage::WindowList {
+                windows: Vec::new(),
+                error: None,
+            }
+        );
+
+        // A successful frame omits the key entirely on the wire.
+        let success = serde_json::to_string(&ControlMessage::WindowList {
+            windows: Vec::new(),
+            error: None,
+        })
+        .unwrap();
+        assert!(!success.contains("error"));
     }
 
     #[test]

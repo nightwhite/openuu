@@ -23,6 +23,42 @@ pub fn default_data_dir_in(home: &Path) -> PathBuf {
     home.join("Library/Application Support/openuu")
 }
 
+/// The shared host and controller data directory for this platform.
+pub fn default_data_dir() -> PathBuf {
+    if let Some(path) = crate::env::env_var_os("OPENUU_DATA_DIR") {
+        return PathBuf::from(path);
+    }
+    #[cfg(windows)]
+    {
+        windows_data_dir(
+            std::env::var_os("LOCALAPPDATA"),
+            std::env::var_os("USERPROFILE"),
+        )
+        .expect("LOCALAPPDATA or USERPROFILE is required to locate the Windows data directory")
+    }
+    #[cfg(not(windows))]
+    {
+        std::env::var_os("HOME")
+            .map(|home| default_data_dir_in(&PathBuf::from(home)))
+            .unwrap_or_else(|| PathBuf::from("./openuu-data"))
+    }
+}
+
+#[cfg(any(windows, test))]
+fn windows_data_dir(
+    local: Option<std::ffi::OsString>,
+    profile: Option<std::ffi::OsString>,
+) -> Option<PathBuf> {
+    local
+        .filter(|path| !path.is_empty())
+        .map(|path| PathBuf::from(path).join("openuu"))
+        .or_else(|| {
+            profile
+                .filter(|path| !path.is_empty())
+                .map(|path| PathBuf::from(path).join("AppData/Local/openuu"))
+        })
+}
+
 /// Account-owned files that sign-out deletes. When wiping local state these
 /// must be removed from BOTH the current and the legacy directory — the
 /// migration copies rather than moves, so pre-rename installs can still hold
@@ -34,27 +70,62 @@ pub const CONTROLLER_SEED_FILE: &str = "controller_ed25519.seed";
 /// Wipe the account-owned files in one directory, zeroing secret seeds before
 /// unlinking. Mirrors the wipe logic in the nsh extension so both directories
 /// are cleaned identically.
+///
+/// The files are wiped under their cross-process locks, so another openuu
+/// process cannot re-create one of them between two wipes. The lock files
+/// themselves are persistent and are never removed.
 pub fn wipe_account_files_in(dir: &Path) {
-    for name in [ACCOUNT_STATE_FILE, MASTER_SEED_FILE, CONTROLLER_SEED_FILE] {
-        let p = dir.join(name);
-        if p.exists() {
-            if name.ends_with(".seed") {
-                let _ = std::fs::write(&p, [0u8; 32]);
+    if !dir.is_dir() {
+        return;
+    }
+    let names = [ACCOUNT_STATE_FILE, MASTER_SEED_FILE, CONTROLLER_SEED_FILE];
+    // Take every lock first, in a fixed order, so the whole wipe is one
+    // indivisible step for the other processes that share this directory.
+    let mut locks = Vec::new();
+    for name in names {
+        let path = dir.join(name);
+        match crate::file_lock::FileLock::acquire_with_timeout(
+            &crate::file_lock::lock_path_for(&path),
+            std::time::Duration::from_secs(5),
+        ) {
+            Ok(lock) => locks.push(Some(lock)),
+            Err(e) => {
+                eprintln!(
+                    "openuu: could not lock {} before wiping it: {e}",
+                    path.display()
+                );
+                locks.push(None);
             }
-            let _ = std::fs::remove_file(&p);
         }
     }
+    for (name, _lock) in names.iter().zip(locks.iter()) {
+        let p = dir.join(name);
+        if !p.exists() {
+            continue;
+        }
+        if name.ends_with(".seed") {
+            // Overwrite the secret before unlinking it. On Windows the file
+            // holds a protected blob rather than the raw seed, and this
+            // truncates it; either way nothing readable is left behind.
+            let _ = std::fs::write(&p, [0u8; 32]);
+        }
+        let _ = std::fs::remove_file(&p);
+    }
+    drop(locks);
 }
 
-/// Wipe account files from the current data dir AND the legacy pre-rename dir.
-/// The legacy copy is only wiped when it exists and a migration marker is
-/// present or the directory is the genuine pre-rename layout — i.e. whenever
-/// the user actually migrated from it; a never-migrated fresh install has no
-/// legacy directory at all.
+/// Wipe the active account and, for the default data directory only, the
+/// legacy copy that can be migrated into it. A custom data directory is an
+/// independent account and must not erase the user's default legacy data.
 pub fn wipe_account_files_everywhere(data_dir: &Path) {
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    wipe_account_files_for_home(data_dir, home.as_deref());
+}
+
+fn wipe_account_files_for_home(data_dir: &Path, home: Option<&Path>) {
     wipe_account_files_in(data_dir);
-    if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
-        let legacy = legacy_data_dir(&home);
+    if let Some(home) = home.filter(|home| data_dir == default_data_dir_in(home)) {
+        let legacy = legacy_data_dir(home);
         if legacy.is_dir() {
             wipe_account_files_in(&legacy);
         }
@@ -170,6 +241,50 @@ pub fn migrate_legacy_data_dir(data_dir: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wiping_a_custom_account_does_not_touch_the_default_legacy_account() {
+        let home = std::env::temp_dir().join(format!(
+            "openuu-wipe-test-{}-{}",
+            std::process::id(),
+            rand::random::<u64>()
+        ));
+        let legacy = legacy_data_dir(&home);
+        let custom = home.join("custom-account");
+        std::fs::create_dir_all(&legacy).unwrap();
+        std::fs::create_dir_all(&custom).unwrap();
+        std::fs::write(legacy.join(ACCOUNT_STATE_FILE), b"legacy").unwrap();
+        std::fs::write(custom.join(ACCOUNT_STATE_FILE), b"custom").unwrap();
+
+        wipe_account_files_for_home(&custom, Some(&home));
+        assert!(!custom.join(ACCOUNT_STATE_FILE).exists());
+        assert_eq!(
+            std::fs::read(legacy.join(ACCOUNT_STATE_FILE)).unwrap(),
+            b"legacy"
+        );
+
+        let default = default_data_dir_in(&home);
+        std::fs::create_dir_all(&default).unwrap();
+        std::fs::write(default.join(ACCOUNT_STATE_FILE), b"default").unwrap();
+        wipe_account_files_for_home(&default, Some(&home));
+        assert!(!default.join(ACCOUNT_STATE_FILE).exists());
+        assert!(!legacy.join(ACCOUNT_STATE_FILE).exists());
+        std::fs::remove_dir_all(&home).unwrap();
+    }
+
+    #[test]
+    fn windows_data_dir_uses_the_user_profile_when_local_appdata_is_missing() {
+        let profile = Some(std::ffi::OsString::from("profile"));
+        assert_eq!(
+            windows_data_dir(Some("local".into()), profile.clone()),
+            Some(PathBuf::from("local/openuu"))
+        );
+        assert_eq!(
+            windows_data_dir(Some("".into()), profile),
+            Some(PathBuf::from("profile/AppData/Local/openuu"))
+        );
+        assert_eq!(windows_data_dir(None, None), None);
+    }
 
     #[test]
     fn copy_missing_entries_skips_sockets_and_merges_subdirs() {

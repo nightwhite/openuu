@@ -256,8 +256,12 @@ step_ui_verify() {
 }
 
 step_swift_macos_unit() {
-  swift test --package-path "$ROOT_DIR/bridges/macos-host" -j "${OPENUU_SWIFT_JOBS:-8}"
-  swift test --package-path "$ROOT_DIR/apps/macos" -j "${OPENUU_SWIFT_JOBS:-8}"
+  # Both packages use Swift Testing only. Skip SwiftPM's empty XCTest runner and
+  # fail with process samples instead of waiting for the job's two-hour limit.
+  python3 "$ROOT_DIR/scripts/lib/run_with_timeout.py" "${OPENUU_SWIFT_TEST_TIMEOUT:-300}" \
+    swift test --package-path "$ROOT_DIR/bridges/macos-host" -j "${OPENUU_SWIFT_JOBS:-8}" --disable-xctest
+  python3 "$ROOT_DIR/scripts/lib/run_with_timeout.py" "${OPENUU_SWIFT_TEST_TIMEOUT:-300}" \
+    swift test --package-path "$ROOT_DIR/apps/macos" -j "${OPENUU_SWIFT_JOBS:-8}" --disable-xctest
 }
 
 step_swift_ios_unit() {

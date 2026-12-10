@@ -9,4 +9,7 @@ guard let cmd = HelperCommand.parse(arguments: args) else {
 }
 
 let rc = DisplayModeNative.apply(cmd)
+if rc != 0 {
+    NSLog("openuu-helper: display mode change failed with code \(rc)")
+}
 exit(rc)

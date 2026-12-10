@@ -12,13 +12,7 @@ use openuu_hostd::{HostDaemon, HostDaemonConfig};
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
-    let data_dir = env_var_os("OPENUU_DATA_DIR")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| {
-            std::env::var_os("HOME")
-                .map(|h| openuu_core::migration::default_data_dir_in(&PathBuf::from(h)))
-                .unwrap_or_else(|| PathBuf::from("./openuu-data"))
-        });
+    let data_dir = openuu_core::migration::default_data_dir();
     // One-time migration: pre-rename installs kept host identity, account
     // binding and the daemon ledger under the RSDesk data directory. The
     // migration lives in openuu-core so the nsh extension performs the exact
@@ -70,11 +64,16 @@ async fn main() -> anyhow::Result<()> {
     let identity = load_or_create_host_identity(&data_dir)?;
 
     let force_legacy_env = openuu_core::env::env_flag("OPENUU_FORCE_LEGACY_ENV");
+    let (default_id, default_name) = if cfg!(windows) {
+        ("windows-local", "My Windows PC")
+    } else {
+        ("mac-local", "My Mac")
+    };
     let mut config = HostDaemonConfig {
         data_dir: data_dir.clone(),
         signal_url: env_var("OPENUU_SERVER_URL").unwrap_or_else(|| "ws://127.0.0.1:8443/ws".into()),
-        host_id: env_var("OPENUU_HOST_ID").unwrap_or_else(|| "mac-local".into()),
-        host_name: env_var("OPENUU_HOST_NAME").unwrap_or_else(|| "My Mac".into()),
+        host_id: env_var("OPENUU_HOST_ID").unwrap_or_else(|| default_id.into()),
+        host_name: env_var("OPENUU_HOST_NAME").unwrap_or_else(|| default_name.into()),
         bridge_bin: bridge_bin.clone(),
         helper_bin: helper_bin.clone(),
     };

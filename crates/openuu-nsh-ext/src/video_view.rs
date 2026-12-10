@@ -1,7 +1,7 @@
 #![cfg(target_os = "macos")]
 
 use std::collections::HashMap;
-use std::ffi::c_void;
+use std::ffi::{c_char, c_void};
 use std::rc::Rc;
 use std::sync::{Mutex, OnceLock};
 
@@ -11,13 +11,87 @@ use nsh_platform_macos::{
 };
 
 use crate::mac_ffi;
+use crate::view_input::{self, ViewInputEvent};
 
 const NAME: &str = "openuu.video";
+
+/// Native event kinds shared with the Swift side.
+const KIND_POINTER_MOVE: u32 = 1;
+const KIND_BUTTON: u32 = 2;
+const KIND_WHEEL: u32 = 3;
+const KIND_KEY: u32 = 4;
 
 static VIDEO_HANDLES: OnceLock<Mutex<HashMap<String, usize>>> = OnceLock::new();
 
 fn handles_map() -> &'static Mutex<HashMap<String, usize>> {
     VIDEO_HANDLES.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Receives one native pointer/button/wheel/key event and routes it to the
+/// session that owns the view's stream.
+extern "C" fn on_native_input(
+    kind: u32,
+    x: f64,
+    y: f64,
+    dx: f64,
+    dy: f64,
+    button: u32,
+    down: u32,
+    precise: u32,
+    key_code: u16,
+    modifiers: u64,
+    user_data: *mut c_void,
+) {
+    let Some(stream_id) = view_input::stream_for_handle(user_data as usize) else {
+        return;
+    };
+    let event = match kind {
+        KIND_POINTER_MOVE => ViewInputEvent::PointerMove { x, y },
+        KIND_BUTTON => ViewInputEvent::Button {
+            x,
+            y,
+            button: if button == 1 {
+                "right".into()
+            } else {
+                "left".into()
+            },
+            down: down != 0,
+        },
+        KIND_WHEEL => ViewInputEvent::Wheel {
+            dx,
+            dy,
+            precise: precise != 0,
+        },
+        KIND_KEY => ViewInputEvent::Key {
+            key_code,
+            modifiers,
+            down: down != 0,
+        },
+        _ => return,
+    };
+    view_input::publish(&stream_id, event);
+}
+
+/// Receives one composed text event (IME commit) from the native view.
+extern "C" fn on_native_text(text: *const c_char, len: usize, user_data: *mut c_void) {
+    if text.is_null() || len == 0 {
+        return;
+    }
+    let Some(stream_id) = view_input::stream_for_handle(user_data as usize) else {
+        return;
+    };
+    // SAFETY: the native side passes a live UTF-8 buffer of `len` bytes; the
+    // bytes are copied out before the call returns.
+    let bytes = unsafe { std::slice::from_raw_parts(text as *const u8, len) };
+    let Ok(decoded) = std::str::from_utf8(bytes) else {
+        return;
+    };
+    view_input::publish(
+        &stream_id,
+        ViewInputEvent::Text {
+            text: decoded.to_string(),
+        },
+    );
 }
 
 pub fn push_annex_b_frame(stream_id: &str, annex_b: &[u8], pts_us: i64) {
@@ -41,6 +115,8 @@ struct OpenuuVideoView {
     native_handle: *mut c_void,
     view: Retained<NSView>,
     stream_id: String,
+    /// Stable handle that carries this view's stream id to the native side.
+    input_handle: usize,
 }
 
 impl Drop for OpenuuVideoView {
@@ -51,6 +127,19 @@ impl Drop for OpenuuVideoView {
                 map.remove(&self.stream_id);
             }
         }
+        // Detach the native input handler before the view disappears so a late
+        // event cannot reach a released handle.
+        // SAFETY: the native handle is live until `openuu_mac_video_view_destroy`
+        // below, and the call only detaches the callbacks.
+        unsafe {
+            mac_ffi::openuu_mac_video_view_set_input_handler(
+                self.native_handle,
+                None,
+                None,
+                std::ptr::null_mut(),
+            );
+        }
+        view_input::release_handle(self.input_handle);
         unsafe {
             mac_ffi::openuu_mac_video_view_destroy(self.native_handle);
         }
@@ -74,10 +163,12 @@ impl NativeComponent for OpenuuVideoView {
             {
                 map.remove(&self.stream_id);
             }
-            self.stream_id = next_id;
+            self.stream_id = next_id.clone();
             if !self.stream_id.is_empty() {
                 map.insert(self.stream_id.clone(), self.native_handle as usize);
             }
+            drop(map);
+            view_input::bind_handle(self.input_handle, &next_id);
         }
     }
 }
@@ -94,10 +185,22 @@ pub(crate) fn register(components: &nsh_platform_macos::Components) {
             let raw_view = unsafe { mac_ffi::openuu_mac_video_view_get_nsview(native_handle) };
             let view = unsafe { Retained::retain(raw_view as *mut NSView) }
                 .expect("valid NativeH264DisplayView NSView");
+            let input_handle = view_input::allocate_handle();
+            // SAFETY: the native handle is live, and the callbacks are plain
+            // `extern "C"` functions that outlive the view.
+            unsafe {
+                mac_ffi::openuu_mac_video_view_set_input_handler(
+                    native_handle,
+                    Some(on_native_input),
+                    Some(on_native_text),
+                    input_handle as *mut c_void,
+                );
+            }
             Box::new(OpenuuVideoView {
                 native_handle,
                 view,
                 stream_id: String::new(),
+                input_handle,
             })
         }),
     );

@@ -11,9 +11,9 @@ on:
     branches: [main]
   pull_request:
     branches: [main]
-    # 'labeled' is the opt-in for the hosted platform matrix: the macOS and iOS
-    # jobs below run only for pull requests that carry the ci-platform
-    # label, so the label needs its own event to trigger a run.
+    # 'labeled' is the opt-in for the hosted platform matrix: the macOS, iOS,
+    # and Windows jobs below run only for pull requests that carry the
+    # ci-platform label, so the label needs its own event to trigger a run.
     types: [opened, synchronize, reopened, labeled, unlabeled]
   workflow_dispatch:
 
@@ -150,7 +150,10 @@ jobs:
         && github.event.pull_request.head.repo.full_name == github.repository
         && contains(github.event.pull_request.labels.*.name, 'ci-platform'))
       || github.event_name == 'workflow_dispatch'
-    runs-on: macos-15
+    runs-on: macos-26
+    # Xcode 26.6 matches the local Swift toolchain. Post-build silence alone
+    # did not identify the failing phase; the watchdog traced one hang to a
+    # codesign pipe wait inside apps/macos tests, fixed in RemoteAppBundleManager.
     # The first run of a pull request builds the Rust workspace, the NSH and
     # the Swift packages from scratch: the caches of a pull request are
     # invisible to the next one. Measured on 2026-12-09, such a run was still
@@ -158,10 +161,8 @@ jobs:
     timeout-minutes: 120
     env:
       RUSTFLAGS: "-C debuginfo=0"
-      # macos-15 is 3 vCPUs with 7 GB: a full-width cold build starves the
-      # runner agent until the job is reaped as cancelled. Two parallel cargo
-      # jobs keep the peak inside memory; warm runs do not pay for it, because
-      # they compile little.
+      # Full-width cold builds can starve the runner agent. Two parallel cargo
+      # jobs keep the peak inside memory; warm runs compile little.
       CARGO_BUILD_JOBS: "2"
       OPENUU_SWIFT_JOBS: "2"
     steps:
@@ -201,7 +202,7 @@ jobs:
           path: |
             bridges/macos-host/.build
             apps/macos/.build
-          key: ${{ runner.os }}-swiftpm-${{ hashFiles('bridges/macos-host/Package.swift', 'apps/macos/Package.swift') }}
+          key: ${{ runner.os }}-swiftpm-xcode26.6-${{ hashFiles('bridges/macos-host/Package.swift', 'apps/macos/Package.swift') }}
 
       - name: Install UI dependencies
         run: npm ci --prefix ui
@@ -443,8 +444,34 @@ jobs:
       - name: Build NativeShell iOS runtime
         run: bash apps/ios/scripts/build-nativeshell.sh
 
+  windows-catalog:
+    needs: [rust-core, ui-and-nsh-ext]
+    # Same label gate as macos-app and ios-app: the hosted runner minutes are
+    # billed.
+    if: |
+      (github.event_name == 'pull_request'
+        && github.event.pull_request.head.repo.full_name == github.repository
+        && contains(github.event.pull_request.labels.*.name, 'ci-platform'))
+      || github.event_name == 'workflow_dispatch'
+    runs-on: windows-latest
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: true
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Test Windows application and window bridge
+        run: cargo test --manifest-path bridges/windows-host/Cargo.toml --locked
+      - name: Test Windows capture state and output format
+        run: cargo test --manifest-path bridges/windows-host/captures/Cargo.toml --locked
+      - name: Check the Windows native extension on its real target
+        # The extension carries the Windows Hello and named-pipe client code,
+        # which no other job compiles: the other jobs build it for Linux or
+        # macOS, where those modules are compiled out.
+        run: cargo check --manifest-path crates/openuu-nsh-ext/Cargo.toml --locked --lib
+
   ci-gate:
-    needs: [rust-core, ui-and-nsh-ext, signal-container, macos-app, ios-app, android-app]
+    needs: [rust-core, ui-and-nsh-ext, signal-container, macos-app, ios-app, android-app, windows-catalog]
     if: always()
     runs-on: ubuntu-24.04
     steps:
@@ -512,6 +539,7 @@ jobs:
             echo "| macos-app | ${{ needs.macos-app.result }} |"
             echo "| ios-app | ${{ needs.ios-app.result }} |"
             echo "| android-app | ${{ needs.android-app.result }} |"
+            echo "| windows-catalog | ${{ needs.windows-catalog.result }} |"
           } >> "$GITHUB_STEP_SUMMARY"
 
           # A labelled pull request has to be validated by the platform matrix.
@@ -520,7 +548,8 @@ jobs:
           if [[ "${{ github.event_name }}" == "pull_request" && "${{ contains(github.event.pull_request.labels.*.name, 'ci-platform') }}" == "true" ]]; then
             for r in \
               "${{ needs.macos-app.result }}" \
-              "${{ needs.ios-app.result }}"; do
+              "${{ needs.ios-app.result }}" \
+              "${{ needs.windows-catalog.result }}"; do
               if [[ "$r" != "success" ]]; then
                 echo "The pull request carries ci-platform, but the platform matrix did not succeed (result=$r)" >&2
                 exit 1
@@ -528,7 +557,7 @@ jobs:
             done
           fi
 
-          # macOS and iOS platform jobs are skipped on main pushes and unlabelled PRs by design;
+          # macOS, iOS, and Windows platform jobs are skipped on main pushes and unlabelled PRs by design;
           # only actual failures or cancellations fail the gate.
           for r in \
             "${{ needs.rust-core.result }}" \
@@ -536,7 +565,8 @@ jobs:
             "${{ needs.signal-container.result }}" \
             "${{ needs.macos-app.result }}" \
             "${{ needs.ios-app.result }}" \
-            "${{ needs.android-app.result }}"; do
+            "${{ needs.android-app.result }}" \
+            "${{ needs.windows-catalog.result }}"; do
             if [[ "$r" != "success" && "$r" != "skipped" ]]; then
               echo "Upstream CI job failed or cancelled (result=$r)" >&2
               exit 1

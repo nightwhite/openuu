@@ -16,6 +16,7 @@ export const accountState = signal<AccountState | null>(null);
 export const devices = signal<AccountDevice[]>([]);
 export const selectedDeviceId = signal<string | null>(null);
 export const syncStatus = signal<"synced" | "reconnecting" | "auth_required" | "offline">("offline");
+export const directorySnapshotReady = signal<boolean>(false);
 export const serverInfo = signal<ServerInfo | null>(null);
 export const passkeyCapability = signal<PasskeyCapability>({
   supported: false,
@@ -50,7 +51,7 @@ function sortDevices(list: AccountDevice[]): AccountDevice[] {
 }
 
 export function isComputerDevice(d: AccountDevice): boolean {
-  return d.platform === "mac_os" || d.canBeControlled;
+  return d.platform === "mac_os" || d.platform === "windows" || d.canBeControlled;
 }
 
 export function computerDevices(): AccountDevice[] {
@@ -89,6 +90,7 @@ function ensureValidSelection(list: AccountDevice[]): void {
 export function handleDirectoryEvent(ev: AccountDirectoryEvent): void {
   if (!ev || typeof ev.type !== "string") return;
   if (ev.type === "snapshot") {
+    directorySnapshotReady.set(false);
     devices.set(Array.isArray(ev.devices) ? ev.devices : []);
     ensureValidSelection(devices());
     syncStatus.set("synced");
@@ -100,6 +102,7 @@ export function handleDirectoryEvent(ev: AccountDirectoryEvent): void {
         cachedDevices: devices(),
       });
     }
+    directorySnapshotReady.set(true);
   } else if (ev.type === "presence") {
     devices.set(
       devices().map((d) =>
@@ -137,6 +140,7 @@ export function handleDirectoryEvent(ev: AccountDirectoryEvent): void {
       });
     }
   } else if (ev.type === "revoked_self") {
+    directorySnapshotReady.set(false);
     if (stopDirectoryStream) {
       stopDirectoryStream();
       stopDirectoryStream = null;
@@ -154,6 +158,7 @@ export function handleDirectoryEvent(ev: AccountDirectoryEvent): void {
     authNotice.set("此设备已被移除授权，本地访问密钥已清除，请重新登录。");
     screen.set("auth");
   } else if (ev.type === "connection_state") {
+    if (ev.state !== "connected") directorySnapshotReady.set(false);
     syncStatus.set(
       ev.state === "connected"
         ? "synced"
@@ -165,6 +170,7 @@ export function handleDirectoryEvent(ev: AccountDirectoryEvent): void {
 }
 
 function startStream(): void {
+  directorySnapshotReady.set(false);
   if (stopDirectoryStream) {
     stopDirectoryStream();
   }
@@ -643,6 +649,7 @@ export async function signOutCurrentDevice(): Promise<void> {
     }
     throw err;
   }
+  directorySnapshotReady.set(false);
   accountState.set(null);
   devices.set([]);
   selectedDeviceId.set(null);

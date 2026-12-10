@@ -224,6 +224,75 @@ public func openuu_mac_video_view_destroy(_ ptr: UnsafeMutableRawPointer?) {
     NativeBoxRegistry.shared.removeVideo(ptr)
 }
 
+/// Callback for one pointer/button/wheel/key event captured by a native video
+/// view. The kind selects which of the scalar fields carry meaning:
+/// 1 = move, 2 = button, 3 = wheel, 4 = key.
+public typealias OpenuuVideoInputCallback = @convention(c) (
+    UInt32, Double, Double, Double, Double, UInt32, UInt32, UInt32, UInt16, UInt64,
+    UnsafeMutableRawPointer?
+) -> Void
+
+/// Callback for one composed text event (IME commit). The text is UTF-8 and is
+/// not NUL terminated.
+public typealias OpenuuVideoTextCallback = @convention(c) (
+    UnsafePointer<CChar>?, Int, UnsafeMutableRawPointer?
+) -> Void
+
+/// True when this process runs as a resident remote-application bundle.
+///
+/// Only such a window owns the remote application, so only there does the
+/// user's pointer and keyboard activity belong to the remote side. The main
+/// openuu window keeps its existing on-screen pointer controls.
+private var isRemoteApplicationBundle: Bool {
+    Bundle.main.object(forInfoDictionaryKey: "OpenuuRemoteApp") != nil
+}
+
+@_cdecl("openuu_mac_video_view_set_input_handler")
+public func openuu_mac_video_view_set_input_handler(
+    _ ptr: UnsafeMutableRawPointer?,
+    _ input: OpenuuVideoInputCallback?,
+    _ text: OpenuuVideoTextCallback?,
+    _ userData: UnsafeMutableRawPointer?
+) {
+    guard let box = NativeBoxRegistry.shared.getVideo(ptr) else { return }
+    let ud = userData.map { Int(bitPattern: $0) } ?? 0
+    let userPointer = UnsafeMutableRawPointer(bitPattern: ud)
+    DispatchQueue.main.async {
+        MainActor.assumeIsolated {
+            guard let input, let text, isRemoteApplicationBundle else {
+                box.view.onInput = nil
+                box.view.onText = nil
+                return
+            }
+            box.view.onInput = { event in
+                switch event {
+                case .pointerMove(let x, let y):
+                    input(1, x, y, 0, 0, 0, 0, 0, 0, 0, userPointer)
+                case .button(let x, let y, let button, let down):
+                    input(2, x, y, 0, 0, button.rawValue, down ? 1 : 0, 0, 0, 0, userPointer)
+                case .wheel(let dx, let dy, let precise):
+                    input(3, 0, 0, dx, dy, 0, 0, precise ? 1 : 0, 0, 0, userPointer)
+                case .key(let keyCode, let modifiers, let down):
+                    input(4, 0, 0, 0, 0, 0, down ? 1 : 0, 0, keyCode, modifiers, userPointer)
+                }
+            }
+            box.view.onText = { value in
+                let bytes = Array(value.utf8)
+                bytes.withUnsafeBufferPointer { buffer in
+                    text(
+                        buffer.baseAddress.map {
+                            UnsafeRawPointer($0).assumingMemoryBound(to: CChar.self)
+                        },
+                        buffer.count,
+                        userPointer
+                    )
+                }
+            }
+            box.view.enableInputCapture()
+        }
+    }
+}
+
 @_cdecl("openuu_mac_audio_player_create")
 public func openuu_mac_audio_player_create() -> UnsafeMutableRawPointer? {
     guard let player = OpusAudioPlayer() else { return nil }
@@ -331,6 +400,78 @@ private func writeUtf8Output(_ text: String, into buf: UnsafeMutablePointer<CCha
     }
     buf[bytes.count] = 0
     return true
+}
+
+@_cdecl("openuu_mac_remote_app_target")
+public func openuu_mac_remote_app_target(
+    _ outBuf: UnsafeMutablePointer<CChar>?,
+    _ outCap: Int
+) -> Bool {
+    guard let raw = Bundle.main.object(forInfoDictionaryKey: "OpenuuRemoteApp") else {
+        return writeUtf8Output("null", into: outBuf, capacity: outCap)
+    }
+    guard let target = raw as? [String: String],
+          let hostId = target["hostId"], !hostId.isEmpty,
+          let appId = target["appId"], !appId.isEmpty,
+          let appName = target["appName"], !appName.isEmpty,
+          let data = try? JSONSerialization.data(withJSONObject: [
+              "hostId": hostId, "appId": appId, "appName": appName,
+          ]),
+          let json = String(data: data, encoding: .utf8) else {
+        return false
+    }
+    return writeUtf8Output(json, into: outBuf, capacity: outCap)
+}
+
+@_cdecl("openuu_mac_remote_app_open")
+public func openuu_mac_remote_app_open(
+    _ hostIdPtr: UnsafePointer<CChar>?,
+    _ appIdPtr: UnsafePointer<CChar>?,
+    _ appNamePtr: UnsafePointer<CChar>?,
+    _ errBuf: UnsafeMutablePointer<CChar>?,
+    _ errCap: Int
+) -> Bool {
+    guard let hostIdPtr, let appIdPtr, let appNamePtr,
+          let hostId = String(validatingCString: hostIdPtr),
+          let appId = String(validatingCString: appIdPtr),
+          let appName = String(validatingCString: appNamePtr) else {
+        writeErrorString("远程应用信息无效", into: errBuf, capacity: errCap)
+        return false
+    }
+    let identity = OpenuuRemoteAppIdentity(hostId: hostId, appId: appId, appName: appName)
+    do {
+        guard let applications = FileManager.default.urls(for: .applicationDirectory, in: .userDomainMask).first else {
+            throw RemoteAppBundleError.invalidDestinationRoot("无法找到用户应用程序目录")
+        }
+        let root = applications.appendingPathComponent("openuu Remote Apps", isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        let manager = RemoteAppBundleManager()
+        let bundleURL: URL
+        if try manager.installedMetadata(identity: identity, destinationRoot: root) != nil {
+            bundleURL = manager.unmanagedBundlePath(identity: identity, destinationRoot: root)
+        } else {
+            bundleURL = try manager.install(
+                identity: identity,
+                sourceBundleURL: Bundle.main.bundleURL,
+                destinationRoot: root
+            )
+        }
+        let result = runMainAsyncSync {
+            let configuration = NSWorkspace.OpenConfiguration()
+            configuration.activates = true
+            _ = try await NSWorkspace.shared.openApplication(at: bundleURL, configuration: configuration)
+            return true
+        }
+        switch result {
+        case .success:
+            return true
+        case .failure(let error):
+            throw error
+        }
+    } catch {
+        writeErrorString(error.localizedDescription, into: errBuf, capacity: errCap)
+        return false
+    }
 }
 
 private final class AsyncResultBox<T: Sendable>: @unchecked Sendable {

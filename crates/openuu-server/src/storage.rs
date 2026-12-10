@@ -97,6 +97,7 @@ fn platform_to_str(p: DevicePlatform) -> &'static str {
         DevicePlatform::IpadOs => "ipad_os",
         DevicePlatform::Android => "android",
         DevicePlatform::MacOs => "mac_os",
+        DevicePlatform::Windows => "windows",
     }
 }
 
@@ -106,6 +107,7 @@ fn platform_from_str(s: &str) -> Result<DevicePlatform> {
         "ipad_os" => Ok(DevicePlatform::IpadOs),
         "android" => Ok(DevicePlatform::Android),
         "mac_os" => Ok(DevicePlatform::MacOs),
+        "windows" => Ok(DevicePlatform::Windows),
         other => bail!("invalid platform in signal db: {other}"),
     }
 }
@@ -859,6 +861,41 @@ mod tests {
                 issued_at_unix: 1_733_280_000 + i64::from(cert_version),
             },
         )
+    }
+
+    #[tokio::test]
+    async fn windows_device_certificate_is_persisted_and_returned() {
+        let db = crate::testsupport::TestDatabase::new().await;
+        let store = db.storage();
+        let owner = MasterIdentity::generate();
+        let owner_id = OwnerId::from_owner_pubkey(&owner.public_key_bytes());
+        store
+            .upsert_account(&owner_id, &owner.public_key_bytes(), "Owner", 100)
+            .await
+            .unwrap();
+        let cert = DeviceCertificate::sign(
+            &owner,
+            DeviceCertParams {
+                cert_version: 1,
+                device_id: "dev_windows_1".into(),
+                device_pubkey: DeviceSubkeyVerifyingKey::Ed25519([3u8; 32]),
+                host_pubkey_b64: Some(STANDARD.encode([7u8; 32])),
+                platform: DevicePlatform::Windows,
+                capabilities: DeviceCapabilities {
+                    can_be_controlled: true,
+                    can_control: true,
+                },
+                issued_at_unix: 1_733_280_000,
+            },
+        );
+        store
+            .enroll_device(&owner_id, "Windows PC", &cert, 100)
+            .await
+            .unwrap();
+        let stored = store.get_device("dev_windows_1").await.unwrap().unwrap();
+        assert_eq!(stored.platform, DevicePlatform::Windows);
+        let decoded: DeviceCertificate = serde_json::from_str(&stored.device_cert_json).unwrap();
+        decoded.verify(&owner.public_key_bytes()).unwrap();
     }
 
     #[tokio::test]

@@ -11,7 +11,9 @@ use openuu_core::account::{
     RevocationEvent, sign_passkey_admin, sign_passkey_bind, webauthn_prf_eval_first,
 };
 use openuu_core::auth::{DeviceSubkeyVerifyingKey, HostIdentity, MasterIdentity};
-use openuu_core::protocol::{DeviceActor, DevicePlatform, SignalMessage};
+use openuu_core::protocol::{
+    DeviceActor, DevicePlatform, SignalMessage, WINDOWS_PLATFORM_CAPABILITY_HEADER,
+};
 use openuu_server::testsupport::TestDatabase;
 use openuu_server::webauthn::WebAuthnConfig;
 use openuu_server::{AppState, SignalConfig, build_router};
@@ -20,6 +22,7 @@ use serde_json::{Value, json};
 use sha2::{Digest as _, Sha256};
 use tokio::net::TcpListener;
 use tokio_tungstenite::tungstenite::Message;
+use tokio_tungstenite::tungstenite::client::IntoClientRequest as _;
 
 async fn spawn_account_server(
     webauthn: WebAuthnConfig,
@@ -171,6 +174,181 @@ fn build_attestation(rp_id: &str, cred_id: &[u8], cose_key: &[u8]) -> Vec<u8> {
     let mut out = Vec::new();
     ciborium::into_writer(&att, &mut out).unwrap();
     out
+}
+
+#[tokio::test]
+async fn directory_filters_windows_for_legacy_clients_without_losing_revocations() {
+    let (addr, _db) = spawn_account_server(WebAuthnConfig::default(), false).await;
+    let base = format!("http://{addr}");
+    let ws_url = format!("ws://{addr}/ws");
+    let http = reqwest::Client::new();
+    let owner = MasterIdentity::generate();
+    let (owner_token, _) = recovery_login(&http, &base, &owner, true).await;
+    let phone_key = SigningKey::generate(&mut rand::rngs::OsRng);
+    let host_key = HostIdentity::generate();
+    for (id, platform, host_pk) in [
+        ("compat-phone", DevicePlatform::Ios, None),
+        (
+            "compat-windows",
+            DevicePlatform::Windows,
+            Some(STANDARD.encode(host_key.public_key_bytes())),
+        ),
+        ("compat-revoked", DevicePlatform::Android, None),
+    ] {
+        let cert = DeviceCertificate::sign(
+            &owner,
+            DeviceCertParams {
+                cert_version: 1,
+                device_id: id.into(),
+                device_pubkey: DeviceSubkeyVerifyingKey::Ed25519(
+                    phone_key.verifying_key().to_bytes(),
+                ),
+                host_pubkey_b64: host_pk,
+                platform,
+                capabilities: DeviceCapabilities {
+                    can_be_controlled: platform == DevicePlatform::Windows,
+                    can_control: true,
+                },
+                issued_at_unix: 1_733_280_000,
+            },
+        );
+        http.post(format!("{base}/v2/devices/enroll"))
+            .bearer_auth(&owner_token)
+            .json(&json!({ "display_name": id, "device_cert": cert }))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap();
+    }
+    let revocation = RevocationEvent::sign(&owner, 1, "compat-revoked".into(), 1_733_280_010);
+    http.post(format!("{base}/v2/devices/compat-revoked/revoke/finish"))
+        .bearer_auth(&owner_token)
+        .json(&json!({ "event": revocation }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+
+    for supports_windows in [false, true] {
+        let mut request = http
+            .get(format!("{base}/v2/devices"))
+            .bearer_auth(&owner_token);
+        if supports_windows {
+            request = request.header(WINDOWS_PLATFORM_CAPABILITY_HEADER, "1");
+        }
+        let body: Value = request
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let devices = body["devices"].as_array().unwrap();
+        assert_eq!(devices.len(), if supports_windows { 2 } else { 1 });
+        assert_eq!(
+            devices.iter().any(|d| d["platform"] == "windows"),
+            supports_windows
+        );
+        assert_eq!(body["revocations"].as_array().unwrap().len(), 1);
+    }
+
+    let token = device_login(&http, &base, "compat-phone", "controller", &phone_key)
+        .await
+        .error_for_status()
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap()["session_token"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let (mut legacy, _) = tokio_tungstenite::connect_async(&ws_url).await.unwrap();
+    let mut request = ws_url.as_str().into_client_request().unwrap();
+    request
+        .headers_mut()
+        .insert(WINDOWS_PLATFORM_CAPABILITY_HEADER, "1".parse().unwrap());
+    let (mut current, _) = tokio_tungstenite::connect_async(request).await.unwrap();
+    let auth = serde_json::to_string(&SignalMessage::AuthSession {
+        session_token: token,
+        device_id: "compat-phone".into(),
+        actor: DeviceActor::Controller,
+        last_revocation_seq: 0,
+    })
+    .unwrap();
+    for ws in [&mut legacy, &mut current] {
+        ws.send(Message::Text(auth.clone().into())).await.unwrap();
+    }
+    for (ws, supports_windows) in [(&mut legacy, false), (&mut current, true)] {
+        let message = tokio::time::timeout(Duration::from_secs(3), ws.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let snapshot: Value = serde_json::from_str(&message.into_text().unwrap()).unwrap();
+        assert_eq!(snapshot["type"], "device_directory_snapshot");
+        let devices = snapshot["devices"].as_array().unwrap();
+        assert_eq!(
+            devices.iter().any(|d| d["platform"] == "windows"),
+            supports_windows
+        );
+        assert_eq!(snapshot["revocations"].as_array().unwrap().len(), 1);
+    }
+
+    let extra = DeviceCertificate::sign(
+        &owner,
+        DeviceCertParams {
+            cert_version: 1,
+            device_id: "compat-extra".into(),
+            device_pubkey: DeviceSubkeyVerifyingKey::Ed25519(phone_key.verifying_key().to_bytes()),
+            host_pubkey_b64: None,
+            platform: DevicePlatform::MacOs,
+            capabilities: DeviceCapabilities {
+                can_be_controlled: false,
+                can_control: true,
+            },
+            issued_at_unix: 1_733_280_000,
+        },
+    );
+    http.post(format!("{base}/v2/devices/enroll"))
+        .bearer_auth(&owner_token)
+        .json(&json!({ "display_name": "extra", "device_cert": extra }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    for (ws, supports_windows) in [(&mut legacy, false), (&mut current, true)] {
+        let snapshot = tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                let message = ws.next().await.unwrap().unwrap();
+                let Ok(text) = message.into_text() else {
+                    continue;
+                };
+                let Ok(value) = serde_json::from_str::<Value>(&text) else {
+                    continue;
+                };
+                if value["type"] == "device_directory_snapshot"
+                    && value["devices"]
+                        .as_array()
+                        .is_some_and(|ds| ds.iter().any(|d| d["device_id"] == "compat-extra"))
+                {
+                    break value;
+                }
+            }
+        })
+        .await
+        .unwrap();
+        let devices = snapshot["devices"].as_array().unwrap();
+        assert_eq!(
+            devices.iter().any(|d| d["platform"] == "windows"),
+            supports_windows
+        );
+        assert_eq!(snapshot["revocations"].as_array().unwrap().len(), 1);
+    }
 }
 
 #[tokio::test]
@@ -2246,6 +2424,7 @@ async fn passkey_challenge_isolation_proxy_ip_sharing_authz_and_slow_peer_evicti
             conn_id: 99_999,
             device_id: "dev_host_authz".into(),
             actor: DeviceActor::Host,
+            supports_windows: false,
             revocation_acked_seq: 0,
             required_revocation_seq: 0,
             control_target_host: None,

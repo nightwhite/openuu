@@ -235,15 +235,26 @@ public final class MainViewController: UIViewController {
         app.handle("openuu.attachSession") { [weak self] data, reply in
             guard let self,
                   let dict = data as? [String: Any],
-                  let signalStr = dict["signalUrl"] as? String,
-                  let signalURL = OpenuuSignalURLMapper.wsURL(from: signalStr),
                   let hostId = dict["hostId"] as? String,
                   let streamId = dict["streamId"] as? String else {
                 reply.reject("连接参数无效")
                 return
             }
-            let hostPkB64 = self.keyStore.pinnedHostPubkey(hostId: hostId) ?? (dict["hostPubkeyB64"] as? String ?? "")
+            let signalStr = dict["signalUrl"] as? String ?? ""
             let vpJson = dict["viewportJson"] as? String ?? "{}"
+            if signalStr.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                guard self.webRtc.updateViewport(hostId: hostId, streamId: streamId, viewportJson: vpJson) else {
+                    reply.reject("视口更新参数无效或会话已结束")
+                    return
+                }
+                reply.resolve(["ok": true])
+                return
+            }
+            guard let signalURL = OpenuuSignalURLMapper.wsURL(from: signalStr) else {
+                reply.reject("连接参数无效")
+                return
+            }
+            let hostPkB64 = self.keyStore.pinnedHostPubkey(hostId: hostId) ?? (dict["hostPubkeyB64"] as? String ?? "")
             let deviceCertJson = dict["deviceCertJson"] as? String
             let knownSeq = (dict["knownRevocationSeq"] as? NSNumber)?.uint64Value
             let isAccountMode = !(deviceCertJson?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
@@ -973,8 +984,9 @@ public final class MainViewController: UIViewController {
         }
 
         app.handle("openuu.sendControl") { [weak self] data, reply in
-            if let dict = data as? [String: Any] {
-                self?.webRtc.sendControl(dict)
+            guard let self, let dict = data as? [String: Any], self.webRtc.sendControl(dict) else {
+                reply.reject("控制连接不可用")
+                return
             }
             reply.resolve(["ok": true])
         }
@@ -1333,7 +1345,9 @@ public final class MainViewController: UIViewController {
         }
 
         directorySocket?.cancel(with: .goingAway, reason: nil)
-        let task = URLSession(configuration: .default).webSocketTask(with: wsURL)
+        var request = URLRequest(url: wsURL)
+        request.setValue("1", forHTTPHeaderField: "x-openuu-windows-platform")
+        let task = URLSession(configuration: .default).webSocketTask(with: request)
         directorySocket = task
         task.resume()
 

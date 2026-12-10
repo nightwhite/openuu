@@ -1,4 +1,9 @@
 import { host, nativeModule } from "nsh";
+// The native module shape is generated from the Rust sources; never hand-copy it.
+import type { RemoteApplicationModule } from "openuu/native";
+
+const mobileStreamPrefix = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`;
+let mobileStreamSequence = 0;
 
 export type FormFactor = "phone" | "tablet" | "desktop";
 
@@ -44,6 +49,7 @@ export interface NativeOpenuuSession {
   sendClipboard(text: string): void;
   setAudioEnabled(enabled: boolean): void;
   setShortcutPassthrough(enabled: boolean): void;
+  sendAppControl(payloadJson: string): void;
   switchWindow(windowId: number, fontDelta: number): void;
   restorePhysicalDisplay(): void;
   onState(listener: (stateJson: string) => void): void;
@@ -78,8 +84,15 @@ export interface NativeAccountDirectorySession {
   nextEvent(): Promise<string>;
 }
 
+export interface RemoteApplicationTarget {
+  hostId: string;
+  appId: string;
+  appName: string;
+}
+
 export interface NativeOpenuuModule {
   OpenuuAuth: NativeOpenuuAuth;
+  RemoteApplication?: RemoteApplicationModule;
   OpenuuAccount?: NativeOpenuuAccount;
   HostControl: NativeHostControl;
   OpenuuSession: new (hostId: string) => NativeOpenuuSession;
@@ -210,6 +223,7 @@ export interface SessionBridge {
   sendClipboard(text: string): void;
   setAudioEnabled(enabled: boolean): void;
   setShortcutPassthrough(enabled: boolean): void;
+  sendAppControl(payload: Record<string, unknown>): Promise<boolean>;
   switchWindow(windowId: number, fontDelta: number): void;
   restorePhysicalDisplay(): void;
   focusIme(focused: boolean): void;
@@ -250,6 +264,36 @@ function getNative(): NativeOpenuuModule {
 
 export const openuuBridge = {
   isEmbeddedMobile: isEmbeddedMobileHost,
+
+  canOpenRemoteApplication(): boolean {
+    if (isEmbeddedMobileHost() || deriveFormFactor(getHostParams()) !== "desktop") return false;
+    try {
+      return getNative().RemoteApplication?.supported?.() === true;
+    } catch {
+      return false;
+    }
+  },
+
+  async openRemoteApplication(target: RemoteApplicationTarget): Promise<void> {
+    if (!this.canOpenRemoteApplication()) throw new Error("当前设备不支持独立远程应用");
+    const opened = await getNative().RemoteApplication!.open(target.hostId, target.appId, target.appName);
+    if (!opened) throw new Error("无法打开远程应用");
+  },
+
+  remoteApplicationTarget(): RemoteApplicationTarget | null {
+    if (isEmbeddedMobileHost() || deriveFormFactor(getHostParams()) !== "desktop") return null;
+    const raw = getNative().RemoteApplication?.currentTarget();
+    if (raw == null) return null;
+    const target: unknown = JSON.parse(raw);
+    if (!target || typeof target !== "object") throw new Error("远程应用启动信息无效");
+    const value = target as Record<string, unknown>;
+    if (typeof value.hostId !== "string" || !value.hostId
+      || typeof value.appId !== "string" || !value.appId
+      || typeof value.appName !== "string" || !value.appName) {
+      throw new Error("远程应用启动信息无效");
+    }
+    return { hostId: value.hostId, appId: value.appId, appName: value.appName };
+  },
 
   async createWalletSecret(): Promise<string> {
     if (isEmbeddedMobileHost()) {
@@ -362,8 +406,8 @@ export const openuuBridge = {
   },
 
   createSession(hostId: string): SessionBridge {
-    const streamId = `stream-${hostId}`;
     if (host.available()) {
+      const streamId = `stream-${mobileStreamPrefix}-${++mobileStreamSequence}`;
       let currentViewport = "{}";
       return {
         streamId,
@@ -429,6 +473,14 @@ export const openuuBridge = {
           void host.call("openuu.sendControl", { type: "audio_control", enabled }).catch(() => {});
         },
         setShortcutPassthrough(_enabled: boolean) {},
+        async sendAppControl(payload: Record<string, unknown>) {
+          try {
+            await host.call("openuu.sendControl", payload);
+            return true;
+          } catch {
+            return false;
+          }
+        },
         switchWindow(windowId: number, fontDelta: number) {
           void host
             .call("openuu.sendControl", {
@@ -500,6 +552,14 @@ export const openuuBridge = {
       },
       setShortcutPassthrough(enabled: boolean) {
         nativeSess.setShortcutPassthrough(enabled);
+      },
+      async sendAppControl(payload: Record<string, unknown>) {
+        try {
+          nativeSess.sendAppControl(JSON.stringify(payload));
+          return true;
+        } catch {
+          return false;
+        }
       },
       switchWindow(windowId: number, fontDelta: number) {
         nativeSess.switchWindow(windowId, fontDelta);

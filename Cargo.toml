@@ -41,4 +41,5 @@ tokio-tungstenite = { version = "0.28", features = ["rustls-tls-native-roots"] }
 url = "2"
 uuid = { version = "1", features = ["v4"] }
 webrtc = "=0.14.0"
+windows-sys = "0.61"
 x25519-dalek = { version = "2", features = ["static_secrets"] }

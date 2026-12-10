@@ -74,18 +74,17 @@ class WebRtcClient(
     private var iceController: AndroidIcePolicyController? = null
     private var fetchedIce: FetchedIceConfig? = null
     private var authRef: KeystoreBiometricAuth? = null
-    private var activeHostId = ""
+    private var sessionTarget: AndroidSessionTarget? = null
+    private val activeHostId: String get() = sessionTarget?.hostId.orEmpty()
     private var activeDeviceId = ""
-    private var activeStreamId = ""
-    private var activeViewportJson = "{}"
+    private val activeStreamId: String get() = sessionTarget?.streamId.orEmpty()
+    private val activeViewportJson: String get() = sessionTarget?.viewportJson ?: "{}"
     private var activePinnedHostPubkey = ByteArray(0)
     private var probeTimeoutRunnable: Runnable? = null
     private var statsRunnable: Runnable? = null
     private var prevVideoBytes = 0L
     private var prevStatsTimestampUs = 0.0
     private var sessionGen = 0L
-
-    fun isActive(): Boolean = webSocket != null || peerConnection != null
 
     fun fetchOnlineHosts(signalUrl: String): List<Map<String, Any>> {
         val url = AndroidAuthCore.signalHttpUrl(signalUrl, "/v1/hosts")
@@ -257,10 +256,8 @@ class WebRtcClient(
             return
         }
         val gen = ++sessionGen
-        activeHostId = hostId
+        sessionTarget = AndroidSessionTarget(hostId, streamId, viewportJson)
         activeDeviceId = deviceId
-        activeStreamId = streamId
-        activeViewportJson = viewportJson
         authRef = auth
         prevVideoBytes = 0L
         prevStatsTimestampUs = 0.0
@@ -268,6 +265,7 @@ class WebRtcClient(
         val isAccountMode = !deviceCertJson.isNullOrBlank()
 
         if (activePinnedHostPubkey.size != 32) {
+            sessionTarget = null
             onStatusJson(
                 mapOf(
                     "phase" to "failed",
@@ -330,7 +328,7 @@ class WebRtcClient(
                     turnUrls = ice.turnEntries.flatMap { it.urls },
                 )
 
-                val req = Request.Builder().url(wsUrl).build()
+                val req = Request.Builder().url(wsUrl).header("x-openuu-windows-platform", "1").build()
                 webSocket = httpClient.newWebSocket(req, object : WebSocketListener() {
                     override fun onOpen(webSocket: WebSocket, response: Response) {
                         if (isAccountMode && !activeToken.isNullOrEmpty()) {
@@ -385,9 +383,11 @@ class WebRtcClient(
         }
     }
 
-    fun updateViewport(viewportJson: String) {
-        activeViewportJson = viewportJson
+    fun updateViewport(hostId: String, streamId: String, viewportJson: String): Boolean {
+        if (runCatching { JSONObject(viewportJson) }.getOrNull() == null) return false
+        if (sessionTarget?.updateViewport(hostId, streamId, viewportJson) != true) return false
         sendHandshakeOverControlChannel()
+        return true
     }
 
     fun disconnect() {
@@ -399,6 +399,7 @@ class WebRtcClient(
         if (activeStreamId.isNotEmpty()) {
             OpenuuVideoRegistry.detach(activeStreamId)
         }
+        sessionTarget = null
         controlChannel?.close()
         pointerChannel?.close()
         controlChannel = null
@@ -411,11 +412,12 @@ class WebRtcClient(
         iceController = null
     }
 
-    fun sendControl(payload: Map<String, Any?>) {
-        val dc = controlChannel ?: return
-        if (dc.state() != DataChannel.State.OPEN) return
-        val bytes = JSONObject(payload).toString().toByteArray(StandardCharsets.UTF_8)
-        dc.send(DataChannel.Buffer(ByteBuffer.wrap(bytes), false))
+    fun sendControl(payload: Map<String, Any?>): Boolean {
+        val dc = controlChannel ?: return false
+        if (dc.state() != DataChannel.State.OPEN) return false
+        val bytes = runCatching { JSONObject(payload).toString().toByteArray(StandardCharsets.UTF_8) }
+            .getOrNull() ?: return false
+        return dc.send(DataChannel.Buffer(ByteBuffer.wrap(bytes), false))
     }
 
     fun sendTextCommit(text: String) {
@@ -676,7 +678,7 @@ class WebRtcClient(
             override fun onStateChange() {
                 if (channel.label() == "control" && channel.state() == DataChannel.State.OPEN) {
                     mainHandler.post {
-                        if (gen == sessionGen) sendHandshakeOverControlChannel()
+                        if (gen == sessionGen && controlChannel === channel) sendHandshakeOverControlChannel()
                     }
                 }
             }
@@ -687,7 +689,7 @@ class WebRtcClient(
                 val obj = runCatching { JSONObject(String(data, StandardCharsets.UTF_8)) }.getOrNull() ?: return
                 val map = jsonObjectToMap(obj)
                 mainHandler.post {
-                    if (gen == sessionGen) onControlJson(map)
+                    if (gen == sessionGen && controlChannel === channel) onControlJson(map)
                 }
             }
         })

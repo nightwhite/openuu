@@ -248,6 +248,7 @@ fn platform_tag(p: DevicePlatform) -> &'static [u8] {
         DevicePlatform::IpadOs => b"ipad_os",
         DevicePlatform::Android => b"android",
         DevicePlatform::MacOs => b"mac_os",
+        DevicePlatform::Windows => b"windows",
     }
 }
 
@@ -650,6 +651,35 @@ impl QrEnrollmentEnvelope {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn windows_device_certificate_roundtrips_and_binds_the_platform() {
+        let owner = MasterIdentity::generate();
+        let cert = DeviceCertificate::sign(
+            &owner,
+            DeviceCertParams {
+                cert_version: 1,
+                device_id: "dev_windows_1".into(),
+                device_pubkey: DeviceSubkeyVerifyingKey::Ed25519([3u8; 32]),
+                host_pubkey_b64: Some(STANDARD.encode([9u8; 32])),
+                platform: DevicePlatform::Windows,
+                capabilities: DeviceCapabilities {
+                    can_be_controlled: true,
+                    can_control: true,
+                },
+                issued_at_unix: 1_733_280_000,
+            },
+        );
+        let json = serde_json::to_string(&cert).unwrap();
+        assert!(json.contains("\"platform\":\"windows\""));
+        let mut decoded: DeviceCertificate = serde_json::from_str(&json).unwrap();
+        decoded.verify(&owner.public_key_bytes()).unwrap();
+        decoded.platform = DevicePlatform::MacOs;
+        assert_eq!(
+            decoded.verify(&owner.public_key_bytes()),
+            Err(AccountError::InvalidSignature)
+        );
+    }
 
     #[test]
     fn device_certificate_and_revocation_reject_forged_owner_or_swapped_host_key() {
