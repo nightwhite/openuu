@@ -52,15 +52,20 @@ def dump_samples(root_pid):
                 print(f"sample failed: {error}", file=sys.stderr, flush=True)
 
 
-def terminate(process):
+def terminate(process, sample=False):
     # Foundation and SwiftPM can start helpers in their own process groups.
-    # Signal each observed group as well as the wrapper's direct child group.
+    # Snapshot them before sampling: a parent that exits during `sample` can
+    # orphan its helpers, making them invisible to a later process-tree walk.
     groups = {pgid for _pid, pgid, _command in process_tree(process.pid, limit=4096)}
     groups.add(process.pid)
+    if sample:
+        dump_samples(process.pid)
     for pgid in groups:
         try:
             os.killpg(pgid, signal.SIGTERM)
-        except ProcessLookupError:
+        except (ProcessLookupError, PermissionError):
+            # ESRCH means the group is gone; macOS can also return EPERM for a
+            # zombie-only group. Neither should abort cleanup of other groups.
             pass
     try:
         process.wait(timeout=2)
@@ -71,7 +76,7 @@ def terminate(process):
     for pgid in groups:
         try:
             os.killpg(pgid, signal.SIGKILL)
-        except ProcessLookupError:
+        except (ProcessLookupError, PermissionError):
             pass
     process.wait()
 
@@ -106,8 +111,7 @@ def main():
                 file=sys.stderr,
                 flush=True,
             )
-            dump_samples(process.pid)
-            terminate(process)
+            terminate(process, sample=True)
             return 124
     except KeyboardInterrupt:
         terminate(process)

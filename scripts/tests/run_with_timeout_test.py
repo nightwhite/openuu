@@ -1,12 +1,19 @@
 #!/usr/bin/env python3
+import importlib.util
 import os
 import signal
 import subprocess
 import sys
 import time
+from unittest.mock import Mock, call, patch
 
 
 helper, = sys.argv[1:]
+sys.dont_write_bytecode = True
+spec = importlib.util.spec_from_file_location("run_with_timeout", helper)
+watchdog = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(watchdog)
+
 child_pid = None
 child_pgid = None
 try:
@@ -29,7 +36,7 @@ try:
             "-c",
             "import os, subprocess, sys; "
             "child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)'], "
-            "start_new_session=True); print(child.pid, os.getpgrp(), flush=True); child.wait()",
+            "start_new_session=True); print(child.pid, os.getpgid(child.pid), flush=True); child.wait()",
         ],
         capture_output=True,
         text=True,
@@ -50,11 +57,39 @@ finally:
     if child_pid is not None:
         try:
             os.killpg(child_pgid, signal.SIGKILL)
-        except ProcessLookupError:
+        except OSError:
             pass
         try:
             os.kill(child_pid, signal.SIGKILL)
-        except ProcessLookupError:
+        except OSError:
             pass
+
+# A zombie-only process group returns EPERM on macOS. Cleanup must continue
+# through every observed group rather than aborting the timeout path.
+process = Mock(pid=4242)
+calls = []
+order = []
+
+
+def process_groups(*_args, **_kwargs):
+    order.append("snapshot")
+    return [(1, 1001, "one"), (2, 1002, "two"), (3, 1003, "three")]
+
+
+def signal_group(pgid, signum):
+    calls.append((pgid, signum))
+    raise PermissionError(1, "Operation not permitted")
+
+
+with patch.object(watchdog, "process_tree", side_effect=process_groups), patch.object(
+    watchdog, "dump_samples", side_effect=lambda _pid: order.append("sample")
+), patch.object(watchdog.os, "killpg", side_effect=signal_group):
+    watchdog.terminate(process, sample=True)
+
+assert order == ["snapshot", "sample"]
+process.wait.assert_has_calls([call(timeout=2), call()])
+expected_groups = {1001, 1002, 1003, process.pid}
+assert {pgid for pgid, signum in calls if signum == signal.SIGTERM} == expected_groups
+assert {pgid for pgid, signum in calls if signum == signal.SIGKILL} == expected_groups
 
 print("run_with_timeout.py: ALL PASSED")
