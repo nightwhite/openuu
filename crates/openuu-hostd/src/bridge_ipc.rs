@@ -3,8 +3,8 @@ use std::io::{BufRead as _, BufReader, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Duration;
 use std::sync::{Arc, Mutex, mpsc};
+use std::time::Duration;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
@@ -587,8 +587,11 @@ impl SystemBridge for SubprocessSystemBridge {
         // request that was never accepted. Bound the wait independently of the
         // 12-second control RPC timeout so a wedged bridge cannot stall RTCP
         // reads for that long.
-        self.call_with_timeout(json!({"op": "request_keyframe"}), Duration::from_millis(500))
-            .map(|_| ())
+        self.call_with_timeout(
+            json!({"op": "request_keyframe"}),
+            Duration::from_millis(500),
+        )
+        .map(|_| ())
     }
 
     fn set_clipboard(&self, text: &str) -> Result<(), DaemonError> {
@@ -721,7 +724,11 @@ mod tests {
             .request_keyframe()
             .expect_err("unresponsive bridge must time out");
         assert!(err.to_string().contains("bridge call timeout"), "{err}");
-        assert!(started.elapsed() < Duration::from_secs(1), "{:?}", started.elapsed());
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "{:?}",
+            started.elapsed()
+        );
         assert!(bridge.pending.lock().unwrap().is_empty());
 
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(1);

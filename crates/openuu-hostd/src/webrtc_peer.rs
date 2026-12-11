@@ -2210,7 +2210,6 @@ mod tests {
     struct PliTestBridge {
         keyframe_attempts: AtomicUsize,
         keyframe_requests: AtomicUsize,
-        keyframe_acks: AtomicUsize,
         failures_remaining: AtomicUsize,
         media_tx: Option<broadcast::Sender<MediaEvent>>,
         pts_us: Arc<AtomicI64>,
@@ -2221,7 +2220,6 @@ mod tests {
             Self {
                 keyframe_attempts: AtomicUsize::new(0),
                 keyframe_requests: AtomicUsize::new(0),
-                keyframe_acks: AtomicUsize::new(0),
                 failures_remaining: AtomicUsize::new(0),
                 media_tx,
                 pts_us,
@@ -2302,7 +2300,6 @@ mod tests {
                 return Err(DaemonError::Bridge("injected keyframe failure".into()));
             }
             self.keyframe_requests.fetch_add(1, Ordering::SeqCst);
-            self.keyframe_acks.fetch_add(1, Ordering::SeqCst);
             if let Some(tx) = &self.media_tx {
                 let pts_us = self.pts_us.fetch_add(16_666, Ordering::Relaxed);
                 // Minimal Annex-B IDR prefixed with SPS (0x67) + PPS (0x68).
@@ -2749,18 +2746,18 @@ mod tests {
             .await?;
 
         timeout(Duration::from_secs(5), async {
-            while bridge.keyframe_acks.load(Ordering::SeqCst) < 1 {
+            while bridge.keyframe_requests.load(Ordering::SeqCst) < 1 {
                 tokio::time::sleep(Duration::from_millis(20)).await;
             }
         })
         .await?;
-        assert_eq!(bridge.keyframe_acks.load(Ordering::SeqCst), 1);
+        assert_eq!(bridge.keyframe_requests.load(Ordering::SeqCst), 1);
 
         // Retransmitted FIR with the same sequence number must be deduplicated
         // even after the throttle interval passes; incremented seq goes through.
-        // Wait for an acknowledged attempt before each duplicate check, not
-        // merely for the attempt counter, so a scheduling delay cannot consume
-        // the 100 ms throttle needed by the next distinct sequence.
+        // Wait for a successful attempt before each duplicate check so a
+        // scheduling delay cannot consume the 100 ms throttle needed by the
+        // next distinct sequence.
         tokio::time::sleep(Duration::from_millis(150)).await;
         receiver_pc
             .write_rtcp(&[Box::new(FullIntraRequest {
@@ -2788,12 +2785,12 @@ mod tests {
             })])
             .await?;
         timeout(Duration::from_secs(5), async {
-            while bridge.keyframe_acks.load(Ordering::SeqCst) < 2 {
+            while bridge.keyframe_requests.load(Ordering::SeqCst) < 2 {
                 tokio::time::sleep(Duration::from_millis(20)).await;
             }
         })
         .await?;
-        assert_eq!(bridge.keyframe_acks.load(Ordering::SeqCst), 2);
+        assert_eq!(bridge.keyframe_requests.load(Ordering::SeqCst), 2);
 
         // A failed FIR must remain retryable with the same sequence number.
         tokio::time::sleep(Duration::from_millis(120)).await;
@@ -2846,7 +2843,7 @@ mod tests {
             })])
             .await?;
         timeout(Duration::from_secs(5), async {
-            while bridge.keyframe_acks.load(Ordering::SeqCst) < 3 {
+            while bridge.keyframe_requests.load(Ordering::SeqCst) < 3 {
                 tokio::time::sleep(Duration::from_millis(20)).await;
             }
         })
