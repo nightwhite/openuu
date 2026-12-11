@@ -319,6 +319,21 @@ impl CaptureSession {
             .store(true, std::sync::atomic::Ordering::Relaxed);
         self.inner.notify();
     }
+
+    /// Asks the encoder to emit the next encoded frame as an IDR. Only the
+    /// request flag crosses threads here: the capture loop swaps it out,
+    /// arms Media Foundation's force-key-frame property itself and wakes
+    /// immediately because of the condvar notification, so the forced
+    /// keyframe is not delayed by the idle poll. When the window produces no
+    /// new frames the loop resubmits the newest accepted capture texture, so
+    /// even a static window answers the request. Re-arming an already armed
+    /// encoder is harmless: the property is consumed by one submission.
+    pub fn request_keyframe(&self) {
+        self.inner
+            .keyframe_requested
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        self.inner.notify();
+    }
 }
 
 #[cfg(target_os = "windows")]
@@ -335,6 +350,10 @@ impl Drop for CaptureSession {
 #[derive(Default)]
 pub(crate) struct SessionShared {
     pub(crate) stop: std::sync::atomic::AtomicBool,
+    /// Set by `CaptureSession::request_keyframe` from any thread; the capture
+    /// loop is the only writer back to false, so a request can never be lost
+    /// or consumed twice.
+    pub(crate) keyframe_requested: std::sync::atomic::AtomicBool,
     /// Gate held while notifying `wake`, so a notify issued between the
     /// capture loop's predicate check and its wait can not be lost. Every
     /// source of work (WGC frames, window close, `stop`) funnels through
@@ -414,4 +433,31 @@ impl CaptureSession {
     }
 
     pub fn stop(&self) {}
+
+    pub fn request_keyframe(&self) {}
+}
+
+#[cfg(all(test, target_os = "windows"))]
+mod tests {
+    use super::*;
+    use std::sync::atomic::Ordering;
+
+    #[test]
+    fn request_keyframe_arms_the_flag_until_the_loop_consumes_it() {
+        // No worker thread is started: the capture loop's half of the
+        // protocol is the swap in `capture::run_pipeline`, tested here by
+        // consuming the flag the way the loop does.
+        let session = CaptureSession {
+            inner: std::sync::Arc::new(SessionShared::default()),
+            worker: None,
+        };
+        assert!(!session.inner.keyframe_requested.load(Ordering::Relaxed));
+        session.request_keyframe();
+        session.request_keyframe();
+        assert!(session.inner.keyframe_requested.load(Ordering::Relaxed));
+        // The capture loop takes the request exactly once; a second
+        // iteration without a new request must not re-arm the encoder.
+        assert!(session.inner.keyframe_requested.swap(false, Ordering::Relaxed));
+        assert!(!session.inner.keyframe_requested.swap(false, Ordering::Relaxed));
+    }
 }

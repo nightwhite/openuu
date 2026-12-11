@@ -36,6 +36,53 @@ import Testing
     #expect(gate.evaluate(statusRaw: nil, hasPixels: true, forceEncode: false) == .encode)
 }
 
+@Test func keyframeRefeedPolicyDefersOnlyWithinTwoFrameIntervals() {
+    #expect(KeyframeRefeedPolicy.delayNs(elapsedNs: 0, targetFPS: 60) == 33_333_332)
+    #expect(KeyframeRefeedPolicy.delayNs(elapsedNs: 33_333_331, targetFPS: 60) == 1)
+    #expect(KeyframeRefeedPolicy.delayNs(elapsedNs: 33_333_332, targetFPS: 60) == 0)
+    #expect(KeyframeRefeedPolicy.delayNs(elapsedNs: 0, targetFPS: 30) == 66_666_666)
+    #expect(KeyframeRefeedPolicy.delayNs(elapsedNs: 1_000_000_000, targetFPS: 60) == 0)
+    // A zero/negative FPS hint must not divide by zero or stall recovery.
+    #expect(KeyframeRefeedPolicy.delayNs(elapsedNs: 0, targetFPS: 0) == 2_000_000_000)
+    #expect(KeyframeRefeedPolicy.delayNs(elapsedNs: 0, targetFPS: -1) == 2_000_000_000)
+}
+
+@Test func keyframeRefeedPolicyRejectsStaleEncodersAndConsumedRequests() {
+    let retainedObject = NSObject()
+    let activeObject = NSObject()
+    let staleObject = NSObject()
+    let retained = ObjectIdentifier(retainedObject)
+    let active = ObjectIdentifier(activeObject)
+    let stale = ObjectIdentifier(staleObject)
+    #expect(!KeyframeRefeedPolicy.canRefeed(
+        retainedEncoder: retained, activeEncoder: active,
+        requirePendingKeyframe: true, hasPendingKeyframe: true
+    ))
+    #expect(!KeyframeRefeedPolicy.canRefeed(
+        retainedEncoder: active, activeEncoder: active,
+        requirePendingKeyframe: true, hasPendingKeyframe: false
+    ))
+    #expect(KeyframeRefeedPolicy.canRefeed(
+        retainedEncoder: active, activeEncoder: active,
+        requirePendingKeyframe: true, hasPendingKeyframe: true
+    ))
+    #expect(!KeyframeRefeedPolicy.canRefeed(
+        retainedEncoder: stale, activeEncoder: active,
+        requirePendingKeyframe: false, hasPendingKeyframe: false
+    ))
+    #expect(!KeyframeRefeedPolicy.canRefeed(
+        retainedEncoder: active, activeEncoder: active,
+        expectedEncoder: stale,
+        requirePendingKeyframe: true, hasPendingKeyframe: true
+    ))
+}
+
+@Test func keyframeRefeedPtsStayStrictlyMonotonic() {
+    #expect(KeyframeRefeedPolicy.refeedPtsUs(nowUs: 1_000, lastSubmittedPtsUs: 500) == 1_000)
+    #expect(KeyframeRefeedPolicy.refeedPtsUs(nowUs: 1_000, lastSubmittedPtsUs: 1_000) == 1_001)
+    #expect(KeyframeRefeedPolicy.refeedPtsUs(nowUs: 500, lastSubmittedPtsUs: 1_000) == 1_001)
+}
+
 // MARK: - Annex-B conversion helpers
 
 private func makeH264FormatDescription() throws -> CMFormatDescription {
@@ -185,10 +232,37 @@ private func avccBytes(for nalPayloads: [[UInt8]]) -> [UInt8] {
 
 // MARK: - Encoder integration
 
+// VideoToolbox's first session creation initializes AVFoundation/CoreMediaIO.
+// Concurrent first-time initialization can deadlock on hosted macOS runners, so
+// serialize only session construction; frame encoding remains concurrent.
+private let encoderInitializationLock = NSLock()
+
+private func makeHardwareEncoder(
+    width: Int32,
+    height: Int32,
+    fps: Int32 = 60,
+    bitrateBps: Int,
+    metrics: MediaPipelineMetrics? = nil,
+    onFrame: @escaping @Sendable (Data, Int64) -> Void,
+    onError: @escaping @Sendable (Error) -> Void
+) throws -> VideoToolboxH264Encoder {
+    try encoderInitializationLock.withLock {
+        try VideoToolboxH264Encoder(
+            width: width,
+            height: height,
+            fps: fps,
+            bitrateBps: bitrateBps,
+            metrics: metrics,
+            onFrame: onFrame,
+            onError: onError
+        )
+    }
+}
+
 @Test func encoderEmitsValidAnnexBWithSPSOnFirstFrame() throws {
     final class Box: @unchecked Sendable { var frames: [Data] = [] }
     let box = Box()
-    let encoder = try VideoToolboxH264Encoder(
+    let encoder = try makeHardwareEncoder(
         width: 320,
         height: 240,
         fps: 60,
@@ -217,7 +291,7 @@ private func avccBytes(for nalPayloads: [[UInt8]]) -> [UInt8] {
 }
 
 @Test func encoderUsesLowLatencyRateControlWhenAvailable() throws {
-    let encoder = try VideoToolboxH264Encoder(
+    let encoder = try makeHardwareEncoder(
         width: 320, height: 240, fps: 60, bitrateBps: 1_000_000,
         onFrame: { _, _ in },
         onError: { _ in }
@@ -231,7 +305,7 @@ private func avccBytes(for nalPayloads: [[UInt8]]) -> [UInt8] {
 @Test func keyframeRequestSurvivesBusyDrop() throws {
     final class Box: @unchecked Sendable { var keyframeFlags: [Bool] = [] }
     let box = Box()
-    let encoder = try VideoToolboxH264Encoder(
+    let encoder = try makeHardwareEncoder(
         width: 320, height: 240, fps: 60, bitrateBps: 1_000_000,
         onFrame: { data, _ in
             // Keyframe outputs carry SPS as the first NAL after the start code.
@@ -265,6 +339,77 @@ private func avccBytes(for nalPayloads: [[UInt8]]) -> [UInt8] {
     #expect(after.count >= 1)
     #expect(after[0] == true)
     #expect(after.dropFirst().allSatisfy { $0 == false })
+}
+
+@Test func requestKeyframeImmediatelyRefeedsRetainedFrameWhenStatic() throws {
+    final class Box: @unchecked Sendable {
+        let lock = OSAllocatedUnfairLock<[(isKeyframe: Bool, ptsUs: Int64)]>(initialState: [])
+        let sem = DispatchSemaphore(value: 0)
+    }
+    let box = Box()
+    let media = MediaBridge(
+        onVideoFrame: { _, _ in },
+        onAudioPcm: { _, _ in },
+        onError: { err in Issue.record("media error: \(err)") }
+    )
+
+    let encoder = try makeHardwareEncoder(
+        width: 320,
+        height: 240,
+        fps: 60,
+        bitrateBps: 1_000_000,
+        metrics: media.metrics,
+        onFrame: { data, ptsUs in
+            let bytes = [UInt8](data)
+            let isKeyframe = bytes.count > 5 && bytes[4] & 0x1F == 7
+            box.lock.withLock { $0.append((isKeyframe, ptsUs)) }
+            box.sem.signal()
+        },
+        onError: { err in Issue.record("encoder error: \(err)") }
+    )
+    var buffer: CVPixelBuffer?
+    CVPixelBufferCreate(
+        nil, 320, 240, kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
+        [kCVPixelBufferIOSurfacePropertiesKey: [:]] as CFDictionary, &buffer
+    )
+    let buf = try #require(buffer)
+
+    // Drain initial keyframe and one P-frame so the pipeline is in steady state.
+    let initialPtsUs: Int64 = 100_000
+    encoder.encode(pixelBuffer: buf, pts: CMTime(value: initialPtsUs, timescale: 1_000_000), forceKeyframe: false)
+    try encoder.flush()
+    _ = box.sem.wait(timeout: .now() + .seconds(2))
+
+    let secondPtsUs: Int64 = 116_666
+    encoder.encode(pixelBuffer: buf, pts: CMTime(value: secondPtsUs, timescale: 1_000_000), forceKeyframe: false)
+    try encoder.flush()
+    _ = box.sem.wait(timeout: .now() + .seconds(2))
+
+    let beforeCount = box.lock.withLock { $0.count }
+    #expect(beforeCount == 2)
+
+    // Seed lastPtsUs above current host uptime so the refeed must take the
+    // monotonic `lastSubmittedPtsUs + 1` branch rather than raw uptime, and
+    // seed lastEncodeAgeNs past the live-stream threshold so recovery fires
+    // immediately without waiting for any periodic timer (start() is not called).
+    let futurePtsUs = Int64(DispatchTime.now().uptimeNanoseconds / 1_000) + 10_000_000
+    media.seedForKeyframeRefeedTest(
+        encoder: encoder,
+        lastFrame: buf,
+        lastPtsUs: futurePtsUs,
+        lastEncodeAgeNs: 1_000_000_000
+    )
+    media.requestKeyframe()
+
+    let waitResult = box.sem.wait(timeout: .now() + .seconds(2))
+    #expect(waitResult == .success)
+
+    let frames = box.lock.withLock { $0 }
+    let recovered = try #require(frames.dropFirst(beforeCount).first)
+    #expect(recovered.isKeyframe == true)
+    #expect(recovered.ptsUs == futurePtsUs + 1)
+    // PLI keyframe refeeds must not inflate static-screen idleRefeeds telemetry.
+    #expect(media.metrics.snapshot().idleRefeeds == 0)
 }
 
 // MARK: - Metrics

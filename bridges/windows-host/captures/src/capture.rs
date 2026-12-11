@@ -360,6 +360,16 @@ fn run_pipeline(
     let mut retained: RetainedFrame<(Direct3D11CaptureFrame, ID3D11Texture2D, i64)> =
         RetainedFrame::default();
 
+    // Newest frame the encoder accepted. A pending keyframe request on a
+    // static window has nothing new to consume the armed force-key-frame
+    // property, so this capture is resubmitted; at most one is kept. Its
+    // original timestamp is reused on purpose: duplicating capture content
+    // must not jump the presentation time forward.
+    let mut latest_accepted: Option<(Direct3D11CaptureFrame, ID3D11Texture2D, i64)> = None;
+    // Set when the encoder was armed for a keyframe and no submission has
+    // consumed the property yet.
+    let mut keyframe_awaiting_submission = false;
+
     let run = (|| -> Result<(), CaptureError> {
         loop {
             if shared.stop.load(Ordering::Relaxed) {
@@ -370,6 +380,23 @@ fn run_pipeline(
             }
             if let Err(reason) = shared.peek_reason() {
                 return Err(reason);
+            }
+
+            // Take the keyframe request before any submission of this
+            // iteration, so the very next frame the encoder accepts is the
+            // one encoded as IDR. Arming is a plain codec parameter write on
+            // the capture thread; the property stays latched inside the MFT
+            // until one submitted frame consumes it.
+            if shared.keyframe_requested.swap(false, Ordering::Relaxed) {
+                // A PLI is best-effort: a vendor MFT may not implement this
+                // optional codec property, and a transient COM failure must
+                // not tear down an otherwise healthy capture generation.
+                match encoder.force_keyframe() {
+                    Ok(()) => keyframe_awaiting_submission = true,
+                    Err(err) => {
+                        eprintln!("[openuu-windows-host] force keyframe failed: {err}");
+                    }
+                }
             }
 
             // Pump the encoder BEFORE submitting new frames, outside the
@@ -386,12 +413,15 @@ fn run_pipeline(
                 });
             })?;
 
+            let mut accepted_any = false;
+
             // Retry the retained frame first: the credit banked in the drain
             // above is exactly what this retry consumes, and the frame may be
             // a static window's only content.
             if let Some((retained_frame, texture, ts_us)) = retained.take() {
                 if encoder.submit_bgra(&texture, ts_us)? {
-                    drop(retained_frame);
+                    latest_accepted = Some((retained_frame, texture, ts_us));
+                    accepted_any = true;
                 } else {
                     retained.hold((retained_frame, texture, ts_us));
                 }
@@ -451,8 +481,27 @@ fn run_pipeline(
                     // never be submitted after it (that would replay stale
                     // content backwards in time).
                     retained.clear();
+                    latest_accepted = Some((frame, texture, ts_us));
+                    accepted_any = true;
                 } else {
                     retained.hold((frame, texture, ts_us));
+                }
+            }
+
+            if accepted_any {
+                // Any accepted submission consumed the armed property. When a
+                // fresh frame was accepted in this very iteration it — and
+                // not a stale duplicate — is what carries the forced IDR.
+                keyframe_awaiting_submission = false;
+            } else if keyframe_awaiting_submission
+                && let Some((_, texture, ts_us)) = latest_accepted.as_ref()
+            {
+                // Nothing new was accepted: on a static window no further WGC
+                // frames will arrive, so the newest accepted capture is
+                // resubmitted to consume the request. A failed attempt keeps
+                // the flag set and is retried after the next credit event.
+                if encoder.submit_bgra(texture, *ts_us)? {
+                    keyframe_awaiting_submission = false;
                 }
             }
 

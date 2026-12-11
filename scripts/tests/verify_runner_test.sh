@@ -289,6 +289,42 @@ plan_mac="$(bash "$VERIFY_SH" --profile ci-macos --plan)"
 printf '%s\n' "$plan_mac" | grep -q "^L1:bridge-ipc-contract$" || fail "ci-macos --plan missing L1:bridge-ipc-contract"
 printf '%s\n' "$plan_mac" | grep -q "^L2:package-macos$" || fail "ci-macos --plan missing L2:package-macos"
 printf '%s\n' "$plan_mac" | grep -q "NOT IN PROFILE" || fail "ci-macos --plan must explicitly report L3 NOT IN PROFILE"
+printf '%s\n' "$plan_mac" | grep -q "VideoToolbox hardware integration (local-mac only)" || fail "ci-macos --plan must name the excluded hardware tests"
+python3 - "$ROOT_DIR" <<'PY'
+import pathlib
+import re
+import sys
+
+root = pathlib.Path(sys.argv[1])
+hardware = set()
+for path in sorted((root / "bridges/macos-host/Tests").rglob("*.swift")):
+    tests = path.read_text()
+    # Test bodies end at the next top-level declaration, so a helper or a
+    # following test cannot accidentally mark this test as hardware-dependent.
+    boundary = re.compile(r"(?m)^(?=@Test\b|@Suite\b|(?:private |internal |public )?func )")
+    starts = list(re.finditer(r"(?m)^@Test[^\n]*\bfunc\s+(\w+)\(", tests))
+    for match in starts:
+        next_boundary = boundary.search(tests, match.end())
+        end = next_boundary.start() if next_boundary else len(tests)
+        body = tests[match.end():end]
+        constructs_encoder = re.search(r"\b(?:VideoToolboxH264Encoder|makeHardwareEncoder)\s*\(", body)
+        starts_media_bridge = "MediaBridge(" in body and re.search(r"\b\w+\.start\s*\(", body)
+        if constructs_encoder or starts_media_bridge:
+            hardware.add(match.group(1))
+
+script = (root / "scripts/verify-e2e.sh").read_text()
+skip = re.search(r"--skip '([^']+)'", script)
+assert skip, "ci-macos must skip the real-hardware tests that can block in CoreMediaIO"
+assert hardware, "expected at least one real-hardware encoder test"
+assert set(skip.group(1).split("|")) == hardware, (
+    f"ci-macos skip list is stale: skipped={skip.group(1)!r}, hardware={sorted(hardware)!r}"
+)
+step = re.search(r"(?ms)^step_swift_macos_unit\(\) \{.*?^\}", script).group()
+branches = re.search(r'if \[\[ "\$PROFILE" == "ci-macos" \]\]; then\n(.*?)\n  else\n(.*?)\n  fi', step, re.S)
+assert branches, "swift-macos-unit must branch on the ci-macos profile"
+assert "--skip" in branches.group(1), "ci-macos branch must apply the hardware filter"
+assert "--skip" not in branches.group(2), "local-mac must run the unfiltered hardware tests"
+PY
 
 plan_android="$(bash "$VERIFY_SH" --profile ci-android --plan)"
 printf '%s\n' "$plan_android" | grep -q "^L0:preflight-android$" || fail "ci-android --plan missing L0:preflight-android"

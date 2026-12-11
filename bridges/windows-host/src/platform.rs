@@ -109,6 +109,11 @@ pub trait HostPlatform {
     /// Stops the current capture, if any.
     fn stop_media(&mut self) -> Result<(), String>;
 
+    /// Asks the live capture to encode its next frame as an IDR keyframe.
+    /// Errors when no capture is running; the keyframe itself is
+    /// asynchronous, so success only means the request reached the capture.
+    fn request_keyframe(&mut self) -> Result<(), String>;
+
     /// Copies controller text to the interactive user's clipboard.
     fn set_clipboard(&mut self, text: &str) -> Result<(), String>;
 

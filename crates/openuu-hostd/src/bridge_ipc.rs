@@ -3,6 +3,7 @@ use std::io::{BufRead as _, BufReader, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 use std::sync::{Arc, Mutex, mpsc};
 
 use base64::Engine as _;
@@ -203,7 +204,15 @@ impl SubprocessSystemBridge {
         self.write_line_supervised(&line)
     }
 
-    fn call(&self, mut payload: Value) -> Result<Option<Value>, DaemonError> {
+    fn call(&self, payload: Value) -> Result<Option<Value>, DaemonError> {
+        self.call_with_timeout(payload, Duration::from_secs(12))
+    }
+
+    fn call_with_timeout(
+        &self,
+        mut payload: Value,
+        timeout: Duration,
+    ) -> Result<Option<Value>, DaemonError> {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         payload["id"] = json!(id);
         let (tx, rx) = mpsc::channel();
@@ -217,12 +226,10 @@ impl SubprocessSystemBridge {
             return Err(e);
         }
 
-        let resp = rx
-            .recv_timeout(std::time::Duration::from_secs(12))
-            .map_err(|e| {
-                self.pending.lock().unwrap().remove(&id);
-                DaemonError::Bridge(format!("bridge call timeout: {e}"))
-            })?;
+        let resp = rx.recv_timeout(timeout).map_err(|e| {
+            self.pending.lock().unwrap().remove(&id);
+            DaemonError::Bridge(format!("bridge call timeout: {e}"))
+        })?;
         if resp.ok {
             Ok(resp.data)
         } else {
@@ -575,6 +582,15 @@ impl SystemBridge for SubprocessSystemBridge {
         Ok(())
     }
 
+    fn request_keyframe(&self) -> Result<(), DaemonError> {
+        // Keep bridge rejections visible so FIR state is not committed for a
+        // request that was never accepted. Bound the wait independently of the
+        // 12-second control RPC timeout so a wedged bridge cannot stall RTCP
+        // reads for that long.
+        self.call_with_timeout(json!({"op": "request_keyframe"}), Duration::from_millis(500))
+            .map(|_| ())
+    }
+
     fn set_clipboard(&self, text: &str) -> Result<(), DaemonError> {
         self.call(json!({"op": "set_clipboard", "text": text}))?;
         Ok(())
@@ -589,6 +605,28 @@ impl SystemBridge for SubprocessSystemBridge {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    use std::os::unix::fs::PermissionsExt as _;
+
+    #[cfg(unix)]
+    struct FakeBridgeFixture {
+        dir: PathBuf,
+        bridge: Option<SubprocessSystemBridge>,
+    }
+
+    #[cfg(unix)]
+    impl Drop for FakeBridgeFixture {
+        fn drop(&mut self) {
+            if let Some(bridge) = self.bridge.take()
+                && let Ok(mut proc) = bridge.process.lock()
+            {
+                let _ = proc.child.kill();
+                let _ = proc.child.wait();
+            }
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
 
     /// The canonical window-action wire shapes, shared with the Windows
     /// bridge.
@@ -634,6 +672,76 @@ mod tests {
                 "the action {sent} is not one of the canonical shapes {examples:?}"
             );
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn request_keyframe_surfaces_rejections_and_bounds_wait() {
+        let dir = std::env::temp_dir().join(format!(
+            "openuu-bridge-ipc-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut fixture = FakeBridgeFixture { dir, bridge: None };
+
+        let script = fixture.dir.join("fake-bridge.sh");
+        let log = fixture.dir.join("stdin.log");
+        let reject_flag = fixture.dir.join("reject");
+        // Replies exercise both ack success and rejection; a later invocation
+        // that is never answered checks the independent 500 ms deadline.
+        let body = format!(
+            "#!/bin/sh\nwhile IFS= read -r line; do\n  printf '%s\\n' \"$line\" >> '{}'\n  id=$(printf '%s' \"$line\" | sed -n 's/.*\"id\":\\([0-9]*\\).*/\\1/p')\n  if [ -f '{}' ]; then\n    :\n  elif [ -f '{}' ]; then\n    printf '{{\"id\":%s,\"ok\":false,\"data\":null,\"error\":\"no capture is active\"}}\\n' \"${{id:-0}}\"\n  else\n    printf '{{\"id\":%s,\"ok\":true,\"data\":true,\"error\":null}}\\n' \"${{id:-0}}\"\n  fi\ndone\n",
+            log.display(),
+            fixture.dir.join("silent").display(),
+            reject_flag.display()
+        );
+        std::fs::write(&script, body).unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let bridge = SubprocessSystemBridge::spawn(&script, &script).unwrap();
+        fixture.bridge = Some(bridge);
+        let bridge = fixture.bridge.as_ref().unwrap();
+
+        bridge.request_keyframe().unwrap();
+        std::fs::write(&reject_flag, "1").unwrap();
+        let err = bridge
+            .request_keyframe()
+            .expect_err("bridge rejection must stay visible");
+        assert!(err.to_string().contains("no capture is active"), "{err}");
+
+        // An unresponsive bridge must fail within one second, not the normal
+        // 12-second control RPC timeout, leaving the FIR sequence retryable.
+        std::fs::write(fixture.dir.join("silent"), "1").unwrap();
+        let started = std::time::Instant::now();
+        let err = bridge
+            .request_keyframe()
+            .expect_err("unresponsive bridge must time out");
+        assert!(err.to_string().contains("bridge call timeout"), "{err}");
+        assert!(started.elapsed() < Duration::from_secs(1), "{:?}", started.elapsed());
+        assert!(bridge.pending.lock().unwrap().is_empty());
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(1);
+        let recorded = loop {
+            if let Ok(recorded) = std::fs::read_to_string(&log)
+                && recorded.contains("\"op\":\"request_keyframe\"")
+            {
+                break recorded;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "expected request_keyframe line before deadline"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        };
+        assert!(
+            recorded.contains("\"op\":\"request_keyframe\""),
+            "{recorded}"
+        );
+        assert!(bridge.pending.lock().unwrap().is_empty());
     }
 
     #[test]

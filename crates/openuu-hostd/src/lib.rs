@@ -150,6 +150,7 @@ pub trait SystemBridge: Send + Sync {
         height: u32,
     ) -> Result<(), DaemonError>;
     fn stop_media(&self) -> Result<(), DaemonError>;
+    fn request_keyframe(&self) -> Result<(), DaemonError>;
     fn set_clipboard(&self, text: &str) -> Result<(), DaemonError>;
     fn release_stuck_inputs_on_recovery(&self) -> Result<(), DaemonError>;
 }

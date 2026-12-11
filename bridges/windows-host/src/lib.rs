@@ -116,6 +116,10 @@ pub fn dispatch(
             platform.stop_media()?;
             ok_value(request.id, true)
         }
+        protocol::OP_REQUEST_KEYFRAME => {
+            platform.request_keyframe()?;
+            ok_value(request.id, true)
+        }
         protocol::OP_SET_CLIPBOARD => {
             platform.set_clipboard(request.text.as_deref().ok_or("missing clipboard text")?)?;
             ok_value(request.id, true)

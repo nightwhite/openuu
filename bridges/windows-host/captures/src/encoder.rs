@@ -60,6 +60,10 @@ pub(crate) struct H264Encoder {
     output_height: u32,
     transform: IMFTransform,
     events: IMFMediaEventGenerator,
+    /// Encoder parameter interface of the same MFT object, kept because
+    /// keyframe requests are armed through it at runtime, long after
+    /// construction-time configuration.
+    codec_api: windows::Win32::Media::MediaFoundation::ICodecAPI,
     video_device: ID3D11VideoDevice,
     video_context: ID3D11VideoContext,
     processor: ID3D11VideoProcessor,
@@ -257,6 +261,7 @@ impl H264Encoder {
             output_height,
             transform,
             events,
+            codec_api,
             video_device,
             video_context,
             processor,
@@ -269,6 +274,19 @@ impl H264Encoder {
             last_pts_us: 0,
             start_buffer: limits::StartBuffer::new(limits::START_BUFFER_MAX_BYTES),
         })
+    }
+
+    /// Arms the MFT's force-key-frame property: the next frame submitted
+    /// after this call is encoded as an IDR. The property is consumed by the
+    /// submission itself — it does not have to be reset — and arming an
+    /// already armed encoder is a no-op. Must only be called from the capture
+    /// thread, like every other COM use of this encoder.
+    pub fn force_keyframe(&self) -> Result<(), CaptureError> {
+        set_codec_value(
+            &self.codec_api,
+            &windows::Win32::Media::MediaFoundation::CODECAPI_AVEncVideoForceKeyFrame,
+            variant_ui4(1),
+        )
     }
 
     /// Converts one BGRA8 capture texture to NV12 on the GPU and submits it to

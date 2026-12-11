@@ -445,7 +445,6 @@ jobs:
         run: bash apps/ios/scripts/build-nativeshell.sh
 
   windows-catalog:
-    needs: [rust-core, ui-and-nsh-ext]
     # Same label gate as macos-app and ios-app: the hosted runner minutes are
     # billed.
     if: |

@@ -278,6 +278,11 @@ impl SystemBridge for MockBridge {
         Ok(())
     }
 
+    fn request_keyframe(&self) -> Result<(), DaemonError> {
+        self.log("request_keyframe");
+        Ok(())
+    }
+
     fn set_clipboard(&self, text: &str) -> Result<(), DaemonError> {
         self.log(format!("set_clipboard:{text}"));
         Ok(())

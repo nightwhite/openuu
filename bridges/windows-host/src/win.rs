@@ -661,6 +661,18 @@ impl HostPlatform for WindowsPlatform {
         Ok(())
     }
 
+    fn request_keyframe(&mut self) -> Result<(), String> {
+        let capture = self
+            .capture
+            .as_ref()
+            .ok_or_else(|| "no window is selected".to_string())?;
+        if !capture.alive.load(Ordering::Acquire) {
+            return Err("the selected window is no longer available".into());
+        }
+        capture.session.request_keyframe();
+        Ok(())
+    }
+
     fn inject_window_action(
         &mut self,
         pid: i32,
