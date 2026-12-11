@@ -299,10 +299,17 @@ root = pathlib.Path(sys.argv[1])
 hardware = set()
 for path in sorted((root / "bridges/macos-host/Tests").rglob("*.swift")):
     tests = path.read_text()
+    # Test bodies end at the next top-level declaration, so a helper or a
+    # following test cannot accidentally mark this test as hardware-dependent.
+    boundary = re.compile(r"(?m)^(?=@Test\b|@Suite\b|(?:private |internal |public )?func )")
     starts = list(re.finditer(r"(?m)^@Test[^\n]*\bfunc\s+(\w+)\(", tests))
-    for index, match in enumerate(starts):
-        end = starts[index + 1].start() if index + 1 < len(starts) else len(tests)
-        if "try makeHardwareEncoder(" in tests[match.end():end]:
+    for match in starts:
+        next_boundary = boundary.search(tests, match.end())
+        end = next_boundary.start() if next_boundary else len(tests)
+        body = tests[match.end():end]
+        constructs_encoder = re.search(r"\b(?:VideoToolboxH264Encoder|makeHardwareEncoder)\s*\(", body)
+        starts_media_bridge = "MediaBridge(" in body and re.search(r"\b\w+\.start\s*\(", body)
+        if constructs_encoder or starts_media_bridge:
             hardware.add(match.group(1))
 
 script = (root / "scripts/verify-e2e.sh").read_text()

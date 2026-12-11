@@ -388,8 +388,15 @@ fn run_pipeline(
             // the capture thread; the property stays latched inside the MFT
             // until one submitted frame consumes it.
             if shared.keyframe_requested.swap(false, Ordering::Relaxed) {
-                encoder.force_keyframe()?;
-                keyframe_awaiting_submission = true;
+                // A PLI is best-effort: a vendor MFT may not implement this
+                // optional codec property, and a transient COM failure must
+                // not tear down an otherwise healthy capture generation.
+                match encoder.force_keyframe() {
+                    Ok(()) => keyframe_awaiting_submission = true,
+                    Err(err) => {
+                        eprintln!("[openuu-windows-host] force keyframe failed: {err}");
+                    }
+                }
             }
 
             // Pump the encoder BEFORE submitting new frames, outside the

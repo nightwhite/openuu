@@ -83,9 +83,9 @@ const KEYFRAME_REQUEST_MIN_INTERVAL: Duration = Duration::from_millis(400);
 const RTCP_READ_BUFFER_BYTES: usize = 8192;
 
 /// Returns whether this batch asks for a keyframe and the last new FIR
-/// sequence number. The caller commits that sequence only after the request
-/// has been handed to the bridge, so throttled or failed requests remain
-/// retryable with the same RFC 5104 sequence number.
+/// sequence number. The caller commits that sequence only after the bridge
+/// acknowledges the request, so throttled, timed-out, or rejected requests
+/// remain retryable with the same RFC 5104 sequence number.
 fn rtcp_requests_keyframe(
     packets: &[Box<dyn webrtc::rtcp::packet::Packet + Send + Sync>],
     video_ssrc: Option<u32>,
@@ -223,7 +223,7 @@ fn spawn_video_rtcp_loop(
             }
             // Throttle attempts, not only successes: a broken bridge must not
             // turn a PLI flood into an IPC/log flood. FIR dedup is committed
-            // below only after the request was actually written.
+            // below only after the bridge acknowledges the request.
             last_request = Some(now);
             let bridge_call = Arc::clone(&bridge);
             let request = tokio::task::spawn_blocking(move || bridge_call.request_keyframe());
@@ -2210,6 +2210,7 @@ mod tests {
     struct PliTestBridge {
         keyframe_attempts: AtomicUsize,
         keyframe_requests: AtomicUsize,
+        keyframe_acks: AtomicUsize,
         failures_remaining: AtomicUsize,
         media_tx: Option<broadcast::Sender<MediaEvent>>,
         pts_us: Arc<AtomicI64>,
@@ -2220,6 +2221,7 @@ mod tests {
             Self {
                 keyframe_attempts: AtomicUsize::new(0),
                 keyframe_requests: AtomicUsize::new(0),
+                keyframe_acks: AtomicUsize::new(0),
                 failures_remaining: AtomicUsize::new(0),
                 media_tx,
                 pts_us,
@@ -2300,6 +2302,7 @@ mod tests {
                 return Err(DaemonError::Bridge("injected keyframe failure".into()));
             }
             self.keyframe_requests.fetch_add(1, Ordering::SeqCst);
+            self.keyframe_acks.fetch_add(1, Ordering::SeqCst);
             if let Some(tx) = &self.media_tx {
                 let pts_us = self.pts_us.fetch_add(16_666, Ordering::Relaxed);
                 // Minimal Annex-B IDR prefixed with SPS (0x67) + PPS (0x68).
@@ -2346,7 +2349,7 @@ mod tests {
             (true, Some(1))
         );
         // Parsing must not consume the sequence: the caller commits it only
-        // after a successful bridge write.
+        // after the bridge acknowledges the request.
         assert_eq!(
             rtcp_requests_keyframe(&fir_seq1, Some(2), &last_fir_seq),
             (true, Some(1))
@@ -2746,16 +2749,19 @@ mod tests {
             .await?;
 
         timeout(Duration::from_secs(5), async {
-            while bridge.keyframe_requests.load(Ordering::SeqCst) < 1 {
+            while bridge.keyframe_acks.load(Ordering::SeqCst) < 1 {
                 tokio::time::sleep(Duration::from_millis(20)).await;
             }
         })
         .await?;
-        assert_eq!(bridge.keyframe_requests.load(Ordering::SeqCst), 1);
+        assert_eq!(bridge.keyframe_acks.load(Ordering::SeqCst), 1);
 
         // Retransmitted FIR with the same sequence number must be deduplicated
         // even after the throttle interval passes; incremented seq goes through.
-        tokio::time::sleep(Duration::from_millis(120)).await;
+        // Wait for an acknowledged attempt before each duplicate check, not
+        // merely for the attempt counter, so a scheduling delay cannot consume
+        // the 100 ms throttle needed by the next distinct sequence.
+        tokio::time::sleep(Duration::from_millis(150)).await;
         receiver_pc
             .write_rtcp(&[Box::new(FullIntraRequest {
                 sender_ssrc: 7,
@@ -2770,7 +2776,7 @@ mod tests {
         assert_eq!(bridge.keyframe_requests.load(Ordering::SeqCst), 1);
 
         // Let the attempt throttle elapse before sending the next FIR.
-        tokio::time::sleep(Duration::from_millis(120)).await;
+        tokio::time::sleep(Duration::from_millis(150)).await;
         receiver_pc
             .write_rtcp(&[Box::new(FullIntraRequest {
                 sender_ssrc: 7,
@@ -2782,12 +2788,12 @@ mod tests {
             })])
             .await?;
         timeout(Duration::from_secs(5), async {
-            while bridge.keyframe_requests.load(Ordering::SeqCst) < 2 {
+            while bridge.keyframe_acks.load(Ordering::SeqCst) < 2 {
                 tokio::time::sleep(Duration::from_millis(20)).await;
             }
         })
         .await?;
-        assert_eq!(bridge.keyframe_requests.load(Ordering::SeqCst), 2);
+        assert_eq!(bridge.keyframe_acks.load(Ordering::SeqCst), 2);
 
         // A failed FIR must remain retryable with the same sequence number.
         tokio::time::sleep(Duration::from_millis(120)).await;
@@ -2828,7 +2834,7 @@ mod tests {
         assert_eq!(bridge.keyframe_attempts.load(Ordering::SeqCst), 3);
 
         // Once the interval elapses the same sequence can finally succeed.
-        tokio::time::sleep(Duration::from_millis(120)).await;
+        tokio::time::sleep(Duration::from_millis(150)).await;
         receiver_pc
             .write_rtcp(&[Box::new(FullIntraRequest {
                 sender_ssrc: 7,
@@ -2840,7 +2846,7 @@ mod tests {
             })])
             .await?;
         timeout(Duration::from_secs(5), async {
-            while bridge.keyframe_requests.load(Ordering::SeqCst) < 3 {
+            while bridge.keyframe_acks.load(Ordering::SeqCst) < 3 {
                 tokio::time::sleep(Duration::from_millis(20)).await;
             }
         })
