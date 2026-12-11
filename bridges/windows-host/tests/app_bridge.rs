@@ -17,6 +17,7 @@ struct FakePlatform {
     clipboard: Option<String>,
     actions: Vec<(i32, u32, openuu_windows_host::protocol::WindowAction)>,
     released_inputs: u32,
+    keyframe_requests: u32,
     screen_locked: bool,
     extra_apps: Vec<RawShortcut>,
     spawns: Vec<LaunchSpec>,
@@ -33,6 +34,7 @@ impl FakePlatform {
             clipboard: None,
             actions: Vec::new(),
             released_inputs: 0,
+            keyframe_requests: 0,
             screen_locked: false,
             extra_apps: Vec::new(),
             spawns: Vec::new(),
@@ -121,6 +123,14 @@ impl HostPlatform for FakePlatform {
 
     fn stop_media(&mut self) -> Result<(), String> {
         self.capture = None;
+        Ok(())
+    }
+
+    fn request_keyframe(&mut self) -> Result<(), String> {
+        if self.capture.is_none() {
+            return Err("no window is selected".into());
+        }
+        self.keyframe_requests += 1;
         Ok(())
     }
 
@@ -263,6 +273,44 @@ fn capture_requests_validate_the_target_and_stop_cleanly() {
     assert_eq!(parse(&replies[2])["ok"], false);
     assert_eq!(parse(&replies[3])["data"], true);
     assert_eq!(platform.capture, None);
+}
+
+#[test]
+fn keyframe_requests_reach_only_a_live_capture() {
+    // Decoder recovery depends on this op: a bridge answering "unknown op"
+    // would leave the controller without any way to force an IDR after
+    // packet loss.
+    let dir = TempDir::new("keyframe");
+    let mut platform = FakePlatform::new(dir.path.clone());
+    platform.windows.push(WindowEntryView {
+        window_id: 42,
+        pid: 1234,
+        app_name: "Editor".into(),
+        title: "Document".into(),
+        x: 0.0,
+        y: 0.0,
+        width: 800.0,
+        height: 600.0,
+        was_fullscreen: false,
+        was_minimized: false,
+        is_on_virtual_display: false,
+    });
+    let replies = run(
+        &mut platform,
+        &[
+            r#"{"id":1,"op":"request_keyframe"}"#,
+            r#"{"id":2,"op":"start_window_media","pid":1234,"windowID":42}"#,
+            r#"{"id":3,"op":"request_keyframe"}"#,
+        ],
+    );
+    assert_eq!(parse(&replies[0])["ok"], false, "no capture is running yet");
+    assert!(
+        !replies[0].contains("unknown op"),
+        "the op must dispatch to the platform: {}",
+        replies[0]
+    );
+    assert_eq!(parse(&replies[2])["data"], true);
+    assert_eq!(platform.keyframe_requests, 1);
 }
 
 #[test]

@@ -8,6 +8,7 @@ pub const OP_LIST_WINDOWS: &str = "list_windows";
 pub const OP_CHECK_PERMISSIONS: &str = "check_permissions";
 pub const OP_START_WINDOW_MEDIA: &str = "start_window_media";
 pub const OP_STOP_MEDIA: &str = "stop_media";
+pub const OP_REQUEST_KEYFRAME: &str = "request_keyframe";
 pub const OP_SET_CLIPBOARD: &str = "set_clipboard";
 pub const OP_INJECT_WINDOW_ACTION: &str = "inject_window_action";
 pub const OP_RELEASE_STUCK_INPUTS: &str = "release_stuck_inputs";

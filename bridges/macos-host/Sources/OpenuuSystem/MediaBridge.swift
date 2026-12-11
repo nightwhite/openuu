@@ -566,6 +566,31 @@ public final class VideoToolboxH264Encoder: @unchecked Sendable {
     }
 }
 
+/// Pure refeed decisions kept outside `MediaBridge` so the hosted CI profile
+/// can verify them without constructing a hardware encoder.
+enum KeyframeRefeedPolicy {
+    static func delayNs(elapsedNs: UInt64, targetFPS: Int32) -> UInt64 {
+        let minIdleNs = 2 * (1_000_000_000 / UInt64(max(targetFPS, 1)))
+        return elapsedNs >= minIdleNs ? 0 : minIdleNs - elapsedNs
+    }
+
+    static func canRefeed(
+        retainedEncoder: ObjectIdentifier,
+        activeEncoder: ObjectIdentifier,
+        expectedEncoder: ObjectIdentifier? = nil,
+        requirePendingKeyframe: Bool,
+        hasPendingKeyframe: Bool
+    ) -> Bool {
+        retainedEncoder == activeEncoder
+            && (expectedEncoder == nil || expectedEncoder == activeEncoder)
+            && (!requirePendingKeyframe || hasPendingKeyframe)
+    }
+
+    static func refeedPtsUs(nowUs: Int64, lastSubmittedPtsUs: Int64) -> Int64 {
+        max(nowUs, lastSubmittedPtsUs + 1)
+    }
+}
+
 public final class MediaBridge: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked Sendable {
     private struct MutableState {
         var stream: SCStream?
@@ -628,20 +653,19 @@ public final class MediaBridge: NSObject, SCStreamOutput, SCStreamDelegate, @unc
         // defer by ~2 frame intervals so the imminent live frame carries the
         // IDR with fresh pixels (avoiding a redundant stale IDR), while a
         // screen that just went static still recovers in ~33 ms.
-        let minIdleNs = 2 * (1_000_000_000 / UInt64(max(targetFPS, 1)))
         videoQueue.async { [weak self] in
             guard let self else { return }
             let now = DispatchTime.now().uptimeNanoseconds
             let elapsedNs = now >= self.lastEncodeUptimeNs ? now - self.lastEncodeUptimeNs : 0
-            if elapsedNs >= minIdleNs {
+            let delayNs = KeyframeRefeedPolicy.delayNs(elapsedNs: elapsedNs, targetFPS: self.targetFPS)
+            if delayNs == 0 {
                 self.refeedLastFrameOnVideoQueue(
                     expectedEncoder: encoder,
                     requirePendingKeyframe: true,
                     recordAsIdle: false
                 )
             } else {
-                let remainingNs = minIdleNs - elapsedNs
-                self.videoQueue.asyncAfter(deadline: .now() + .nanoseconds(Int(remainingNs))) { [weak self] in
+                self.videoQueue.asyncAfter(deadline: .now() + .nanoseconds(Int(delayNs))) { [weak self] in
                     self?.refeedLastFrameOnVideoQueue(
                         expectedEncoder: encoder,
                         requirePendingKeyframe: true,
@@ -661,21 +685,21 @@ public final class MediaBridge: NSObject, SCStreamOutput, SCStreamDelegate, @unc
         recordAsIdle: Bool
     ) {
         guard let frame = lastFrame,
-              let encoder = state.withLock({ $0.encoder }),
-              frame.encoder === encoder
+              let encoder = state.withLock({ $0.encoder })
         else { return }
-        if let expectedEncoder, encoder !== expectedEncoder {
-            return
-        }
-        if requirePendingKeyframe && !encoder.hasPendingKeyframeRequest {
-            return
-        }
+        guard KeyframeRefeedPolicy.canRefeed(
+            retainedEncoder: ObjectIdentifier(frame.encoder),
+            activeEncoder: ObjectIdentifier(encoder),
+            expectedEncoder: expectedEncoder.map(ObjectIdentifier.init),
+            requirePendingKeyframe: requirePendingKeyframe,
+            hasPendingKeyframe: encoder.hasPendingKeyframeRequest
+        ) else { return }
         // Synthetic, monotonically advancing pts: downstream converts
         // pts deltas into RTP timestamps, so a re-fed frame must not
         // reuse the original pts (a zero delta would look like a
         // duplicate). Only deltas matter, never the absolute epoch.
         let now = DispatchTime.now().uptimeNanoseconds
-        let ptsUs = max(Int64(now / 1_000), lastSubmittedPtsUs + 1)
+        let ptsUs = KeyframeRefeedPolicy.refeedPtsUs(nowUs: Int64(now / 1_000), lastSubmittedPtsUs: lastSubmittedPtsUs)
         let pts = CMTime(value: ptsUs, timescale: 1_000_000)
         guard encoder.encode(pixelBuffer: frame.image, pts: pts, forceKeyframe: false) else {
             return

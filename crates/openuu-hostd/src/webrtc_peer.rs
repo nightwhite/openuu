@@ -78,20 +78,21 @@ struct MediaTelemetry {
 /// 500 ms PLI retry cadence with 100 ms jitter headroom.
 const KEYFRAME_REQUEST_MIN_INTERVAL: Duration = Duration::from_millis(400);
 
-/// Backoff after a failed bridge keyframe request so a broken bridge + PLI
-/// flood cannot spin-loop while still letting retries recover quickly.
-const KEYFRAME_REQUEST_ERROR_BACKOFF: Duration = Duration::from_millis(50);
-
 /// Reusable RTCP read buffer sized above typical compound RTCP packets so
 /// legal oversized compounds (>1460 B) do not fail with `ErrBufferShort`.
 const RTCP_READ_BUFFER_BYTES: usize = 8192;
 
+/// Returns whether this batch asks for a keyframe and the last new FIR
+/// sequence number. The caller commits that sequence only after the request
+/// has been handed to the bridge, so throttled or failed requests remain
+/// retryable with the same RFC 5104 sequence number.
 fn rtcp_requests_keyframe(
     packets: &[Box<dyn webrtc::rtcp::packet::Packet + Send + Sync>],
     video_ssrc: Option<u32>,
-    last_fir_seq: &mut Option<u8>,
-) -> bool {
+    last_fir_seq: &Option<u8>,
+) -> (bool, Option<u8>) {
     let mut requested = false;
+    let mut new_fir_seq = None;
     for p in packets {
         if let Some(pli) = p.as_any().downcast_ref::<PictureLossIndication>() {
             if video_ssrc.is_none_or(|ssrc| pli.media_ssrc == ssrc) {
@@ -103,34 +104,42 @@ fn rtcp_requests_keyframe(
                     continue;
                 }
                 if *last_fir_seq != Some(entry.sequence_number) {
-                    *last_fir_seq = Some(entry.sequence_number);
-                    requested = true;
+                    new_fir_seq = Some(entry.sequence_number);
                 }
             }
         }
     }
-    requested
+    (requested || new_fir_seq.is_some(), new_fir_seq)
 }
 
 fn is_transient_rtcp_read_error(err: &webrtc::Error) -> bool {
-    matches!(
-        err,
+    match err {
         webrtc::Error::Rtcp(_)
-            | webrtc::Error::Util(webrtc::util::Error::ErrBufferShort)
-            | webrtc::Error::Srtp(
+        | webrtc::Error::Util(webrtc::util::Error::ErrBufferShort)
+        | webrtc::Error::Srtp(
+            webrtc::srtp::Error::Util(webrtc::util::Error::ErrBufferShort)
+            | webrtc::srtp::Error::Rtcp(_),
+        )
+        | webrtc::Error::Interceptor(
+            webrtc::interceptor::Error::ErrShortBuffer
+            | webrtc::interceptor::Error::Rtcp(_)
+            | webrtc::interceptor::Error::Util(webrtc::util::Error::ErrBufferShort)
+            | webrtc::interceptor::Error::Srtp(
                 webrtc::srtp::Error::Util(webrtc::util::Error::ErrBufferShort)
-                    | webrtc::srtp::Error::Rtcp(_)
-            )
-            | webrtc::Error::Interceptor(
-                webrtc::interceptor::Error::ErrShortBuffer
-                    | webrtc::interceptor::Error::Rtcp(_)
-                    | webrtc::interceptor::Error::Util(webrtc::util::Error::ErrBufferShort)
-                    | webrtc::interceptor::Error::Srtp(
-                        webrtc::srtp::Error::Util(webrtc::util::Error::ErrBufferShort)
-                            | webrtc::srtp::Error::Rtcp(_)
-                    )
-            )
-    )
+                | webrtc::srtp::Error::Rtcp(_),
+            ),
+        ) => true,
+        // SrtpWriterFuture reads through webrtc::Error, which the interceptor
+        // converts to Util(Std(webrtc::Error)). Preserve and inspect that chain
+        // instead of treating a peer's oversized RTCP datagram as fatal.
+        webrtc::Error::Interceptor(webrtc::interceptor::Error::Util(webrtc::util::Error::Std(
+            inner,
+        ))) => inner
+            .0
+            .downcast_ref::<webrtc::Error>()
+            .is_some_and(is_transient_rtcp_read_error),
+        _ => false,
+    }
 }
 
 /// Advance the 90 kHz video RTP timestamp strictly monotonically after the
@@ -204,33 +213,36 @@ fn spawn_video_rtcp_loop(
             if *shutdown_rx.borrow() || !peer_alive.load(Ordering::Relaxed) {
                 break;
             }
-            if !rtcp_requests_keyframe(&packets, video_ssrc, &mut last_fir_seq) {
+            let (requested, fir_seq) = rtcp_requests_keyframe(&packets, video_ssrc, &last_fir_seq);
+            if !requested {
                 continue;
             }
             let now = Instant::now();
             if last_request.is_some_and(|prev| now.duration_since(prev) < min_interval) {
                 continue;
             }
+            // Throttle attempts, not only successes: a broken bridge must not
+            // turn a PLI flood into an IPC/log flood. FIR dedup is committed
+            // below only after the request was actually written.
+            last_request = Some(now);
             let bridge_call = Arc::clone(&bridge);
-            match tokio::task::spawn_blocking(move || bridge_call.request_keyframe()).await {
+            let request = tokio::task::spawn_blocking(move || bridge_call.request_keyframe());
+            let result = tokio::select! {
+                biased;
+                _ = shutdown_rx.changed() => break,
+                result = request => result,
+            };
+            match result {
                 Ok(Ok(())) => {
-                    last_request = Some(Instant::now());
+                    if let Some(seq) = fir_seq {
+                        last_fir_seq = Some(seq);
+                    }
                 }
                 Ok(Err(err)) => {
                     eprintln!("[openuu-hostd] request_keyframe failed: {err}");
-                    tokio::select! {
-                        biased;
-                        _ = shutdown_rx.changed() => break,
-                        _ = tokio::time::sleep(KEYFRAME_REQUEST_ERROR_BACKOFF) => {}
-                    }
                 }
                 Err(err) => {
                     eprintln!("[openuu-hostd] request_keyframe task failed: {err}");
-                    tokio::select! {
-                        biased;
-                        _ = shutdown_rx.changed() => break,
-                        _ = tokio::time::sleep(KEYFRAME_REQUEST_ERROR_BACKOFF) => {}
-                    }
                 }
             }
         }
@@ -2196,7 +2208,9 @@ mod tests {
     use crate::{BridgePermissions, SystemBridge, WindowSnapshot};
 
     struct PliTestBridge {
+        keyframe_attempts: AtomicUsize,
         keyframe_requests: AtomicUsize,
+        failures_remaining: AtomicUsize,
         media_tx: Option<broadcast::Sender<MediaEvent>>,
         pts_us: Arc<AtomicI64>,
     }
@@ -2204,7 +2218,9 @@ mod tests {
     impl PliTestBridge {
         fn new(media_tx: Option<broadcast::Sender<MediaEvent>>, pts_us: Arc<AtomicI64>) -> Self {
             Self {
+                keyframe_attempts: AtomicUsize::new(0),
                 keyframe_requests: AtomicUsize::new(0),
+                failures_remaining: AtomicUsize::new(0),
                 media_tx,
                 pts_us,
             }
@@ -2273,6 +2289,16 @@ mod tests {
             Ok(())
         }
         fn request_keyframe(&self) -> Result<(), DaemonError> {
+            self.keyframe_attempts.fetch_add(1, Ordering::SeqCst);
+            if self
+                .failures_remaining
+                .try_update(Ordering::SeqCst, Ordering::SeqCst, |remaining| {
+                    remaining.checked_sub(1)
+                })
+                .is_ok()
+            {
+                return Err(DaemonError::Bridge("injected keyframe failure".into()));
+            }
             self.keyframe_requests.fetch_add(1, Ordering::SeqCst);
             if let Some(tx) = &self.media_tx {
                 let pts_us = self.pts_us.fetch_add(16_666, Ordering::Relaxed);
@@ -2301,10 +2327,10 @@ mod tests {
                 sender_ssrc: 1,
                 media_ssrc: 2,
             })];
-        assert!(rtcp_requests_keyframe(&pli, Some(2), &mut last_fir_seq));
+        assert!(rtcp_requests_keyframe(&pli, Some(2), &last_fir_seq).0);
         // PLI targeting a different stream (e.g. audio in a compound RTCP
         // datagram) must not trigger a video keyframe.
-        assert!(!rtcp_requests_keyframe(&pli, Some(99), &mut last_fir_seq));
+        assert!(!rtcp_requests_keyframe(&pli, Some(99), &last_fir_seq).0);
 
         let fir_seq1: Vec<Box<dyn webrtc::rtcp::packet::Packet + Send + Sync>> =
             vec![Box::new(FullIntraRequest {
@@ -2315,23 +2341,27 @@ mod tests {
                     sequence_number: 1,
                 }],
             })];
-        assert!(rtcp_requests_keyframe(
-            &fir_seq1,
-            Some(2),
-            &mut last_fir_seq
-        ));
+        assert_eq!(
+            rtcp_requests_keyframe(&fir_seq1, Some(2), &last_fir_seq),
+            (true, Some(1))
+        );
+        // Parsing must not consume the sequence: the caller commits it only
+        // after a successful bridge write.
+        assert_eq!(
+            rtcp_requests_keyframe(&fir_seq1, Some(2), &last_fir_seq),
+            (true, Some(1))
+        );
+        last_fir_seq = Some(1);
         // Duplicate RFC 5104 FIR sequence number must be deduplicated.
-        assert!(!rtcp_requests_keyframe(
-            &fir_seq1,
-            Some(2),
-            &mut last_fir_seq
-        ));
+        assert_eq!(
+            rtcp_requests_keyframe(&fir_seq1, Some(2), &last_fir_seq),
+            (false, None)
+        );
         // Wrong SSRC FIR entry must be ignored.
-        assert!(!rtcp_requests_keyframe(
-            &fir_seq1,
-            Some(99),
-            &mut last_fir_seq
-        ));
+        assert_eq!(
+            rtcp_requests_keyframe(&fir_seq1, Some(99), &last_fir_seq),
+            (false, None)
+        );
 
         let fir_seq2: Vec<Box<dyn webrtc::rtcp::packet::Packet + Send + Sync>> =
             vec![Box::new(FullIntraRequest {
@@ -2342,11 +2372,10 @@ mod tests {
                     sequence_number: 2,
                 }],
             })];
-        assert!(rtcp_requests_keyframe(
-            &fir_seq2,
-            Some(2),
-            &mut last_fir_seq
-        ));
+        assert_eq!(
+            rtcp_requests_keyframe(&fir_seq2, Some(2), &last_fir_seq),
+            (true, Some(2))
+        );
 
         let empty_fir: Vec<Box<dyn webrtc::rtcp::packet::Packet + Send + Sync>> =
             vec![Box::new(FullIntraRequest {
@@ -2354,23 +2383,35 @@ mod tests {
                 media_ssrc: 0,
                 fir: vec![],
             })];
-        assert!(!rtcp_requests_keyframe(
-            &empty_fir,
-            Some(2),
-            &mut last_fir_seq
-        ));
+        assert_eq!(
+            rtcp_requests_keyframe(&empty_fir, Some(2), &last_fir_seq),
+            (false, None)
+        );
 
         let other: Vec<Box<dyn webrtc::rtcp::packet::Packet + Send + Sync>> = vec![
             Box::new(ReceiverReport::default()),
             Box::new(TransportLayerNack::default()),
         ];
-        assert!(!rtcp_requests_keyframe(&other, Some(2), &mut last_fir_seq));
+        assert_eq!(
+            rtcp_requests_keyframe(&other, Some(2), &last_fir_seq),
+            (false, None)
+        );
 
         assert!(is_transient_rtcp_read_error(&webrtc::Error::Util(
             webrtc::util::Error::ErrBufferShort
         )));
         assert!(is_transient_rtcp_read_error(&webrtc::Error::Interceptor(
             webrtc::interceptor::Error::ErrShortBuffer
+        )));
+        // This is the conversion SrtpWriterFuture actually produces: webrtc
+        // error -> interceptor error -> Util(Std(webrtc error)).
+        let wrapped = webrtc::Error::from(webrtc::util::Error::ErrBufferShort);
+        assert!(is_transient_rtcp_read_error(&webrtc::Error::from(
+            webrtc::interceptor::Error::from(wrapped)
+        )));
+        let fatal = webrtc::Error::ErrClosedPipe;
+        assert!(!is_transient_rtcp_read_error(&webrtc::Error::from(
+            webrtc::interceptor::Error::from(fatal)
         )));
         assert!(!is_transient_rtcp_read_error(&webrtc::Error::ErrClosedPipe));
     }
@@ -2666,7 +2707,7 @@ mod tests {
             Arc::clone(&bridge) as Arc<dyn SystemBridge>,
             Arc::clone(&alive),
             shutdown_rx,
-            Duration::from_millis(10),
+            Duration::from_millis(100),
         );
 
         let media_ssrc = timeout(Duration::from_secs(10), async {
@@ -2714,7 +2755,7 @@ mod tests {
 
         // Retransmitted FIR with the same sequence number must be deduplicated
         // even after the throttle interval passes; incremented seq goes through.
-        tokio::time::sleep(Duration::from_millis(30)).await;
+        tokio::time::sleep(Duration::from_millis(120)).await;
         receiver_pc
             .write_rtcp(&[Box::new(FullIntraRequest {
                 sender_ssrc: 7,
@@ -2728,6 +2769,8 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(40)).await;
         assert_eq!(bridge.keyframe_requests.load(Ordering::SeqCst), 1);
 
+        // Let the attempt throttle elapse before sending the next FIR.
+        tokio::time::sleep(Duration::from_millis(120)).await;
         receiver_pc
             .write_rtcp(&[Box::new(FullIntraRequest {
                 sender_ssrc: 7,
@@ -2745,6 +2788,79 @@ mod tests {
         })
         .await?;
         assert_eq!(bridge.keyframe_requests.load(Ordering::SeqCst), 2);
+
+        // A failed FIR must remain retryable with the same sequence number.
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        bridge.failures_remaining.store(1, Ordering::SeqCst);
+        receiver_pc
+            .write_rtcp(&[Box::new(FullIntraRequest {
+                sender_ssrc: 7,
+                media_ssrc: 0,
+                fir: vec![FirEntry {
+                    ssrc: media_ssrc,
+                    sequence_number: 3,
+                }],
+            })])
+            .await?;
+        timeout(Duration::from_secs(5), async {
+            while bridge.keyframe_attempts.load(Ordering::SeqCst) < 3 {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await?;
+        assert_eq!(bridge.keyframe_requests.load(Ordering::SeqCst), 2);
+
+        // Failed attempts are throttled too; a FIR flood must not produce an
+        // IPC/log flood while the bridge is unavailable.
+        for _ in 0..4 {
+            receiver_pc
+                .write_rtcp(&[Box::new(FullIntraRequest {
+                    sender_ssrc: 7,
+                    media_ssrc: 0,
+                    fir: vec![FirEntry {
+                        ssrc: media_ssrc,
+                        sequence_number: 3,
+                    }],
+                })])
+                .await?;
+        }
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert_eq!(bridge.keyframe_attempts.load(Ordering::SeqCst), 3);
+
+        // Once the interval elapses the same sequence can finally succeed.
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        receiver_pc
+            .write_rtcp(&[Box::new(FullIntraRequest {
+                sender_ssrc: 7,
+                media_ssrc: 0,
+                fir: vec![FirEntry {
+                    ssrc: media_ssrc,
+                    sequence_number: 3,
+                }],
+            })])
+            .await?;
+        timeout(Duration::from_secs(5), async {
+            while bridge.keyframe_requests.load(Ordering::SeqCst) < 3 {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await?;
+        assert_eq!(bridge.keyframe_attempts.load(Ordering::SeqCst), 4);
+
+        // Once delivered, that sequence is deduplicated again.
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        receiver_pc
+            .write_rtcp(&[Box::new(FullIntraRequest {
+                sender_ssrc: 7,
+                media_ssrc: 0,
+                fir: vec![FirEntry {
+                    ssrc: media_ssrc,
+                    sequence_number: 3,
+                }],
+            })])
+            .await?;
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        assert_eq!(bridge.keyframe_attempts.load(Ordering::SeqCst), 4);
 
         // Shutdown signal must wake and terminate the RTCP task promptly even
         // before `sender_pc.close()` runs (e.g. pre-handshake peer disconnect).

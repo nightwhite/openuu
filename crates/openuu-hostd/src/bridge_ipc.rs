@@ -576,8 +576,9 @@ impl SystemBridge for SubprocessSystemBridge {
     }
 
     fn request_keyframe(&self) -> Result<(), DaemonError> {
-        self.call(json!({"op": "request_keyframe"}))?;
-        Ok(())
+        // Keyframe recovery is latency-sensitive and must not wait up to the
+        // bridge RPC timeout before the RTCP loop can read the next packet.
+        self.send_fire_and_forget(json!({"op": "request_keyframe"}))
     }
 
     fn set_clipboard(&self, text: &str) -> Result<(), DaemonError> {
@@ -665,7 +666,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn request_keyframe_calls_bridge_and_surfaces_errors() {
+    fn request_keyframe_writes_without_waiting_for_response() {
         let dir = std::env::temp_dir().join(format!(
             "openuu-bridge-ipc-test-{}-{}",
             std::process::id(),
@@ -679,11 +680,11 @@ mod tests {
 
         let script = fixture.dir.join("fake-bridge.sh");
         let log = fixture.dir.join("stdin.log");
-        let fail_flag = fixture.dir.join("fail-keyframe");
+        // Deliberately never reply. A synchronous RPC would hit its 12-second
+        // timeout; keyframe forwarding must return after the write instead.
         let body = format!(
-            "#!/bin/sh\nwhile IFS= read -r line; do\n  printf '%s\\n' \"$line\" >> '{}'\n  id=$(printf '%s' \"$line\" | sed -n 's/.*\"id\":\\([0-9]*\\).*/\\1/p')\n  if [ -f '{}' ] && printf '%s' \"$line\" | grep -q '\"op\":\"request_keyframe\"'; then\n    printf '{{\"id\":%s,\"ok\":false,\"data\":null,\"error\":\"unknown op\"}}\\n' \"${{id:-0}}\"\n  else\n    printf '{{\"id\":%s,\"ok\":true,\"data\":true,\"error\":null}}\\n' \"${{id:-0}}\"\n  fi\ndone\n",
-            log.display(),
-            fail_flag.display()
+            "#!/bin/sh\nwhile IFS= read -r line; do\n  printf '%s\\n' \"$line\" >> '{}'\ndone\n",
+            log.display()
         );
         std::fs::write(&script, body).unwrap();
         std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -693,19 +694,22 @@ mod tests {
         let bridge = fixture.bridge.as_ref().unwrap();
 
         bridge.request_keyframe().unwrap();
-        let recorded = std::fs::read_to_string(&log).unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(1);
+        let recorded = loop {
+            if let Ok(recorded) = std::fs::read_to_string(&log)
+                && recorded.contains("\"op\":\"request_keyframe\"")
+            {
+                break recorded;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "expected request_keyframe line before deadline"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        };
         assert!(
             recorded.contains("\"op\":\"request_keyframe\""),
-            "expected request_keyframe line, got: {recorded}"
-        );
-
-        std::fs::write(&fail_flag, "1").unwrap();
-        let err = bridge
-            .request_keyframe()
-            .expect_err("ok:false bridge response must surface as error");
-        assert!(
-            err.to_string().contains("unknown op"),
-            "expected unknown op error, got: {err}"
+            "{recorded}"
         );
         assert!(bridge.pending.lock().unwrap().is_empty());
     }

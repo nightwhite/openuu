@@ -36,6 +36,53 @@ import Testing
     #expect(gate.evaluate(statusRaw: nil, hasPixels: true, forceEncode: false) == .encode)
 }
 
+@Test func keyframeRefeedPolicyDefersOnlyWithinTwoFrameIntervals() {
+    #expect(KeyframeRefeedPolicy.delayNs(elapsedNs: 0, targetFPS: 60) == 33_333_332)
+    #expect(KeyframeRefeedPolicy.delayNs(elapsedNs: 33_333_331, targetFPS: 60) == 1)
+    #expect(KeyframeRefeedPolicy.delayNs(elapsedNs: 33_333_332, targetFPS: 60) == 0)
+    #expect(KeyframeRefeedPolicy.delayNs(elapsedNs: 0, targetFPS: 30) == 66_666_666)
+    #expect(KeyframeRefeedPolicy.delayNs(elapsedNs: 1_000_000_000, targetFPS: 60) == 0)
+    // A zero/negative FPS hint must not divide by zero or stall recovery.
+    #expect(KeyframeRefeedPolicy.delayNs(elapsedNs: 0, targetFPS: 0) == 2_000_000_000)
+    #expect(KeyframeRefeedPolicy.delayNs(elapsedNs: 0, targetFPS: -1) == 2_000_000_000)
+}
+
+@Test func keyframeRefeedPolicyRejectsStaleEncodersAndConsumedRequests() {
+    let retainedObject = NSObject()
+    let activeObject = NSObject()
+    let staleObject = NSObject()
+    let retained = ObjectIdentifier(retainedObject)
+    let active = ObjectIdentifier(activeObject)
+    let stale = ObjectIdentifier(staleObject)
+    #expect(!KeyframeRefeedPolicy.canRefeed(
+        retainedEncoder: retained, activeEncoder: active,
+        requirePendingKeyframe: true, hasPendingKeyframe: true
+    ))
+    #expect(!KeyframeRefeedPolicy.canRefeed(
+        retainedEncoder: active, activeEncoder: active,
+        requirePendingKeyframe: true, hasPendingKeyframe: false
+    ))
+    #expect(KeyframeRefeedPolicy.canRefeed(
+        retainedEncoder: active, activeEncoder: active,
+        requirePendingKeyframe: true, hasPendingKeyframe: true
+    ))
+    #expect(!KeyframeRefeedPolicy.canRefeed(
+        retainedEncoder: stale, activeEncoder: active,
+        requirePendingKeyframe: false, hasPendingKeyframe: false
+    ))
+    #expect(!KeyframeRefeedPolicy.canRefeed(
+        retainedEncoder: active, activeEncoder: active,
+        expectedEncoder: stale,
+        requirePendingKeyframe: true, hasPendingKeyframe: true
+    ))
+}
+
+@Test func keyframeRefeedPtsStayStrictlyMonotonic() {
+    #expect(KeyframeRefeedPolicy.refeedPtsUs(nowUs: 1_000, lastSubmittedPtsUs: 500) == 1_000)
+    #expect(KeyframeRefeedPolicy.refeedPtsUs(nowUs: 1_000, lastSubmittedPtsUs: 1_000) == 1_001)
+    #expect(KeyframeRefeedPolicy.refeedPtsUs(nowUs: 500, lastSubmittedPtsUs: 1_000) == 1_001)
+}
+
 // MARK: - Annex-B conversion helpers
 
 private func makeH264FormatDescription() throws -> CMFormatDescription {
@@ -358,8 +405,7 @@ private func makeHardwareEncoder(
     #expect(waitResult == .success)
 
     let frames = box.lock.withLock { $0 }
-    #expect(frames.count >= beforeCount + 1)
-    let recovered = frames[beforeCount]
+    let recovered = try #require(frames.dropFirst(beforeCount).first)
     #expect(recovered.isKeyframe == true)
     #expect(recovered.ptsUs == futurePtsUs + 1)
     // PLI keyframe refeeds must not inflate static-screen idleRefeeds telemetry.

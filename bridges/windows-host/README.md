@@ -138,6 +138,12 @@ bridge reports an error if Windows returns zero or a PID outside that range.
 * **Capture is downscaled.** The client offers Constrained Baseline level 3.1,
   whose maximum frame size is below 1080p, so a 1080p window is captured at
   720p.
+* **PLI/FIR keyframe requests are implemented but unverified.** The
+  `request_keyframe` op arms the hardware encoder's force-key-frame property
+  and, on a static window that produces no new frames, resubmits the newest
+  accepted capture so the forced IDR is actually encoded. Its behavior against
+  a real desktop and hardware encoder remains unverified like the rest of the
+  capture pipeline.
 
 ## Verification
 

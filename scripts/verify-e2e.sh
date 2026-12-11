@@ -163,7 +163,7 @@ if [[ "$PLAN_ONLY" -eq 1 ]]; then
     ci-*)
       printf '# NOT IN PROFILE (%s): L3:hardware-encode-selftest, L3:permissions-strict-true, L3:real-loopback-smoke, L3:sigkill-ledger-recovery\n' "$PROFILE"
       if [[ "$PROFILE" == "ci-macos" ]]; then
-        printf '# NOT IN PROFILE (ci-macos): L0:swift-macos-unit VideoToolbox hardware integration (4 tests; local-mac only)\n'
+        printf '# NOT IN PROFILE (ci-macos): L0:swift-macos-unit VideoToolbox hardware integration (local-mac only)\n'
       fi
       ;;
   esac
@@ -263,10 +263,11 @@ step_swift_macos_unit() {
   # fail with process samples instead of waiting for the job's two-hour limit.
   # VideoToolbox session creation can block forever in AVFoundation/CoreMediaIO
   # device discovery on hosted runners (sample: synchronous XPC in
-  # CMIODALExtensionSession). Keep those four hardware integration cases in
-  # local-mac, where the full encoder contract must still pass.
+  # CMIODALExtensionSession). Keep hardware integration cases in local-mac,
+  # where the full encoder contract must still pass; the pure keyframe-refeed
+  # scheduler test remains in ci-macos.
   if [[ "$PROFILE" == "ci-macos" ]]; then
-    echo "NOT IN PROFILE (ci-macos): 4 VideoToolbox hardware integration tests (run by local-mac)"
+    echo "NOT IN PROFILE (ci-macos): VideoToolbox hardware integration (run by local-mac)"
     python3 "$ROOT_DIR/scripts/lib/run_with_timeout.py" "${OPENUU_SWIFT_TEST_TIMEOUT:-300}" \
       swift test --package-path "$ROOT_DIR/bridges/macos-host" -j "${OPENUU_SWIFT_JOBS:-8}" --disable-xctest \
       --skip 'encoderEmitsValidAnnexBWithSPSOnFirstFrame|encoderUsesLowLatencyRateControlWhenAvailable|keyframeRequestSurvivesBusyDrop|requestKeyframeImmediatelyRefeedsRetainedFrameWhenStatic'
