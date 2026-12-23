@@ -107,6 +107,44 @@ pub enum RecoveryStep {
     },
 }
 
+/// Whether a paired device may reach the ports of this machine.
+///
+/// Pairing alone never decides this: controlling the screen and reaching every
+/// local port are separate decisions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NetworkAccess {
+    /// The owner allowed this device.
+    Allowed,
+    /// The owner allows all paired devices. Counts only while that switch is on.
+    Automatic,
+    /// The owner took access away, on its own or together with the pairing.
+    /// Only allowing this very device brings it back, the switch does not.
+    Revoked,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NetworkDeviceRecord {
+    /// The service this decision belongs to, see `ServiceSettings::trust_prefix`.
+    pub scope: String,
+    /// `network::peer_id` of the paired key the decision was made for.
+    pub peer_id: String,
+    pub hostname: String,
+    pub access: NetworkAccess,
+    /// `None` allows every port.
+    pub ports: Option<Vec<u16>>,
+    /// All identity keys known to belong to this device.
+    pub keys: Vec<Vec<u8>>,
+    pub added_at: i64,
+}
+
+/// A fixed loopback port that leads to one port of another device.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NetworkForwardRecord {
+    pub local_port: u16,
+    pub peer_id: String,
+    pub remote_port: u16,
+}
+
 pub struct LedgerStore {
     conn: Connection,
 }
@@ -145,6 +183,74 @@ fn orientation_from_str(s: &str) -> Result<Orientation, LedgerError> {
         "landscape" => Ok(Orientation::Landscape),
         other => Err(LedgerError::InvalidOrientation(other.to_string())),
     }
+}
+
+fn access_to_str(access: NetworkAccess) -> &'static str {
+    match access {
+        NetworkAccess::Allowed => "allowed",
+        NetworkAccess::Automatic => "automatic",
+        NetworkAccess::Revoked => "revoked",
+    }
+}
+
+fn access_from_str(s: &str) -> Result<NetworkAccess, LedgerError> {
+    match s {
+        "allowed" => Ok(NetworkAccess::Allowed),
+        "automatic" => Ok(NetworkAccess::Automatic),
+        "revoked" => Ok(NetworkAccess::Revoked),
+        other => Err(LedgerError::InvalidData(format!("network access {other}"))),
+    }
+}
+
+fn write_network_device(
+    conn: &Connection,
+    device: &NetworkDeviceRecord,
+) -> Result<(), LedgerError> {
+    let ports = device
+        .ports
+        .as_ref()
+        .map(serde_json::to_string)
+        .transpose()?;
+    conn.execute(
+        "INSERT INTO network_devices (scope, peer_id, hostname, access, ports, added_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+         ON CONFLICT(scope, peer_id) DO UPDATE SET
+           access = excluded.access,
+           ports = excluded.ports",
+        params![
+            device.scope,
+            device.peer_id,
+            device.hostname,
+            access_to_str(device.access),
+            ports,
+            device.added_at
+        ],
+    )?;
+    for key in &device.keys {
+        conn.execute(
+            "INSERT OR IGNORE INTO network_keys (scope, public_key, peer_id)
+             VALUES (?1, ?2, ?3)",
+            params![device.scope, key, device.peer_id],
+        )?;
+    }
+    if device.access == NetworkAccess::Revoked {
+        revoke_network_access(conn, &device.scope, &device.peer_id)?;
+    }
+    Ok(())
+}
+
+/// The entry itself stays, so that neither pairing again nor the switch brings
+/// the access back.
+fn revoke_network_access(conn: &Connection, scope: &str, peer_id: &str) -> Result<(), LedgerError> {
+    conn.execute(
+        "UPDATE network_devices SET access = ?3, ports = NULL WHERE scope = ?1 AND peer_id = ?2",
+        params![scope, peer_id, access_to_str(NetworkAccess::Revoked)],
+    )?;
+    conn.execute(
+        "DELETE FROM network_forwards WHERE scope = ?1 AND peer_id = ?2",
+        params![scope, peer_id],
+    )?;
+    Ok(())
 }
 
 impl LedgerStore {
@@ -237,6 +343,37 @@ impl LedgerStore {
                 revoked_device_id TEXT NOT NULL,
                 event_json TEXT NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS network_devices (
+                scope TEXT NOT NULL,
+                peer_id TEXT NOT NULL,
+                hostname TEXT NOT NULL,
+                access TEXT NOT NULL,
+                ports TEXT,
+                added_at INT NOT NULL,
+                PRIMARY KEY (scope, peer_id),
+                UNIQUE (scope, hostname)
+            );
+            CREATE TABLE IF NOT EXISTS network_keys (
+                scope TEXT NOT NULL,
+                public_key BLOB NOT NULL,
+                peer_id TEXT NOT NULL,
+                PRIMARY KEY (scope, public_key),
+                FOREIGN KEY (scope, peer_id) REFERENCES network_devices (scope, peer_id)
+                    ON DELETE CASCADE
+            );
+            CREATE TABLE IF NOT EXISTS network_forwards (
+                local_port INT PRIMARY KEY,
+                scope TEXT NOT NULL,
+                peer_id TEXT NOT NULL,
+                remote_port INT NOT NULL,
+                UNIQUE (scope, peer_id, remote_port),
+                FOREIGN KEY (scope, peer_id) REFERENCES network_devices (scope, peer_id)
+                    ON DELETE CASCADE
+            );
+            CREATE TABLE IF NOT EXISTS network_settings (
+                scope TEXT PRIMARY KEY,
+                allow_all INT NOT NULL
+            );
             ",
         )?;
         Ok(Self { conn })
@@ -304,12 +441,211 @@ impl LedgerStore {
         Ok(out)
     }
 
+    /// Revoke a paired device. Its network access ends in the same step and
+    /// does not come back when the device is paired again.
     pub fn revoke_device(&mut self, device_id: &str) -> Result<bool, LedgerError> {
-        let affected = self.conn.execute(
+        let tx = self.conn.transaction()?;
+        let affected = tx.execute(
             "UPDATE trusted_devices SET revoked = 1 WHERE device_id = ?1",
             params![device_id],
         )?;
+        let known: Vec<(String, String)> = tx
+            .prepare(
+                "SELECT k.scope, k.peer_id FROM network_keys k
+                 JOIN trusted_devices d ON d.pubkey_pem = k.public_key
+                 WHERE d.device_id = ?1",
+            )?
+            .query_map(params![device_id], |row| Ok((row.get(0)?, row.get(1)?)))?
+            .collect::<Result<_, _>>()?;
+        for (scope, peer_id) in known {
+            revoke_network_access(&tx, &scope, &peer_id)?;
+        }
+        tx.commit()?;
         Ok(affected > 0)
+    }
+
+    /// Whether the owner allows all paired devices, including future ones.
+    pub fn network_allows_all(&self, scope: &str) -> Result<bool, LedgerError> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT allow_all FROM network_settings WHERE scope = ?1",
+                params![scope],
+                |row| row.get(0),
+            )
+            .optional()?
+            .unwrap_or(false))
+    }
+
+    pub fn set_network_allows_all(
+        &mut self,
+        scope: &str,
+        allow_all: bool,
+    ) -> Result<(), LedgerError> {
+        self.conn.execute(
+            "INSERT INTO network_settings (scope, allow_all) VALUES (?1, ?2)
+             ON CONFLICT(scope) DO UPDATE SET allow_all = excluded.allow_all",
+            params![scope, allow_all],
+        )?;
+        Ok(())
+    }
+
+    /// Record a decision about a device, replacing an earlier one. The hostname
+    /// stays what it was when the device was first added.
+    pub fn put_network_device(&mut self, device: &NetworkDeviceRecord) -> Result<(), LedgerError> {
+        let tx = self.conn.transaction()?;
+        write_network_device(&tx, device)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Record that `keys` all belong to one device. If the owner had decided
+    /// about it more than once, by different keys, the entries become one: a
+    /// revocation wins over everything, and an explicit decision wins over the
+    /// switch.
+    pub fn link_network_keys(&mut self, scope: &str, keys: &[Vec<u8>]) -> Result<(), LedgerError> {
+        let mut known = self.list_network_devices(scope)?;
+        known.retain(|device| device.keys.iter().any(|key| keys.contains(key)));
+        let Some((first, others)) = known.split_first() else {
+            return Ok(());
+        };
+        let tx = self.conn.transaction()?;
+        let mut merged = first.clone();
+        for other in others {
+            use NetworkAccess::{Allowed, Automatic, Revoked};
+            (merged.access, merged.ports) = match (merged.access, other.access) {
+                (Revoked, _) | (_, Revoked) => (Revoked, None),
+                (Allowed, Automatic) => (Allowed, merged.ports),
+                (Automatic, _) => (other.access, other.ports.clone()),
+                (Allowed, Allowed) => {
+                    let ports = merged.ports.zip(other.ports.clone()).map(|(mut a, b)| {
+                        a.extend(b);
+                        a.sort_unstable();
+                        a.dedup();
+                        a
+                    });
+                    (Allowed, ports)
+                }
+            };
+            for table in ["network_forwards", "network_keys"] {
+                tx.execute(
+                    &format!(
+                        "UPDATE OR IGNORE {table} SET peer_id = ?3
+                         WHERE scope = ?1 AND peer_id = ?2"
+                    ),
+                    params![scope, other.peer_id, merged.peer_id],
+                )?;
+            }
+            tx.execute(
+                "DELETE FROM network_devices WHERE scope = ?1 AND peer_id = ?2",
+                params![scope, other.peer_id],
+            )?;
+        }
+        merged.keys = keys.to_vec();
+        write_network_device(&tx, &merged)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Devices the owner has decided about, oldest first.
+    pub fn list_network_devices(
+        &self,
+        scope: &str,
+    ) -> Result<Vec<NetworkDeviceRecord>, LedgerError> {
+        let mut keys = self.conn.prepare(
+            "SELECT public_key FROM network_keys
+             WHERE scope = ?1 AND peer_id = ?2 ORDER BY rowid",
+        )?;
+        let mut devices = self.conn.prepare(
+            "SELECT peer_id, hostname, access, ports, added_at FROM network_devices
+             WHERE scope = ?1 ORDER BY added_at, rowid",
+        )?;
+        let rows = devices.query_map(params![scope], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, Option<String>>(3)?,
+                row.get::<_, i64>(4)?,
+            ))
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (peer_id, hostname, access, ports, added_at) = row?;
+            out.push(NetworkDeviceRecord {
+                scope: scope.to_string(),
+                keys: keys
+                    .query_map(params![scope, peer_id], |row| row.get(0))?
+                    .collect::<Result<_, _>>()?,
+                peer_id,
+                hostname,
+                access: access_from_str(&access)?,
+                ports: ports.as_deref().map(serde_json::from_str).transpose()?,
+                added_at,
+            });
+        }
+        Ok(out)
+    }
+
+    pub fn add_network_forward(
+        &mut self,
+        scope: &str,
+        forward: &NetworkForwardRecord,
+    ) -> Result<(), LedgerError> {
+        self.conn.execute(
+            "INSERT INTO network_forwards (local_port, scope, peer_id, remote_port)
+             VALUES (?1, ?2, ?3, ?4)",
+            params![
+                forward.local_port,
+                scope,
+                forward.peer_id,
+                forward.remote_port
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn remove_network_forward(
+        &mut self,
+        scope: &str,
+        local_port: u16,
+    ) -> Result<bool, LedgerError> {
+        let removed = self.conn.execute(
+            "DELETE FROM network_forwards WHERE scope = ?1 AND local_port = ?2",
+            params![scope, local_port],
+        )?;
+        Ok(removed > 0)
+    }
+
+    pub fn list_network_forwards(
+        &self,
+        scope: &str,
+    ) -> Result<Vec<NetworkForwardRecord>, LedgerError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT local_port, peer_id, remote_port FROM network_forwards
+             WHERE scope = ?1 ORDER BY local_port",
+        )?;
+        let rows = stmt.query_map(params![scope], |row| {
+            Ok(NetworkForwardRecord {
+                local_port: row.get(0)?,
+                peer_id: row.get(1)?,
+                remote_port: row.get(2)?,
+            })
+        })?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    /// Whether any service, not just `scope`, already uses a loopback port.
+    pub fn network_port_taken(&self, local_port: u16) -> Result<bool, LedgerError> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT 1 FROM network_forwards WHERE local_port = ?1",
+                params![local_port],
+                |_| Ok(()),
+            )
+            .optional()?
+            .is_some())
     }
 
     pub fn is_device_revoked(&self, device_id: &str) -> Result<Option<bool>, LedgerError> {
@@ -883,6 +1219,208 @@ mod tests {
         assert!(store.revoke_device("iphone-17").unwrap());
         assert_eq!(store.is_device_revoked("iphone-17").unwrap(), Some(true));
         assert_eq!(store.is_device_revoked("unknown").unwrap(), None);
+    }
+
+    fn paired(store: &mut LedgerStore, scope: &str, id: &str, key: &[u8]) {
+        store
+            .upsert_trusted_device(&TrustedDeviceRecord {
+                device_id: format!("{scope}{id}"),
+                name: "Mac".into(),
+                platform: DevicePlatform::MacOs,
+                pubkey_pem: key.to_vec(),
+                created_at: 1,
+                last_seen_at: 1,
+                revoked: false,
+            })
+            .unwrap();
+    }
+
+    fn device(peer: &str, key: &[u8], access: NetworkAccess) -> NetworkDeviceRecord {
+        NetworkDeviceRecord {
+            scope: "a:".into(),
+            peer_id: peer.into(),
+            hostname: format!("host-{peer}"),
+            access,
+            ports: None,
+            keys: vec![key.to_vec()],
+            added_at: 1,
+        }
+    }
+
+    fn forward(local_port: u16, peer: &str, remote_port: u16) -> NetworkForwardRecord {
+        NetworkForwardRecord {
+            local_port,
+            peer_id: peer.into(),
+            remote_port,
+        }
+    }
+
+    #[test]
+    fn pairing_never_grants_network_access_and_decisions_belong_to_one_service() {
+        let mut store = LedgerStore::open_in_memory().unwrap();
+        paired(&mut store, "a:", "mac", b"key");
+        assert_eq!(store.list_network_devices("a:").unwrap(), []);
+        assert!(!store.network_allows_all("a:").unwrap());
+
+        let allowed = device("p1", b"key", NetworkAccess::Allowed);
+        store.put_network_device(&allowed).unwrap();
+        store.set_network_allows_all("a:", true).unwrap();
+        assert_eq!(
+            store.list_network_devices("a:").unwrap(),
+            std::slice::from_ref(&allowed)
+        );
+        assert!(store.network_allows_all("a:").unwrap());
+        // Neither carries over to another server or key.
+        assert_eq!(store.list_network_devices("b:").unwrap(), []);
+        assert!(!store.network_allows_all("b:").unwrap());
+        store.set_network_allows_all("a:", false).unwrap();
+        assert!(!store.network_allows_all("a:").unwrap());
+
+        // Changing the ports does not change the name.
+        let limited = NetworkDeviceRecord {
+            hostname: "renamed".into(),
+            ports: Some(vec![22, 445]),
+            ..allowed.clone()
+        };
+        store.put_network_device(&limited).unwrap();
+        let expected = NetworkDeviceRecord {
+            hostname: allowed.hostname.clone(),
+            ..limited
+        };
+        assert_eq!(store.list_network_devices("a:").unwrap(), [expected]);
+        // A hostname always means one device.
+        let mut clash = device("p2", b"other", NetworkAccess::Allowed);
+        clash.hostname = allowed.hostname;
+        assert!(store.put_network_device(&clash).is_err());
+    }
+
+    #[test]
+    fn revoking_a_pairing_ends_network_access_through_any_linked_key() {
+        let mut store = LedgerStore::open_in_memory().unwrap();
+        paired(&mut store, "a:", "mac", b"controller");
+        paired(&mut store, "a:", "other", b"unrelated");
+        // The owner allowed the host key. The card showed the controller key.
+        for entry in [
+            device("p1", b"host", NetworkAccess::Allowed),
+            device("p2", b"unrelated", NetworkAccess::Allowed),
+        ] {
+            store.put_network_device(&entry).unwrap();
+        }
+        store
+            .link_network_keys("a:", &[b"host".to_vec(), b"controller".to_vec()])
+            .unwrap();
+        store
+            .add_network_forward("a:", &forward(42001, "p1", 445))
+            .unwrap();
+
+        assert!(store.revoke_device("a:mac").unwrap());
+        // Pairing again restores screen control only.
+        paired(&mut store, "a:", "mac", b"controller");
+        let access: Vec<_> = store
+            .list_network_devices("a:")
+            .unwrap()
+            .into_iter()
+            .map(|device| (device.peer_id, device.access))
+            .collect();
+        assert_eq!(
+            access,
+            [
+                ("p1".into(), NetworkAccess::Revoked),
+                ("p2".into(), NetworkAccess::Allowed)
+            ]
+        );
+        assert_eq!(store.list_network_forwards("a:").unwrap(), []);
+    }
+
+    #[test]
+    fn two_entries_for_the_same_device_become_one() {
+        use NetworkAccess::{Allowed, Automatic, Revoked};
+        let some = |ports: &[u16]| Some(ports.to_vec());
+        for (first, second, merged) in [
+            // Everything the owner allowed either way.
+            (
+                (Allowed, some(&[22])),
+                (Allowed, some(&[80, 22])),
+                (Allowed, some(&[22, 80])),
+            ),
+            ((Allowed, some(&[22])), (Allowed, None), (Allowed, None)),
+            // An explicit decision is narrower than the switch.
+            (
+                (Automatic, None),
+                (Allowed, some(&[22])),
+                (Allowed, some(&[22])),
+            ),
+            (
+                (Allowed, some(&[22])),
+                (Automatic, None),
+                (Allowed, some(&[22])),
+            ),
+            ((Automatic, None), (Automatic, None), (Automatic, None)),
+            // Taking access away always wins.
+            ((Allowed, None), (Revoked, None), (Revoked, None)),
+            ((Revoked, None), (Automatic, None), (Revoked, None)),
+        ] {
+            let mut store = LedgerStore::open_in_memory().unwrap();
+            for (peer, key, (access, ports)) in
+                [("p1", b"host", first.clone()), ("p2", b"ctrl", second)]
+            {
+                let mut entry = device(peer, key, access);
+                entry.ports = ports;
+                store.put_network_device(&entry).unwrap();
+            }
+            for entry in [
+                forward(42001, "p1", 22),
+                forward(42002, "p2", 22),
+                forward(42003, "p2", 80),
+            ] {
+                store.add_network_forward("a:", &entry).unwrap();
+            }
+            store
+                .link_network_keys("a:", &[b"ctrl".to_vec(), b"host".to_vec()])
+                .unwrap();
+            let devices = store.list_network_devices("a:").unwrap();
+            assert_eq!(devices.len(), 1);
+            assert_eq!(devices[0].peer_id, "p1");
+            assert_eq!((devices[0].access, devices[0].ports.clone()), merged);
+            assert_eq!(devices[0].keys.len(), 2);
+            let forwards = store.list_network_forwards("a:").unwrap();
+            if merged.0 == Revoked {
+                assert_eq!(forwards, []);
+            } else {
+                assert_eq!(
+                    forwards,
+                    [forward(42001, "p1", 22), forward(42003, "p1", 80)]
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn keys_of_an_unknown_device_are_not_recorded() {
+        let mut store = LedgerStore::open_in_memory().unwrap();
+        store.link_network_keys("a:", &[b"host".to_vec()]).unwrap();
+        assert_eq!(store.list_network_devices("a:").unwrap(), []);
+    }
+
+    #[test]
+    fn forwards_need_a_known_device_and_a_free_port() {
+        let mut store = LedgerStore::open_in_memory().unwrap();
+        assert!(
+            store
+                .add_network_forward("a:", &forward(42001, "p1", 22))
+                .is_err()
+        );
+        store
+            .put_network_device(&device("p1", b"host", NetworkAccess::Allowed))
+            .unwrap();
+        store
+            .add_network_forward("a:", &forward(42001, "p1", 22))
+            .unwrap();
+        assert!(store.network_port_taken(42001).unwrap());
+        assert!(!store.network_port_taken(42002).unwrap());
+        assert!(!store.remove_network_forward("b:", 42001).unwrap());
+        assert!(store.remove_network_forward("a:", 42001).unwrap());
+        assert!(!store.network_port_taken(42001).unwrap());
     }
 
     #[test]

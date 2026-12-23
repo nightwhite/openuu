@@ -97,6 +97,11 @@ impl PeerSession {
         self.hi24
     }
 
+    /// Whether packets can be encrypted right away instead of being queued.
+    pub fn is_established(&self) -> bool {
+        self.tunn.time_since_last_handshake().is_some()
+    }
+
     /// Encrypt one inner IP packet for this peer. Produces either a datagram
     /// to send or (before the first handshake completes) a handshake
     /// initiation; boringtun queues the data packet internally and flushes it

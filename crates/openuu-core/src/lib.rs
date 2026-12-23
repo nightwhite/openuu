@@ -6,6 +6,7 @@ pub mod host_ipc;
 pub mod input;
 pub mod ledger;
 pub mod migration;
+pub mod network;
 pub mod protocol;
 pub mod secure_seed_file;
 pub mod service;

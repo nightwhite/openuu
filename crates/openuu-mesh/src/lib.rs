@@ -11,6 +11,9 @@
 //!  control plane (openuu-server)                <-- interface only, see `directory`
 //!        │ topology / revocation / VIP assignment
 //!        ▼
+//!   network::Network ──owns──► link (automatic path selection), stack (TCP in process)
+//!        │
+//!        ▼
 //!   node::MeshNode ──owns──► routing::MeshTable ──owns──► session::PeerSession (boringtun)
 //!        │                        │ vip → slot
 //!        │                        ▼
@@ -27,23 +30,29 @@
 //!
 //! # What is deliberately NOT here
 //!
-//! - TUN device plumbing (next step; `node` emits/receives raw IP packets).
-//! - Automatic path selection by RTT/loss (`path` provides manual selection).
+//! - TUN device plumbing (`node` emits/receives raw IP packets). `network`
+//!   offers TCP connections without a system interface instead.
 //! - Control-plane implementation (`directory` is a trait the server implements).
-//! - TCP fallback: the data plane is UDP-only, matching the deployment research.
+//! - Sockets. The host decides how a relay frame travels. The private service
+//!   carries them over its existing WebSocket endpoint.
 
 pub mod directory;
 pub mod frame;
 pub mod keys;
+pub mod link;
 pub mod model;
 pub mod mtu;
+pub mod network;
 pub mod node;
 pub mod path;
 pub mod relay;
 pub mod routing;
 pub mod session;
+pub mod stack;
 pub mod transport;
 
+pub use link::Route;
 pub use model::{DeviceId, MeshIp, OwnerId, PeerEndpoint, RouteKey, X25519Pubkey};
+pub use network::Network;
 pub use node::{MeshAction, MeshNode};
 pub use path::ActivePath;

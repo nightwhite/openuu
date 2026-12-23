@@ -15,9 +15,10 @@
 //! where paths are chosen, so path switching never affects the upper layers'
 //! addressing.
 //!
-//! Path selection is manual. Received packets never change a peer's path or
-//! directory-provided endpoints. Decrypted IPv4 packets are accepted for TUN
-//! injection only when their source matches the authenticated peer's mesh IP.
+//! Path selection is manual at this level. Received packets never change a
+//! peer's path or directory-provided endpoints; `network` builds automatic
+//! selection on top. Decrypted IPv4 packets are accepted for TUN injection only
+//! when their source matches the authenticated peer's mesh IP.
 
 use crate::frame;
 use crate::model::{MeshIp, OwnerId, PeerEndpoint, X25519Pubkey};
@@ -60,6 +61,7 @@ pub struct MeshNode {
     local_ip: MeshIp,
     owner: OwnerId,
     keepalive_secs: u16,
+    any_source: bool,
 }
 
 impl Drop for MeshNode {
@@ -85,6 +87,48 @@ impl MeshNode {
             local_ip,
             owner,
             keepalive_secs,
+            any_source: false,
+        }
+    }
+
+    /// Process authenticated datagrams from any address, not only from the
+    /// announced endpoints. Automatic path selection needs this, because hole
+    /// punching and roaming both begin with an address nobody announced. The
+    /// sender is still identified by its key, and hearing from an address
+    /// never selects it as a path.
+    pub fn accept_any_source(mut self) -> Self {
+        self.any_source = true;
+        self
+    }
+
+    /// Whether data can be sent to a peer without a new handshake.
+    pub(crate) fn is_established(&self, pubkey: &X25519Pubkey) -> bool {
+        self.table
+            .get(pubkey)
+            .is_some_and(|peer| peer.session.is_established())
+    }
+
+    /// Start a new handshake on the active path.
+    pub(crate) fn handshake(&mut self, pubkey: &X25519Pubkey) -> Option<MeshAction> {
+        let peer = self.table.get_mut(pubkey)?;
+        match peer.session.initiate_handshake(true) {
+            SessionOutput::Send(datagram) => Self::egress(peer, datagram),
+            _ => None,
+        }
+    }
+
+    /// Encrypt one inner packet and send it to `dest` instead of the active
+    /// path, to find out whether that endpoint works.
+    pub(crate) fn send_inner_to(
+        &mut self,
+        pubkey: &X25519Pubkey,
+        packet: &[u8],
+        dest: SocketAddr,
+    ) -> Option<MeshAction> {
+        let peer = self.table.get_mut(pubkey)?;
+        match peer.session.encrypt_inner(packet) {
+            SessionOutput::Send(datagram) => Self::send_toward(peer, datagram, dest),
+            _ => None,
         }
     }
 
@@ -308,7 +352,10 @@ impl MeshNode {
         let Some(peer) = self.table.by_hi24_mut(hi24) else {
             return false;
         };
-        if src != peer.path.relay_endpoint() && Some(src) != peer.path.candidate() {
+        if !self.any_source
+            && src != peer.path.relay_endpoint()
+            && Some(src) != peer.path.candidate()
+        {
             return false;
         }
         let result = peer.session.decrypt_datagram(src.ip(), datagram);
