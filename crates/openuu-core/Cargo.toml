@@ -20,6 +20,7 @@ serde_json.workspace = true
 sha2.workspace = true
 subtle.workspace = true
 thiserror.workspace = true
+url.workspace = true
 x25519-dalek.workspace = true
 
 # Windows-only: user-scoped DPAPI (CryptProtectData / CryptUnprotectData) for

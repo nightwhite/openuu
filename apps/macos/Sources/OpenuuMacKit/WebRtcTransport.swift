@@ -12,7 +12,8 @@ public final class H264SampleBufferAssembler {
 
     public init() {}
 
-    public func ingestAnnexBFrame(_ annexB: Data, ptsSeconds: Double, into view: NativeH264DisplayView) {
+    @discardableResult
+    public func ingestAnnexBFrame(_ annexB: Data, ptsSeconds: Double, into view: NativeH264DisplayView) -> Bool {
         let nalus = AnnexBNaluParser.splitUnits(annexB)
         var sliceNalus: [Data] = []
         var paramsUpdated = false
@@ -38,10 +39,11 @@ public final class H264SampleBufferAssembler {
             formatDesc = Self.makeFormatDescription(sps: sps, pps: pps)
         }
 
-        guard let formatDesc, !sliceNalus.isEmpty else { return }
-        if let sample = Self.makeSampleBuffer(nalus: sliceNalus, formatDesc: formatDesc, ptsSeconds: ptsSeconds) {
-            view.enqueue(sample)
-        }
+        guard let formatDesc, !sliceNalus.isEmpty,
+              let sample = Self.makeSampleBuffer(nalus: sliceNalus, formatDesc: formatDesc, ptsSeconds: ptsSeconds)
+        else { return false }
+        view.enqueue(sample)
+        return true
     }
 
     private static func makeFormatDescription(sps: Data, pps: Data) -> CMVideoFormatDescription? {

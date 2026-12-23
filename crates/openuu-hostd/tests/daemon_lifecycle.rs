@@ -5,7 +5,7 @@ use openuu_core::input::DisplayRect;
 use openuu_core::ledger::{LedgerStore, PlacedWindowRecord, SavedDisplayModeRecord};
 use openuu_core::protocol::{
     AppSummary, ControlMessage, DevicePlatform, KeyAction, MouseButtonKind, Orientation,
-    PointerMessage, ViewportSpec,
+    PairAction, PairWindow, PointerMessage, ViewportSpec,
 };
 use openuu_core::session::{ConnectionPath, SessionDirective, SessionState};
 use openuu_core::virtual_display::DisplayModePlan;
@@ -13,6 +13,8 @@ use openuu_hostd::{BridgePermissions, DaemonError, HostDaemon, SystemBridge, Win
 
 struct MockBridge {
     permissions: Mutex<BridgePermissions>,
+    permission_checks: std::sync::atomic::AtomicUsize,
+    desktop_active: Mutex<Option<bool>>,
     calls: Mutex<Vec<String>>,
     windows: Mutex<Vec<WindowSnapshot>>,
     virtual_rect: Mutex<DisplayRect>,
@@ -33,6 +35,8 @@ impl MockBridge {
     fn new(permissions: BridgePermissions) -> Self {
         Self {
             permissions: Mutex::new(permissions),
+            permission_checks: Default::default(),
+            desktop_active: Mutex::new(None),
             calls: Mutex::new(Vec::new()),
             windows: Mutex::new(vec![WindowSnapshot {
                 window_id: 101,
@@ -78,7 +82,16 @@ impl MockBridge {
 
 impl SystemBridge for MockBridge {
     fn check_permissions(&self) -> Result<BridgePermissions, DaemonError> {
+        self.permission_checks
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         Ok(*self.permissions.lock().unwrap())
+    }
+
+    fn check_session_status(&self) -> Result<(BridgePermissions, Option<bool>), DaemonError> {
+        Ok((
+            self.check_permissions()?,
+            *self.desktop_active.lock().unwrap(),
+        ))
     }
 
     fn list_display_modes(&self) -> Result<Vec<SavedDisplayModeRecord>, DaemonError> {
@@ -237,6 +250,29 @@ impl SystemBridge for MockBridge {
 
     fn captures_windows(&self) -> bool {
         *self.window_capture.lock().unwrap()
+    }
+
+    fn start_window_pair(
+        &self,
+        display: u32,
+        windows: &[PairWindow; 2],
+    ) -> Result<(), DaemonError> {
+        self.log(format!(
+            "start_pair:{display}:{}:{}",
+            windows[0].window_id, windows[1].window_id
+        ));
+        if !*self.window_capture_ok.lock().unwrap() {
+            return Err(DaemonError::Bridge("second stream failed".into()));
+        }
+        Ok(())
+    }
+
+    fn pair_input(&self, window: &PairWindow, action: &PairAction) -> Result<(), DaemonError> {
+        self.log(format!(
+            "pair_input:{}:{}:{action:?}",
+            window.pid, window.window_id
+        ));
+        Ok(())
     }
 
     fn start_window_media(&self, pid: i32, window_id: u32) -> Result<(), DaemonError> {
@@ -478,23 +514,29 @@ fn recovery_does_not_repeat_font_undo_after_a_frame_failure() {
 
 #[test]
 fn refuses_handshake_and_window_move_if_permissions_missing() {
-    let store = LedgerStore::open_in_memory().unwrap();
-    let bridge = Arc::new(MockBridge::new(BridgePermissions {
-        screen_recording: false,
-        accessibility: true,
-        screen_locked: false,
-    }));
-    let mut daemon = HostDaemon::new(store, HostIdentity::generate(), bridge.clone());
-    let vp = ViewportSpec {
-        width: 1320,
-        height: 2868,
-        scale: 3.0,
-        orientation: Orientation::Portrait,
-        virtual_display: true,
-    };
-    let res = daemon.handle_handshake("iphone-1".into(), DevicePlatform::Ios, vp, 1_000, true);
-    assert!(matches!(res, Err(DaemonError::PermissionDenied(_))));
-    assert!(bridge.calls.lock().unwrap().is_empty());
+    for (screen_recording, accessibility, missing) in [
+        (false, true, "screen_recording"),
+        (true, false, "accessibility"),
+        (false, false, "screen_recording"),
+    ] {
+        let store = LedgerStore::open_in_memory().unwrap();
+        let bridge = Arc::new(MockBridge::new(BridgePermissions {
+            screen_recording,
+            accessibility,
+            screen_locked: false,
+        }));
+        let mut daemon = HostDaemon::new(store, HostIdentity::generate(), bridge.clone());
+        let vp = ViewportSpec {
+            width: 1320,
+            height: 2868,
+            scale: 3.0,
+            orientation: Orientation::Portrait,
+            virtual_display: true,
+        };
+        let res = daemon.handle_handshake("iphone-1".into(), DevicePlatform::Ios, vp, 1_000, true);
+        assert!(matches!(res, Err(DaemonError::PermissionDenied(name)) if name == missing));
+        assert!(bridge.calls.lock().unwrap().is_empty());
+    }
 }
 
 #[test]
@@ -744,6 +786,176 @@ fn phone_session_with_two_windows() -> (HostDaemon, Arc<MockBridge>) {
         .unwrap();
     daemon.session.on_ice_state(false, 1_100, true, false, true);
     (daemon, bridge)
+}
+
+fn ipad_session() -> (HostDaemon, Arc<MockBridge>, [PairWindow; 2]) {
+    let (mut daemon, bridge) = phone_session_with_two_windows();
+    let viewport = ViewportSpec {
+        width: 2388,
+        height: 1668,
+        scale: 2.0,
+        orientation: Orientation::Landscape,
+        virtual_display: true,
+    };
+    daemon
+        .handle_handshake("ipad".into(), DevicePlatform::IpadOs, viewport, 2000, true)
+        .unwrap();
+    daemon.session.on_ice_state(false, 2100, true, false, true);
+    let first = PairWindow {
+        pid: 500,
+        window_id: 101,
+        width: 590,
+        height: 740,
+    };
+    (
+        daemon,
+        bridge,
+        [
+            first,
+            PairWindow {
+                pid: 600,
+                window_id: 102,
+                ..first
+            },
+        ],
+    )
+}
+
+#[test]
+fn ipad_pair_routes_only_confirmed_text_to_the_last_tapped_window() {
+    let (mut d, bridge, targets) = ipad_session();
+    assert!(d.open_window_pair("another-device", 1, targets).is_err());
+    let mut stale = targets;
+    stale[1].pid = 501;
+    assert!(d.open_window_pair("ipad", 1, stale).is_err());
+    d.open_window_pair("ipad", 1, targets).unwrap();
+    *bridge.desktop_active.lock().unwrap() = Some(false);
+    assert_eq!(d.poll_lock_state().unwrap(), None);
+    let tap = PairAction::Tap {
+        x: 0.5,
+        y: 0.25,
+        button: MouseButtonKind::Left,
+    };
+    let text = PairAction::Text {
+        text: "你好".into(),
+    };
+    assert!(d.handle_pair_input("ipad", 1, 101, &text).is_err());
+    d.handle_pair_input("ipad", 1, 101, &tap).unwrap();
+    d.handle_pair_input("ipad", 1, 101, &text).unwrap();
+    d.handle_pair_input("ipad", 1, 102, &tap).unwrap();
+    assert!(d.handle_pair_input("ipad", 1, 101, &text).is_err());
+    assert!(d.handle_pair_input("ipad", 2, 102, &text).is_err());
+    assert!(d.handle_pair_input("ipad", 1, 103, &tap).is_err());
+    assert!(
+        d.handle_control_message(&ControlMessage::TextCommit {
+            text: "你好".into()
+        })
+        .is_err()
+    );
+    assert!(
+        d.handle_pointer_message(&PointerMessage::MouseMove { x: 0.2, y: 0.4 })
+            .is_err()
+    );
+    assert!(d.close_window_pair("ipad", 2).is_err());
+    d.close_window_pair("ipad", 1).unwrap();
+    assert!(d.handle_pair_input("ipad", 1, 102, &text).is_err());
+    let calls = bridge.calls.lock().unwrap();
+    assert_eq!(calls.iter().filter(|c| c.contains("你好")).count(), 1);
+    assert!(
+        calls
+            .iter()
+            .any(|c| c.starts_with("pair_input:500:101:Text"))
+    );
+    assert!(calls.iter().any(|c| c == "start_pair:99:101:102"));
+    for id in [101, 102] {
+        assert!(calls.contains(&format!("restore_window:{id}")));
+    }
+    assert!(d.active_rect.is_some());
+}
+
+#[test]
+fn ipad_pair_requires_a_fresh_tap_after_unlock_and_stops_during_grace() {
+    let (mut d, bridge, targets) = ipad_session();
+    d.open_window_pair("ipad", 8, targets).unwrap();
+    let tap = PairAction::Tap {
+        x: 0.5,
+        y: 0.5,
+        button: MouseButtonKind::Left,
+    };
+    d.handle_pair_input("ipad", 8, 101, &tap).unwrap();
+    assert!(
+        d.launch_app_for_controller("ipad", "org.example.Safari")
+            .is_err()
+    );
+    bridge.permissions.lock().unwrap().screen_locked = true;
+    d.poll_lock_state().unwrap();
+    bridge.permissions.lock().unwrap().screen_locked = false;
+    d.poll_lock_state().unwrap();
+    let text = PairAction::Text {
+        text: "绝不串窗".into(),
+    };
+    assert!(d.handle_pair_input("ipad", 8, 101, &text).is_err());
+    d.handle_pair_input("ipad", 8, 102, &tap).unwrap();
+    d.on_peer_disconnected(3_000).unwrap();
+    assert!(d.handle_pair_input("ipad", 8, 102, &text).is_err());
+    assert_eq!(
+        bridge.calls.lock().unwrap().last().map(String::as_str),
+        Some("stop_media")
+    );
+    assert!(d.tick_grace(60_000).unwrap());
+    assert_eq!(d.active_virtual_display, None);
+    let calls = bridge.calls.lock().unwrap();
+    assert!(!calls.iter().any(|c| c.contains("绝不串窗")));
+    for id in [101, 102] {
+        assert!(calls.contains(&format!("restore_window:{id}")));
+    }
+}
+
+#[test]
+fn ipad_pair_rolls_back_partial_capture_and_invalidates_on_peer_change() {
+    let (mut d, bridge, targets) = ipad_session();
+    *bridge.window_capture_ok.lock().unwrap() = false;
+    assert!(d.open_window_pair("ipad", 4, targets).is_err());
+    for id in [101, 102] {
+        assert!(
+            bridge
+                .calls
+                .lock()
+                .unwrap()
+                .contains(&format!("restore_window:{id}"))
+        );
+    }
+    *bridge.window_capture_ok.lock().unwrap() = true;
+    d.open_window_pair("ipad", 5, targets).unwrap();
+    bridge.calls.lock().unwrap().clear();
+    d.begin_peer().unwrap();
+    assert_eq!(
+        bridge.calls.lock().unwrap().first().map(String::as_str),
+        Some("stop_media")
+    );
+    assert_eq!(d.active_virtual_display, None);
+    assert!(
+        d.handle_pair_input(
+            "ipad",
+            5,
+            101,
+            &PairAction::Tap {
+                x: 0.1,
+                y: 0.2,
+                button: MouseButtonKind::Left
+            }
+        )
+        .is_err()
+    );
+    d.end_session_and_restore().unwrap();
+    assert!(
+        d.ledger
+            .lock()
+            .unwrap()
+            .build_recovery_plan()
+            .unwrap()
+            .is_empty()
+    );
 }
 
 #[test]
@@ -1000,8 +1212,8 @@ fn window_larger_than_all_virtual_modes_returns_an_error() {
 #[test]
 fn delayed_disconnect_from_a_replaced_peer_does_not_end_the_current_session() {
     let (mut daemon, bridge) = phone_session_with_two_windows();
-    let old_peer = daemon.begin_peer();
-    let current_peer = daemon.begin_peer();
+    let old_peer = daemon.begin_peer().unwrap();
+    let current_peer = daemon.begin_peer().unwrap();
     let before = bridge.calls.lock().unwrap().len();
 
     daemon.on_peer_disconnected_for(old_peer, 2_000).unwrap();
@@ -1015,6 +1227,123 @@ fn delayed_disconnect_from_a_replaced_peer_does_not_end_the_current_session() {
         daemon.session.state(),
         SessionState::GracePeriod { .. }
     ));
+}
+
+#[test]
+fn idle_lock_ticks_do_not_query_macos_or_restart_a_stopped_bridge() {
+    let bridge = Arc::new(MockBridge::new(BridgePermissions {
+        screen_recording: true,
+        accessibility: true,
+        screen_locked: false,
+    }));
+    let mut daemon = HostDaemon::new(
+        LedgerStore::open_in_memory().unwrap(),
+        HostIdentity::generate(),
+        bridge.clone(),
+    );
+    for _ in 0..120 {
+        assert_eq!(daemon.poll_lock_state().unwrap(), None);
+    }
+    assert_eq!(
+        bridge
+            .permission_checks
+            .load(std::sync::atomic::Ordering::Relaxed),
+        0
+    );
+    assert!(bridge.calls.lock().unwrap().is_empty());
+}
+
+#[test]
+fn ending_an_active_session_stops_input_and_idle_permission_checks() {
+    let (mut daemon, bridge) = phone_session_with_two_windows();
+    assert!(daemon.session.can_inject_input());
+    daemon.end_session_and_restore().unwrap();
+    let checks = || {
+        bridge
+            .permission_checks
+            .load(std::sync::atomic::Ordering::Relaxed)
+    };
+    let before = checks();
+    for _ in 0..120 {
+        assert_eq!(daemon.poll_lock_state().unwrap(), None);
+    }
+    assert_eq!(checks() - before, 0);
+    assert!(!daemon.session.can_inject_input());
+}
+
+#[test]
+fn duplicate_display_requests_do_not_restart_capture_or_bypass_permissions() {
+    let (mut daemon, bridge) = phone_session_with_two_windows();
+    let mut viewport = ViewportSpec {
+        width: 1320,
+        height: 2868,
+        scale: 3.0,
+        orientation: Orientation::Portrait,
+        virtual_display: true,
+    };
+    let handshake = |d: &mut HostDaemon, v: &ViewportSpec| {
+        d.handle_handshake(
+            "iphone-1".into(),
+            DevicePlatform::Ios,
+            v.clone(),
+            2100,
+            true,
+        )
+    };
+    let restore = ControlMessage::RestorePhysicalDisplay { display_id: None };
+    bridge.calls.lock().unwrap().clear();
+    handshake(&mut daemon, &viewport).unwrap();
+    daemon.handle_control_message(&restore).unwrap();
+    daemon.handle_control_message(&restore).unwrap();
+    viewport.virtual_display = false;
+    handshake(&mut daemon, &viewport).unwrap();
+    handshake(&mut daemon, &viewport).unwrap();
+    let calls = bridge.calls.lock().unwrap().clone();
+    assert_eq!(
+        calls
+            .iter()
+            .filter(|op| op.starts_with("start_media:"))
+            .count(),
+        1,
+        "{calls:?}"
+    );
+    assert_eq!(calls.iter().filter(|op| *op == "stop_media").count(), 1);
+    assert!(
+        !calls
+            .iter()
+            .any(|op| op.starts_with("reshape_virtual_display:"))
+    );
+    bridge.permissions.lock().unwrap().accessibility = false;
+    assert!(handshake(&mut daemon, &viewport).is_err());
+    assert!(daemon.handle_control_message(&restore).is_err());
+    bridge.permissions.lock().unwrap().accessibility = true;
+    *bridge.desktop_active.lock().unwrap() = Some(false);
+    assert!(matches!(
+        handshake(&mut daemon, &viewport),
+        Err(DaemonError::CaptureStopped)
+    ));
+    assert!(matches!(
+        daemon.handle_control_message(&restore),
+        Err(DaemonError::CaptureStopped)
+    ));
+    // A resize can clear the input bounds before macOS reports the stop.
+    daemon.active_rect = None;
+    assert!(matches!(
+        daemon.poll_lock_state(),
+        Err(DaemonError::CaptureStopped)
+    ));
+    daemon.begin_peer().unwrap();
+    handshake(&mut daemon, &viewport).unwrap();
+    assert_eq!(
+        bridge
+            .calls
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|op| op.starts_with("start_media:"))
+            .count(),
+        2
+    );
 }
 
 #[test]
@@ -1791,6 +2120,20 @@ async fn signaling_loop_enforces_challenge_auth_ice_and_revocation() {
         }
     ));
 
+    // iPhone sends text frames on the ordered control channel, not iPad pair actions.
+    ctrl_dc
+        .send_text(r#"{"type":"switch_window","window_id":101,"font_delta":2}"#)
+        .await
+        .unwrap();
+    assert!(matches!(
+        receive_control(&mut msg_rx).await,
+        ControlMessage::WindowList { windows, .. }
+            if windows.iter().any(|w| w.window_id == 101 && w.is_on_virtual_display)
+    ));
+    ctrl_dc
+        .send_text(r#"{"type":"text_commit","text":"你好，Mac 👋"}"#)
+        .await
+        .unwrap();
     ctrl_dc
         .send(
             &serde_json::to_vec(&ControlMessage::RequestWindows)
@@ -1804,6 +2147,18 @@ async fn signaling_loop_enforces_challenge_auth_ice_and_revocation() {
         refreshed,
         ControlMessage::WindowList { windows, .. } if windows.iter().any(|window| window.pid == 500)
     ));
+    // The later window-list response is a barrier for the preceding text commit.
+    assert_eq!(
+        bridge
+            .calls
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|c| c.starts_with("inject:UnicodeText"))
+            .map(String::as_str)
+            .collect::<Vec<_>>(),
+        [r#"inject:UnicodeText("你好，Mac 👋")"#]
+    );
 
     // Verify both H.264 video and Opus audio RTP packets arrive over the peer connection.
     let _ = media_tx_feed.send(MediaEvent::VideoH264 {
@@ -1898,6 +2253,103 @@ async fn signaling_loop_enforces_challenge_auth_ice_and_revocation() {
     let _ = pc.close().await;
     loop_task.abort();
     signal_task.abort();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn private_codes_require_both_permissions_and_expire_on_lock_or_revocation() {
+    use openuu_core::service::ServiceSettings;
+    use openuu_hostd::HostDaemonConfig;
+    use openuu_hostd::runtime::serve_control_socket;
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    use tokio::net::UnixStream;
+    async fn request(stream: &mut UnixStream, op: &str) -> serde_json::Value {
+        stream
+            .write_all(format!("{{\"op\":\"{op}\"}}\n").as_bytes())
+            .await
+            .unwrap();
+        let mut data = String::new();
+        BufReader::new(stream).read_line(&mut data).await.unwrap();
+        serde_json::from_str(&data).unwrap()
+    }
+    let dir = std::env::temp_dir().join(format!("ou-gate-{}", rand::random::<u64>()));
+    let mut profile = ServiceSettings::new("https://example.org", &"x".repeat(32)).unwrap();
+    profile.sharing = true;
+    ServiceSettings::update(&dir, |_| Ok(profile)).unwrap();
+    let ready = BridgePermissions {
+        screen_recording: true,
+        accessibility: true,
+        screen_locked: false,
+    };
+    let bridge = Arc::new(MockBridge::new(ready));
+    let daemon = Arc::new(Mutex::new(HostDaemon::new(
+        LedgerStore::open_in_memory().unwrap(),
+        HostIdentity::generate(),
+        bridge.clone(),
+    )));
+    daemon.lock().unwrap().service_online = true;
+    let cfg = HostDaemonConfig {
+        data_dir: dir.clone(),
+        signal_url: "wss://example.org/ws".into(),
+        host_id: "test".into(),
+        host_name: "Test Mac".into(),
+        bridge_bin: Default::default(),
+        helper_bin: Default::default(),
+    };
+    let path = dir.join("hostd.sock");
+    let server = tokio::spawn({
+        let path = path.clone();
+        let daemon = daemon.clone();
+        async move { serve_control_socket(&path, daemon, cfg).await }
+    });
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while !path.exists() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    let mut socket = UnixStream::connect(path).await.unwrap();
+    for denied in [
+        BridgePermissions {
+            screen_recording: false,
+            ..ready
+        },
+        BridgePermissions {
+            accessibility: false,
+            ..ready
+        },
+        BridgePermissions {
+            screen_locked: true,
+            ..ready
+        },
+    ] {
+        *bridge.permissions.lock().unwrap() = ready;
+        assert_eq!(request(&mut socket, "new_service_code").await["ok"], true);
+        let waiting = request(&mut socket, "service_status").await;
+        assert_eq!(waiting["publishing"], true);
+        assert!(waiting["code"].is_null());
+        daemon.lock().unwrap().pairing_published = true;
+        assert_eq!(
+            request(&mut socket, "service_status").await["code"]
+                .as_str()
+                .unwrap()
+                .len(),
+            8
+        );
+        *bridge.permissions.lock().unwrap() = denied;
+        daemon.lock().unwrap().poll_lock_state().unwrap();
+        let status = request(&mut socket, "service_status").await;
+        assert_eq!(status["screen_locked"], denied.screen_locked);
+        assert!(status["code"].is_null());
+        assert_eq!(status["publishing"], false);
+        assert!(request(&mut socket, "new_service_code").await["error"].is_string());
+        assert!(daemon.lock().unwrap().current_pairing.is_none());
+    }
+    drop(socket);
+    server.abort();
+    let _ = server.await;
+    std::fs::remove_dir_all(dir).unwrap();
 }
 
 #[tokio::test]

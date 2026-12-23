@@ -16,7 +16,6 @@ export function PairingWalletScreen() {
   const walletSecret = signal("");
   const walletMessage = signal("");
   const pairCode = signal("");
-  const hostIdInput = signal("");
   const signalServer = signal("https://signal.example.com");
   const qrStatus = signal("");
 
@@ -39,13 +38,10 @@ export function PairingWalletScreen() {
     }
   };
 
-  const scanQrAndFill = async () => {
+  const scanAndPair = async () => {
     try {
       const uri = await openuuBridge.scanQr();
       const parsed = await openuuBridge.parsePairingQr(uri);
-      signalServer.set(parsed.signal_url);
-      pairCode.set(parsed.code_6digit);
-      hostIdInput.set(parsed.host_id);
       qrStatus.set(`已识别主机 ${parsed.host_name}（指纹 ${parsed.fingerprint}），正在确认配对…`);
       const res = await openuuBridge.pairHost({
         signalUrl: parsed.signal_url,
@@ -63,6 +59,7 @@ export function PairingWalletScreen() {
           fingerprint: res.fingerprint,
           hostPubkeyB64: res.hostPubkeyB64,
           signalUrl: res.signalUrl,
+          deviceId: res.deviceId,
           online: true,
           lastLatencyMs: null,
         },
@@ -75,7 +72,7 @@ export function PairingWalletScreen() {
 
   const submitPairing = async () => {
     const code = pairCode().trim();
-    if (code.length !== 6) {
+    if (!/^\d{6}$/.test(code)) {
       qrStatus.set("请输入 6 位数字配对码");
       return;
     }
@@ -83,7 +80,7 @@ export function PairingWalletScreen() {
     try {
       const res = await openuuBridge.pairHost({
         signalUrl: signalServer().trim(),
-        hostId: hostIdInput().trim(),
+        hostId: "",
         code,
         deviceName: "我的设备",
       });
@@ -95,6 +92,7 @@ export function PairingWalletScreen() {
           fingerprint: res.fingerprint,
           hostPubkeyB64: res.hostPubkeyB64,
           signalUrl: res.signalUrl,
+          deviceId: res.deviceId,
           online: true,
           lastLatencyMs: null,
         },
@@ -139,13 +137,14 @@ export function PairingWalletScreen() {
               <Field>
                 <FieldLabel>6 位配对码</FieldLabel>
                 <Input
+                  accessibilityLabel="旧版配对码"
                   onChange={(e) => pairCode.set(e.value)}
                   placeholder="例如 482910"
                 />
               </Field>
               <View style={{ flexDirection: "row", gap: 10 }}>
                 <Button onPress={() => void submitPairing()}>确认配对</Button>
-                <Button variant="outline" onPress={() => void scanQrAndFill()}>
+                <Button variant="outline" onPress={() => void scanAndPair()}>
                   扫码识别
                 </Button>
               </View>

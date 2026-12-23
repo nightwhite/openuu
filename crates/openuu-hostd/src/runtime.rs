@@ -8,6 +8,8 @@ use base64::engine::general_purpose::STANDARD;
 use openuu_core::account::{DeviceCertificate, OwnerId, RevocationEvent};
 use openuu_core::auth::{HostIdentity, PairingToken};
 use openuu_core::ledger::{HostAccountBinding, LedgerStore, TrustedDeviceRecord};
+use openuu_core::service::{ServiceSettings, private_host_id};
+use rand::Rng as _;
 use serde::{Deserialize, Serialize};
 #[cfg(unix)]
 use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
@@ -20,6 +22,9 @@ use crate::{HostDaemon, HostDaemonConfig};
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum ControlSocketRequest {
     Status,
+    ReloadService,
+    ServiceStatus,
+    NewServiceCode,
     StartPairing,
     ListTrustedDevices,
     RevokeDevice {
@@ -77,10 +82,24 @@ pub struct HostStatusPayload {
 #[serde(untagged)]
 pub enum ControlSocketResponse {
     Status(HostStatusPayload),
+    Service {
+        online: bool,
+        code: Option<String>,
+        expires_at: Option<i64>,
+        screen_recording: bool,
+        accessibility: bool,
+        screen_locked: bool,
+        publishing: bool,
+        controlling: bool,
+    },
     Pairing(PairingToken),
     Devices(Vec<TrustedDeviceRecord>),
-    Ack { ok: bool },
-    Error { error: String },
+    Ack {
+        ok: bool,
+    },
+    Error {
+        error: String,
+    },
 }
 
 pub fn load_or_create_host_identity(data_dir: &Path) -> anyhow::Result<HostIdentity> {
@@ -298,13 +317,16 @@ fn dispatch_control_line(
                                 b.device_id,
                                 b.display_name,
                             ),
-                            None => (
-                                false,
-                                None,
-                                true,
-                                cfg.host_id.clone(),
-                                cfg.host_name.clone(),
-                            ),
+                            None => {
+                                let (enabled, id) = match ServiceSettings::load(&cfg.data_dir) {
+                                    Ok(Some(service)) => {
+                                        (service.sharing, private_host_id(&pinned.pubkey))
+                                    }
+                                    Ok(None) => (true, cfg.host_id.clone()),
+                                    Err(_) => (false, cfg.host_id.clone()),
+                                };
+                                (false, None, enabled, id, cfg.host_name.clone())
+                            }
                         };
                     ControlSocketResponse::Status(HostStatusPayload {
                         host_id: device_id.clone(),
@@ -327,7 +349,95 @@ fn dispatch_control_line(
                 },
             }
         }
+        Ok(ControlSocketRequest::ReloadService) => {
+            let mut d = daemon.lock().unwrap();
+            if !matches!(
+                d.ledger.lock().unwrap().get_host_account_binding(),
+                Ok(None)
+            ) {
+                return ControlSocketResponse::Error {
+                    error: "account_mode_active".into(),
+                };
+            }
+            d.current_pairing = None;
+            d.pairing_published = false;
+            d.service_online = false;
+            d.account_reload_notify.notify_waiters();
+            ControlSocketResponse::Ack { ok: true }
+        }
+        Ok(ControlSocketRequest::ServiceStatus) => {
+            let mut d = daemon.lock().unwrap();
+            let Ok(perms) = d.check_pairing_permissions() else {
+                return ControlSocketResponse::Error {
+                    error: "无法检查系统权限".into(),
+                };
+            };
+            if d.current_pairing
+                .as_ref()
+                .is_some_and(|t| t.expires_at_unix <= unix_now())
+            {
+                d.current_pairing = None;
+                d.pairing_published = false;
+            }
+            let token = d
+                .current_pairing
+                .as_ref()
+                .filter(|_| d.service_online && d.pairing_published);
+            ControlSocketResponse::Service {
+                online: d.service_online,
+                code: token.map(|t| t.code_6digit.clone()),
+                expires_at: token.map(|t| t.expires_at_unix),
+                screen_recording: perms.screen_recording,
+                accessibility: perms.accessibility,
+                screen_locked: perms.screen_locked,
+                publishing: d.current_pairing.is_some() && !d.pairing_published,
+                controlling: d.active_controller_id.is_some() && d.session.can_inject_input(),
+            }
+        }
+        Ok(ControlSocketRequest::NewServiceCode) => {
+            let mut d = daemon.lock().unwrap();
+            let Ok(Some(service)) = ServiceSettings::load(&cfg.data_dir) else {
+                return ControlSocketResponse::Error {
+                    error: "请先设置服务器".into(),
+                };
+            };
+            if !service.sharing
+                || !matches!(
+                    d.ledger.lock().unwrap().get_host_account_binding(),
+                    Ok(None)
+                )
+            {
+                return ControlSocketResponse::Error {
+                    error: "请先开启本机共享".into(),
+                };
+            }
+            if d.check_pairing_permissions()
+                .and_then(|p| p.require_control())
+                .is_err()
+            {
+                return ControlSocketResponse::Error {
+                    error: "请解锁本机并允许屏幕录制和辅助功能".into(),
+                };
+            }
+            let pk = d.identity.public_key_bytes();
+            d.current_pairing = Some(PairingToken {
+                host_id: private_host_id(&pk),
+                host_name: cfg.host_name.clone(),
+                signal_url: service.signal_url,
+                host_pubkey: pk,
+                code_6digit: format!("{:08}", rand::rngs::OsRng.gen_range(0..100_000_000u32)),
+                // Leave room for a small clock difference with the relay's 300s cap.
+                expires_at_unix: unix_now() + 295,
+            });
+            d.pairing_published = false;
+            ControlSocketResponse::Ack { ok: true }
+        }
         Ok(ControlSocketRequest::StartPairing) => {
+            if !matches!(ServiceSettings::load(&cfg.data_dir), Ok(None)) {
+                return ControlSocketResponse::Error {
+                    error: "请从私有服务首页生成授权码".into(),
+                };
+            }
             let mut d = daemon.lock().unwrap();
             let is_bound = d
                 .ledger
@@ -357,14 +467,43 @@ fn dispatch_control_line(
         Ok(ControlSocketRequest::ListTrustedDevices) => {
             let d = daemon.lock().unwrap();
             let ledger = d.ledger.lock().unwrap();
+            let Ok(profile) = ServiceSettings::load(&cfg.data_dir) else {
+                return ControlSocketResponse::Error {
+                    error: "无法读取服务配置".into(),
+                };
+            };
             match ledger.list_trusted_devices() {
-                Ok(list) => ControlSocketResponse::Devices(list),
+                Ok(mut list) => {
+                    if let Some(settings) = profile {
+                        let scope = settings.trust_prefix();
+                        list.retain_mut(|dev| {
+                            if let Some(id) = dev.device_id.strip_prefix(&scope) {
+                                dev.device_id = id.to_owned();
+                                true
+                            } else {
+                                false
+                            }
+                        });
+                    } else {
+                        list.retain(|dev| !dev.device_id.starts_with("private:"));
+                    }
+                    ControlSocketResponse::Devices(list)
+                }
                 Err(e) => ControlSocketResponse::Error {
                     error: e.to_string(),
                 },
             }
         }
         Ok(ControlSocketRequest::RevokeDevice { device_id }) => {
+            let device_id = match ServiceSettings::load(&cfg.data_dir) {
+                Ok(Some(profile)) => format!("{}{device_id}", profile.trust_prefix()),
+                Ok(None) if !device_id.starts_with("private:") => device_id,
+                _ => {
+                    return ControlSocketResponse::Error {
+                        error: "无法确定授权所属的服务".into(),
+                    };
+                }
+            };
             let outcome = {
                 let d = daemon.lock().unwrap();
                 let res = d.ledger.lock().unwrap().revoke_device(&device_id);

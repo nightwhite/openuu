@@ -1,4 +1,6 @@
 pub mod account_api;
+mod private;
+pub use private::build_private_router;
 pub mod storage;
 #[doc(hidden)]
 pub mod testsupport;
@@ -197,6 +199,7 @@ pub struct AppState {
     pub account_peers: Arc<RwLock<HashMap<String, Vec<AccountPeerEntry>>>>,
     pub hosts: Arc<RwLock<HashMap<String, HostEntry>>>,
     pub controllers: Arc<RwLock<HashMap<String, mpsc::Sender<WsOut>>>>,
+    private: Option<Arc<tokio::sync::Mutex<private::Registry>>>,
     next_conn_id: Arc<AtomicU64>,
     next_item_seq: Arc<AtomicU64>,
 }
@@ -230,6 +233,7 @@ impl AppState {
             account_peers: Arc::new(RwLock::new(HashMap::new())),
             hosts: Arc::new(RwLock::new(HashMap::new())),
             controllers: Arc::new(RwLock::new(HashMap::new())),
+            private: None,
             next_conn_id: Arc::new(AtomicU64::new(1)),
             next_item_seq: Arc::new(AtomicU64::new(1)),
         })
@@ -469,7 +473,11 @@ async fn ice_config(
             .map(str::trim)
             .filter(|h| !h.is_empty())
             .ok_or(StatusCode::FORBIDDEN)?;
-        if !state.hosts.read().await.contains_key(host_id) {
+        let online = match &state.private {
+            Some(registry) => registry.lock().await.online(host_id),
+            None => state.hosts.read().await.contains_key(host_id),
+        };
+        if !online {
             return Err(StatusCode::FORBIDDEN);
         }
         query
@@ -509,18 +517,27 @@ async fn ice_config(
 
 async fn ws_handler(
     State(state): State<AppState>,
+    account_api::MaybeClientIp(client_ip): account_api::MaybeClientIp,
     headers: HeaderMap,
     ws: WebSocketUpgrade,
 ) -> impl IntoResponse {
     let supports_windows = supports_windows_platform(&headers);
-    ws.on_upgrade(move |socket| handle_ws_socket(state, socket, supports_windows))
+    let ws = if state.private.is_some() {
+        ws.max_message_size(128 * 1024)
+    } else {
+        ws
+    };
+    ws.on_upgrade(move |socket| handle_ws_socket(state, socket, supports_windows, client_ip))
 }
 
 #[derive(Clone, PartialEq, Eq)]
 enum PeerRole {
     Unbound,
     LegacyHost(String),
-    LegacyController(String),
+    LegacyController {
+        host_id: String,
+        device_id: String,
+    },
     AccountPeer {
         conn_id: u64,
         owner_id: OwnerId,
@@ -727,7 +744,12 @@ async fn bind_controller_control_session(
     ControlBindOutcome::Bound
 }
 
-async fn handle_ws_socket(state: AppState, mut socket: WebSocket, supports_windows: bool) {
+async fn handle_ws_socket(
+    state: AppState,
+    mut socket: WebSocket,
+    supports_windows: bool,
+    client_ip: Option<IpAddr>,
+) {
     let (tx, mut rx) = mpsc::channel::<WsOut>(128);
     let (force_close_tx, mut force_close_rx) = watch::channel::<Option<Vec<String>>>(None);
     let mut role = PeerRole::Unbound;
@@ -783,7 +805,21 @@ async fn handle_ws_socket(state: AppState, mut socket: WebSocket, supports_windo
                     send_error(&tx, "invalid_signal", "malformed signal message").await;
                     continue;
                 };
+                // A private socket may enter the account flow only before it binds to a peer.
+                if let Some(registry) = &state.private
+                    && !matches!(role, PeerRole::AccountPeer { .. })
+                    && !(role == PeerRole::Unbound && matches!(signal, SignalMessage::AuthSession { .. }))
+                {
+                    let result = registry.lock().await.route(&mut role, &tx, client_ip, &signal, text);
+                    if let Err(code) = result {
+                        send_error(&tx, code, code).await;
+                    }
+                    continue;
+                }
                 match &signal {
+                    SignalMessage::PublishPairing { .. } => {
+                        send_error(&tx, "unauthorized", "private host registration required").await;
+                    }
                     SignalMessage::AuthSession {
                         session_token,
                         device_id,
@@ -1030,7 +1066,7 @@ async fn handle_ws_socket(state: AppState, mut socket: WebSocket, supports_windo
                             send_error(&tx, "auth_required", "legacy RegisterHost is disabled; use AuthSession").await;
                             continue;
                         }
-                        if matches!(&role, PeerRole::LegacyController(_) | PeerRole::AccountPeer { .. }) {
+                        if matches!(&role, PeerRole::LegacyController { .. } | PeerRole::AccountPeer { .. }) {
                             send_error(&tx, "unauthorized", "cannot register legacy host on this socket").await;
                             continue;
                         }
@@ -1073,13 +1109,13 @@ async fn handle_ws_socket(state: AppState, mut socket: WebSocket, supports_windo
                                 send_error(&tx, "unauthorized", "cannot send legacy PairRequest on this socket").await;
                                 continue;
                             }
-                            PeerRole::LegacyController(bound) if bound != device_id => {
+                            PeerRole::LegacyController { device_id: bound, .. } if bound != device_id => {
                                 send_error(&tx, "unauthorized", "device_id mismatch on socket").await;
                                 continue;
                             }
                             _ => {}
                         }
-                        role = PeerRole::LegacyController(device_id.clone());
+                        role = PeerRole::LegacyController { host_id: host_id.clone(), device_id: device_id.clone() };
                         state.controllers.write().await.insert(device_id.clone(), tx.clone());
                         forward_to_legacy_host(&state, &tx, host_id, &text).await;
                     }
@@ -1126,15 +1162,15 @@ async fn handle_ws_socket(state: AppState, mut socket: WebSocket, supports_windo
                             PeerRole::LegacyHost(_) => {
                                 send_error(&tx, "unauthorized", "host cannot impersonate controller").await;
                             }
-                            PeerRole::LegacyController(bound) if bound != device_id => {
+                            PeerRole::LegacyController { device_id: bound, .. } if bound != device_id => {
                                 send_error(&tx, "unauthorized", "device_id mismatch on socket").await;
                             }
-                            PeerRole::LegacyController(_) | PeerRole::Unbound => {
+                            PeerRole::LegacyController { .. } | PeerRole::Unbound => {
                                 if !state.config.allow_legacy_mode {
                                     send_error(&tx, "auth_required", "account AuthSession required").await;
                                     continue;
                                 }
-                                role = PeerRole::LegacyController(device_id.clone());
+                                role = PeerRole::LegacyController { host_id: host_id.clone(), device_id: device_id.clone() };
                                 state.controllers.write().await.insert(device_id.clone(), tx.clone());
                                 forward_to_legacy_host(&state, &tx, host_id, &text).await;
                             }
@@ -1218,10 +1254,10 @@ async fn handle_ws_socket(state: AppState, mut socket: WebSocket, supports_windo
                             PeerRole::LegacyHost(_) => {
                                 send_error(&tx, "unauthorized", "host_id mismatch").await;
                             }
-                            PeerRole::LegacyController(bound) if bound == device_id => {
+                            PeerRole::LegacyController { device_id: bound, .. } if bound == device_id => {
                                 forward_to_legacy_host(&state, &tx, host_id, &text).await;
                             }
-                            PeerRole::LegacyController(_) => {
+                            PeerRole::LegacyController { .. } => {
                                 send_error(&tx, "unauthorized", "device_id mismatch").await;
                             }
                             PeerRole::Unbound => {
@@ -1229,7 +1265,7 @@ async fn handle_ws_socket(state: AppState, mut socket: WebSocket, supports_windo
                                     send_error(&tx, "auth_required", "account AuthSession required").await;
                                     continue;
                                 }
-                                role = PeerRole::LegacyController(device_id.clone());
+                                role = PeerRole::LegacyController { host_id: host_id.clone(), device_id: device_id.clone() };
                                 state.controllers.write().await.insert(device_id.clone(), tx.clone());
                                 forward_to_legacy_host(&state, &tx, host_id, &text).await;
                             }
@@ -1263,6 +1299,12 @@ async fn handle_ws_socket(state: AppState, mut socket: WebSocket, supports_windo
         }
     }
 
+    if let Some(registry) = &state.private
+        && !matches!(role, PeerRole::AccountPeer { .. })
+    {
+        registry.lock().await.disconnect(&role, &tx);
+        return;
+    }
     match role {
         PeerRole::AccountPeer {
             conn_id,
@@ -1305,7 +1347,7 @@ async fn handle_ws_socket(state: AppState, mut socket: WebSocket, supports_windo
                 hosts.remove(&host_id);
             }
         }
-        PeerRole::LegacyController(device_id) => {
+        PeerRole::LegacyController { device_id, .. } => {
             let mut ctrls = state.controllers.write().await;
             if ctrls.get(&device_id).is_some_and(|c| c.same_channel(&tx)) {
                 ctrls.remove(&device_id);
@@ -1316,9 +1358,14 @@ async fn handle_ws_socket(state: AppState, mut socket: WebSocket, supports_windo
 }
 
 pub fn build_router(state: AppState) -> Router {
+    common_routes()
+        .route("/v1/hosts", get(list_hosts))
+        .with_state(state)
+}
+
+fn common_routes() -> Router<AppState> {
     Router::new()
         .route("/healthz", get(healthz))
-        .route("/v1/hosts", get(list_hosts))
         .route("/v1/ice-config", get(ice_config))
         .route("/ws", get(ws_handler))
         .route(
@@ -1386,5 +1433,4 @@ pub fn build_router(state: AppState) -> Router {
             get(account_api::qr_slot_take),
         )
         .layer(DefaultBodyLimit::max(128 * 1024))
-        .with_state(state)
 }

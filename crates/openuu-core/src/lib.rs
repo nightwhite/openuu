@@ -8,6 +8,7 @@ pub mod ledger;
 pub mod migration;
 pub mod protocol;
 pub mod secure_seed_file;
+pub mod service;
 pub mod session;
 pub mod virtual_display;
 pub mod windows_secure_storage;

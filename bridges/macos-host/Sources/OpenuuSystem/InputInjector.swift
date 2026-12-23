@@ -117,6 +117,75 @@ public final class InputInjector {
         }
     }
 
+    /// The pair path never uses the desktop button/key state or a global event tap.
+    func sendPairAction(_ action: PairAction, to target: PairWindowSpec, in workspace: CGRect,
+                        ax: AXWindowManager, isActive: () -> Bool) async throws {
+        guard CGPreflightPostEventAccess(), !SecurityAndPermissions.isScreenLocked() else {
+            throw WindowPairError.inactiveTarget
+        }
+        var bounds = try ax.validatePairWindow(target, in: workspace)
+        if case .tap = action {
+            try await ax.raiseForTap(target)
+            bounds = try ax.pairBounds(target, in: workspace)
+        }
+
+        func verify(_ point: CGPoint?) throws {
+            try ax.requirePairFocus(target, hitAt: point)
+            guard isActive() else { throw WindowPairError.inactiveTarget }
+        }
+
+        func post(_ down: CGEvent?, _ up: CGEvent?, at point: CGPoint? = nil) throws {
+            guard let down, let up else { throw WindowPairError.eventCreationFailed }
+            if point != nil {
+                for event in [down, up] {
+                    event.setIntegerValueField(.mouseEventClickState, value: 1)
+                    event.setIntegerValueField(.mouseEventWindowUnderMousePointer, value: Int64(target.windowID))
+                    event.setIntegerValueField(.mouseEventWindowUnderMousePointerThatCanHandleThisEvent, value: Int64(target.windowID))
+                }
+            }
+            try verify(point)
+            down.postToPid(target.pid)
+            up.postToPid(target.pid)
+        }
+
+        switch action {
+        case let .tap(x, y, button):
+            let point = try WindowPair.point(x: x, y: y, in: bounds)
+            let mouse: CGMouseButton = button == .right ? .right : .left
+            try post(CGEvent(mouseEventSource: nil, mouseType: mouse == .right ? .rightMouseDown : .leftMouseDown,
+                             mouseCursorPosition: point, mouseButton: mouse),
+                     CGEvent(mouseEventSource: nil, mouseType: mouse == .right ? .rightMouseUp : .leftMouseUp,
+                             mouseCursorPosition: point, mouseButton: mouse), at: point)
+        case let .key(code, modifiers):
+            let down = CGEvent(keyboardEventSource: nil, virtualKey: code, keyDown: true)
+            let up = CGEvent(keyboardEventSource: nil, virtualKey: code, keyDown: false)
+            down?.flags = CGEventFlags(rawValue: modifiers)
+            up?.flags = CGEventFlags(rawValue: modifiers)
+            try post(down, up)
+        case let .text(text):
+            // iPad commits its own IME composition. Recheck focus for *every* chunk,
+            // even if the newly focused window belongs to the same process.
+            for var chunk in PointerMath.utf16Chunks(from: text) {
+                let down = CGEvent(keyboardEventSource: nil, virtualKey: 0, keyDown: true)
+                let up = CGEvent(keyboardEventSource: nil, virtualKey: 0, keyDown: false)
+                down?.flags = []
+                up?.flags = []
+                down?.keyboardSetUnicodeString(stringLength: chunk.count, unicodeString: &chunk)
+                up?.keyboardSetUnicodeString(stringLength: chunk.count, unicodeString: &chunk)
+                try post(down, up)
+            }
+        case let .scroll(dx, dy):
+            let point = CGPoint(x: bounds.midX, y: bounds.midY)
+            guard let event = CGEvent(scrollWheelEvent2Source: nil, units: .pixel, wheelCount: 2,
+                                      wheel1: PointerMath.clampedWheelDelta(dy),
+                                      wheel2: PointerMath.clampedWheelDelta(dx), wheel3: 0)
+            else { throw WindowPairError.eventCreationFailed }
+            event.location = point
+            try verify(point)
+            event.postToPid(target.pid)
+        }
+    }
+
     public func releaseAll() {
         for btn in pressedButtons {
             let cgBtn: CGMouseButton = switch btn {

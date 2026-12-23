@@ -1,4 +1,5 @@
 import Foundation
+import UIKit
 #if canImport(OpenuuIOSCore)
 import OpenuuIOSCore
 #endif
@@ -15,9 +16,27 @@ public struct FetchedIceConfig: Sendable {
     public let turnEntries: [(urls: [String], username: String, credential: String)]
 }
 
+private final class RejectSignalRedirects: NSObject, URLSessionTaskDelegate {
+    func urlSession(_ session: URLSession, task: URLSessionTask,
+                    willPerformHTTPRedirection response: HTTPURLResponse, newRequest request: URLRequest,
+                    completionHandler: @escaping (URLRequest?) -> Void) {
+        completionHandler(nil)
+    }
+}
+
 @MainActor
 public final class WebRtcClient: NSObject {
     public weak var delegate: WebRtcClientDelegate?
+
+    // Apply the same redirect policy to HTTP and the WebSocket upgrade, without global headers or cookies.
+    private static let transport: URLSession = {
+        let config = URLSessionConfiguration.ephemeral
+        config.httpCookieStorage = nil
+        config.urlCredentialStorage = nil
+        config.urlCache = nil
+        config.timeoutIntervalForRequest = 20
+        return URLSession(configuration: config, delegate: RejectSignalRedirects(), delegateQueue: nil)
+    }()
 
     private static let factory: RTCPeerConnectionFactory = {
         RTCInitializeSSL()
@@ -37,12 +56,19 @@ public final class WebRtcClient: NSObject {
     private var sessionTarget: IOSSessionTarget?
     private var activeHostId: String { sessionTarget?.hostId ?? "" }
     private var activeDeviceId: String = ""
-    private var activeStreamId: String { sessionTarget?.streamId ?? "" }
+    var activeStreamId: String { sessionTarget?.streamId ?? "" }
+    var secondaryStreamId: String { activeStreamId + ":secondary" }
+    var supportsWindowPair: Bool {
+        guard let answer = peerConnection?.remoteDescription else { return false }
+        return answer.sdp.contains("msid:openuu-secondary video-secondary")
+    }
+    var onDisconnect: (() -> Void)?
     private var activePinnedHostPubkey: Data = Data()
     private var keyStore: DeviceKeyStore?
     private var previousVideoBytes: UInt64 = 0
     private var previousStatsTimestampUs: Double = 0
     private var sessionGen: UInt64 = 0
+    private(set) var usesService = false
 
     public func connect(
         signalURL: URL,
@@ -52,28 +78,34 @@ public final class WebRtcClient: NSObject {
         streamId: String,
         viewportJson: String,
         keyStore: DeviceKeyStore,
+        service: IOSService? = nil,
         sessionToken: String? = nil,
         deviceCertJson: String? = nil,
         knownRevocationSeq: UInt64? = nil,
         refreshSessionToken: (@MainActor () async throws -> String)? = nil
     ) {
         disconnect()
-        guard let wsURL = OpenuuSignalURLMapper.wsURL(from: signalURL) else {
+        guard let wsURL = OpenuuSignalURLMapper.wsURL(from: signalURL),
+              let pin = Data(base64Encoded: hostPubkeyB64), pin.count == 32,
+              !hostId.isEmpty, !deviceId.isEmpty,
+              service == nil || (service?.signalURL == signalURL && deviceCertJson == nil && sessionToken == nil
+                                 && knownRevocationSeq == nil && refreshSessionToken == nil) else {
             delegate?.webRtcClient(self, didUpdateStatus: [
                 "phase": "failed",
                 "path": "direct",
                 "rttMs": 0,
                 "fps": 0,
                 "bitrateKbps": 0,
-                "reason": "信令地址无效",
+                "reason": "信令地址或设备身份无效",
             ])
             return
         }
         let gen = sessionGen
+        usesService = service != nil
         sessionTarget = IOSSessionTarget(hostId: hostId, streamId: streamId, viewportJson: viewportJson)
         activeDeviceId = deviceId
         self.keyStore = keyStore
-        activePinnedHostPubkey = Data(base64Encoded: hostPubkeyB64) ?? Data()
+        activePinnedHostPubkey = pin
         let isAccountMode = !(deviceCertJson?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
 
         delegate?.webRtcClient(self, didUpdateStatus: [
@@ -85,7 +117,7 @@ public final class WebRtcClient: NSObject {
         ])
 
         Task { @MainActor [weak self] in
-            guard let self else { return }
+            guard let self, self.sessionGen == gen else { return }
             do {
                 var activeToken = isAccountMode ? sessionToken : nil
                 let ice: FetchedIceConfig
@@ -94,9 +126,11 @@ public final class WebRtcClient: NSObject {
                         signalURL: wsURL,
                         hostId: hostId,
                         deviceId: deviceId,
-                        sessionToken: activeToken
+                        sessionToken: activeToken,
+                        service: service
                     )
                 } catch let err as NSError where err.domain == "openuu" && err.code == 401 && isAccountMode {
+                    guard self.sessionGen == gen else { return }
                     guard let refreshSessionToken else { throw err }
                     let refreshed = try await refreshSessionToken()
                     guard self.sessionGen == gen else { return }
@@ -115,9 +149,7 @@ public final class WebRtcClient: NSObject {
                     turnUrls: ice.turnEntries.flatMap(\.urls)
                 )
 
-                var request = URLRequest(url: wsURL)
-                request.setValue("1", forHTTPHeaderField: "x-openuu-windows-platform")
-                let ws = URLSession(configuration: .default).webSocketTask(with: request)
+                let ws = try Self.signalSocket(url: wsURL, service: service)
                 self.socketTask = ws
                 ws.resume()
                 self.receiveSignalLoop()
@@ -143,16 +175,20 @@ public final class WebRtcClient: NSObject {
                     hello["known_revocation_seq"] = seq
                 }
                 self.sendSignal(hello)
+                self.probeTimer = Timer.scheduledTimer(withTimeInterval: 15, repeats: false) { [weak self] _ in
+                    Task { @MainActor [weak self] in
+                        guard let self, self.sessionGen == gen, self.socketTask === ws,
+                              self.peerConnection == nil, self.probeTimer != nil else { return }
+                        self.failConnection("远端 Mac 未响应，请确认对方在线并已开启共享")
+                    }
+                }
             } catch {
                 guard self.sessionGen == gen else { return }
-                self.delegate?.webRtcClient(self, didUpdateStatus: [
-                    "phase": "failed",
-                    "path": "direct",
-                    "rttMs": 0,
-                    "fps": 0,
-                    "bitrateKbps": 0,
-                    "reason": "获取连接节点失败：\(error.localizedDescription)",
-                ])
+                if service == nil {
+                    self.failConnection("获取连接节点失败：\(error.localizedDescription)")
+                } else {
+                    self.failConnection((error as? IOSServiceError)?.rawValue ?? "获取连接节点失败，请确认 Mac 在线")
+                }
             }
         }
     }
@@ -164,9 +200,17 @@ public final class WebRtcClient: NSObject {
         statsTimer?.invalidate()
         statsTimer = nil
         if !activeStreamId.isEmpty {
+            onDisconnect?()
             OpenuuVideoRegistry.shared.detach(streamId: activeStreamId)
+            OpenuuVideoRegistry.shared.detach(streamId: secondaryStreamId)
         }
         sessionTarget = nil
+        usesService = false
+        keyStore = nil
+        activeDeviceId = ""
+        activePinnedHostPubkey = Data()
+        iceController = nil
+        fetchedIce = nil
         controlChannel?.close()
         pointerChannel?.close()
         controlChannel = nil
@@ -183,17 +227,17 @@ public final class WebRtcClient: NSObject {
               sessionTarget?.updateViewport(hostId: hostId, streamId: streamId, viewportJson: viewportJson) == true else {
             return false
         }
-        sendHandshakeOverControlChannel()
-        return true
+        // The first handshake will use the latest viewport if the channel is still opening.
+        return statsTimer == nil || sendHandshakeOverControlChannel()
     }
 
-    private func sendHandshakeOverControlChannel() {
+    private func sendHandshakeOverControlChannel() -> Bool {
         guard let target = sessionTarget,
               let viewport = try? JSONSerialization.jsonObject(with: Data(target.viewportJson.utf8)) as? [String: Any] else {
-            return
+            return false
         }
         let platform = UIDevice.current.userInterfaceIdiom == .pad ? "ipad_os" : "ios"
-        sendControl([
+        return sendControl([
             "type": "handshake",
             "device_id": activeDeviceId,
             "platform": platform,
@@ -226,11 +270,75 @@ public final class WebRtcClient: NSObject {
         channel.sendData(RTCDataBuffer(data: data, isBinary: false))
     }
 
+    private static func signalSocket(url: URL, service: IOSService?) throws -> URLSessionWebSocketTask {
+        var request: URLRequest
+        if let service {
+            guard url == service.signalURL else { throw IOSServiceError.mismatch }
+            request = try service.request(.socket)
+        } else {
+            request = URLRequest(url: url)
+        }
+        request.setValue("1", forHTTPHeaderField: "x-openuu-windows-platform")
+        return transport.webSocketTask(with: request)
+    }
+
+    private static func serviceResponse(_ request: URLRequest) async throws -> (Data, Int) {
+        guard let (data, response) = try? await transport.data(for: request),
+              let http = response as? HTTPURLResponse, http.url == request.url else { throw IOSServiceError.unavailable }
+        return (data, http.statusCode)
+    }
+
+    static func pairedHostStatus(_ hostId: String, profile: IOSServiceProfile) async -> IOSPairedHostStatus {
+        guard let request = profile.pairedHostStatusRequest(hostId: hostId) else { return .unknown }
+        // URLRequest's idle timeout alone can be extended by a trickling response.
+        return await withTaskGroup(of: IOSPairedHostStatus.self) { group in
+            group.addTask {
+                guard let (data, code) = try? await serviceResponse(request) else { return .unknown }
+                return .parse(statusCode: code, data: data)
+            }
+            group.addTask {
+                try? await Task.sleep(nanoseconds: UInt64(request.timeoutInterval * 1_000_000_000))
+                return .unknown
+            }
+            defer { group.cancelAll() }
+            return await group.next() ?? .unknown
+        }
+    }
+
+    private static func serviceData(_ service: IOSService, _ endpoint: IOSService.Endpoint) async throws -> Data {
+        let (data, statusCode) = try await serviceResponse(service.request(endpoint))
+        switch statusCode {
+        case 200: return data
+        case 401: throw IOSServiceError.unauthorized
+        case 403:
+            if case .ice = endpoint { throw IOSServiceError.offline }
+            throw IOSServiceError.unauthorized
+        case 404:
+            if case .resolve = endpoint { throw IOSServiceError.expired }
+            throw IOSServiceError.incompatible
+        case 429: throw IOSServiceError.rateLimited
+        default: throw IOSServiceError.unavailable
+        }
+    }
+
+    static func validateService(_ service: IOSService) async throws {
+        struct Capabilities: Decodable { let pairing_version: Int }
+        let data = try await serviceData(service, .check)
+        guard let info = try? JSONDecoder().decode(Capabilities.self, from: data), info.pairing_version == 1 else {
+            throw IOSServiceError.incompatible
+        }
+    }
+
+    static func resolve(_ code: String, service: IOSService) async throws -> IOSPairTarget {
+        let data = try await serviceData(service, .resolve(code: code))
+        return try service.resolvedTarget(from: data)
+    }
+
     public static func fetchOnlineHosts(signalURL: URL) async throws -> [[String: Any]] {
         guard let httpUrl = OpenuuSignalURLMapper.httpURL(from: signalURL, path: "/v1/hosts") else {
             throw NSError(domain: "openuu", code: 1, userInfo: [NSLocalizedDescriptionKey: "信令地址无效"])
         }
-        let (data, resp) = try await URLSession.shared.data(from: httpUrl)
+        let (data, resp) = try await transport.data(from: httpUrl)
         guard let http = resp as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
             throw NSError(domain: "openuu", code: 2, userInfo: [NSLocalizedDescriptionKey: "查询在线主机失败"])
         }
@@ -241,31 +349,30 @@ public final class WebRtcClient: NSObject {
         signalURL: URL,
         hostId: String,
         deviceId: String,
-        sessionToken: String? = nil
+        sessionToken: String? = nil,
+        service: IOSService? = nil
     ) async throws -> FetchedIceConfig {
-        guard let httpUrl = OpenuuSignalURLMapper.httpURL(
-            from: signalURL,
-            path: "/v1/ice-config",
-            queryItems: [
-                URLQueryItem(name: "user", value: deviceId),
-                URLQueryItem(name: "host_id", value: hostId),
-            ]
-        ) else {
-            throw NSError(domain: "openuu", code: 1, userInfo: [NSLocalizedDescriptionKey: "信令地址无效"])
-        }
-        var request = URLRequest(url: httpUrl)
-        if let token = sessionToken, !token.isEmpty {
-            request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
-        }
-        let (data, resp) = try await URLSession.shared.data(for: request)
-        guard let http = resp as? HTTPURLResponse else {
-            throw NSError(domain: "openuu", code: 3, userInfo: [NSLocalizedDescriptionKey: "目标 Mac 当前未在线或拒绝连接"])
-        }
-        if http.statusCode == 401 {
-            throw NSError(domain: "openuu", code: 401, userInfo: [NSLocalizedDescriptionKey: "登录会话已过期"])
-        }
-        guard (200..<300).contains(http.statusCode) else {
-            throw NSError(domain: "openuu", code: 3, userInfo: [NSLocalizedDescriptionKey: "目标 Mac 当前未在线或拒绝连接"])
+        let data: Data
+        if let service {
+            guard service.signalURL == signalURL, sessionToken == nil else { throw IOSServiceError.mismatch }
+            data = try await serviceData(service, .ice(hostId: hostId, deviceId: deviceId))
+        } else {
+            guard let url = OpenuuSignalURLMapper.iceURL(from: signalURL, hostId: hostId, deviceId: deviceId) else {
+                throw NSError(domain: "openuu", code: 1, userInfo: [NSLocalizedDescriptionKey: "信令地址无效"])
+            }
+            var request = URLRequest(url: url)
+            if let token = sessionToken, !token.isEmpty {
+                request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+            }
+            let (body, resp) = try await transport.data(for: request)
+            let status = (resp as? HTTPURLResponse)?.statusCode ?? 0
+            if status == 401 {
+                throw NSError(domain: "openuu", code: 401, userInfo: [NSLocalizedDescriptionKey: "登录会话已过期"])
+            }
+            guard (200..<300).contains(status) else {
+                throw NSError(domain: "openuu", code: 3, userInfo: [NSLocalizedDescriptionKey: "目标 Mac 当前未在线或拒绝连接"])
+            }
+            data = body
         }
         guard let json = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
             throw NSError(domain: "openuu", code: 4, userInfo: [NSLocalizedDescriptionKey: "连接配置格式异常"])
@@ -283,65 +390,48 @@ public final class WebRtcClient: NSObject {
         return FetchedIceConfig(stunUrls: stun, turnEntries: turns)
     }
 
-    public static func pair(
+    static func pair(
         signalURL: URL,
-        hostId: String,
+        target: IOSPairTarget,
         deviceId: String,
         deviceName: String,
-        devicePubkeySpkiB64: String,
-        code6Digit: String
-    ) async throws -> [String: Any] {
-        guard let wsURL = OpenuuSignalURLMapper.wsURL(from: signalURL) else {
-            throw NSError(domain: "openuu", code: 1, userInfo: [NSLocalizedDescriptionKey: "信令地址无效"])
-        }
-        let task = URLSession(configuration: .default).webSocketTask(with: wsURL)
-        task.resume()
-        defer { task.cancel(with: .goingAway, reason: nil) }
-
-        let req: [String: Any] = [
+        keyStore: DeviceKeyStore,
+        code: String,
+        service: IOSService? = nil
+    ) async throws -> [String: String] {
+        guard IOSService.isValidCode(code, digits: service == nil ? 6 : 8),
+              let wsURL = OpenuuSignalURLMapper.wsURL(from: signalURL),
+              try keyStore.persistentDeviceId() == deviceId else { throw IOSServiceError.mismatch }
+        let deviceKey = try await keyStore.ensurePublicKeySpkiBase64(reason: "验证本机身份以配对 Mac")
+        let payload = try JSONEncoder().encode([
             "type": "pair_request",
-            "host_id": hostId,
+            "host_id": target.hostId,
             "device_id": deviceId,
             "device_name": deviceName,
-            "platform": "ios",
-            "device_pubkey_b64": devicePubkeySpkiB64,
-            "code_6digit": code6Digit,
-        ]
-        let reqData = try JSONSerialization.data(withJSONObject: req, options: [])
-        guard let reqStr = String(data: reqData, encoding: .utf8) else {
-            throw NSError(domain: "openuu", code: 5, userInfo: [NSLocalizedDescriptionKey: "配对请求编码失败"])
+            "platform": UIDevice.current.userInterfaceIdiom == .pad ? "ipad_os" : "ios",
+            "device_pubkey_b64": deviceKey,
+            "code_6digit": code,
+        ])
+        let task = try signalSocket(url: wsURL, service: service)
+        task.resume()
+        let deadline = Task {
+            try await Task.sleep(nanoseconds: 30_000_000_000)
+            task.cancel(with: .goingAway, reason: nil)
         }
-        try await task.send(.string(reqStr))
-
-        while true {
-            let msg = try await task.receive()
-            guard case .string(let text) = msg,
-                  let data = text.data(using: .utf8),
-                  let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-                  let type = json["type"] as? String else {
-                continue
-            }
-            if type == "pair_approve" {
-                let approved = json["approved"] as? Bool ?? false
-                if !approved {
-                    let reason = json["reason"] as? String ?? "配对码无效或被拒绝"
-                    throw NSError(domain: "openuu", code: 6, userInfo: [NSLocalizedDescriptionKey: reason])
-                }
-                let hostPkB64 = json["host_pubkey_b64"] as? String ?? ""
-                let pkData = Data(base64Encoded: hostPkB64) ?? Data()
-                let fp = OpenuuCryptoTranscript.fingerprint(forHostPubkey: pkData)
-                return [
-                    "hostId": json["host_id"] as? String ?? hostId,
-                    "hostName": hostId,
-                    "hostPubkeyB64": hostPkB64,
-                    "fingerprint": fp,
-                    "signalUrl": wsURL.absoluteString,
-                ]
-            } else if type == "error" {
-                let reason = json["message"] as? String ?? "配对请求失败"
-                throw NSError(domain: "openuu", code: 7, userInfo: [NSLocalizedDescriptionKey: reason])
-            }
+        defer {
+            deadline.cancel()
+            task.cancel(with: .goingAway, reason: nil)
         }
+        let message: URLSessionWebSocketTask.Message
+        do {
+            try await task.send(.string(String(decoding: payload, as: UTF8.self)))
+            message = try await task.receive()
+        } catch {
+            throw IOSServiceError.unavailable
+        }
+        guard case .string(let text) = message else { throw IOSServiceError.rejected }
+        try target.validateApproval(Data(text.utf8), deviceId: deviceId)
+        return target.pairedHost(signalURL: wsURL, deviceId: deviceId)
     }
 
     private func startPeerConnection(policy: IOSIcePolicy) {
@@ -362,6 +452,7 @@ public final class WebRtcClient: NSObject {
 
         let constraints = RTCMediaConstraints(mandatoryConstraints: nil, optionalConstraints: nil)
         guard let pc = Self.factory.peerConnection(with: rtcConfig, constraints: constraints, delegate: self) else {
+            failConnection("无法建立远程连接，请重试")
             return
         }
         peerConnection = pc
@@ -381,13 +472,15 @@ public final class WebRtcClient: NSObject {
         recvInit.direction = .recvOnly
         pc.addTransceiver(of: .video, init: recvInit)
         pc.addTransceiver(of: .audio, init: recvInit)
+        if UIDevice.current.userInterfaceIdiom == .pad {
+            pc.addTransceiver(of: .video, init: recvInit)
+        }
 
-        if policy == .all {
-            probeTimer?.invalidate()
-            probeTimer = Timer.scheduledTimer(withTimeInterval: 9.0, repeats: false) { [weak self] _ in
-                Task { @MainActor [weak self] in
-                    self?.escalateToRelayIfNeeded()
-                }
+        probeTimer?.invalidate()
+        probeTimer = Timer.scheduledTimer(withTimeInterval: policy == .all ? 9 : 15, repeats: false) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self, self.peerConnection === pc, self.statsTimer == nil else { return }
+                self.escalateToRelayIfNeeded()
             }
         }
 
@@ -402,10 +495,11 @@ public final class WebRtcClient: NSObject {
             guard let sdp, let self else { return }
             pc.setLocalDescription(sdp) { _ in
                 Task { @MainActor [weak self] in
-                    self?.sendSignal([
+                    guard let self, self.peerConnection === pc else { return }
+                    self.sendSignal([
                         "type": "offer",
-                        "host_id": self?.activeHostId ?? "",
-                        "device_id": self?.activeDeviceId ?? "",
+                        "host_id": self.activeHostId,
+                        "device_id": self.activeDeviceId,
                         "sdp": sdp.sdp,
                     ])
                 }
@@ -414,12 +508,19 @@ public final class WebRtcClient: NSObject {
     }
 
     private func escalateToRelayIfNeeded() {
-        guard var controller = iceController, controller.current.policy == .all else { return }
+        guard var controller = iceController else { return }
+        guard controller.current.policy == .all else {
+            failConnection("中继连接失败，请检查网络后重试")
+            return
+        }
         do {
             let next = try controller.escalateToRelayAfterDirectFailure()
             iceController = controller
+            statsTimer?.invalidate()
+            statsTimer = nil
             peerConnection?.close()
             startPeerConnection(policy: next.policy)
+            guard peerConnection != nil else { return }
             delegate?.webRtcClient(self, didUpdateStatus: [
                 "phase": "switching_relay",
                 "path": "relay",
@@ -428,24 +529,20 @@ public final class WebRtcClient: NSObject {
                 "bitrateKbps": 0,
             ])
         } catch {
-            delegate?.webRtcClient(self, didUpdateStatus: [
-                "phase": "failed",
-                "path": "direct",
-                "rttMs": 0,
-                "fps": 0,
-                "bitrateKbps": 0,
-                "reason": "未配置中继服务器，且当前网络无法直连",
-            ])
+            failConnection("当前网络无法直连，服务器未配置中继")
         }
     }
 
     private func startStatsPolling() {
         statsTimer?.invalidate()
+        previousVideoBytes = 0
+        previousStatsTimestampUs = 0
         statsTimer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { [weak self] _ in
             Task { @MainActor [weak self] in
                 guard let self, let pc = self.peerConnection else { return }
                 var relayed = self.iceController?.current.policy == .relay
                 let report = await pc.statistics()
+                guard self.peerConnection === pc else { return }
                 var rttMs = 0
                 var fps = 0
                 var bytesRecv: UInt64 = 0
@@ -465,11 +562,11 @@ public final class WebRtcClient: NSObject {
                     } else if stats.type == "inbound-rtp",
                               (stats.values["kind"] as? String) == "video" {
                         if let f = stats.values["framesPerSecond"] as? Double {
-                            fps = Int(f.rounded())
+                            fps = max(fps, Int(f.rounded()))
                         }
                         if let b = stats.values["bytesReceived"] as? NSNumber {
-                            bytesRecv = b.uint64Value
-                            tsUs = stats.timestamp_us
+                            bytesRecv += b.uint64Value
+                            tsUs = max(tsUs, stats.timestamp_us)
                         }
                     }
                 }
@@ -501,71 +598,70 @@ public final class WebRtcClient: NSObject {
         socketTask?.send(.string(text)) { _ in }
     }
 
+    private func failConnection(_ reason: String) {
+        disconnect()
+        delegate?.webRtcClient(self, didUpdateStatus: [
+            "phase": "failed", "path": "direct", "rttMs": 0, "fps": 0, "bitrateKbps": 0, "reason": reason,
+        ])
+    }
+
     private func receiveSignalLoop() {
-        socketTask?.receive { [weak self] result in
-            guard let self else { return }
-            switch result {
-            case .success(.string(let text)):
-                if let data = text.data(using: .utf8),
-                   let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
-                    Task { @MainActor [weak self] in
-                        self?.handleInboundSignal(json)
+        guard let socket = socketTask else { return }
+        socket.receive { [weak self] result in
+            Task { @MainActor [weak self] in
+                guard let self, self.socketTask === socket else { return }
+                switch result {
+                case .success(.string(let text)):
+                    if let json = try? JSONSerialization.jsonObject(with: Data(text.utf8)) as? [String: Any] {
+                        self.handleInboundSignal(json)
                     }
+                case .success: break
+                case .failure:
+                    if self.peerConnection?.remoteDescription == nil {
+                        self.failConnection("信令连接失败，请检查服务设置和网络")
+                    }
+                    return
                 }
-                Task { @MainActor [weak self] in
-                    self?.receiveSignalLoop()
-                }
-            default:
-                break
+                if self.socketTask === socket { self.receiveSignalLoop() }
             }
         }
     }
 
     private func handleInboundSignal(_ json: [String: Any]) {
         guard let type = json["type"] as? String else { return }
-        if type == "connect_challenge",
-           let nonceB64 = json["nonce_b64"] as? String,
-           let hostPkB64 = json["host_pubkey_b64"] as? String,
-           let hostSigB64 = json["host_sig_b64"] as? String,
-           let nonce = Data(base64Encoded: nonceB64),
-           let presentedPk = Data(base64Encoded: hostPkB64),
-           let hostSig = Data(base64Encoded: hostSigB64) {
-            guard activePinnedHostPubkey.count == 32 else {
-                delegate?.webRtcClient(self, didUpdateStatus: [
-                    "phase": "failed",
-                    "path": "direct",
-                    "rttMs": 0,
-                    "fps": 0,
-                    "bitrateKbps": 0,
-                    "reason": "未找到已信任的 Mac 公钥，请先完成配对",
-                ])
+        if ["connect_challenge", "answer", "ice_candidate"].contains(type) {
+            guard json["host_id"] as? String == activeHostId, json["device_id"] as? String == activeDeviceId else {
+                failConnection(IOSServiceError.mismatch.rawValue)
                 return
             }
-            guard OpenuuCryptoTranscript.verifyHostHandshake(
-                pinnedPubkey: activePinnedHostPubkey,
-                presentedPubkey: presentedPk,
-                nonce: nonce,
-                controllerId: activeDeviceId,
-                signature: hostSig
-            ) else {
-                delegate?.webRtcClient(self, didUpdateStatus: [
-                    "phase": "failed",
-                    "path": "direct",
-                    "rttMs": 0,
-                    "fps": 0,
-                    "bitrateKbps": 0,
-                    "reason": "被控端 Mac 身份公钥校验不匹配",
-                ])
+        }
+        if type == "connect_challenge" {
+            guard let nonceB64 = json["nonce_b64"] as? String,
+                  let hostPkB64 = json["host_pubkey_b64"] as? String,
+                  let hostSigB64 = json["host_sig_b64"] as? String,
+                  let nonce = Data(base64Encoded: nonceB64), nonce.count == 32,
+                  let presentedPk = Data(base64Encoded: hostPkB64),
+                  let hostSig = Data(base64Encoded: hostSigB64),
+                  OpenuuCryptoTranscript.verifyHostHandshake(
+                    pinnedPubkey: activePinnedHostPubkey, presentedPubkey: presentedPk,
+                    nonce: nonce, controllerId: activeDeviceId, signature: hostSig
+                  ) else {
+                failConnection("被控端 Mac 身份公钥校验不匹配")
                 return
             }
+            // The Mac has responded. Local device authentication is not a network timeout.
+            probeTimer?.invalidate()
+            probeTimer = nil
+            let generation = sessionGen
             Task { @MainActor [weak self] in
-                guard let self, let ks = self.keyStore else { return }
+                guard let self, self.sessionGen == generation, let ks = self.keyStore else { return }
                 do {
                     let signed = try await ks.signChallenge(
                         deviceId: self.activeDeviceId,
                         nonceBase64: nonceB64,
                         reason: "验证本机身份以连接 Mac"
                     )
+                    guard self.sessionGen == generation else { return }
                     self.sendSignal([
                         "type": "connect_response",
                         "host_id": self.activeHostId,
@@ -575,14 +671,8 @@ public final class WebRtcClient: NSObject {
                     ])
                     self.startPeerConnection(policy: .all)
                 } catch {
-                    self.delegate?.webRtcClient(self, didUpdateStatus: [
-                        "phase": "failed",
-                        "path": "direct",
-                        "rttMs": 0,
-                        "fps": 0,
-                        "bitrateKbps": 0,
-                        "reason": error.localizedDescription,
-                    ])
+                    guard self.sessionGen == generation else { return }
+                    self.failConnection(error.localizedDescription)
                 }
             }
         } else if type == "answer", let sdp = json["sdp"] as? String {
@@ -604,15 +694,15 @@ public final class WebRtcClient: NSObject {
                 "reason": "另一台已配对设备接管了会话",
             ])
         } else if type == "error" {
-            let reason = json["message"] as? String ?? "连接被拒绝"
-            delegate?.webRtcClient(self, didUpdateStatus: [
-                "phase": "failed",
-                "path": "direct",
-                "rttMs": 0,
-                "fps": 0,
-                "bitrateKbps": 0,
-                "reason": reason,
-            ])
+            if usesService {
+                switch json["code"] as? String {
+                case "host_locked": failConnection("请先在远端 Mac 上解锁，再重新连接")
+                case "host_permissions": failConnection("请在远端 Mac 开启屏幕录制和辅助功能")
+                default: failConnection("Mac 拒绝连接，请确认已开启共享并完成配对")
+                }
+            } else {
+                failConnection(json["message"] as? String ?? "连接被拒绝")
+            }
         }
     }
 }
@@ -620,41 +710,38 @@ public final class WebRtcClient: NSObject {
 extension WebRtcClient: RTCPeerConnectionDelegate {
     nonisolated public func peerConnection(_ peerConnection: RTCPeerConnection, didChange stateChanged: RTCSignalingState) {}
     nonisolated public func peerConnection(_ peerConnection: RTCPeerConnection, didAdd stream: RTCMediaStream) {
-        if let videoTrack = stream.videoTracks.first {
-            Task { @MainActor [weak self] in
-                guard let self, !self.activeStreamId.isEmpty else { return }
-                OpenuuVideoRegistry.shared.attach(track: videoTrack, streamId: self.activeStreamId)
-            }
+        for track in stream.videoTracks {
+            receiveVideo(track, secondary: stream.streamId == "openuu-secondary", from: peerConnection)
         }
     }
     nonisolated public func peerConnection(_ peerConnection: RTCPeerConnection, didAdd rtpReceiver: RTCRtpReceiver, streams: [RTCMediaStream]) {
-        if let videoTrack = rtpReceiver.track as? RTCVideoTrack {
-            Task { @MainActor [weak self] in
-                guard let self, !self.activeStreamId.isEmpty else { return }
-                OpenuuVideoRegistry.shared.attach(track: videoTrack, streamId: self.activeStreamId)
-            }
+        if let track = rtpReceiver.track as? RTCVideoTrack {
+            receiveVideo(track, secondary: streams.contains { $0.streamId == "openuu-secondary" }, from: peerConnection)
+        }
+    }
+    nonisolated private func receiveVideo(_ track: RTCVideoTrack, secondary: Bool, from pc: RTCPeerConnection) {
+        Task { @MainActor [weak self] in
+            guard let self, self.peerConnection === pc, !self.activeStreamId.isEmpty else { return }
+            let id = secondary || track.trackId == "video-secondary" ? self.secondaryStreamId : self.activeStreamId
+            OpenuuVideoRegistry.shared.attach(track: track, streamId: id)
         }
     }
     nonisolated public func peerConnection(_ peerConnection: RTCPeerConnection, didRemove stream: RTCMediaStream) {}
     nonisolated public func peerConnectionShouldNegotiate(_ peerConnection: RTCPeerConnection) {}
     nonisolated public func peerConnection(_ peerConnection: RTCPeerConnection, didChange newState: RTCIceConnectionState) {
         Task { @MainActor [weak self] in
-            guard let self else { return }
-            switch newState {
-            case .connected, .completed:
-                self.probeTimer?.invalidate()
-                self.startStatsPolling()
-            case .failed:
+            guard let self, self.peerConnection === peerConnection, newState == .failed else { return }
+            if self.statsTimer != nil {
+                self.failConnection("连接已中断，请重新连接")
+            } else {
                 self.escalateToRelayIfNeeded()
-            default:
-                break
             }
         }
     }
     nonisolated public func peerConnection(_ peerConnection: RTCPeerConnection, didChange newState: RTCIceGatheringState) {}
     nonisolated public func peerConnection(_ peerConnection: RTCPeerConnection, didGenerate candidate: RTCIceCandidate) {
         Task { @MainActor [weak self] in
-            guard let self else { return }
+            guard let self, self.peerConnection === peerConnection else { return }
             self.sendSignal([
                 "type": "ice_candidate",
                 "host_id": self.activeHostId,
@@ -673,15 +760,31 @@ extension WebRtcClient: RTCPeerConnectionDelegate {
 
 extension WebRtcClient: RTCDataChannelDelegate {
     nonisolated public func dataChannelDidChangeState(_ dataChannel: RTCDataChannel) {
-        guard dataChannel.label == "control", dataChannel.readyState == .open else { return }
+        guard dataChannel.label == "control" else { return }
         Task { @MainActor [weak self, dataChannel] in
             guard let self, self.controlChannel === dataChannel else { return }
-            self.sendHandshakeOverControlChannel()
+            if dataChannel.readyState == .open {
+                guard self.statsTimer == nil else { return }
+                guard self.sendHandshakeOverControlChannel() else {
+                    self.failConnection("无法发送控制请求，请重新连接")
+                    return
+                }
+                self.probeTimer?.invalidate()
+                self.probeTimer = nil
+                self.startStatsPolling()
+            } else if dataChannel.readyState == .closed {
+                if self.statsTimer != nil {
+                    self.failConnection("控制通道已关闭，请重新连接")
+                } else {
+                    self.escalateToRelayIfNeeded()
+                }
+            }
         }
     }
 
     nonisolated public func dataChannel(_ dataChannel: RTCDataChannel, didReceiveMessageWith buffer: RTCDataBuffer) {
-        guard dataChannel.label == "control", !buffer.isBinary,
+        // hostd sends JSON as binary data; other peers may use a text frame.
+        guard dataChannel.label == "control", buffer.data.count <= 65_536,
               let json = try? JSONSerialization.jsonObject(with: buffer.data) as? [String: Any] else {
             return
         }

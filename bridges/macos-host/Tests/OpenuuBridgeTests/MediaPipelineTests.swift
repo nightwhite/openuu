@@ -36,6 +36,23 @@ import Testing
     #expect(gate.evaluate(statusRaw: nil, hasPixels: true, forceEncode: false) == .encode)
 }
 
+@Test func reconfiguringAStoppedStreamDoesNotBeginAnImplicitCapture() async {
+    let media = MediaBridge(
+        onVideoFrame: { _, _ in Issue.record("unexpected video") },
+        onAudioPcm: { _, _ in Issue.record("unexpected audio") },
+        onError: { _ in Issue.record("unexpected callback") }
+    )
+    await media.stop()
+    do {
+        try await media.reconfigure(displayID: .max, encodeWidth: 800, encodeHeight: 600)
+        Issue.record("a resize cannot start stopped capture")
+    } catch MediaBridgeError.captureStopped {
+        #expect(!media.isCapturing)
+    } catch {
+        Issue.record("unexpected resize error: \(error)")
+    }
+}
+
 @Test func keyframeRefeedPolicyDefersOnlyWithinTwoFrameIntervals() {
     #expect(KeyframeRefeedPolicy.delayNs(elapsedNs: 0, targetFPS: 60) == 33_333_332)
     #expect(KeyframeRefeedPolicy.delayNs(elapsedNs: 33_333_331, targetFPS: 60) == 1)

@@ -108,7 +108,13 @@ async fn main() -> anyhow::Result<()> {
             };
             if currently_bound {
                 was_account_bound = true;
-            } else if was_account_bound && !force_legacy_env {
+            } else if was_account_bound
+                && !force_legacy_env
+                && !config_sig
+                    .data_dir
+                    .join(openuu_core::service::SERVICE_FILE)
+                    .exists()
+            {
                 // Account was unbound or self-revoked: pause signaling until user re-binds.
                 if reload_rx.changed().await.is_err() {
                     break;
@@ -124,7 +130,10 @@ async fn main() -> anyhow::Result<()> {
             {
                 eprintln!("signaling reconnect: {err}");
             }
-            tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+            tokio::select! {
+                _ = tokio::time::sleep(std::time::Duration::from_secs(3)) => (),
+                _ = reload_rx.changed() => (),
+            }
         }
     });
 

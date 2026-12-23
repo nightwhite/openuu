@@ -8,6 +8,9 @@ import {
   appListState,
   drawerOpen,
   launchRemoteApp,
+  openWindowPair,
+  canOpenWindowPair,
+  type WindowEntry,
   remoteAppList,
   requestInstalledApps,
   restorePhysicalDisplayMode,
@@ -28,6 +31,28 @@ function statusForApp(statuses: AppLaunchStatus[], appId: string): AppLaunchStat
 
 export function WindowDrawer() {
   const appQuery = signal("");
+  const first = signal<WindowEntry | null>(null);
+  const pairing = signal(false);
+  const pairError = signal("");
+
+  async function selectPair(w: WindowEntry): Promise<void> {
+    if (pairing()) return;
+    pairError.set("");
+    const selected = first();
+    if (!selected || selected.window_id === w.window_id) {
+      first.set(selected ? null : w);
+      return;
+    }
+    pairing.set(true);
+    try {
+      await openWindowPair(selected, w);
+    } catch (e) {
+      pairError.set(e instanceof Error ? e.message : "双窗连接失败，请刷新窗口列表");
+    } finally {
+      pairing.set(false);
+      first.set(null);
+    }
+  }
   const openingApp = signal<string | null>(null);
   const openError = signal<{ appId: string; message: string } | null>(null);
   const canOpenIndependentApp = openuuBridge.canOpenRemoteApplication();
@@ -100,6 +125,14 @@ export function WindowDrawer() {
         </View>
       </View>
 
+      {() => {
+        if (!canOpenWindowPair()) return null;
+        const selected = first();
+        const status = pairError() || (pairing() ? "正在打开两个窗口…" : selected
+          ? `已选 ${selected.app_name}，请再选一个窗口`
+          : "点两个窗口旁的「双窗」，在 iPad 上并排操作");
+        return <Text style={{ color: pairError() ? "#fca5a5" : "#cbd5e1", fontSize: 13 }}>{status}</Text>;
+      }}
       <Scroll style={{ maxHeight: 140 }}>
         <View style={{ gap: 8 }}>
           {() => {
@@ -152,6 +185,17 @@ export function WindowDrawer() {
 
                 {() => activeHostPlatform() === "windows" ? null : (
                   <View style={{ flexDirection: "row", gap: 6 }}>
+                    {() => canOpenWindowPair() ? (
+                      <View
+                        role="button"
+                        onPress={() => void selectPair(w)}
+                        style={{ paddingHorizontal: 12, paddingVertical: 8, borderRadius: 8, backgroundColor: "#2563eb" }}
+                      >
+                        <Text style={{ color: "#ffffff", fontSize: 13, fontWeight: "600" }}>
+                          {() => first()?.window_id === w.window_id ? "取消选择" : first() ? "并排打开" : "双窗"}
+                        </Text>
+                      </View>
+                    ) : null}
                     <View
                       role="button"
                       onPress={() => switchActiveWindow(w.window_id, 1)}

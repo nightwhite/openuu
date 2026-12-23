@@ -35,6 +35,8 @@ unsafe extern "C" {
         len: usize,
         pts_us: i64,
     );
+    pub fn openuu_mac_video_view_reset(ptr: *mut c_void);
+    pub fn openuu_mac_video_view_state(ptr: *mut c_void) -> u32;
     pub fn openuu_mac_video_view_destroy(ptr: *mut c_void);
     pub fn openuu_mac_video_view_set_input_handler(
         ptr: *mut c_void,
@@ -48,6 +50,9 @@ unsafe extern "C" {
     pub fn openuu_mac_audio_player_destroy(ptr: *mut c_void);
 
     pub fn openuu_mac_biometrics_authorize(reason: *const c_char) -> bool;
+    pub fn openuu_mac_show_service_key(key: *const c_char) -> bool;
+    pub fn openuu_mac_open_privacy_pane(screen_capture: bool) -> bool;
+    pub fn openuu_mac_reveal_host_app() -> bool;
     pub fn openuu_mac_launch_agent_install(err_buf: *mut c_char, err_cap: usize) -> bool;
     pub fn openuu_mac_launch_agent_stop(err_buf: *mut c_char, err_cap: usize) -> bool;
     pub fn openuu_mac_remote_app_target(out_buf: *mut c_char, out_cap: usize) -> bool;

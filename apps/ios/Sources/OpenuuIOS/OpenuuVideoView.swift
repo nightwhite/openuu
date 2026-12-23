@@ -16,13 +16,29 @@ public final class OpenuuVideoRegistry {
 
     public func register(view: OpenuuVideoView, streamId: String) {
         guard !streamId.isEmpty else { return }
-        views[streamId] = WeakViewBox(view: view)
-        if let track = activeTracks[streamId] {
-            track.add(view)
+        if let previous = views[streamId]?.view {
+            guard previous !== view else { return }
+            activeTracks[streamId]?.remove(previous)
         }
+        views[streamId] = WeakViewBox(view: view)
+        activeTracks[streamId]?.add(view)
+    }
+
+    func replaceView(for id: String, with view: OpenuuVideoView?) -> OpenuuVideoView? {
+        let old = views[id]?.view
+        if let view {
+            register(view: view, streamId: id)
+        } else if let previous = views.removeValue(forKey: id)?.view {
+            activeTracks[id]?.remove(previous)
+        }
+        return old
     }
 
     public func attach(track: RTCVideoTrack, streamId: String) {
+        if let old = activeTracks[streamId] {
+            guard !old.isEqual(track) else { return }
+            if let view = views[streamId]?.view { old.remove(view) }
+        }
         activeTracks[streamId] = track
         if let view = views[streamId]?.view {
             track.add(view)
@@ -50,8 +66,12 @@ public final class OpenuuVideoView: UIView, NshComponent, RTCVideoRenderer {
         layer as! AVSampleBufferDisplayLayer
     }
 
-    public init(context _: NshComponentContext) {
-        super.init(frame: .zero)
+    public convenience init(context _: NshComponentContext) {
+        self.init(frame: .zero)
+    }
+
+    public override init(frame: CGRect) {
+        super.init(frame: frame)
         backgroundColor = UIColor(red: 0.071, green: 0.082, blue: 0.122, alpha: 1.0)
         displayLayer.videoGravity = .resizeAspect
     }
@@ -61,10 +81,7 @@ public final class OpenuuVideoView: UIView, NshComponent, RTCVideoRenderer {
         fatalError("init(coder:) has not been implemented")
     }
 
-    public override func layoutSubviews() {
-        super.layoutSubviews()
-        displayLayer.frame = bounds
-    }
+    private(set) var videoSize: CGSize = .zero
 
     public func setProp(_ name: String, _ value: Any?) {
         if name == "streamId", let id = value as? String {
@@ -74,7 +91,7 @@ public final class OpenuuVideoView: UIView, NshComponent, RTCVideoRenderer {
     }
 
     nonisolated public func setSize(_ size: CGSize) {
-        _ = size
+        Task { @MainActor [weak self] in self?.videoSize = size }
     }
 
     nonisolated public func renderFrame(_ frame: RTCVideoFrame?) {
@@ -112,9 +129,11 @@ public final class OpenuuVideoView: UIView, NshComponent, RTCVideoRenderer {
             let buffer: CMSampleBuffer
         }
         let box = SendableSampleBuffer(buffer: sampleBuffer)
+        let size = CMVideoFormatDescriptionGetPresentationDimensions(formatDesc, usePixelAspectRatio: true, useCleanAperture: true)
 
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
+            if self.videoSize != size { self.videoSize = size }
             if self.displayLayer.status == .failed {
                 self.displayLayer.flush()
             }

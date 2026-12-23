@@ -33,31 +33,72 @@ public enum DeviceKeyStoreError: Error, LocalizedError {
 }
 
 public final class DeviceKeyStore {
-    private static let keyAccount = "dev.openuu.device.se.p256"
-    private static let deviceIdAccount = "dev.openuu.device.id"
+    private static let serviceProfileAccount = "dev.openuu.service.profile.v1"
+    private let keyAccount: String
+    private let deviceIdAccount: String
     private static let masterSeedAccount = "dev.openuu.account.master_seed"
     private static let sessionTokenAccount = "dev.openuu.account.session_token"
     private static let pinPrefix = "dev.openuu.hostpin."
 
-    public init() {}
+    // Account revocation must erase its signing key without invalidating standalone pairings.
+    public init(serviceMode: Bool = false) {
+        keyAccount = serviceMode ? "dev.openuu.service.se.p256" : "dev.openuu.device.se.p256"
+        deviceIdAccount = serviceMode ? "dev.openuu.service.device.id" : "dev.openuu.device.id"
+    }
+
+    func loadServiceProfile() throws -> IOSServiceProfile? {
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrAccount as String: Self.serviceProfileAccount,
+            kSecReturnData as String: true,
+        ]
+        var item: AnyObject?
+        let status = SecItemCopyMatching(query as CFDictionary, &item)
+        if status == errSecItemNotFound { return nil }
+        guard status == errSecSuccess, let data = item as? Data else {
+            throw DeviceKeyStoreError.keychainFailure(status)
+        }
+        guard let profile = try? PropertyListDecoder().decode(IOSServiceProfile.self, from: data) else {
+            throw IOSServiceError.mismatch
+        }
+        return profile
+    }
+
+    // One atomic update binds the secret and all its pins to the same server.
+    func saveServiceProfile(_ profile: IOSServiceProfile) throws {
+        var query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrAccount as String: Self.serviceProfileAccount,
+        ]
+        let values: [String: Any] = [
+            kSecAttrAccessible as String: kSecAttrAccessibleWhenUnlockedThisDeviceOnly,
+            kSecValueData as String: try PropertyListEncoder().encode(profile),
+        ]
+        var status = SecItemUpdate(query as CFDictionary, values as CFDictionary)
+        if status == errSecItemNotFound {
+            query.merge(values) { _, value in value }
+            status = SecItemAdd(query as CFDictionary, nil)
+        }
+        guard status == errSecSuccess else { throw DeviceKeyStoreError.keychainFailure(status) }
+    }
 
     public func persistentDeviceId() throws -> String {
         let query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
-            kSecAttrAccount as String: Self.deviceIdAccount,
+            kSecAttrAccount as String: deviceIdAccount,
             kSecReturnData as String: true,
         ]
         var item: AnyObject?
-        if SecItemCopyMatching(query as CFDictionary, &item) == errSecSuccess,
-           let data = item as? Data,
-           let existing = String(data: data, encoding: .utf8),
-           !existing.isEmpty {
+        let readStatus = SecItemCopyMatching(query as CFDictionary, &item)
+        if readStatus == errSecSuccess, let data = item as? Data,
+           let existing = String(data: data, encoding: .utf8), !existing.isEmpty {
             return existing
         }
+        guard readStatus == errSecItemNotFound else { throw DeviceKeyStoreError.keychainFailure(readStatus) }
         let generated = "ios-" + UUID().uuidString.lowercased()
         let addQuery: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
-            kSecAttrAccount as String: Self.deviceIdAccount,
+            kSecAttrAccount as String: deviceIdAccount,
             kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly,
             kSecValueData as String: Data(generated.utf8),
         ]
@@ -245,7 +286,7 @@ public final class DeviceKeyStore {
     }
 
     public func wipeAllAccountMaterial(cache: IOSAccountOfflineCache? = nil) {
-        for account in [Self.masterSeedAccount, Self.sessionTokenAccount, Self.keyAccount, Self.deviceIdAccount] {
+        for account in [Self.masterSeedAccount, Self.sessionTokenAccount, keyAccount, deviceIdAccount] {
             SecItemDelete([
                 kSecClass as String: kSecClassGenericPassword,
                 kSecAttrAccount as String: account,
@@ -261,7 +302,7 @@ public final class DeviceKeyStore {
 
         let query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
-            kSecAttrAccount as String: Self.keyAccount,
+            kSecAttrAccount as String: keyAccount,
             kSecReturnData as String: true,
         ]
         var item: AnyObject?
@@ -286,14 +327,10 @@ public final class DeviceKeyStore {
         let created = try SecureEnclave.P256.Signing.PrivateKey(accessControl: access, authenticationContext: context)
         let saveQuery: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
-            kSecAttrAccount as String: Self.keyAccount,
+            kSecAttrAccount as String: keyAccount,
             kSecAttrAccessible as String: kSecAttrAccessibleWhenUnlockedThisDeviceOnly,
             kSecValueData as String: created.dataRepresentation,
         ]
-        SecItemDelete([
-            kSecClass as String: kSecClassGenericPassword,
-            kSecAttrAccount as String: Self.keyAccount,
-        ] as CFDictionary)
         let saveStatus = SecItemAdd(saveQuery as CFDictionary, nil)
         guard saveStatus == errSecSuccess else {
             throw DeviceKeyStoreError.keychainFailure(saveStatus)

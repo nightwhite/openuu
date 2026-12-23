@@ -4,7 +4,7 @@ set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)"
 OUT_DIR="${OPENUU_MACOS_OUT:-$ROOT_DIR/build/macos}"
 NSH_BIN="${NSH_BIN:-$ROOT_DIR/reference/nsh/target/debug/nsh}"
-SIGN_ID="${OPENUU_SIGN_IDENTITY:--}"
+SIGN_TOOL="$ROOT_DIR/apps/macos/scripts/sign-macos.py"
 PROFILE="${OPENUU_CARGO_PROFILE:-debug}"
 PASSKEY_DOMAIN="${OPENUU_PASSKEY_DOMAIN:-}"
 
@@ -12,6 +12,8 @@ if [[ ! -f "$ROOT_DIR/ui/node_modules/lucide/dist/esm/lucide.mjs" ]]; then
   echo "Missing ui/node_modules/lucide/dist/esm/lucide.mjs. Run 'npm ci --prefix ui' first." >&2
   exit 1
 fi
+
+python3 -I "$SIGN_TOOL" --check
 
 if [[ ! -x "$NSH_BIN" ]]; then
   echo "Building nsh-cli..."
@@ -86,6 +88,12 @@ if [[ ! -f "$APP_DIR/Contents/Resources/dev.openuu.hostd.plist.template" ]]; the
   exit 1
 fi
 
+# Preserve the lowercase executable and CI output path while using the product name in macOS.
+/usr/bin/plutil -replace CFBundleDisplayName -string 'OpenUU' "$APP_DIR/Contents/Info.plist"
+/usr/bin/plutil -replace CFBundleName -string 'OpenUU' "$APP_DIR/Contents/Info.plist"
+cp "$ROOT_DIR/apps/macos/Resources/OpenUU.icns" "$APP_DIR/Contents/Resources/OpenUU.icns"
+/usr/bin/plutil -replace CFBundleIconFile -string 'OpenUU.icns' "$APP_DIR/Contents/Info.plist"
+
 ENTITLEMENTS_FILE=""
 if [[ -n "$PASSKEY_DOMAIN" ]]; then
   /usr/libexec/PlistBuddy -c "Delete :OPENUUPasskeyDomain" "$APP_DIR/Contents/Info.plist" 2>/dev/null || true
@@ -106,9 +114,8 @@ ENT
 fi
 
 if [[ -n "$ENTITLEMENTS_FILE" ]]; then
-  codesign --force --deep --entitlements "$ENTITLEMENTS_FILE" --sign "$SIGN_ID" "$APP_DIR"
+  python3 -I "$SIGN_TOOL" --app "$APP_DIR" --entitlements "$ENTITLEMENTS_FILE"
 else
-  codesign --force --deep --sign "$SIGN_ID" "$APP_DIR"
+  python3 -I "$SIGN_TOOL" --app "$APP_DIR"
 fi
-codesign --verify --deep --strict --verbose=2 "$APP_DIR"
 echo "Packaged and verified: $APP_DIR"

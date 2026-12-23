@@ -1,4 +1,4 @@
-import { nativeComponent, Text, View } from "nsh";
+import { computed, effect, nativeComponent, Text, View } from "nsh";
 import { WindowDrawer } from "../components/WindowDrawer";
 import {
   activeHostName,
@@ -10,15 +10,23 @@ import {
   selectedDisplay,
   sessionStats,
   shortcutPassthrough,
+  toggleDesktopDisplay,
   toggleRemoteAudio,
 } from "../state/sessionStore";
+import { SessionIndicator, SessionNotice } from "../components/SessionFeedback";
 
 const OpenuuVideo = nativeComponent<{ streamId: string }>("openuu.video", {
   props: ["streamId"],
 });
 
 export function DesktopViewer() {
-  const streamId = activeSession()?.streamId ?? "stream-local";
+  const connected = computed(() => sessionStats().phase === "connected");
+  effect(() => {
+    const session = activeSession();
+    if (!session || !connected() || !shortcutPassthrough()) return;
+    session.setShortcutPassthrough(true);
+    return () => session.setShortcutPassthrough(false);
+  });
   return (
     <View style={{ flex: 1, backgroundColor: "#12151f" }}>
       <View
@@ -39,48 +47,15 @@ export function DesktopViewer() {
           <Text style={{ color: "#ffffff", fontSize: 14, fontWeight: "700" }}>
             {() => activeHostName()}
           </Text>
-          {() => {
-            const stats = sessionStats();
-            if (stats.phase === "failed") {
-              return (
-                <Text style={{ color: "#f87171", fontSize: 12, fontWeight: "600" }}>
-                  {stats.reason ?? "连接失败"}
-                </Text>
-              );
-            }
-            const pathText = stats.path === "relay" ? "中继" : "直连";
-            return (
-              <Text
-                style={{
-                  color: stats.path === "relay" ? "#fbbf24" : "#34d399",
-                  fontSize: 12,
-                  fontWeight: "600",
-                }}
-              >
-                {`${pathText} ${stats.rttMs} ms · ${stats.fps} fps · ${(stats.bitrateKbps / 1000).toFixed(1)} Mbps`}
-              </Text>
-            );
-          }}
+          <SessionIndicator desktop />
         </View>
 
         <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 8 }}>
           {() => activeHostPlatform() === "windows" ? null : (
             <View
               role="button"
-              onPress={() => {
-                const order: Array<"main" | "secondary" | "virtual"> = ["main", "secondary", "virtual"];
-                const next = order[(order.indexOf(selectedDisplay()) + 1) % order.length];
-                selectedDisplay.set(next);
-                activeSession()?.connect(
-                  JSON.stringify({
-                    width: 2560,
-                    height: 1440,
-                    scale: 2.0,
-                    orientation: "landscape",
-                    virtual_display: next === "virtual",
-                  }),
-                );
-              }}
+              disabled={!connected()}
+              onPress={toggleDesktopDisplay}
               style={{
                 paddingHorizontal: 10,
                 paddingVertical: 6,
@@ -89,19 +64,14 @@ export function DesktopViewer() {
               }}
             >
               <Text style={{ color: "#ffffff", fontSize: 12, fontWeight: "600" }}>
-                {() =>
-                  selectedDisplay() === "main"
-                    ? "主显示器"
-                    : selectedDisplay() === "secondary"
-                      ? "副显示器"
-                      : "虚拟显示器"
-                }
+                {() => selectedDisplay() === "main" ? "切换到虚拟屏" : "切回主显示器"}
               </Text>
             </View>
           )}
 
           <View
             role="button"
+            disabled={!connected() && !drawerOpen()}
             onPress={() => drawerOpen.set(!drawerOpen())}
             style={{
               paddingHorizontal: 10,
@@ -115,6 +85,7 @@ export function DesktopViewer() {
 
           <View
             role="button"
+            disabled={!connected()}
             onPress={toggleRemoteAudio}
             style={{
               paddingHorizontal: 10,
@@ -130,11 +101,8 @@ export function DesktopViewer() {
 
           <View
             role="button"
-            onPress={() => {
-              const next = !shortcutPassthrough();
-              shortcutPassthrough.set(next);
-              activeSession()?.setShortcutPassthrough(next);
-            }}
+            disabled={!connected()}
+            onPress={() => shortcutPassthrough.set(!shortcutPassthrough())}
             style={{
               paddingHorizontal: 10,
               paddingVertical: 6,
@@ -143,7 +111,7 @@ export function DesktopViewer() {
             }}
           >
             <Text style={{ color: "#ffffff", fontSize: 12, fontWeight: "600" }}>
-              {() => (shortcutPassthrough() ? "快捷键直达" : "快捷键仅本地")}
+              {() => (connected() && shortcutPassthrough() ? "快捷键直达" : "快捷键仅本地")}
             </Text>
           </View>
 
@@ -162,7 +130,8 @@ export function DesktopViewer() {
         </View>
       </View>
 
-      <OpenuuVideo streamId={streamId} style={{ flex: 1 }} />
+      {() => <OpenuuVideo streamId={activeSession()?.streamId ?? "stream-local"} style={{ flex: 1 }} />}
+      <SessionNotice />
       {() => (drawerOpen() ? <WindowDrawer /> : null)}
     </View>
   );

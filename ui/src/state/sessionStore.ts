@@ -8,7 +8,7 @@ import {
   type SessionBridge,
 } from "./bridge";
 
-export type AppScreen = "auth" | "devices" | "pairing" | "control" | "host" | "account_security";
+export type AppScreen = "auth" | "devices" | "pairing" | "control" | "host" | "trusted" | "account_security";
 export type { FormFactor };
 export type PointerMode = "trackpad" | "direct";
 export type RailSide = "right" | "left";
@@ -60,7 +60,7 @@ export interface AppLaunchStatus {
 }
 
 export interface SessionStats {
-  phase: "idle" | "probing_direct" | "switching_relay" | "connected" | "locked" | "ended" | "failed";
+  phase: "idle" | "probing_direct" | "switching_relay" | "waiting_video" | "connected" | "locked" | "ended" | "failed";
   path: "direct" | "relay";
   rttMs: number;
   fps: number;
@@ -167,7 +167,7 @@ export const remoteClipboard = signal<string>("");
 export const audioEnabled = signal<boolean>(true);
 export const hudCollapsed = signal<boolean>(false);
 export const shortcutPassthrough = signal<boolean>(true);
-export const selectedDisplay = signal<"main" | "secondary" | "virtual">("main");
+export const selectedDisplay = signal<"main" | "virtual">("main");
 
 let cursorX = 0.5;
 let cursorY = 0.5;
@@ -181,7 +181,20 @@ export function restorePhysicalDisplayMode(): void {
   cancelAppLaunchFlow(appLaunchFlow);
   cancelManualSwitchFlow();
   virtualDisplayActive = false;
+  selectedDisplay.set("main");
   activeSession()?.restorePhysicalDisplay();
+}
+
+export function toggleDesktopDisplay(): void {
+  const session = activeSession();
+  if (!session || activeHostPlatform() !== "mac_os" || sessionStats().phase !== "connected") return;
+  if (virtualDisplayActive) {
+    restorePhysicalDisplayMode();
+    return;
+  }
+  session.connect(JSON.stringify(currentViewportPayload(true)));
+  virtualDisplayActive = true;
+  selectedDisplay.set("virtual");
 }
 
 export function getCursor(): { x: number; y: number } {
@@ -250,6 +263,14 @@ export function toggleRemoteAudio(): void {
   audioEnabled.set(next);
   activeSession()?.setAudioEnabled(next);
 }
+
+export function usesNativeKeyboard(): boolean {
+  return (params.platform === "ios" || params.platform === "ipad_os") && activeHostPlatform() === "mac_os";
+}
+
+host.on("imeDismissed", () => {
+  if (usesNativeKeyboard()) imeOpen.set(false);
+});
 
 export function toggleImeDrawer(): void {
   const next = !imeOpen();
@@ -460,10 +481,27 @@ function cancelAppLaunchFlow(flow: AppLaunchFlow | null): void {
 function ensureVirtualDisplay(): void {
   if (activeHostPlatform() === "windows" || virtualDisplayActive) return;
   virtualDisplayActive = true;
+  selectedDisplay.set("virtual");
   const s = activeSession();
   if (s && formFactor() !== "desktop") {
     s.connect(JSON.stringify(currentViewportPayload(true)));
   }
+}
+
+export function canOpenWindowPair(): boolean {
+  return params.platform === "ipad_os" && activeHostPlatform() === "mac_os";
+}
+
+export async function openWindowPair(first: WindowEntry, second: WindowEntry): Promise<void> {
+  const session = activeSession();
+  if (!session || !canOpenWindowPair() || first.window_id === second.window_id) return;
+  cancelAppLaunchFlow(appLaunchFlow);
+  cancelManualSwitchFlow();
+  if (dragLocked()) toggleDragLock();
+  if (imeOpen()) toggleImeDrawer();
+  ensureVirtualDisplay();
+  await host.call("openuu.openWindowPair", { streamId: session.streamId, windows: [first, second] });
+  if (session === activeSession()) drawerOpen.set(false);
 }
 
 function defaultFontDelta(): number {
@@ -710,6 +748,13 @@ export function switchWindowWithConfirmation(windowId: number): void {
 // --- session-level abort -------------------------------------------------------
 
 function abortActiveControlWork(): void {
+  // Keep the retry prompt clear of the previous device's controls.
+  shortcutPassthrough.set(false);
+  imeOpen.set(false);
+  dragLocked.set(false);
+  clipboardOpen.set(false);
+  hudCollapsed.set(false);
+  if (retryTarget) drawerOpen.set(false);
   cancelAppsRequest();
   if (appListState().phase === "loading") {
     appListState.set({ phase: "error", message: "连接已断开，请重新连接后刷新应用列表" });
@@ -767,10 +812,34 @@ function handleSessionEvent(ev: { event: string; data: unknown }): void {
 }
 
 let activeSessionGen = 0;
+let retryTarget: HostItem | null = null;
 
-export function startControlSession(hostItem: HostItem): void {
+export function canRetryControl(): boolean {
+  return retryTarget !== null;
+}
+
+export function retryControlSession(): void {
+  const target = retryTarget;
+  if (!target || !["failed", "ended"].includes(sessionStats().phase)) return;
+  // A new stream ID resets the decoder even when the viewer stays mounted.
+  startControlSession(target, true);
+}
+
+export function startControlSession(hostItem: HostItem, retryable = false): void {
   const gen = ++activeSessionGen;
+  if (dragLocked()) toggleDragLock();
+  if (imeOpen()) activeSession()?.focusIme(false);
   activeSession()?.disconnect();
+  retryTarget = retryable ? hostItem : null;
+  drawerOpen.set(false);
+  clipboardOpen.set(false);
+  remoteClipboard.set("");
+  imeOpen.set(false);
+  hudCollapsed.set(false);
+  shortcutPassthrough.set(true);
+  audioEnabled.set(true);
+  cursorX = 0.5;
+  cursorY = 0.5;
   activeHostId.set(hostItem.hostId);
   activeHostName.set(hostItem.hostName);
   activeHostPlatform.set(hostItem.targetPlatform ?? "mac_os");
@@ -782,6 +851,7 @@ export function startControlSession(hostItem: HostItem): void {
 
   const isMobile = formFactor() !== "desktop";
   virtualDisplayActive = isMobile && activeHostPlatform() !== "windows";
+  selectedDisplay.set(virtualDisplayActive ? "virtual" : "main");
   // A fresh (or replaced) session must not inherit any in-flight control work
   // or stale window cache from the previous one.
   cancelAppsRequest();
@@ -806,6 +876,7 @@ export function startControlSession(hostItem: HostItem): void {
     s.connect(JSON.stringify(currentViewportPayload(virtualDisplayActive)), {
       signalUrl: hostItem.signalUrl ?? "",
       hostId: hostItem.hostId,
+      targetPlatform: activeHostPlatform(),
       hostPubkeyB64: verifiedPubkey,
       deviceId: hostItem.deviceId ?? `dev-${hostItem.fingerprint.slice(0, 8)}`,
       streamId: s.streamId,
@@ -857,6 +928,9 @@ export function startControlSession(hostItem: HostItem): void {
 
 export function endControlSession(): void {
   activeSessionGen += 1;
+  retryTarget = null;
+  remoteClipboard.set("");
+  selectedDisplay.set("main");
   if (dragLocked()) {
     toggleDragLock();
   }
@@ -889,16 +963,12 @@ host.on<WindowEntry[]>("windows", (list) => {
   }
 });
 
-host.on<SessionStats>("stats", (next) => {
-  if (next && typeof next.phase === "string") {
-    sessionStats.set(next);
-  }
-});
-
-host.on<SessionStats>("sessionStatus", (next) => {
-  if (next && typeof next.phase === "string") {
+function receiveHostStatus(next: SessionStats): void {
+  if (activeSession() && next && typeof next.phase === "string") {
+    const current = sessionStats().phase;
+    if ((current === "failed" || current === "ended") && next.phase !== "failed" && next.phase !== "ended") return;
     sessionStats.set({
-      phase: next.phase,
+      phase: current === "locked" && (next.phase === "connected" || next.phase === "waiting_video") ? "locked" : next.phase,
       path: next.path === "relay" ? "relay" : "direct",
       rttMs: Number(next.rttMs ?? 0),
       fps: Number(next.fps ?? 0),
@@ -909,10 +979,13 @@ host.on<SessionStats>("sessionStatus", (next) => {
       abortActiveControlWork();
     }
   }
-});
+}
+
+host.on<SessionStats>("stats", receiveHostStatus);
+host.on<SessionStats>("sessionStatus", receiveHostStatus);
 
 host.on<Record<string, unknown>>("remoteControl", (msg) => {
-  if (!msg || typeof msg.type !== "string") return;
+  if (!activeSession() || !msg || typeof msg.type !== "string") return;
   if (msg.type === "window_list" && Array.isArray(msg.windows)) {
     setWindowsList(msg.windows as WindowEntry[]);
     if (typeof msg.error === "string" && msg.error.length > 0) {
@@ -923,17 +996,15 @@ host.on<Record<string, unknown>>("remoteControl", (msg) => {
   } else if (msg.type === "app_launch_result") {
     handleAppLaunchResult(msg);
   } else if (msg.type === "session_locked") {
-    const locked = Boolean(msg.locked);
     const prev = sessionStats();
-    sessionStats.set({
-      ...prev,
-      phase: locked ? "locked" : "connected",
-    });
+    if (typeof msg.locked !== "boolean" || prev.phase === "ended" || prev.phase === "failed") return;
+    sessionStats.set({ ...prev, phase: msg.locked ? "locked" : "connected" });
   } else if (msg.type === "path_report") {
     const prev = sessionStats();
+    if (prev.phase === "failed" || prev.phase === "ended") return;
     sessionStats.set({
       ...prev,
-      phase: "connected",
+      phase: prev.phase === "locked" || prev.phase === "waiting_video" ? prev.phase : "connected",
       path: msg.relayed ? "relay" : "direct",
       rttMs: Number(msg.rtt_ms ?? prev.rttMs),
       fps: Math.round(Number(msg.fps ?? prev.fps)),

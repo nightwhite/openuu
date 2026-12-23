@@ -3,7 +3,8 @@ import { Scroll, signal, Text, View } from "nsh";
 import { openuuBridge } from "../state/bridge";
 import { type HostStatus, screen, type TrustedDevice } from "../state/sessionStore";
 
-export function HostMenuScreen() {
+export function HostMenuScreen(props: { devicesOnly?: boolean }) {
+  const busy = signal(false);
   const status = signal<HostStatus | null>(null);
   const daemonOffline = signal<boolean>(false);
   const statusMessage = signal<string>("");
@@ -12,19 +13,25 @@ export function HostMenuScreen() {
   const devices = signal<TrustedDevice[]>([]);
 
   const refresh = async () => {
+    busy.set(true);
+    statusMessage.set("");
     try {
-      const raw = await openuuBridge.hostStatus();
-      status.set(JSON.parse(raw) as HostStatus);
-      daemonOffline.set(false);
-      statusMessage.set("");
-      const rawDevs = await openuuBridge.listTrustedDevices();
-      const parsed = JSON.parse(rawDevs);
-      if (Array.isArray(parsed)) {
-        devices.set(parsed as TrustedDevice[]);
+      if (!props.devicesOnly) {
+        status.set(JSON.parse(await openuuBridge.hostStatus()) as HostStatus);
+        daemonOffline.set(false);
       }
+      const parsed = JSON.parse(await openuuBridge.listTrustedDevices());
+      if (!Array.isArray(parsed)) throw new Error();
+      devices.set(parsed as TrustedDevice[]);
     } catch {
-      status.set(null);
-      daemonOffline.set(true);
+      if (props.devicesOnly) {
+        statusMessage.set("无法读取已授权设备，请确认本机已开启共享后重试");
+      } else {
+        status.set(null);
+        daemonOffline.set(true);
+      }
+    } finally {
+      busy.set(false);
     }
   };
 
@@ -42,7 +49,7 @@ export function HostMenuScreen() {
   const startPair = async () => {
     try {
       const allowed = await openuuBridge.authorizeOwner("授权新设备连接此 Mac");
-      if (!allowed) {
+      if (allowed !== true) {
         statusMessage.set("未通过本机身份验证");
         return;
       }
@@ -67,13 +74,20 @@ export function HostMenuScreen() {
   };
 
   const revoke = async (id: string) => {
+    if (busy()) return;
+    busy.set(true);
     try {
-      const allowed = await openuuBridge.authorizeOwner("吊销已授权控制设备的访问权限");
-      if (!allowed) return;
-      await openuuBridge.revokeDevice(id);
+      const allowed = await openuuBridge.authorizeOwner("撤销此设备对本机的控制权限");
+      if (allowed !== true) {
+        statusMessage.set("未通过本机身份验证");
+        return;
+      }
+      if (!(await openuuBridge.revokeDevice(id))) throw new Error();
       await refresh();
-    } catch (e) {
-      statusMessage.set(e instanceof Error ? e.message : "吊销设备失败");
+    } catch {
+      statusMessage.set("撤销权限失败，请重试");
+    } finally {
+      busy.set(false);
     }
   };
 
@@ -88,13 +102,15 @@ export function HostMenuScreen() {
         }}
       >
         <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between" }}>
-          <Text style={{ fontSize: 22, fontWeight: "700" }}>本机共享设置</Text>
-          <Button variant="outline" onPress={() => screen.set("devices")}>
+          <Text style={{ fontSize: 22, fontWeight: "700" }}>{props.devicesOnly ? "管理已配对设备" : "本机共享设置"}</Text>
+          <Button variant="outline" disabled={busy()} onPress={() => screen.set("devices")}>
             返回
           </Button>
         </View>
 
-        <Card>
+        {props.devicesOnly ? (
+          <Button variant="outline" disabled={busy()} onPress={() => void refresh()}>刷新列表</Button>
+        ) : <Card>
           <CardHeader>
             <CardTitle>系统权限与连接状态</CardTitle>
           </CardHeader>
@@ -146,17 +162,11 @@ export function HostMenuScreen() {
                   </View>
                 ) : null
               }
-              {() =>
-                statusMessage() ? (
-                  <Text class="text-muted-foreground" style={{ fontSize: 12 }}>
-                    {statusMessage()}
-                  </Text>
-                ) : null
-              }
             </View>
           </CardPanel>
-        </Card>
+        </Card>}
 
+        {() => statusMessage() ? <Text class="text-destructive-foreground">{statusMessage()}</Text> : null}
         <Card>
           <CardHeader>
             <CardTitle>已授权设备</CardTitle>
@@ -166,6 +176,8 @@ export function HostMenuScreen() {
               {() => {
                 const list = devices();
                 if (list.length === 0) {
+                  if (busy()) return <Text>正在读取设备…</Text>;
+                  if (statusMessage()) return null;
                   return (
                     <Text class="text-muted-foreground" style={{ fontSize: 13 }}>
                       暂无已授权的控制端设备
@@ -180,15 +192,15 @@ export function HostMenuScreen() {
                       justifyContent: "space-between",
                     }}
                   >
-                    <View style={{ gap: 2 }}>
-                      <Text style={{ fontSize: 15, fontWeight: "600" }}>{d.name}</Text>
+                    <View style={{ gap: 2, flex: 1 }}>
+                      <Text style={{ fontSize: 15, fontWeight: "600", numberOfLines: 1 }}>{d.name}</Text>
                       <Text class="text-muted-foreground" style={{ fontSize: 12 }}>
-                        {d.revoked ? "已吊销" : "正常授权"}
+                        {d.revoked ? "已撤销" : "正常授权"}
                       </Text>
                     </View>
                     {!d.revoked ? (
-                      <Button variant="outline" onPress={() => void revoke(d.device_id)}>
-                        移除权限
+                      <Button variant="outline" disabled={busy()} onPress={() => void revoke(d.device_id)}>
+                        撤销权限
                       </Button>
                     ) : null}
                   </View>

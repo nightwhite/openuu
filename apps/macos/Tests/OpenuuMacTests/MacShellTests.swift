@@ -77,13 +77,62 @@ import Testing
 }
 
 @MainActor
-@Test func cExportsCreateVideoViewAndFeedAnnexBWithoutCrash() {
-    let handle = openuu_mac_video_view_create()
-    let nsViewPtr = openuu_mac_video_view_get_nsview(handle)
-    #expect(nsViewPtr != nil)
-    let sample: [UInt8] = [0x00, 0x00, 0x00, 0x01, 0x67, 0x42, 0xE0, 0x1F, 0x00, 0x00, 0x00, 0x01, 0x68, 0xCE, 0x3C, 0x80]
-    sample.withUnsafeBufferPointer { buf in
-        openuu_mac_video_view_feed_annex_b(handle, buf.baseAddress, buf.count, 1000)
+@Test func privacyButtonsReplaceOnlyAnEntryThatDoesNotCoverThisBuild() {
+    for screen in [true, false] {
+        for opened in [true, false] {
+            for granted in [true, false, nil] as [Bool?] {
+                var actions: [String] = []
+                let result = HostPrivacy.open(
+                    screenCapture: screen,
+                    granted: granted,
+                    forgetEntry: { actions.append("forget") },
+                    requestScreen: { actions.append("screen") },
+                    requestAccessibility: { actions.append("accessibility") },
+                    openSettings: { actions.append($0.absoluteString); return opened }
+                )
+                let pane = screen ? "Privacy_ScreenCapture" : "Privacy_Accessibility"
+                let request = [screen ? "screen" : "accessibility", "x-apple.systempreferences:com.apple.preference.security?\(pane)"]
+                #expect(actions == (granted == false ? ["forget"] : []) + request)
+                #expect(result == opened)
+            }
+        }
     }
-    openuu_mac_video_view_destroy(handle)
+}
+
+@MainActor
+@Test func coldVideoViewRejectsSlicesWithoutParametersAndResetsQueuedFrames() async throws {
+    let handle = try #require(openuu_mac_video_view_create())
+    defer { openuu_mac_video_view_destroy(handle) }
+    let address = try #require(openuu_mac_video_view_get_nsview(handle))
+    let view = Unmanaged<NativeH264DisplayView>.fromOpaque(address).takeUnretainedValue()
+    let firstLayer = view.displayLayer
+    // One synthetic 16×16 blue H.264 picture. Keep the exact same slice
+    // before and after switching streams to detect stale parameter reuse.
+    let parameters: [UInt8] = [
+        0, 0, 0, 1, 0x67, 0x42, 0xc0, 10, 0xd9, 0x1e, 0xc0, 0x44, 0, 0, 3, 0, 4,
+        0, 0, 3, 0, 10, 0x3c, 0x48, 0x99, 0x20, 0, 0, 0, 1, 0x68, 0xcb, 0x83, 0xcb, 0x20,
+    ]
+    let slice: [UInt8] = [
+        0, 0, 0, 1, 0x65, 0x88, 0x84, 4, 0xbc, 0x46, 0x28, 0, 12, 0xc4, 0xc7, 0, 1,
+        0x7d, 0x68, 0xe0, 0, 0x22, 0x43, 0x80,
+    ]
+    func feed(_ bytes: [UInt8], at pts: Int64) {
+        bytes.withUnsafeBufferPointer { buf in
+            openuu_mac_video_view_feed_annex_b(handle, buf.baseAddress, buf.count, pts)
+        }
+    }
+    feed(slice, at: 0)
+    await withCheckedContinuation { continuation in DispatchQueue.main.async { continuation.resume() } }
+    #expect(openuu_mac_video_view_state(handle) == 0)
+    feed(parameters + slice, at: 1000)
+    await withCheckedContinuation { continuation in DispatchQueue.main.async { continuation.resume() } }
+    // Submitted but not displayed because the view has no window yet.
+    #expect(openuu_mac_video_view_state(handle) == 1)
+    feed(parameters + slice, at: 2000)
+    openuu_mac_video_view_reset(handle)
+    feed(slice, at: 0)
+    await withCheckedContinuation { continuation in DispatchQueue.main.async { continuation.resume() } }
+    #expect(openuu_mac_video_view_state(handle) == 0)
+    #expect(view.displayLayer !== firstLayer)
+    #expect(firstLayer.superlayer == nil)
 }

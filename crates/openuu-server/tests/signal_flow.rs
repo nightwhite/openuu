@@ -43,6 +43,24 @@ async fn spawn_server() -> (SocketAddr, TestDatabase) {
     (addr, test_db)
 }
 
+#[tokio::test]
+async fn unkeyed_legacy_router_keeps_host_listing_without_private_pairing() {
+    let (addr, _db) = spawn_server().await;
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let hosts = client
+        .get(format!("http://{addr}/v1/hosts"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(hosts.status(), 200);
+    for request in [
+        client.get(format!("http://{addr}/v1/service")),
+        client.post(format!("http://{addr}/v1/pair/resolve")),
+    ] {
+        assert_eq!(request.send().await.unwrap().status(), 404);
+    }
+}
+
 #[test]
 fn coturn_hmac_credential_matches_rfc_format() {
     let creds = mint_turn_credentials("super-secret-coturn-key", "iphone-17", 1_700_000_000, 3600);

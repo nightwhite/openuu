@@ -1,6 +1,7 @@
 import { Input } from "nsh/base";
 import { nativeComponent, signal, Text, View } from "nsh";
 import { ScrollWheelRail } from "../components/ScrollWheelRail";
+import { SessionIndicator, SessionNotice } from "../components/SessionFeedback";
 import { VirtualMousePad } from "../components/VirtualMousePad";
 import { WindowDrawer } from "../components/WindowDrawer";
 import {
@@ -13,15 +14,16 @@ import {
   dragLocked,
   drawerOpen,
   endControlSession,
+  formFactor,
   hudCollapsed,
   imeOpen,
   pointerMode,
   sendClipboardSync,
   sendShortcutKey,
-  sessionStats,
   toggleDragLock,
   toggleImeDrawer,
   toggleRemoteAudio,
+  usesNativeKeyboard,
 } from "../state/sessionStore";
 
 const OpenuuVideo = nativeComponent<{ streamId: string }>("openuu.video", {
@@ -31,7 +33,7 @@ const OpenuuVideo = nativeComponent<{ streamId: string }>("openuu.video", {
 export function MobileHud() {
   const imeInput = signal("");
   const clipInput = signal("");
-  const streamId = activeSession()?.streamId ?? "stream-local";
+  const phone = formFactor() === "phone";
 
   const quickKeys: Array<{ label: string; code: number; mods?: number }> = [
     { label: "Esc", code: 0x35 },
@@ -44,7 +46,7 @@ export function MobileHud() {
 
   return (
     <View style={{ flex: 1, backgroundColor: "#12151f" }}>
-      <OpenuuVideo streamId={streamId} style={{ flex: 1 }} />
+      {() => <OpenuuVideo streamId={activeSession()?.streamId ?? "stream-local"} style={{ flex: 1 }} />}
       <VirtualMousePad />
       <ScrollWheelRail />
 
@@ -55,6 +57,8 @@ export function MobileHud() {
           top: 10,
           left: 12,
           right: 12,
+          paddingLeft: "env(safe-area-inset-left)",
+          paddingRight: "env(safe-area-inset-right)",
           paddingTop: "env(safe-area-inset-top)",
           flexDirection: "row",
           alignItems: "center",
@@ -66,43 +70,22 @@ export function MobileHud() {
           role="button"
           onPress={() => hudCollapsed.set(!hudCollapsed())}
           style={{
-            flexDirection: "row",
-            alignItems: "center",
-            gap: 8,
-            paddingHorizontal: 12,
-            paddingVertical: 7,
-            borderRadius: 999,
+            flexDirection: phone ? "column" : "row",
+            flexShrink: 1,
+            alignItems: phone ? "stretch" : "center",
+            gap: phone ? 1 : 8,
+            paddingHorizontal: phone ? 8 : 12,
+            paddingVertical: phone ? 4 : 7,
+            borderRadius: phone ? 12 : 999,
             backgroundColor: "rgba(18, 21, 31, 0.88)",
             borderWidth: 1,
             borderColor: "rgba(255, 255, 255, 0.14)",
           }}
         >
-          <Text style={{ color: "#ffffff", fontSize: 13, fontWeight: "700" }}>
+          <Text style={{ color: "#ffffff", fontSize: 13, fontWeight: "700", numberOfLines: 1 }}>
             {() => activeHostName()}
           </Text>
-          {() => {
-            if (hudCollapsed()) return null;
-            const stats = sessionStats();
-            if (stats.phase === "failed") {
-              return (
-                <Text style={{ color: "#f87171", fontSize: 12, fontWeight: "600" }}>
-                  {stats.reason ?? "连接失败"}
-                </Text>
-              );
-            }
-            const pathText = stats.path === "relay" ? "中继" : "直连";
-            return (
-              <Text
-                style={{
-                  color: stats.path === "relay" ? "#fbbf24" : "#34d399",
-                  fontSize: 12,
-                  fontWeight: "600",
-                }}
-              >
-                {`${pathText} ${stats.rttMs} ms · ${stats.fps} fps`}
-              </Text>
-            );
-          }}
+          {() => hudCollapsed() ? null : <SessionIndicator />}
         </View>
 
         {() => {
@@ -165,26 +148,6 @@ export function MobileHud() {
       </View>
 
       {() =>
-        sessionStats().phase === "locked" ? (
-          <View
-            style={{
-              position: "absolute",
-              top: 90,
-              left: 24,
-              right: 24,
-              padding: 14,
-              borderRadius: 12,
-              backgroundColor: "rgba(24, 29, 44, 0.94)",
-            }}
-          >
-            <Text style={{ color: "#ffffff", fontSize: 14, fontWeight: "600" }}>
-              Mac 已锁屏，请在 Mac 上解锁后继续操作
-            </Text>
-          </View>
-        ) : null
-      }
-
-      {() =>
         clipboardOpen() ? (
           <View
             style={{
@@ -225,7 +188,7 @@ export function MobileHud() {
       }
 
       {() =>
-        imeOpen() ? (
+        imeOpen() && !usesNativeKeyboard() ? (
           <View
             style={{
               position: "absolute",
@@ -378,6 +341,7 @@ export function MobileHud() {
         </View>
       </View>
 
+      <SessionNotice />
       {() => (drawerOpen() ? <WindowDrawer /> : null)}
     </View>
   );

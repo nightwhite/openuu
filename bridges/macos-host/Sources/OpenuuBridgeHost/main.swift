@@ -18,6 +18,8 @@ private struct BridgeRequest: Decodable {
     let maxPixelsHigh: UInt32?
     let pid: Int32?
     let windowID: UInt32?
+    let windows: [PairWindowSpec]?
+    let action: PairAction?
     let bottomSafeInset: Double?
     let fontSteps: Int?
     let restoreWindow: WindowRestoreSpec?
@@ -82,7 +84,7 @@ if args.contains("--encode-selftest") {
     }
 }
 
-if args.contains("--capture-bench") {
+@MainActor private func runCaptureBenchmark() async {
     // Live-pipeline validation: real ScreenCaptureKit capture of the main
     // display through the real MediaBridge path (static gating, encoder,
     // annex-B). Prints the metrics snapshot after the run — the same counters
@@ -144,6 +146,11 @@ struct StandardErrorStream: TextOutputStream {
 }
 var standardErrorStream = StandardErrorStream()
 
+if args.contains("--capture-bench") {
+    Task { @MainActor in await runCaptureBenchmark() }
+    dispatchMain()
+}
+
 if args.contains("--encode-bench") {
     func argInt(_ flag: String, _ fallback: Int) -> Int {
         guard let idx = args.firstIndex(of: flag), args.indices.contains(idx + 1), let v = Int(args[idx + 1]) else { return fallback }
@@ -174,14 +181,19 @@ let helperPath = helperIdx.flatMap { idx in args.indices.contains(idx + 1) ? arg
     ?? CommandLine.arguments[0].replacingOccurrences(of: "openuu-bridge-host", with: "openuu-helper")
 let helperURL = URL(fileURLWithPath: helperPath)
 
-let vdm = await MainActor.run { VirtualDisplayManager(helperURL: helperURL) }
-let axm = await MainActor.run { AXWindowManager() }
-let appCatalog = await MainActor.run { ApplicationCatalog() }
-let injector = await MainActor.run { InputInjector() }
-let media = MediaBridge(
-    onVideoFrame: { data, ptsMicros in
+// Only the interactive OpenUU app owns a Dock icon. The windowless bridge
+// still needs AppKit's event loop to finish launching and handle system events.
+let application = NSApplication.shared
+application.setActivationPolicy(.accessory)
+let vdm = VirtualDisplayManager(helperURL: helperURL)
+let axm = AXWindowManager()
+let appCatalog = ApplicationCatalog()
+let injector = InputInjector()
+let media = MediaSession(
+    displays: vdm, windows: axm, injector: injector,
+    onVideoFrame: { event, data, ptsMicros in
         let payload: [String: String] = [
-            "event": "video_frame",
+            "event": event,
             "pts_us": String(ptsMicros),
             "h264_b64": data.base64EncodedString(),
         ]
@@ -204,17 +216,39 @@ let media = MediaBridge(
     }
 )
 
+private struct RequestHeader: Decodable {
+    let id: UInt64
+    let op: String
+}
+
 let decoder = JSONDecoder()
-while let line = readLine(strippingNewline: true) {
-    guard !line.isEmpty,
-          let data = line.data(using: .utf8),
-          let req = try? decoder.decode(BridgeRequest.self, from: data)
-    else { continue }
+
+@MainActor private func handleRequest(_ line: String) async {
+    guard !line.isEmpty, let data = line.data(using: .utf8) else { return }
+    guard let req = try? decoder.decode(BridgeRequest.self, from: data) else {
+        // Even a malformed action/descriptor needs a reply on the request channel.
+        if let header = try? decoder.decode(RequestHeader.self, from: data),
+           header.op == "pair_input" || header.op == "start_window_pair" {
+            if header.op == "start_window_pair" { await media.stop() }
+            writeJsonLine(BridgeResponse<Bool>(id: header.id, ok: false, data: nil, error: "invalid \(header.op) payload"))
+        }
+        return
+    }
+    if media.pairDisplayID != nil && req.op.hasPrefix("inject_") {
+        writeJsonLine(BridgeResponse<Bool>(id: req.id, ok: false, data: nil, error: "pair_input required"))
+        return
+    }
 
     switch req.op {
     case "check_permissions":
         let status = SecurityAndPermissions.checkStatus()
-        writeJsonLine(BridgeResponse(id: req.id, ok: true, data: status, error: nil))
+        let snapshot = [
+            "screenRecording": status.screenRecording,
+            "accessibility": status.accessibility,
+            "screenLocked": status.screenLocked,
+            "desktopCaptureActive": media.desktopCaptureActive,
+        ]
+        writeJsonLine(BridgeResponse(id: req.id, ok: true, data: snapshot, error: nil))
     case "list_display_modes":
         let modes = DisplayModeNative.onlineDisplayIDs().compactMap { DisplayModeNative.currentPayload(for: $0) }
         writeJsonLine(BridgeResponse(id: req.id, ok: true, data: modes, error: nil))
@@ -264,6 +298,7 @@ while let line = readLine(strippingNewline: true) {
         )
         writeJsonLine(BridgeResponse(id: req.id, ok: ok, data: ok, error: ok ? nil : "reshape failed"))
     case "retire_virtual_display":
+        if let id = req.displayID, media.pairDisplayID == id { await media.stop() }
         let ok = await vdm.retireDisplay(req.displayID ?? 0)
         writeJsonLine(BridgeResponse(id: req.id, ok: true, data: ok, error: nil))
     case "restore_display_mode":
@@ -296,21 +331,24 @@ while let line = readLine(strippingNewline: true) {
         } else {
             writeJsonLine(BridgeResponse<Bool>(id: req.id, ok: false, data: nil, error: "missing restoreWindow"))
         }
-    case "start_media":
+    case "start_window_pair":
         do {
-            try await media.start(
-                displayID: DisplayIDResolver.resolve(req.displayID, mainDisplayID: CGMainDisplayID()),
-                encodeWidth: req.encodeWidth ?? 960,
-                encodeHeight: req.encodeHeight ?? 540,
-                bitrateBps: req.bitrateBps ?? 4_000_000
-            )
+            try await media.startWindowPair(displayID: req.displayID, windows: req.windows)
             writeJsonLine(BridgeResponse(id: req.id, ok: true, data: true, error: nil))
         } catch {
             writeJsonLine(BridgeResponse<Bool>(id: req.id, ok: false, data: nil, error: "\(error)"))
         }
-    case "reconfigure_media":
+    case "pair_input":
         do {
-            try await media.reconfigure(
+            try await media.pairInput(pid: req.pid, windowID: req.windowID, action: req.action)
+            writeJsonLine(BridgeResponse(id: req.id, ok: true, data: true, error: nil))
+        } catch {
+            writeJsonLine(BridgeResponse<Bool>(id: req.id, ok: false, data: nil, error: "\(error)"))
+        }
+    case "start_media", "reconfigure_media":
+        do {
+            try await media.startDesktop(
+                reconfigure: req.op == "reconfigure_media",
                 displayID: DisplayIDResolver.resolve(req.displayID, mainDisplayID: CGMainDisplayID()),
                 encodeWidth: req.encodeWidth ?? 960,
                 encodeHeight: req.encodeHeight ?? 540,
@@ -374,3 +412,17 @@ while let line = readLine(strippingNewline: true) {
         writeJsonLine(BridgeResponse<Bool>(id: req.id, ok: false, data: nil, error: "unknown op"))
     }
 }
+
+Task { @MainActor in
+    do {
+        for try await line in FileHandle.standardInput.bytes.lines {
+            await handleRequest(line)
+        }
+        await media.stop()
+        exit(EXIT_SUCCESS)
+    } catch {
+        await media.stop()
+        exit(EXIT_FAILURE)
+    }
+}
+application.run()

@@ -65,6 +65,7 @@ export function Badge(props: {
 export function Button(props: {
   variant?: "default" | "outline";
   disabled?: boolean;
+  large?: boolean;
   onPress?: () => void;
   children?: JSX.Element;
 }) {
@@ -72,20 +73,24 @@ export function Button(props: {
   return (
     <View
       role="button"
-      onPress={props.disabled ? undefined : props.onPress}
+      disabled={props.disabled}
+      onPress={() => { if (!props.disabled) props.onPress?.(); }}
       class={
         isOutline
           ? "rounded-(--radius-control) border border-border bg-secondary px-3.5 py-2"
           : "rounded-(--radius-control) bg-primary px-3.5 py-2"
       }
       style={{
-        alignSelf: "flex-start",
+        alignSelf: props.large ? "stretch" : "flex-start",
+        minHeight: props.large ? 44 : undefined,
+        justifyContent: "center",
+        alignItems: "center",
         opacity: props.disabled ? 0.5 : 1,
       }}
     >
       <Text
         class={isOutline ? "text-foreground" : "text-primary-foreground"}
-        style={{ fontSize: 13, fontWeight: "600" }}
+        style={{ fontSize: props.large ? 15 : 13, fontWeight: "600" }}
       >
         {props.children}
       </Text>

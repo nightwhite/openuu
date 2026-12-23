@@ -9,6 +9,7 @@ public enum MediaBridgeError: Error {
     case osStatus(String, OSStatus)
     case missingHardwareEncoder
     case displayNotFound(CGDirectDisplayID)
+    case captureStopped
 }
 
 private func checkOSStatus(_ status: OSStatus, _ label: String) throws {
@@ -595,6 +596,7 @@ public final class MediaBridge: NSObject, SCStreamOutput, SCStreamDelegate, @unc
     private struct MutableState {
         var stream: SCStream?
         var encoder: VideoToolboxH264Encoder?
+        var windowOnly = false
         var opusConverter: AVAudioConverter?
         var opusInFormat: AVAudioFormat?
         var opusOutFormat: AVAudioFormat?
@@ -735,36 +737,56 @@ public final class MediaBridge: NSObject, SCStreamOutput, SCStreamDelegate, @unc
         }
         let filter = SCContentFilter(display: display, excludingWindows: [])
         let config = makeStreamConfig(width: encodeWidth, height: encodeHeight, fps: fps)
-        let newEncoder = try VideoToolboxH264Encoder(
-            width: Int32(encodeWidth),
-            height: Int32(encodeHeight),
-            fps: fps,
-            bitrateBps: bitrateBps,
-            metrics: metrics,
-            onFrame: onVideoFrame,
-            onError: onError
+        try await startCapture(filter: filter, config: config, bitrateBps: bitrateBps)
+    }
+
+    func startWindow(_ window: SCWindow, bitrateBps: Int) async throws {
+        let filter = SCContentFilter(desktopIndependentWindow: window)
+        let size = try WindowPair.pixels(for: window.frame, scale: CGFloat(filter.pointPixelScale))
+        let config = makeStreamConfig(width: size.width, height: size.height, fps: targetFPS)
+        config.ignoreShadowsSingleWindow = true
+        config.captureResolution = .best
+        config.capturesAudio = false
+        // Keep the whole normalized input rectangle mapped to the window even
+        // when NV12 rounding trims one pixel from the destination.
+        config.preservesAspectRatio = false
+        if #available(macOS 14.2, *) { config.includeChildWindows = false }
+        try await startCapture(filter: filter, config: config, bitrateBps: bitrateBps)
+    }
+
+    private func startCapture(filter: SCContentFilter, config: SCStreamConfiguration, bitrateBps: Int) async throws {
+        let encoder = try VideoToolboxH264Encoder(
+            width: Int32(config.width), height: Int32(config.height), fps: targetFPS,
+            bitrateBps: bitrateBps, metrics: metrics, onFrame: onVideoFrame, onError: onError
         )
-        let inFmt = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: 48_000, channels: 2, interleaved: false)
-        let outFmt = AVAudioFormat(settings: [
-            AVFormatIDKey: kAudioFormatOpus,
-            AVSampleRateKey: 48_000,
-            AVNumberOfChannelsKey: 2,
-            AVEncoderBitRateKey: 64_000,
-        ])
-        let converter = (inFmt != nil && outFmt != nil) ? AVAudioConverter(from: inFmt!, to: outFmt!) : nil
         let stream = SCStream(filter: filter, configuration: config, delegate: self)
         try stream.addStreamOutput(self, type: .screen, sampleHandlerQueue: videoQueue)
-        try stream.addStreamOutput(self, type: .audio, sampleHandlerQueue: audioQueue)
-        try await stream.startCapture()
-        state.withLock {
-            $0.encoder = newEncoder
-            $0.opusConverter = converter
-            $0.opusInFormat = inFmt
-            $0.opusOutFormat = outFmt
-            $0.stream = stream
+        var next = MutableState(stream: stream, encoder: encoder, windowOnly: filter.style == .window)
+        if config.capturesAudio {
+            let inFmt = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: 48_000, channels: 2, interleaved: false)
+            let outFmt = AVAudioFormat(settings: [
+                AVFormatIDKey: kAudioFormatOpus,
+                AVSampleRateKey: 48_000,
+                AVNumberOfChannelsKey: 2,
+                AVEncoderBitRateKey: 64_000,
+            ])
+            if let inFmt, let outFmt {
+                next.opusConverter = AVAudioConverter(from: inFmt, to: outFmt)
+                next.opusInFormat = inFmt
+                next.opusOutFormat = outFmt
+            }
+            try stream.addStreamOutput(self, type: .audio, sampleHandlerQueue: audioQueue)
         }
-        newEncoder.requestKeyframe()
-        startIdleRefeedTimer()
+        // A static window can deliver its only complete frame before startCapture returns.
+        encoder.requestKeyframe()
+        state.withLock { [next] in $0 = next }
+        do {
+            try await stream.startCapture()
+            startIdleRefeedTimer()
+        } catch {
+            await stop()
+            throw error
+        }
     }
 
     /// Arm the 1 Hz idle re-feed on the capture queue. Fires only when no
@@ -799,11 +821,7 @@ public final class MediaBridge: NSObject, SCStreamOutput, SCStreamDelegate, @unc
     }
 
     public func reconfigure(displayID: CGDirectDisplayID, encodeWidth: Int, encodeHeight: Int, bitrateBps: Int = 4_000_000, fps: Int32 = 60) async throws {
-        let existing = state.withLock { $0.stream }
-        guard let existing else {
-            try await start(displayID: displayID, encodeWidth: encodeWidth, encodeHeight: encodeHeight, bitrateBps: bitrateBps, fps: fps)
-            return
-        }
+        guard let existing = state.withLock({ $0.stream }) else { throw MediaBridgeError.captureStopped }
         targetFPS = fps
         let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: false)
         guard let display = content.displays.first(where: { $0.displayID == displayID }) else {
@@ -822,7 +840,10 @@ public final class MediaBridge: NSObject, SCStreamOutput, SCStreamDelegate, @unc
         )
         try await existing.updateContentFilter(filter)
         try await existing.updateConfiguration(config)
-        state.withLock { $0.encoder = nextEncoder }
+        try state.withLock { current in
+            guard current.stream === existing else { throw MediaBridgeError.captureStopped }
+            current.encoder = nextEncoder
+        }
         nextEncoder.requestKeyframe()
         // Drop the retained buffer promptly; encoder identity tagging on
         // `lastFrame` already prevents refeed from feeding it to `nextEncoder`
@@ -833,22 +854,27 @@ public final class MediaBridge: NSObject, SCStreamOutput, SCStreamDelegate, @unc
         }
     }
 
+    var isCapturing: Bool { state.withLock { $0.stream != nil } }
+
+    // Both explicit stops and macOS ending sharing must retire the encoder
+    // and cached frame. A late callback must leave a newer stream alone.
+    private func detachStream(matching expected: SCStream? = nil) -> SCStream? {
+        state.withLock { s in
+            if let expected, s.stream !== expected { return nil }
+            let previous = s.stream
+            s = MutableState()
+            videoQueue.async {
+                self.idleTimer?.cancel()
+                self.idleTimer = nil
+                self.lastFrame = nil
+                self.lastSubmittedPtsUs = 0
+            }
+            return previous
+        }
+    }
+
     public func stop() async {
-        let active = state.withLock { s -> SCStream? in
-            let prev = s.stream
-            s.stream = nil
-            s.encoder = nil
-            return prev
-        }
-        videoQueue.async {
-            self.idleTimer?.cancel()
-            self.idleTimer = nil
-            self.lastFrame = nil
-            self.lastSubmittedPtsUs = 0
-        }
-        if let active {
-            try? await active.stopCapture()
-        }
+        if let active = detachStream() { try? await active.stopCapture() }
     }
 
     private func makeStreamConfig(width: Int, height: Int, fps: Int32) -> SCStreamConfiguration {
@@ -877,22 +903,30 @@ public final class MediaBridge: NSObject, SCStreamOutput, SCStreamDelegate, @unc
     }
 
     public func stream(_ stream: SCStream, didStopWithError error: Error) {
+        guard detachStream(matching: stream) != nil else { return }
         onError(error)
     }
 
     public func stream(_ stream: SCStream, didOutputSampleBuffer sample: CMSampleBuffer, of type: SCStreamOutputType) {
         switch type {
         case .screen:
-            guard let image = sample.imageBuffer,
-                  let attachments = CMSampleBufferGetSampleAttachmentsArray(sample, createIfNecessary: false)
+            guard let attachments = CMSampleBufferGetSampleAttachmentsArray(sample, createIfNecessary: false)
                     as? [[SCStreamFrameInfo: Any]],
                   let statusRaw = attachments.first?[.status] as? Int
             else { return }
+            let (encoder, windowOnly) = state.withLock { current in
+                (current.stream === stream ? current.encoder : nil, current.windowOnly)
+            }
+            guard let activeEncoder = encoder else { return }
+            if windowOnly, statusRaw != SCFrameStatus.complete.rawValue {
+                // Blank/suspended frames often have no image buffer. A PLI or idle
+                // timer must not re-feed the last visible contents of that window.
+                if statusRaw != SCFrameStatus.idle.rawValue { lastFrame = nil }
+                return
+            }
+            guard let image = sample.imageBuffer else { return }
             metrics.recordCapture()
-
             let captureEntryUs = MediaPipelineMetrics.nowUs()
-            let activeEncoder = state.withLock { $0.encoder }
-            guard let activeEncoder else { return }
 
             // Static-screen gating on SCK frame status — no pixel reads.
             // A pending keyframe request overrides content skipping (but never
@@ -924,6 +958,9 @@ public final class MediaBridge: NSObject, SCStreamOutput, SCStreamDelegate, @unc
             )
             if submitted {
                 metrics.recordSubmit(captureToSubmitUs: MediaPipelineMetrics.nowUs() &- captureEntryUs)
+            }
+            // A static window may not produce another complete image after a busy drop.
+            if submitted || windowOnly {
                 // Retain for idle/PLI re-feed (pointer-only, no copy) tagged
                 // with its encoder and stamp liveness for the timer. All live
                 // on videoQueue — no lock.
@@ -936,8 +973,8 @@ public final class MediaBridge: NSObject, SCStreamOutput, SCStreamDelegate, @unc
             let len = CMBlockBufferGetDataLength(block)
             guard len > 0 else { return }
             let micros = CMTimeConvertScale(sample.presentationTimeStamp, timescale: 1_000_000, method: .default).value
-            let (conv, inFmt, outFmt) = state.withLock { ($0.opusConverter, $0.opusInFormat, $0.opusOutFormat) }
-            if let conv, let inFmt, let outFmt {
+            let audio = state.withLock { $0.stream === stream ? $0 : nil }
+            if let conv = audio?.opusConverter, let inFmt = audio?.opusInFormat, let outFmt = audio?.opusOutFormat {
                 let frameCount = AVAudioFrameCount(len / (MemoryLayout<Float>.size * 2))
                 if frameCount > 0, let pcmBuf = AVAudioPCMBuffer(pcmFormat: inFmt, frameCapacity: frameCount) {
                     pcmBuf.frameLength = frameCount

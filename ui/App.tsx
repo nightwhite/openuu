@@ -31,7 +31,7 @@ function Root() {
         if (current === "account_security") return <AccountSecurityScreen />;
         if (current === "devices") return <DevicesScreen />;
         if (current === "pairing") return <PairingWalletScreen />;
-        if (current === "host") return <HostMenuScreen />;
+        if (current === "host" || current === "trusted") return <HostMenuScreen devicesOnly={current === "trusted"} />;
         if (current === "control") {
           return formFactor() === "desktop" ? <DesktopViewer /> : <MobileHud />;
         }
@@ -44,7 +44,7 @@ function Root() {
 mount(() => (
   <Window
     id="main"
-    title={remoteTarget?.appName ?? "openuu"}
+    title={remoteTarget?.appName ?? "OpenUU"}
     defaultSize={{ width: 980, height: 680 }}
     minSize={remoteTarget ? { width: 320, height: 240 } : { width: 760, height: 520 }}
   >

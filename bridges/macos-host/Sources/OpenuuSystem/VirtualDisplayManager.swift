@@ -147,6 +147,23 @@ public final class VirtualDisplayManager {
         throw createdAny ? VirtualDisplayError.neverOnline : VirtualDisplayError.creationFailed
     }
 
+    /// Convert the usable AppKit frame to top-left AX/Quartz coordinates.
+    func pairWorkspace(_ displayID: CGDirectDisplayID) throws -> CGRect {
+        guard displayID != 0, displays[displayID] != nil, CGDisplayIsActive(displayID) != 0,
+              let screen = NSScreen.screens.first(where: {
+                  ($0.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value == displayID
+              }) else { throw WindowPairError.unavailableVirtualDisplay }
+        let bounds = CGDisplayBounds(displayID)
+        let visible = screen.visibleFrame
+        let workspace = CGRect(
+            x: bounds.minX + visible.minX - screen.frame.minX,
+            y: bounds.minY + screen.frame.maxY - visible.maxY,
+            width: visible.width, height: visible.height
+        ).intersection(bounds)
+        guard !workspace.isEmpty else { throw WindowPairError.unavailableVirtualDisplay }
+        return workspace
+    }
+
     public func reshapeDisplay(
         _ displayID: CGDirectDisplayID,
         modesDescending: [DisplayModeSpec],

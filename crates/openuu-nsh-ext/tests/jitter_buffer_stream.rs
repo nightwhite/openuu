@@ -171,6 +171,43 @@ fn clean_cold_start_decodes_the_first_idr() {
 }
 
 #[test]
+fn a_new_decoder_waits_for_parameters_and_retries_after_a_missed_delivery() {
+    let now = Instant::now();
+    let mut encoder = Encoder::new(100);
+    let mut receiver = Harness::new();
+    bootstrap(&mut receiver, &mut encoder, now);
+    // A clean RTP boundary alone does not initialize a fresh Mac renderer.
+    assert!(!receiver.receiver.decoder_lost(time(now, 55)));
+    receiver.feed(encoder.encode(&frame(1, true, 100)), time(now, 60));
+    receiver.feed(encoder.encode(&frame(2, false, 80)), time(now, 80));
+    assert!(
+        receiver.decoded.is_empty(),
+        "slices reached a fresh decoder without SPS/PPS"
+    );
+    receiver.poll(time(now, 550));
+    assert_eq!(receiver.plis, 2);
+    let key = keyframe_with_parameters(3);
+    receiver.feed(encoder.encode(&key), time(now, 560));
+    // The complete IDR reached RTP but the native view had not mounted.
+    assert_eq!(receiver.decoded.pop().unwrap().1, key);
+    assert!(!receiver.receiver.decoder_lost(time(now, 561)));
+    receiver.feed(encoder.encode(&frame(3, false, 100)), time(now, 565));
+    receiver.feed(encoder.encode(&frame(3, true, 100)), time(now, 570));
+    assert!(receiver.decoded.is_empty());
+    receiver.poll(time(now, 1049));
+    assert_eq!(receiver.plis, 2);
+    receiver.poll(time(now, 1050));
+    assert_eq!(receiver.plis, 3);
+    receiver.feed(encoder.encode(&key), time(now, 1060));
+    assert_eq!(receiver.decoded.pop().unwrap().1, key);
+    let inter = frame(4, false, 200);
+    receiver.feed(encoder.encode(&inter), time(now, 1080));
+    assert_eq!(receiver.decoded.pop().unwrap().1, inter);
+    receiver.poll(time(now, 1550));
+    assert_eq!(receiver.plis, 3);
+}
+
+#[test]
 fn reordered_frames_roundtrip_and_wrap_sequence_numbers() {
     let now = Instant::now();
     let mut encoder = Encoder::new(65532);

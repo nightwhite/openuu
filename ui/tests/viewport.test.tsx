@@ -13,6 +13,7 @@ test("iOS rotation sends the current viewport to the active session", async () =
         hostId: "mac-home",
       },
       handlers: {
+        "openuu.serviceSettings": () => ({ configured: false, serverUrl: "", sharing: false, online: false, hosts: [] }),
         "openuu.attachSession": (payload: unknown) => {
           updates.push(payload);
           return { ok: true };
@@ -51,6 +52,8 @@ test("iOS rotation sends the current viewport to the active session", async () =
   expect(JSON.parse(updates[1].viewportJson).virtual_display).toBe(false);
 
   await app.press("断开");
+  await app.waitFor("连接服务器");
+  await app.press("更多");
   await app.host.send("hosts", [{
     hostId: "mac-home", hostName: "Mac Home", fingerprint: "abc12345",
     signalUrl: "wss://example.invalid", hostPubkeyB64: "public-key",

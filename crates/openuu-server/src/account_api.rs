@@ -44,7 +44,7 @@ const MAX_TOTAL_SESSIONS: usize = 16_384;
 const MAX_DEVICE_ID_LEN: usize = 128;
 const MAX_QR_ENVELOPE_BYTES: usize = 16 * 1024;
 
-fn is_trusted_proxy_peer(ip: IpAddr) -> bool {
+pub(crate) fn is_trusted_proxy_peer(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(v4) => {
             let [a, b, ..] = v4.octets();

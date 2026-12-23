@@ -13,7 +13,8 @@ use openuu_core::ledger::{
     LedgerError, LedgerStore, PlacedWindowRecord, RecoveryStep, SavedDisplayModeRecord,
 };
 use openuu_core::protocol::{
-    AppSummary, ControlMessage, DevicePlatform, PointerMessage, ViewportSpec, WindowSummary,
+    AppSummary, ControlMessage, DevicePlatform, PairAction, PairWindow, PointerMessage,
+    ViewportSpec, WindowSummary,
 };
 use openuu_core::session::{SessionDirective, SessionMachine, SessionState};
 use openuu_core::virtual_display::{DisplayModePlan, compute_mode_plan, width_to_fit_window};
@@ -54,6 +55,8 @@ pub enum DaemonError {
     PermissionDenied(String),
     #[error("session is locked by macOS loginwindow")]
     SessionLocked,
+    #[error("desktop capture stopped")]
+    CaptureStopped,
     #[error("ledger failure: {0}")]
     Ledger(#[from] LedgerError),
     #[error("bridge communication error: {0}")]
@@ -72,6 +75,21 @@ pub struct BridgePermissions {
     pub screen_recording: bool,
     pub accessibility: bool,
     pub screen_locked: bool,
+}
+
+impl BridgePermissions {
+    fn require_control(self) -> Result<(), DaemonError> {
+        if !self.screen_recording {
+            return Err(DaemonError::PermissionDenied("screen_recording".into()));
+        }
+        if !self.accessibility {
+            return Err(DaemonError::PermissionDenied("accessibility".into()));
+        }
+        if self.screen_locked {
+            return Err(DaemonError::SessionLocked);
+        }
+        Ok(())
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -95,6 +113,11 @@ pub struct WindowSnapshot {
 
 pub trait SystemBridge: Send + Sync {
     fn check_permissions(&self) -> Result<BridgePermissions, DaemonError>;
+    /// A Mac bridge can report desktop capture liveness in the same round trip.
+    /// Older bridges and window-only hosts do not report this field.
+    fn check_session_status(&self) -> Result<(BridgePermissions, Option<bool>), DaemonError> {
+        Ok((self.check_permissions()?, None))
+    }
     fn list_display_modes(&self) -> Result<Vec<SavedDisplayModeRecord>, DaemonError>;
     fn list_apps(&self) -> Result<Vec<AppSummary>, DaemonError>;
     fn launch_app(&self, app_id: &str) -> Result<i32, DaemonError>;
@@ -130,6 +153,18 @@ pub trait SystemBridge: Send + Sync {
     /// True when the host captures a selected window instead of a display.
     fn captures_windows(&self) -> bool {
         false
+    }
+    fn start_window_pair(
+        &self,
+        _display: u32,
+        _windows: &[PairWindow; 2],
+    ) -> Result<(), DaemonError> {
+        Err(DaemonError::Bridge(
+            "dual window capture unavailable".into(),
+        ))
+    }
+    fn pair_input(&self, _window: &PairWindow, _action: &PairAction) -> Result<(), DaemonError> {
+        Err(DaemonError::Bridge("dual window input unavailable".into()))
     }
     fn start_window_media(&self, _pid: i32, _window_id: u32) -> Result<(), DaemonError> {
         Err(DaemonError::Bridge("window capture is unavailable".into()))
@@ -174,6 +209,13 @@ fn current_unix_secs() -> i64 {
         .as_secs() as i64
 }
 
+struct WindowPair {
+    request_id: u64,
+    generation: u64,
+    windows: [PairWindow; 2],
+    focused: Option<u32>,
+}
+
 pub struct HostDaemon {
     pub ledger: Arc<Mutex<LedgerStore>>,
     pub identity: HostIdentity,
@@ -184,10 +226,14 @@ pub struct HostDaemon {
     pub active_rect: Option<DisplayRect>,
     virtual_display_plan: Option<DisplayModePlan>,
     active_window: Option<(i32, u32)>,
+    window_pair: Option<WindowPair>,
     last_viewport: Option<(DevicePlatform, ViewportSpec)>,
     pub active_controller_id: Option<String>,
     peer_generation: u64,
     pub current_pairing: Option<PairingToken>,
+    /// Set only after the relay acknowledges the host and the current code.
+    pub service_online: bool,
+    pub pairing_published: bool,
     pub session_abort_notify: Arc<EventSignal>,
     pub account_reload_notify: Arc<EventSignal>,
     pub audio_enabled: Arc<AtomicBool>,
@@ -205,10 +251,13 @@ impl HostDaemon {
             active_rect: None,
             virtual_display_plan: None,
             active_window: None,
+            window_pair: None,
             last_viewport: None,
             active_controller_id: None,
             peer_generation: 0,
             current_pairing: None,
+            service_online: false,
+            pairing_published: false,
             session_abort_notify: Arc::new(EventSignal::new()),
             account_reload_notify: Arc::new(EventSignal::new()),
             audio_enabled: Arc::new(AtomicBool::new(true)),
@@ -294,18 +343,43 @@ impl HostDaemon {
         Ok(executed)
     }
 
-    fn require_permissions(&self) -> Result<(), DaemonError> {
-        let perms = self.bridge.check_permissions()?;
-        if !perms.screen_recording {
-            return Err(DaemonError::PermissionDenied("screen_recording".into()));
-        }
-        if !perms.accessibility {
-            return Err(DaemonError::PermissionDenied("accessibility".into()));
-        }
-        if perms.screen_locked {
-            return Err(DaemonError::SessionLocked);
+    fn check_desktop_capture(&self, active: Option<bool>) -> Result<(), DaemonError> {
+        // A resize can temporarily clear input bounds. The last successful
+        // desktop handshake remains valid until switching to a window pair.
+        if active == Some(false)
+            && self.last_viewport.is_some()
+            && self.window_pair.is_none()
+            && !self.bridge.captures_windows()
+        {
+            return Err(DaemonError::CaptureStopped);
         }
         Ok(())
+    }
+
+    fn require_permissions(&self) -> Result<(), DaemonError> {
+        let (permissions, desktop) = self.bridge.check_session_status()?;
+        permissions.require_control()?;
+        self.check_desktop_capture(desktop)
+    }
+
+    fn check_pairing_permissions(&mut self) -> Result<BridgePermissions, DaemonError> {
+        self.check_pairing_status()
+            .map(|(permissions, _)| permissions)
+    }
+
+    fn check_pairing_status(&mut self) -> Result<(BridgePermissions, Option<bool>), DaemonError> {
+        let status = self.bridge.check_session_status();
+        // Legacy six-digit pairing predates control readiness checks. A private code
+        // must stop working immediately if this Mac can no longer be controlled.
+        if self.current_pairing.as_ref().is_some_and(|token| {
+            !status.as_ref().is_ok_and(|(p, _)| {
+                !p.screen_locked && (token.code_6digit.len() == 6 || p.require_control().is_ok())
+            })
+        }) {
+            self.current_pairing = None;
+            self.pairing_published = false;
+        }
+        status
     }
 
     fn inject_current_action(&self, action: &InjectedAction) -> Result<(), DaemonError> {
@@ -339,6 +413,16 @@ impl HostDaemon {
                 self.session.state(),
                 SessionState::Active { controller_id, .. } if controller_id == &device_id
             );
+        if let Some(pair) = &self.window_pair {
+            if already_active && pair.generation == self.peer_generation {
+                // Resizing the containing scene must not switch the primary track to the desktop.
+                if platform == DevicePlatform::IpadOs && viewport.virtual_display {
+                    self.last_viewport = Some((platform, viewport));
+                }
+                return Ok(SessionDirective::Wait);
+            }
+            self.restore_desktop_and_stop_media()?;
+        }
         let is_takeover = !matches!(
             self.session.state(),
             SessionState::Idle | SessionState::Ended | SessionState::GracePeriod { .. }
@@ -354,8 +438,21 @@ impl HostDaemon {
         } else {
             self.session.begin_connect(device_id.clone(), now_ms)
         };
+        let same_peer = already_active && self.last_viewport.is_some();
+        if same_peer
+            && viewport.virtual_display
+            && self.active_virtual_display.is_some()
+            && self.active_rect.is_some()
+            && self
+                .last_viewport
+                .as_ref()
+                .is_some_and(|(last_platform, last)| {
+                    *last_platform == platform && *last == viewport
+                })
+        {
+            return Ok(SessionDirective::Wait);
+        }
         self.active_controller_id = Some(device_id);
-        self.last_viewport = Some((platform, viewport.clone()));
 
         if self.bridge.captures_windows() {
             if !already_active {
@@ -411,17 +508,9 @@ impl HostDaemon {
                 }
             }
         } else {
-            if self.active_virtual_display.is_some() {
-                self.restore_desktop_and_stop_media()?;
-            }
-            self.active_rect = None;
-            let bounds = self.bridge.display_bounds(0)?;
-            let pw = (bounds.width.round() as u32).max(2) * 2;
-            let ph = (bounds.height.round() as u32).max(2) * 2;
-            self.bridge.start_media(0, pw, ph)?;
-            self.active_rect = Some(bounds);
+            self.show_physical_display(same_peer)?;
         }
-
+        self.last_viewport = Some((platform, viewport));
         Ok(directive)
     }
 
@@ -453,6 +542,11 @@ impl HostDaemon {
         app_id: &str,
     ) -> Result<i32, DaemonError> {
         self.require_current_controller(controller_id)?;
+        if self.window_pair.is_some() {
+            return Err(DaemonError::Bridge(
+                "close the window pair before launching an app".into(),
+            ));
+        }
         self.bridge.launch_app(app_id)
     }
 
@@ -682,31 +776,163 @@ impl HostDaemon {
                 .find(|window| window.window_id == window_id && window.pid == win.pid)
                 .ok_or(DaemonError::WindowNotFound(window_id))?;
         }
-        let modes = self.bridge.list_display_modes()?;
-        let record = PlacedWindowRecord {
-            id: format!("win-{}-{window_id}", win.pid),
-            screen_id,
-            pid: win.pid,
-            window_id,
-            orig_x: win.x,
-            orig_y: win.y,
-            orig_w: win.width,
-            orig_h: win.height,
-            was_fullscreen: win.was_fullscreen,
-            was_minimized: win.was_minimized,
-            font_delta: font_delta as i32,
-            updated_at: ts,
-        };
-        {
-            let mut ledger = self.ledger.lock().unwrap();
-            ledger.record_window_placement_atomic(screen_id, &record, &modes)?;
-        }
+        self.save_placements(screen_id, &[&win], font_delta, ts)?;
         self.fit_window_on_virtual_display(win.pid, window_id, screen_id, font_delta as i32)?;
         self.active_window = Some((win.pid, window_id));
         Ok(())
     }
 
+    fn save_placements(
+        &self,
+        screen_id: u32,
+        windows: &[&WindowSnapshot],
+        font_delta: i8,
+        ts: i64,
+    ) -> Result<(), DaemonError> {
+        let modes = self.bridge.list_display_modes()?;
+        let mut ledger = self.ledger.lock().unwrap();
+        for win in windows {
+            let record = PlacedWindowRecord {
+                id: format!("win-{}-{}", win.pid, win.window_id),
+                screen_id,
+                pid: win.pid,
+                window_id: win.window_id,
+                orig_x: win.x,
+                orig_y: win.y,
+                orig_w: win.width,
+                orig_h: win.height,
+                was_fullscreen: win.was_fullscreen,
+                was_minimized: win.was_minimized,
+                font_delta: font_delta as i32,
+                updated_at: ts,
+            };
+            ledger.record_window_placement_atomic(screen_id, &record, &modes)?;
+        }
+        Ok(())
+    }
+
+    pub fn open_window_pair(
+        &mut self,
+        controller: &str,
+        request_id: u64,
+        windows: [PairWindow; 2],
+    ) -> Result<(), DaemonError> {
+        self.require_current_controller(controller)?;
+        if !matches!(self.last_viewport, Some((DevicePlatform::IpadOs, _)))
+            || self.bridge.captures_windows()
+            || self.window_pair.is_some()
+            || windows[0].window_id == windows[1].window_id
+            || self.active_rect.is_none()
+        {
+            return Err(DaemonError::InvalidViewport(
+                "expected two iPad windows".into(),
+            ));
+        }
+        let screen_id = self
+            .active_virtual_display
+            .ok_or_else(|| DaemonError::InvalidViewport("virtual display required".into()))?;
+        let visible = self.bridge.list_windows(Some(screen_id))?;
+        let resolve = |target: PairWindow| {
+            visible
+                .iter()
+                .find(|w| {
+                    w.pid == target.pid
+                        && w.window_id == target.window_id
+                        && !w.was_minimized
+                        && !w.was_fullscreen
+                })
+                .ok_or(DaemonError::WindowNotFound(target.window_id))
+        };
+        let selected = [resolve(windows[0])?, resolve(windows[1])?];
+        let mut release_result = Ok(());
+        for action in self.input.release_all() {
+            release_result = release_result.and(self.inject_current_action(&action));
+        }
+        release_result?;
+        // Both original frames must be durable before the bridge moves either surface.
+        self.save_placements(screen_id, &selected, 0, current_unix_secs())?;
+        self.active_window = None;
+        self.active_rect = None;
+        self.window_pair = Some(WindowPair {
+            request_id,
+            generation: self.peer_generation,
+            windows,
+            focused: None,
+        });
+        if let Err(error) = self.bridge.start_window_pair(screen_id, &windows) {
+            // Permissions or lock state can change between moving and starting
+            // capture. Always unwind the placement before authorizing a restart.
+            self.restore_after_pair(controller)?;
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    pub fn close_window_pair(
+        &mut self,
+        controller: &str,
+        request_id: u64,
+    ) -> Result<(), DaemonError> {
+        self.require_current_controller(controller)?;
+        if !self
+            .window_pair
+            .as_ref()
+            .is_some_and(|p| p.request_id == request_id && p.generation == self.peer_generation)
+        {
+            return Err(DaemonError::Auth("stale window pair".into()));
+        }
+        self.restore_after_pair(controller)
+    }
+
+    fn restore_after_pair(&mut self, controller: &str) -> Result<(), DaemonError> {
+        let (platform, viewport) = self
+            .last_viewport
+            .clone()
+            .ok_or_else(|| DaemonError::InvalidViewport("missing viewport".into()))?;
+        self.restore_desktop_and_stop_media()?;
+        // The desktop is intentionally stopped while leaving a window pair.
+        self.last_viewport = None;
+        self.handle_handshake(
+            controller.into(),
+            platform,
+            viewport,
+            current_unix_secs() as u64 * 1000,
+            true,
+        )?;
+        Ok(())
+    }
+
+    pub fn handle_pair_input(
+        &mut self,
+        controller: &str,
+        request_id: u64,
+        window_id: u32,
+        action: &PairAction,
+    ) -> Result<(), DaemonError> {
+        self.require_current_controller(controller)?;
+        let pair = self
+            .window_pair
+            .as_mut()
+            .filter(|p| p.request_id == request_id && p.generation == self.peer_generation)
+            .ok_or_else(|| DaemonError::Auth("inactive window pair".into()))?;
+        let target = pair
+            .windows
+            .iter()
+            .find(|w| w.window_id == window_id)
+            .ok_or(DaemonError::WindowNotFound(window_id))?;
+        if !matches!(action, PairAction::Tap { .. }) && pair.focused != Some(window_id) {
+            return Err(DaemonError::Auth("window not focused".into()));
+        }
+        pair.focused = None;
+        self.bridge.pair_input(target, action)?;
+        pair.focused = Some(window_id);
+        Ok(())
+    }
+
     pub fn handle_control_message(&mut self, msg: &ControlMessage) -> Result<(), DaemonError> {
+        if self.window_pair.is_some() && !matches!(msg, ControlMessage::AudioControl { .. }) {
+            return Err(DaemonError::Auth("window-specific input required".into()));
+        }
         match msg {
             ControlMessage::SwitchWindow {
                 window_id,
@@ -760,12 +986,33 @@ impl HostDaemon {
     }
 
     pub fn poll_lock_state(&mut self) -> Result<Option<ControlMessage>, DaemonError> {
-        let perms = self.bridge.check_permissions()?;
+        if self
+            .current_pairing
+            .as_ref()
+            .is_some_and(|token| token.expires_at_unix <= current_unix_secs())
+        {
+            self.current_pairing = None;
+            self.pairing_published = false;
+        }
+        // No grant or interactive session can change state on an idle tick.
+        if self.current_pairing.is_none()
+            && !matches!(
+                self.session.state(),
+                SessionState::Active { .. } | SessionState::Locked { .. }
+            )
+        {
+            return Ok(None);
+        }
+        let (perms, desktop) = self.check_pairing_status()?;
+        self.check_desktop_capture(desktop)?;
         let changed = self.session.on_host_lock_changed(perms.screen_locked);
         if matches!(
             changed,
             Some(ControlMessage::SessionLocked { locked: true })
         ) {
+            if let Some(pair) = self.window_pair.as_mut() {
+                pair.focused = None;
+            }
             for act in self.input.release_all() {
                 let _ = self.inject_current_action(&act);
             }
@@ -773,9 +1020,16 @@ impl HostDaemon {
         Ok(changed)
     }
 
-    pub fn begin_peer(&mut self) -> u64 {
+    pub fn begin_peer(&mut self) -> Result<u64, DaemonError> {
         self.peer_generation = self.peer_generation.wrapping_add(1);
-        self.peer_generation
+        // Even a reconnect from the same device needs a fresh first handshake.
+        self.last_viewport = None;
+        // The new peer subscribes to the same broadcast channel. Stop the old
+        // pair before subscribing, not when the new handshake eventually arrives.
+        if self.window_pair.is_some() {
+            self.restore_desktop_and_stop_media()?;
+        }
+        Ok(self.peer_generation)
     }
 
     pub(crate) fn is_current_peer(&self, generation: u64) -> bool {
@@ -798,6 +1052,12 @@ impl HostDaemon {
             let _ = self.inject_current_action(&act);
         }
         self.session.on_disconnect(now_ms);
+        if let Some(pair) = &mut self.window_pair {
+            pair.focused = None;
+            // Keep the placement ledger until grace expiry, but never stream
+            // unattended application windows while waiting for a reconnect.
+            self.bridge.stop_media()?;
+        }
         Ok(())
     }
 
@@ -813,8 +1073,14 @@ impl HostDaemon {
         for act in self.input.release_all() {
             let _ = self.inject_current_action(&act);
         }
-        let _ = self.bridge.stop_media();
         self.active_rect = None;
+        if let Some(pair) = &mut self.window_pair {
+            pair.focused = None;
+            // Never resume global input while a pair may still be streaming.
+            self.bridge.stop_media()?;
+        } else {
+            let _ = self.bridge.stop_media();
+        }
         {
             let mut ledger = self.ledger.lock().unwrap();
             if let Some(did) = self.active_virtual_display {
@@ -825,6 +1091,7 @@ impl HostDaemon {
         self.active_virtual_display = None;
         self.virtual_display_plan = None;
         self.active_window = None;
+        self.window_pair = None;
         Ok(())
     }
 
@@ -838,8 +1105,23 @@ impl HostDaemon {
         if !self.session.can_inject_input() {
             return Err(DaemonError::SessionLocked);
         }
-        self.restore_desktop_and_stop_media()?;
+        self.show_physical_display(self.last_viewport.is_some())?;
+        if let Some((_, viewport)) = &mut self.last_viewport {
+            viewport.virtual_display = false;
+        }
+        Ok(())
+    }
+
+    fn show_physical_display(&mut self, same_peer: bool) -> Result<(), DaemonError> {
+        if self.active_virtual_display.is_some() || self.window_pair.is_some() {
+            self.restore_desktop_and_stop_media()?;
+        }
+        let previous = self.active_rect.take();
         let bounds = self.bridge.display_bounds(0)?;
+        if same_peer && previous == Some(bounds) {
+            self.active_rect = Some(bounds);
+            return Ok(());
+        }
         let width = (bounds.width.round() as u32).max(2) * 2;
         let height = (bounds.height.round() as u32).max(2) * 2;
         self.bridge.start_media(0, width, height)?;
@@ -848,9 +1130,12 @@ impl HostDaemon {
     }
 
     pub fn end_session_and_restore(&mut self) -> Result<(), DaemonError> {
-        self.restore_desktop_and_stop_media()?;
+        // Direct teardown can skip the reconnect grace period. Close input
+        // even if restoring a window or stopping the old bridge fails.
+        self.session.end();
         self.active_controller_id = None;
         self.last_viewport = None;
+        self.restore_desktop_and_stop_media()?;
         self.active_rect = if self.bridge.captures_windows() {
             None
         } else {

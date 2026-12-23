@@ -110,7 +110,10 @@ export function AuthScreen() {
         }}
       >
         <View style={{ gap: 6 }}>
-          <Text style={{ fontSize: 24, fontWeight: "700" }}>登录或创建账户</Text>
+          <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+            <Text style={{ fontSize: 24, fontWeight: "700" }}>登录或创建账户</Text>
+            <Button variant="outline" disabled={busy()} onPress={() => screen.set("devices")}>返回</Button>
+          </View>
           <Text class="text-muted-foreground" style={{ fontSize: 13 }}>
             同一账户下的 Mac、手机与平板自动互信，无需每次扫码配对。
           </Text>

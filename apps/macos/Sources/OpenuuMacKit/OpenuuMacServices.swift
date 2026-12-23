@@ -7,7 +7,7 @@ import OpenuuMacCore
 
 @MainActor
 public final class NativeH264DisplayView: NSView {
-    public let displayLayer = AVSampleBufferDisplayLayer()
+    public private(set) var displayLayer = AVSampleBufferDisplayLayer()
 
     /// Called for every input event captured in this view.
     ///
@@ -18,11 +18,16 @@ public final class NativeH264DisplayView: NSView {
     /// Called for every composed text event (IME commit) captured in this view.
     public var onText: ((String) -> Void)?
 
-    /// True when this view owns the window's keyboard focus.
-    ///
-    /// Only a remote-application window does: there the keyboard belongs to
-    /// the remote application, not to the Mac.
     private var capturesInput = false
+    private var heldKeys = Set<UInt16>()
+    private var heldButtons = Set<RemoteViewButton>()
+
+    private var acceptsInput: Bool {
+        capturesInput && window?.isKeyWindow == true && window?.attachedSheet == nil
+            && !isHiddenOrHasHiddenAncestor
+    }
+
+    var hasInputFocus: Bool { acceptsInput && window?.firstResponder === self }
 
     /// The last pointer position inside the picture.
     private var lastPointer: CGPoint?
@@ -40,26 +45,66 @@ public final class NativeH264DisplayView: NSView {
         fatalError("init(coder:) has not been implemented")
     }
 
-    public override var acceptsFirstResponder: Bool { true }
+    public override var acceptsFirstResponder: Bool { capturesInput }
 
-    /// Starts capturing keyboard input for this view.
-    ///
-    /// The view must be the window's first responder to receive key events,
-    /// which the remote-application window hands over entirely to the remote
-    /// application.
     public func enableInputCapture() {
         capturesInput = true
-        // The remote application owns the pointer, so hovering must reach it
-        // even before the user clicks.
-        window?.acceptsMouseMovedEvents = true
-        window?.makeFirstResponder(self)
+        attachInputIfReady()
+    }
+
+    func disableInputCapture() {
+        releaseHeldInput()
+        capturesInput = false
+        if window?.firstResponder === self { window?.makeFirstResponder(nil) }
+    }
+
+    private func attachInputIfReady() {
+        guard capturesInput, let window else { return }
+        // The native view and its callbacks can be installed in either order.
+        window.acceptsMouseMovedEvents = true
+        if !(window.firstResponder is NSTextView) { window.makeFirstResponder(self) }
+    }
+
+    public override func viewWillMove(toWindow newWindow: NSWindow?) {
+        if let old = window {
+            releaseHeldInput()
+            NotificationCenter.default.removeObserver(self, name: NSWindow.didResignKeyNotification, object: old)
+        }
+        super.viewWillMove(toWindow: newWindow)
     }
 
     public override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
-        if capturesInput {
-            window?.makeFirstResponder(self)
+        guard let window else { return }
+        NotificationCenter.default.addObserver(self, selector: #selector(windowLostFocus(_:)),
+                                               name: NSWindow.didResignKeyNotification, object: window)
+        attachInputIfReady()
+    }
+
+    public override func resetCursorRects() {
+        super.resetCursorRects()
+        addCursorRect(visibleRect, cursor: .arrow)
+    }
+
+    public override func resignFirstResponder() -> Bool {
+        releaseHeldInput()
+        return super.resignFirstResponder()
+    }
+
+    @objc private func windowLostFocus(_ notification: Notification) {
+        releaseHeldInput()
+    }
+
+    private func releaseHeldInput() {
+        for code in heldKeys { onInput?(.key(keyCode: code, modifiers: 0, down: false)) }
+        if let point = lastPointer {
+            for button in heldButtons {
+                onInput?(.button(x: point.x, y: point.y, button: button, down: false))
+            }
         }
+        heldKeys.removeAll()
+        heldButtons.removeAll()
+        lastPointer = nil
     }
 
     public override func layout() {
@@ -80,15 +125,35 @@ public final class NativeH264DisplayView: NSView {
         RemoteVideoLayout.aspectFitRect(videoSize: videoSize, in: bounds)
     }
 
+    // A retry may keep the same NSView. Never display the previous stream's
+    // picture or use its dimensions to target the new desktop.
+    func resetVideo() {
+        releaseHeldInput()
+        videoSize = .zero
+        displayLayer.removeFromSuperlayer()
+        displayLayer = AVSampleBufferDisplayLayer()
+        displayLayer.videoGravity = .resizeAspect
+        displayLayer.frame = bounds
+        layer?.addSublayer(displayLayer)
+    }
+
+    var decoderFailed: Bool {
+        let renderer = displayLayer.sampleBufferRenderer
+        return renderer.status == .failed || renderer.requiresFlushToResumeDecoding
+    }
+
+    var pictureReady: Bool {
+        guard window != nil, !displayLayer.bounds.isEmpty, !decoderFailed else { return false }
+        if #available(macOS 14.4, *) { return displayLayer.isReadyForDisplay }
+        return displayLayer.sampleBufferRenderer.status == .rendering
+    }
+
     public func enqueue(_ sampleBuffer: CMSampleBuffer) {
         if let description = CMSampleBufferGetFormatDescription(sampleBuffer) {
             let dimensions = CMVideoFormatDescriptionGetDimensions(description)
             if dimensions.width > 0, dimensions.height > 0 {
                 videoSize = CGSize(width: Int(dimensions.width), height: Int(dimensions.height))
             }
-        }
-        if displayLayer.status == .failed {
-            displayLayer.flush()
         }
         displayLayer.sampleBufferRenderer.enqueue(sampleBuffer)
     }
@@ -111,12 +176,21 @@ public final class NativeH264DisplayView: NSView {
     }
 
     private func report(_ event: RemoteViewInput) {
+        guard acceptsInput else { return }
         switch event {
         case .pointerMove(let x, let y):
             lastPointer = CGPoint(x: x, y: y)
-        case .button(let x, let y, _, _):
+        case .button(let x, let y, let button, let down):
+            if down {
+                guard window?.makeFirstResponder(self) == true else { return }
+                heldButtons.insert(button)
+            } else if heldButtons.remove(button) == nil { return }
             lastPointer = CGPoint(x: x, y: y)
-        case .wheel, .key:
+        case .key(let code, _, let down):
+            guard hasInputFocus else { return }
+            if down { heldKeys.insert(code) }
+            else if heldKeys.remove(code) == nil { return }
+        case .wheel:
             break
         }
         onInput?(event)
@@ -168,6 +242,7 @@ public final class NativeH264DisplayView: NSView {
     }
 
     public override func scrollWheel(with event: NSEvent) {
+        guard normalizedVideoPoint(event) != nil else { return }
         report(.wheel(
             dx: Double(event.scrollingDeltaX),
             dy: Double(event.scrollingDeltaY),
@@ -189,7 +264,7 @@ public final class NativeH264DisplayView: NSView {
     }
 
     public override func insertText(_ insertString: Any) {
-        guard let text = insertString as? String else { return }
+        guard hasInputFocus, let text = insertString as? String else { return }
         onText?(text)
     }
 }
@@ -223,7 +298,7 @@ public final class ShortcutInterceptor {
         monitor = NSEvent.addLocalMonitorForEvents(matching: [.keyDown, .keyUp]) { [weak self, weak viewerWindow] event in
             guard let self, let viewerWindow else { return event }
             let cmdHeld = event.modifierFlags.contains(.command)
-            let isKey = viewerWindow.isKeyWindow
+            let isKey = (viewerWindow.firstResponder as? NativeH264DisplayView)?.hasInputFocus == true
             if ShortcutPassthroughFilter.shouldForwardSystemShortcut(
                 keyCode: event.keyCode,
                 commandHeld: cmdHeld,

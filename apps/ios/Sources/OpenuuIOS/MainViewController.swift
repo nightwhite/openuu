@@ -10,6 +10,9 @@ import UIKit
 public final class MainViewController: UIViewController {
     private let app = NshAppView()
     private let keyStore = DeviceKeyStore()
+    private let serviceStore = DeviceKeyStore(serviceMode: true)
+    // All iPad scenes share the Keychain profile and the same controller ID on the server.
+    private static var updatingService = false
     private let webRtc = WebRtcClient()
     private let passkeyManager = PasskeyAuthManager()
     private let accountCache: IOSAccountOfflineCache = {
@@ -22,7 +25,8 @@ public final class MainViewController: UIViewController {
     private var directoryReconnectTask: Task<Void, Never>?
     private var directoryBackoffSecs: UInt64 = 2
     private var directoryNeedsAuthResume = false
-    private let imeField = UITextField()
+    private let imeField = RemoteKeyboardField()
+    private var windowPair: WindowPairController?
     private var pendingQrReply: NshHostReply?
 
     deinit {
@@ -41,12 +45,24 @@ public final class MainViewController: UIViewController {
 
         webRtc.delegate = self
 
-        imeField.isHidden = true
-        imeField.autocorrectionType = .default
-        imeField.returnKeyType = .send
-        imeField.delegate = self
-        imeField.addTarget(self, action: #selector(imeEditingChanged), for: .editingChanged)
-        view.addSubview(imeField)
+        webRtc.onDisconnect = { [weak self] in
+            self?.imeField.cancelInput()
+            self?.windowPair?.finish(error: "远程连接已结束")
+        }
+        imeField.onText = { [weak self] text in
+            guard let self, self.windowPair == nil else { return }
+            try? self.webRtc.sendTextCommit(text)
+        }
+        imeField.onKey = { [weak self] code, mods in
+            guard let self, self.windowPair == nil else { return }
+            for state in ["down", "up"] {
+                self.webRtc.sendControl(["type": "key_event", "key_code": code, "modifiers": mods, "action": state])
+            }
+        }
+        imeField.onEnd = { [weak self] in
+            self?.imeField.isHidden = true
+            self?.app.send("imeDismissed", ["focused": false])
+        }
 
         app.translatesAutoresizingMaskIntoConstraints = false
         app.params = [
@@ -61,7 +77,16 @@ public final class MainViewController: UIViewController {
         registerHostHandlers()
 
         view.addSubview(app)
+        imeField.isHidden = true
+        imeField.translatesAutoresizingMaskIntoConstraints = false
+        imeField.backgroundColor = .secondarySystemBackground
+        imeField.borderStyle = .roundedRect
+        view.addSubview(imeField)
         NSLayoutConstraint.activate([
+            imeField.bottomAnchor.constraint(equalTo: view.keyboardLayoutGuide.topAnchor, constant: -4),
+            imeField.centerXAnchor.constraint(equalTo: view.centerXAnchor),
+            imeField.widthAnchor.constraint(equalTo: view.widthAnchor, multiplier: 0.6),
+            imeField.heightAnchor.constraint(equalToConstant: 34),
             app.topAnchor.constraint(equalTo: view.topAnchor),
             app.leadingAnchor.constraint(equalTo: view.leadingAnchor),
             app.trailingAnchor.constraint(equalTo: view.trailingAnchor),
@@ -99,7 +124,66 @@ public final class MainViewController: UIViewController {
         NshAppView.supportedInterfaceOrientations ?? super.supportedInterfaceOrientations
     }
 
+    private func registerServiceHandlers() {
+        app.handle("openuu.serviceSettings") { [weak self] _ in
+            guard let self else { throw IOSServiceError.unavailable }
+            return IOSServiceProfile.settings(try self.serviceStore.loadServiceProfile())
+        }
+
+        app.handle("openuu.pairedHostStatus") { [weak self] data in
+            guard let self, let hostId = (data as? [String: Any])?["hostId"] as? String, !hostId.isEmpty,
+                  let profile = try? self.serviceStore.loadServiceProfile() else {
+                return IOSPairedHostStatus.unknown.rawValue
+            }
+            return await WebRtcClient.pairedHostStatus(hostId, profile: profile).rawValue
+        }
+
+        app.handle("openuu.configureService") { [weak self] data in
+            guard let self, let input = data as? [String: Any], let url = input["serverUrl"] as? String else {
+                throw IOSServiceError.invalidAddress
+            }
+            guard let key = input["serviceKey"] as? String else { throw IOSServiceError.invalidKey }
+            let service = try IOSService(serverUrl: url, serviceKey: key)
+            guard !Self.updatingService else { throw IOSServiceError.busy }
+            Self.updatingService = true
+            defer { Self.updatingService = false }
+            try await WebRtcClient.validateService(service)
+            let previous: IOSServiceProfile?
+            do {
+                previous = try self.serviceStore.loadServiceProfile()
+            } catch IOSServiceError.mismatch {
+                // Explicit, verified reconfiguration can replace an unreadable profile, never reuse its pins.
+                previous = nil
+            }
+            let deviceId = try self.serviceStore.persistentDeviceId()
+            let profile = IOSServiceProfile(service: service, deviceId: deviceId, previous: previous)
+            try self.serviceStore.saveServiceProfile(profile)
+            if self.webRtc.usesService, previous?.service != service { self.webRtc.disconnect() }
+            return IOSServiceProfile.settings(profile)
+        }
+
+        app.handle("openuu.pairByCode") { [weak self] data in
+            guard let self, let code = (data as? [String: Any])?["code"] as? String, IOSService.isValidCode(code) else {
+                throw IOSServiceError.invalidCode
+            }
+            guard !Self.updatingService else { throw IOSServiceError.busy }
+            Self.updatingService = true
+            defer { Self.updatingService = false }
+            guard var profile = try self.serviceStore.loadServiceProfile() else { throw IOSServiceError.unconfigured }
+            let target = try await WebRtcClient.resolve(code, service: profile.service)
+            // Check the existing pin before sending a code. Only persist this copy after approval.
+            try profile.pin(target)
+            let result = try await WebRtcClient.pair(
+                signalURL: profile.service.signalURL, target: target, deviceId: profile.deviceId,
+                deviceName: UIDevice.current.name, keyStore: self.serviceStore, code: code, service: profile.service
+            )
+            try self.serviceStore.saveServiceProfile(profile)
+            return result
+        }
+    }
+
     private func registerHostHandlers() {
+        registerServiceHandlers()
         app.handle("openuu.createWalletSecret") { _ in
             ["secret": OpenuuWalletCodec.createSecret()]
         }
@@ -144,35 +228,28 @@ public final class MainViewController: UIViewController {
                   let dict = data as? [String: Any],
                   let sigStr = dict["signalUrl"] as? String,
                   let sigUrl = OpenuuSignalURLMapper.wsURL(from: sigStr),
-                  let code = dict["code"] as? String else {
+                  let code = dict["code"] as? String, IOSService.isValidCode(code, digits: 6) else {
                 throw NSError(domain: "openuu", code: 1, userInfo: [NSLocalizedDescriptionKey: "配对参数无效"])
             }
-            var hostId = (dict["hostId"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-            var hostName = dict["hostName"] as? String ?? hostId
-            if hostId.isEmpty {
+            let hostId = (dict["hostId"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            let target: IOSPairTarget
+            if let expected = dict["hostPubkeyB64"] as? String, !expected.isEmpty {
+                target = try IOSPairTarget(presence: [
+                    "host_id": hostId, "host_name": dict["hostName"] as? String ?? hostId, "host_pubkey_b64": expected,
+                ])
+            } else {
                 let hosts = try await WebRtcClient.fetchOnlineHosts(signalURL: sigUrl)
-                guard let first = hosts.first, let firstId = first["host_id"] as? String else {
-                    throw NSError(domain: "openuu", code: 2, userInfo: [NSLocalizedDescriptionKey: "未在牵线服务器上找到在线的 Mac"])
-                }
-                hostId = firstId
-                hostName = first["host_name"] as? String ?? firstId
+                target = try IOSPairTarget.legacyTarget(in: hosts, hostId: hostId)
             }
-            let devId = try self.keyStore.persistentDeviceId()
-            let devPubB64 = try await self.keyStore.ensurePublicKeySpkiBase64(reason: "验证本机身份以配对 Mac")
-            let devName = dict["deviceName"] as? String ?? UIDevice.current.name
-            var res = try await WebRtcClient.pair(
-                signalURL: sigUrl,
-                hostId: hostId,
-                deviceId: devId,
-                deviceName: devName,
-                devicePubkeySpkiB64: devPubB64,
-                code6Digit: code
+            if let pin = self.keyStore.pinnedHostPubkey(hostId: target.hostId), pin != target.hostPubkeyB64 {
+                throw IOSServiceError.mismatch
+            }
+            let result = try await WebRtcClient.pair(
+                signalURL: sigUrl, target: target, deviceId: self.keyStore.persistentDeviceId(),
+                deviceName: dict["deviceName"] as? String ?? UIDevice.current.name, keyStore: self.keyStore, code: code
             )
-            res["hostName"] = hostName
-            if let hostPkB64 = res["hostPubkeyB64"] as? String, !hostPkB64.isEmpty {
-                try self.keyStore.savePinnedHost(hostId: hostId, pubkeyBase64: hostPkB64)
-            }
-            return res
+            try self.keyStore.savePinnedHost(hostId: target.hostId, pubkeyBase64: target.hostPubkeyB64)
+            return result
         }
 
         app.handle("openuu.biometricSign") { [weak self] data in
@@ -254,51 +331,12 @@ public final class MainViewController: UIViewController {
                 reply.reject("连接参数无效")
                 return
             }
-            let hostPkB64 = self.keyStore.pinnedHostPubkey(hostId: hostId) ?? (dict["hostPubkeyB64"] as? String ?? "")
-            let deviceCertJson = dict["deviceCertJson"] as? String
-            let knownSeq = (dict["knownRevocationSeq"] as? NSNumber)?.uint64Value
-            let isAccountMode = !(deviceCertJson?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
-
-            let devId: String
-            let sessionToken: String?
-            let refreshSessionToken: (@MainActor () async throws -> String)?
-            if isAccountMode {
-                guard let snap = self.accountCache.load() else {
-                    reply.reject("当前未登录账户")
-                    return
-                }
-                devId = snap.deviceId
-                sessionToken = self.keyStore.loadSessionToken() ?? snap.sessionToken
-                let snapSignalUrl = snap.signalUrl
-                let snapDeviceId = snap.deviceId
-                refreshSessionToken = { [weak self] in
-                    guard let self else {
-                        throw DeviceKeyStoreError.authenticationFailed
-                    }
-                    return try await self.iosRefreshDeviceSessionToken(
-                        signalUrl: snapSignalUrl,
-                        deviceId: snapDeviceId
-                    )
-                }
-            } else {
-                devId = (try? self.keyStore.persistentDeviceId()) ?? (dict["deviceId"] as? String ?? "ios-device")
-                sessionToken = nil
-                refreshSessionToken = nil
+            do {
+                try self.connect(signalURL: signalURL, hostId: hostId, streamId: streamId, viewport: vpJson, input: dict)
+                reply.resolve(["ok": true])
+            } catch {
+                reply.reject(error.localizedDescription)
             }
-            self.webRtc.connect(
-                signalURL: signalURL,
-                hostId: hostId,
-                deviceId: devId,
-                hostPubkeyB64: hostPkB64,
-                streamId: streamId,
-                viewportJson: vpJson,
-                keyStore: self.keyStore,
-                sessionToken: sessionToken,
-                deviceCertJson: deviceCertJson,
-                knownRevocationSeq: knownSeq,
-                refreshSessionToken: refreshSessionToken
-            )
-            reply.resolve(["ok": true])
         }
 
         app.handle("openuu.passkey.capability") { data in
@@ -968,7 +1006,7 @@ public final class MainViewController: UIViewController {
         app.handle("openuu.account.signOut") { [weak self] _ in
             guard let self else { return ["ok": true] }
             self.stopAccountDirectoryStream()
-            self.webRtc.disconnect()
+            if !self.webRtc.usesService { self.webRtc.disconnect() }
             self.keyStore.wipeAllAccountMaterial(cache: self.accountCache)
             return ["ok": true]
         }
@@ -983,8 +1021,37 @@ public final class MainViewController: UIViewController {
             reply.resolve(["ok": true])
         }
 
+        app.handle("openuu.openWindowPair") { [weak self] data, reply in
+            guard let self, UIDevice.current.userInterfaceIdiom == .pad, self.windowPair == nil,
+                  self.presentedViewController == nil,
+                  let dict = data as? [String: Any], let stream = dict["streamId"] as? String,
+                  !stream.isEmpty, self.webRtc.activeStreamId == stream,
+                  let targets = dict["windows"] as? [[String: Any]],
+                  let pair = WindowPairController(client: self.webRtc, targets: targets) else {
+                reply.reject("请选择同一次连接里的两个窗口")
+                return
+            }
+            guard self.webRtc.supportsWindowPair else {
+                reply.reject("未协商双路视频，请更新被控 Mac 后重新连接")
+                return
+            }
+            self.imeField.cancelInput()
+            self.windowPair = pair
+            pair.onFinish = { [weak self] in self?.windowPair = nil }
+            pair.open(from: self) { error in
+                if let error { reply.reject(error) } else { reply.resolve(["ok": true]) }
+            }
+        }
+
         app.handle("openuu.sendControl") { [weak self] data, reply in
-            guard let self, let dict = data as? [String: Any], self.webRtc.sendControl(dict) else {
+            guard let self, self.windowPair == nil, let dict = data as? [String: Any] else {
+                reply.reject("控制连接不可用")
+                return
+            }
+            if ["switch_window", "restore_physical_display", "launch_app"].contains(dict["type"] as? String ?? "") {
+                self.imeField.cancelInput()
+            }
+            guard self.webRtc.sendControl(dict) else {
                 reply.reject("控制连接不可用")
                 return
             }
@@ -992,8 +1059,8 @@ public final class MainViewController: UIViewController {
         }
 
         app.handle("openuu.sendPointer") { [weak self] data, _ in
-            if let dict = data as? [String: Any] {
-                self?.webRtc.sendPointer(dict)
+            if let self, self.windowPair == nil, let dict = data as? [String: Any] {
+                self.webRtc.sendPointer(dict)
             }
         }
 
@@ -1004,13 +1071,63 @@ public final class MainViewController: UIViewController {
 
         app.handle("openuu.focusIme") { [weak self] data, reply in
             let focused = (data as? [String: Any])?["focused"] as? Bool ?? true
-            if focused {
-                self?.imeField.becomeFirstResponder()
+            if let self, focused, self.windowPair == nil {
+                self.imeField.isHidden = false
+                self.imeField.beginInput()
             } else {
-                self?.imeField.resignFirstResponder()
+                self?.imeField.cancelInput()
             }
-            reply.resolve(["focused": focused])
+            reply.resolve(["focused": self?.imeField.isFirstResponder == true])
         }
+    }
+
+    private func connect(signalURL: URL, hostId: String, streamId: String, viewport: String, input: [String: Any]) throws {
+        let suppliedKey = input["hostPubkeyB64"] as? String ?? ""
+        let suppliedId = input["deviceId"] as? String ?? ""
+        if let cert = input["deviceCertJson"] as? String, !cert.isEmpty {
+            guard let snap = accountCache.load(), snap.deviceId == suppliedId, snap.deviceCertJson == cert,
+                  OpenuuSignalURLMapper.wsURL(from: snap.signalUrl) == signalURL,
+                  let host = snap.cachedDevices.first(where: { $0.deviceId == hostId }) else {
+                throw IOSServiceError.mismatch
+            }
+            let pin = try IOSDeviceCertVerifier.verifyAndExtractHostPubkey(
+                deviceCertJson: host.deviceCertJson, expectedOwnerPubkeyB64: snap.ownerPubkeyB64,
+                expectedDeviceId: hostId, revokedDeviceIds: Set(snap.revokedDeviceIds)
+            )
+            guard pin == suppliedKey else { throw IOSServiceError.mismatch }
+            webRtc.connect(
+                signalURL: signalURL, hostId: hostId, deviceId: snap.deviceId, hostPubkeyB64: pin,
+                streamId: streamId, viewportJson: viewport, keyStore: keyStore,
+                sessionToken: keyStore.loadSessionToken() ?? snap.sessionToken,
+                deviceCertJson: snap.deviceCertJson, knownRevocationSeq: snap.maxRevocationSeq,
+                refreshSessionToken: { [weak self] in
+                    guard let self else { throw DeviceKeyStoreError.authenticationFailed }
+                    return try await self.iosRefreshDeviceSessionToken(signalUrl: snap.signalUrl, deviceId: snap.deviceId)
+                }
+            )
+            return
+        }
+
+        if let profile = try serviceStore.loadServiceProfile(),
+           profile.service.signalURL == signalURL || profile.hosts.contains(where: { $0.hostId == hostId }) {
+            guard let raw = input["signalUrl"] as? String, try serviceStore.persistentDeviceId() == suppliedId else {
+                throw IOSServiceError.mismatch
+            }
+            let target = try profile.trustedHost(signalUrl: raw, hostId: hostId, hostPubkeyB64: suppliedKey, deviceId: suppliedId)
+            webRtc.connect(
+                signalURL: profile.service.signalURL, hostId: target.hostId, deviceId: profile.deviceId,
+                hostPubkeyB64: target.hostPubkeyB64, streamId: streamId, viewportJson: viewport,
+                keyStore: serviceStore, service: profile.service
+            )
+            return
+        }
+
+        guard let pin = keyStore.pinnedHostPubkey(hostId: hostId), suppliedKey.isEmpty || pin == suppliedKey else {
+            throw IOSServiceError.mismatch
+        }
+        let deviceId = try keyStore.persistentDeviceId()
+        webRtc.connect(signalURL: signalURL, hostId: hostId, deviceId: deviceId, hostPubkeyB64: pin,
+                       streamId: streamId, viewportJson: viewport, keyStore: keyStore)
     }
 
     private func snapshotToStateDict(_ snap: IOSAccountOfflineSnapshot) -> [String: Any] {
@@ -1677,7 +1794,7 @@ public final class MainViewController: UIViewController {
 
     private func handleSelfRevoked() {
         stopAccountDirectoryStream()
-        webRtc.disconnect()
+        if !webRtc.usesService { webRtc.disconnect() }
         keyStore.wipeAllAccountMaterial(cache: accountCache)
         app.send("accountEvent", [
             "type": "revoked_self",
@@ -1688,10 +1805,18 @@ public final class MainViewController: UIViewController {
 
 extension MainViewController: WebRtcClientDelegate {
     public func webRtcClient(_ client: WebRtcClient, didUpdateStatus json: [String: Any]) {
+        if let phase = json["phase"] as? String, ["failed", "ended", "switching_relay"].contains(phase) {
+            resignRemoteInput()
+            windowPair?.finish(error: "连接已变更，请重新打开双窗")
+        }
         app.send("sessionStatus", json)
     }
 
     public func webRtcClient(_ client: WebRtcClient, didReceiveControl json: [String: Any]) {
+        windowPair?.receive(json)
+        if json["type"] as? String == "session_locked", json["locked"] as? Bool == true {
+            imeField.cancelInput()
+        }
         if json["type"] as? String == "clipboard_text",
            let text = json["text"] as? String {
             UIPasteboard.general.string = text
@@ -1700,40 +1825,15 @@ extension MainViewController: WebRtcClientDelegate {
     }
 }
 
-extension MainViewController: UITextFieldDelegate {
-    @objc private func imeEditingChanged() {
-        guard imeField.markedTextRange == nil,
-              let text = imeField.text,
-              !text.isEmpty else {
-            return
-        }
-        commitUtf8Chunks(text)
-        imeField.text = ""
+extension MainViewController {
+    func resignRemoteInput(in scene: UIScene? = nil) {
+        imeField.cancelInput()
+        windowPair?.clearFocus(in: scene)
     }
 
-    public func textFieldShouldReturn(_ textField: UITextField) -> Bool {
-        if let text = textField.text, !text.isEmpty {
-            commitUtf8Chunks(text)
-            textField.text = ""
-        }
-        return false
-    }
-
-    private func commitUtf8Chunks(_ text: String) {
-        var current = ""
-        for ch in text {
-            let s = String(ch)
-            if current.utf8.count + s.utf8.count > IOSTextCommitBuilder.maxUtf8Bytes {
-                if !current.isEmpty {
-                    try? webRtc.sendTextCommit(current)
-                    current = ""
-                }
-            }
-            current.append(ch)
-        }
-        if !current.isEmpty {
-            try? webRtc.sendTextCommit(current)
-        }
+    func endRemoteSession() {
+        resignRemoteInput()
+        webRtc.disconnect()
     }
 }
 

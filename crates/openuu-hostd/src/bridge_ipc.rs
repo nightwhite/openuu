@@ -10,7 +10,7 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use openuu_core::input::{DisplayRect, InjectedAction};
 use openuu_core::ledger::{PlacedWindowRecord, SavedDisplayModeRecord};
-use openuu_core::protocol::{AppSummary, MouseButtonKind};
+use openuu_core::protocol::{AppSummary, MouseButtonKind, PairAction, PairWindow};
 use openuu_core::virtual_display::DisplayModePlan;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -21,6 +21,7 @@ use crate::{BridgePermissions, DaemonError, SystemBridge, WINDOW_INPUT_EXTENT, W
 #[derive(Debug, Clone)]
 pub enum MediaEvent {
     VideoH264 { pts_us: i64, annex_b: Vec<u8> },
+    SecondaryH264 { pts_us: i64, annex_b: Vec<u8> },
     AudioOpus { pts_us: i64, opus: Vec<u8> },
     Error(String),
 }
@@ -134,13 +135,16 @@ impl SubprocessSystemBridge {
                     }
                 } else if let Ok(ev) = serde_json::from_str::<RawBridgeEvent>(&line) {
                     match ev.event.as_str() {
-                        "video_frame" => {
+                        "video_frame" | "video_frame_secondary" => {
                             if let (Some(pts), Some(b64)) = (ev.pts_us, ev.h264_b64)
                                 && let (Ok(pts_us), Ok(annex_b)) =
                                     (pts.parse::<i64>(), STANDARD.decode(b64))
                             {
-                                let _ =
-                                    media_reader.send(MediaEvent::VideoH264 { pts_us, annex_b });
+                                let _ = media_reader.send(if ev.event == "video_frame_secondary" {
+                                    MediaEvent::SecondaryH264 { pts_us, annex_b }
+                                } else {
+                                    MediaEvent::VideoH264 { pts_us, annex_b }
+                                });
                             }
                         }
                         "audio_opus" => {
@@ -303,10 +307,18 @@ fn modes_from_plan(plan: &DisplayModePlan) -> (Vec<BridgeModeSpec>, i64, u32, u3
 
 impl SystemBridge for SubprocessSystemBridge {
     fn check_permissions(&self) -> Result<BridgePermissions, DaemonError> {
+        self.check_session_status()
+            .map(|(permissions, _)| permissions)
+    }
+
+    fn check_session_status(&self) -> Result<(BridgePermissions, Option<bool>), DaemonError> {
         let val = self
             .call(json!({"op": "check_permissions"}))?
             .ok_or_else(|| DaemonError::Bridge("missing check_permissions data".into()))?;
-        serde_json::from_value(val).map_err(|e| DaemonError::Bridge(e.to_string()))
+        let active = val["desktopCaptureActive"].as_bool();
+        let permissions =
+            serde_json::from_value(val).map_err(|e| DaemonError::Bridge(e.to_string()))?;
+        Ok((permissions, active))
     }
 
     fn list_display_modes(&self) -> Result<Vec<SavedDisplayModeRecord>, DaemonError> {
@@ -524,6 +536,35 @@ impl SystemBridge for SubprocessSystemBridge {
 
     fn captures_windows(&self) -> bool {
         cfg!(target_os = "windows")
+    }
+
+    fn start_window_pair(
+        &self,
+        display: u32,
+        windows: &[PairWindow; 2],
+    ) -> Result<(), DaemonError> {
+        let targets = windows.map(|w| {
+            json!({
+                "pid": w.pid, "windowID": w.window_id, "width": w.width, "height": w.height,
+            })
+        });
+        let ready = self.call(json!({
+            "op": "start_window_pair", "displayID": display, "windows": targets,
+        }))?;
+        if ready != Some(Value::Bool(true)) {
+            return Err(DaemonError::Bridge("window pair not ready".into()));
+        }
+        Ok(())
+    }
+
+    fn pair_input(&self, window: &PairWindow, action: &PairAction) -> Result<(), DaemonError> {
+        let applied = self.call_with_timeout(json!({
+            "op": "pair_input", "pid": window.pid, "windowID": window.window_id, "action": action,
+        }), Duration::from_secs(2))?;
+        if applied != Some(Value::Bool(true)) {
+            return Err(DaemonError::Bridge("window input rejected".into()));
+        }
+        Ok(())
     }
 
     fn start_window_media(&self, pid: i32, window_id: u32) -> Result<(), DaemonError> {

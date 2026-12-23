@@ -699,12 +699,28 @@ test("mac viewer renders display switcher and shortcut passthrough without mobil
   });
 
   expect(app.shows("快捷键直达")).toBe(true);
-  expect(app.shows("主显示器")).toBe(true);
+  expect(app.shows("切换到虚拟屏")).toBe(true);
+  expect(app.shows("副显示器")).toBe(false);
+  await app.press("切换到虚拟屏");
+  await app.waitFor("切回主显示器");
+  await app.press("切回主显示器");
+  await app.waitFor("切换到虚拟屏");
   expect(app.shows("拖拽")).toBe(false);
 });
 
 test("devices, pairing wallet, and host panel show clean end-user Chinese copy", async () => {
-  const app = await open("../App.tsx");
+  const app = await open("../App.tsx", {
+    platform: "macos",
+    modules: { "openuu/native": {
+      "RemoteApplication.currentTarget": null,
+      "OpenuuAccount.loadLocalState": JSON.stringify({ signedIn: false, state: null }),
+      "OpenuuAuth.serviceSettings": JSON.stringify({ configured: false, serverUrl: "", sharing: false, online: false, hosts: [] }),
+      "HostControl.status": "{}",
+      "HostControl.listTrustedDevices": "[]",
+    } },
+  });
+  await app.waitFor("连接服务器");
+  await app.press("更多");
   expect(app.shows("我的 Mac 设备")).toBe(true);
 
   await app.press("配对新 Mac");
@@ -720,6 +736,102 @@ test("devices, pairing wallet, and host panel show clean end-user Chinese copy",
   for (const forbidden of ["fallback", "WebRTC", "QuickJS", "CGVirtualDisplay", "ICE"]) {
     expect(allText.includes(forbidden)).toBe(false);
   }
+});
+
+test("iPhone controls a single Mac window with the system keyboard", async () => {
+  const keyboard: boolean[] = [];
+  const controls: any[] = [];
+  const app = await open("../App.tsx", {
+    width: 375, height: 667,
+    host: {
+      params: { platform: "ios", initialScreen: "control", hostPlatform: "mac_os", hostName: "家里的 Mac mini" },
+      handlers: {
+        "openuu.focusIme": (data: any) => { keyboard.push(data.focused); return { focused: data.focused }; },
+        "openuu.sendControl": (data: any) => { controls.push(data); return { ok: true }; },
+      },
+    },
+  });
+  await app.press("键盘");
+  expect(app.shows("发送")).toBe(false);
+  await app.host.send("imeDismissed", { focused: false });
+  await app.press("键盘");
+  await app.press("键盘");
+  expect(keyboard).toEqual([true, true, false]);
+  await app.press("左键");
+  expect(controls.filter(c => c.type === "mouse_button").map(c => c.action)).toEqual(["down", "up"]);
+  await app.host.send("remoteControl", { type: "window_list", windows: [
+    { window_id: 42, pid: 100, app_name: "访达", title: "文稿", is_on_virtual_display: false },
+    { window_id: 43, pid: 101, app_name: "终端", title: "shell", is_on_virtual_display: true },
+  ] });
+  await app.press("窗口");
+  await app.waitFor("访达");
+  expect(app.shows("双窗")).toBe(false);
+  await app.press("访达");
+  expect(controls.filter(c => c.type === "switch_window")).toEqual([
+    { type: "switch_window", window_id: 42, font_delta: 2 },
+  ]);
+});
+
+test("iPhone keeps the window picker and disconnect reachable on a narrow screen", async () => {
+  const app = await open("../App.tsx", {
+    width: 375, height: 667,
+    host: { params: { platform: "ios", initialScreen: "control", hostName: "家里的 Mac mini 工作站" } },
+  });
+  await app.host.send("sessionStatus", { phase: "connected", path: "relay", rttMs: 105, fps: 30 });
+  for (const width of [375, 320, 393]) {
+    await app.setViewport(width, 667);
+    for (const label of ["窗口", "断开"]) {
+      const button = app.layout(label);
+      expect(button).not.toBeNull();
+      expect(button!.x + button!.width).toBeLessThanOrEqual(width);
+    }
+  }
+});
+
+test("Android to Mac and iPhone to Windows keep manual text entry", async () => {
+  for (const [platform, hostPlatform] of [["android", "mac_os"], ["ios", "windows"]]) {
+    const app = await open("../App.tsx", {
+      host: {
+        params: { platform, hostPlatform, initialScreen: "control" },
+        handlers: { "openuu.focusIme": () => ({ focused: true }) },
+      },
+    });
+    await app.press("键盘");
+    expect(app.shows("发送")).toBe(true);
+  }
+});
+
+test("iPad uses the native keyboard and opens two different windows in one session", async () => {
+  const pairs: any[] = [];
+  const keyboard: boolean[] = [];
+  const app = await open("../App.tsx", {
+    host: {
+      params: { platform: "ipad_os", initialScreen: "control", hostPlatform: "mac_os" },
+      handlers: {
+        "openuu.focusIme": (data: any) => { keyboard.push(data.focused); return { focused: data.focused }; },
+        "openuu.sendControl": () => ({ ok: true }),
+        "openuu.openWindowPair": (data: any) => { pairs.push(data); return { ok: true }; },
+      },
+    },
+  });
+  await app.press("键盘");
+  expect(app.shows("发送")).toBe(false);
+  const windows = [
+    { window_id: 1, pid: 801, app_name: "编辑器", title: "文稿", is_on_virtual_display: true },
+    { window_id: 2, pid: 802, app_name: "终端", title: "shell", is_on_virtual_display: false },
+  ];
+  await app.host.send("remoteControl", { type: "window_list", windows });
+  await app.press("窗口");
+  await app.waitFor("双窗");
+  await app.press("双窗 >> nth=0");
+  await app.waitFor("取消选择");
+  expect(pairs.length).toBe(0);
+  await app.press("并排打开");
+  await app.wait(30);
+  expect(keyboard).toEqual([true, false]);
+  expect(pairs.length).toBe(1);
+  expect(pairs[0].windows.map((w: any) => w.window_id)).toEqual([1, 2]);
+  expect(app.shows("切换窗口")).toBe(false);
 });
 
 test("derives tablet formFactor for ipad_os, avoids fake 12ms latency, and passes font_delta 0", async () => {
@@ -746,9 +858,10 @@ test("derives tablet formFactor for ipad_os, avoids fake 12ms latency, and passe
     },
   });
 
-  // Must start at 0 ms (not fake 12 ms) until real stats arrive.
+  // A connected channel without measured telemetry must not invent metrics.
   expect(app.shows("直连 12 ms · 60 fps")).toBe(false);
-  expect(app.shows("直连 0 ms · 0 fps")).toBe(true);
+  expect(app.shows("直连 0 ms · 0 fps")).toBe(false);
+  expect(app.shows("已连接 · 直连")).toBe(true);
   expect(app.shows("拖拽")).toBe(true);
   expect(app.shows("剪贴板")).toBe(true);
   expect(app.shows("静音")).toBe(true);
@@ -771,7 +884,12 @@ test("derives tablet formFactor for ipad_os, avoids fake 12ms latency, and passe
   ).toBe(true);
 });
 
-test("embedded ios flow pairs and connects via openuu.* host handlers with honest errors", async () => {
+test("legacy iOS pairing refuses ambiguous hosts, reports errors and connects the only matching Mac", async () => {
+  const hosts = [
+    { host_id: "mac-home", host_name: "家里 Mac", host_pubkey_b64: "AAAA" },
+    { host_id: "mac-work", host_name: "办公室 Mac", host_pubkey_b64: "BBBB" },
+  ];
+  const paired: string[] = [];
   const app = await open("../App.tsx", {
     host: {
       params: {
@@ -781,7 +899,10 @@ test("embedded ios flow pairs and connects via openuu.* host handlers with hones
         scale: 3,
       },
       handlers: {
+        "openuu.serviceSettings": () => ({ configured: false, serverUrl: "", sharing: false, online: false, hosts: [] }),
+        "openuu.listOnlineHosts": () => hosts,
         "openuu.pair": (data: any) => {
+          paired.push(data.hostId);
           if (data?.code === "000000") {
             throw new Error("配对码无效或已过期");
           }
@@ -800,16 +921,34 @@ test("embedded ios flow pairs and connects via openuu.* host handlers with hones
     },
   });
 
-  // Mobile device screen hides desktop-only Host Share Settings button.
+  await app.waitFor("连接服务器");
+  await app.press("更多");
   expect(app.shows("本机共享设置")).toBe(false);
-  expect(app.shows("配对新 Mac")).toBe(true);
+  for (const width of [320, 375, 393]) {
+    await app.setViewport(width, 852);
+    const title = app.layout("我的 Mac 设备")!;
+    const pair = app.layout("role:button[配对新 Mac]")!;
+    expect(pair.y).toBeGreaterThanOrEqual(title.y + title.height);
+    expect(pair.x + pair.width).toBeLessThanOrEqual(width);
+  }
 
   await app.press("配对新 Mac");
   await app.waitFor("确认配对");
 
-  await app.type("例如 482910", "000000");
+  await app.type("label:旧版配对码", "000000");
+  await app.press("确认配对");
+  await app.waitFor("text:/有多台 Mac 在线/");
+  expect(paired).toEqual([]);
+  hosts.pop();
   await app.press("确认配对");
   await app.waitFor("配对码无效或已过期");
+  await app.clear("label:旧版配对码");
+  await app.type("label:旧版配对码", "123456");
+  await app.press("确认配对");
+  await app.waitFor("家里 Mac");
+  expect(paired).toEqual(["mac-home", "mac-home"]);
+  await app.press("连接桌面");
+  await app.waitFor("触控板");
 });
 
 test("auth screen shows explicit passkey domain mismatch notice and recovery-key / QR entry without silent fallback", async () => {
@@ -1140,17 +1279,23 @@ test("desktop workspace renders left grouped sidebar with computers and mobile d
   expect(renamedPayload).not.toBe(null);
 
   await app.press("连接桌面");
-  await app.waitFor("快捷键直达");
+  await app.waitFor("快捷键仅本地");
   expect(attachedHost).toBe("dev_mac_remote");
+  await app.host.send("sessionStatus", { phase: "connected", path: "direct" });
+  await app.waitFor("快捷键直达");
 
   await app.press("断开");
   await app.waitFor("text:/我的电脑/");
   expect(app.shows("连接桌面")).toBe(true);
 });
 
-test("phone narrow layout renders grouped lists, quick connect on Mac, and sign-out on current phone", async () => {
+test("iPhone connects to a shared account Mac on a virtual display and can disconnect and sign out", async () => {
   let signedOut = false;
+  const verified: string[] = [];
+  const attached: any[] = [];
+  let disconnects = 0;
   const app = await open("../App.tsx", {
+    width: 393, height: 852, safeArea: { top: 59, bottom: 34 },
     host: {
       params: {
         platform: "ios",
@@ -1208,6 +1353,13 @@ test("phone narrow layout renders grouped lists, quick connect on Mac, and sign-
         }),
         "openuu.account.connectDirectory": () => ({ ok: true }),
         "openuu.account.disconnectDirectory": () => ({ ok: true }),
+        "openuu.account.verifyHostCert": (data: any) => {
+          verified.push(data.expectedDeviceId);
+          return { hostPubkeyB64: "VERIFIED_MAC_KEY" };
+        },
+        "openuu.attachSession": (data: any) => { attached.push(data); return { ok: true }; },
+        "openuu.disconnectSession": () => { disconnects++; return { ok: true }; },
+        "openuu.focusIme": (data: any) => ({ focused: data.focused }),
         "openuu.account.signOut": () => {
           signedOut = true;
           return { ok: true };
@@ -1219,7 +1371,21 @@ test("phone narrow layout renders grouped lists, quick connect on Mac, and sign-
   await app.waitFor("text:/我的电脑/");
   expect(app.shows("text:/手机与平板/")).toBe(true);
   expect(app.shows("家里 Mac")).toBe(true);
-  expect(app.shows("连接")).toBe(true);
+  expect(app.enabled("连接")).toBe(true);
+  await app.press("连接");
+  await app.waitFor("触控板");
+  expect(verified).toEqual(["dev_mac_home"]);
+  expect(attached.length).toBe(1);
+  expect(attached[0].hostId).toBe("dev_mac_home");
+  expect(attached[0].deviceId).toBe("dev_phone_cur");
+  expect(attached[0].hostPubkeyB64).toBe("VERIFIED_MAC_KEY");
+  expect(JSON.parse(attached[0].viewportJson)).toEqual({
+    width: 1179, height: 2556, scale: 3, orientation: "portrait", virtual_display: true,
+  });
+  await app.host.send("sessionStatus", { phase: "connected", path: "direct", rttMs: 20, fps: 60 });
+  await app.press("断开");
+  await app.waitFor("家里 Mac");
+  expect(disconnects).toBe(1);
 
   await app.press("管理");
   await app.waitFor("退出此设备");
