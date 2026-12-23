@@ -142,11 +142,16 @@ impl Network {
     /// depend on it.
     pub fn set_relayed(&mut self, now: Instant, key: &X25519Pubkey, relayed: bool) {
         if let Some(peer) = self.peers.get_mut(key) {
+            if relayed && !peer.link.can_send() {
+                // It may have been away for long. Do not wait for the retry.
+                peer.next_handshake = now;
+            }
             peer.link.set_relayed(now, relayed);
         }
     }
 
-    /// Replace the open UDP sockets and the addresses peers should try.
+    /// Replace the open UDP sockets and the addresses peers should try. A direct
+    /// path ends only if its own socket is gone.
     pub fn set_addresses(
         &mut self,
         now: Instant,
@@ -154,16 +159,16 @@ impl Network {
         mut announced: Vec<SocketAddr>,
     ) {
         announced.truncate(MAX_ADDRESSES);
-        let moved = self.local.sockets != sockets;
-        if !moved && self.local.announced == announced {
+        if self.local.sockets == sockets && self.local.announced == announced {
             return;
         }
         self.local = LocalAddresses { sockets, announced };
         for peer in self.peers.values_mut() {
-            if moved {
-                peer.link.on_moved(now);
-            } else {
-                peer.link.on_new_addresses(now);
+            match peer.link.route() {
+                Route::Direct { local, .. } if !self.local.sockets.contains(&local) => {
+                    peer.link.on_moved(now);
+                }
+                _ => peer.link.on_new_addresses(now),
             }
         }
     }
@@ -249,7 +254,7 @@ impl Network {
                 let mut messages = Vec::new();
                 peer.link.poll(now, &self.local, &mut messages);
                 self.send_messages(key, messages);
-            } else if now >= peer.next_handshake {
+            } else if peer.link.can_send() && now >= peer.next_handshake {
                 peer.next_handshake = now + HANDSHAKE_RETRY;
                 let route = peer.applied;
                 push(&mut self.outbox, route, self.node.handshake(key));
@@ -274,19 +279,23 @@ impl Network {
     }
 
     /// When [`poll`](Self::poll) has to run next if nothing else happens.
-    pub fn deadline(&mut self, now: Instant) -> Instant {
+    /// Without peers there is nothing to wait for.
+    pub fn deadline(&mut self, now: Instant) -> Option<Instant> {
+        if self.peers.is_empty() {
+            return None;
+        }
         let node = &self.node;
         let links = self.peers.iter().filter_map(|(key, peer)| {
             if node.is_established(key) {
                 peer.link.deadline(now)
             } else {
-                Some(peer.next_handshake)
+                peer.link.can_send().then_some(peer.next_handshake)
             }
         });
-        links
+        let next = links
             .chain(self.stack.deadline(now))
-            .fold(self.next_tick, Instant::min)
-            .max(now)
+            .fold(self.next_tick, Instant::min);
+        Some(next.max(now))
     }
 
     fn send_messages(&mut self, key: &X25519Pubkey, messages: Vec<(Route, Message)>) {

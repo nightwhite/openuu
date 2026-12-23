@@ -636,6 +636,13 @@ impl NetworkDevice {
         ws
     }
 
+    /// Join while nobody who allows this device is connected.
+    async fn join_alone(&self, service: &Service, allows: &[&NetworkDevice]) -> Socket {
+        let mut ws = self.join(service, allows).await;
+        assert!(network_peers(&mut ws).await.is_empty());
+        ws
+    }
+
     async fn allow(&self, ws: &mut Socket, allows: &[&NetworkDevice]) {
         let peers = allows.iter().map(|device| device.id()).collect();
         network_send(ws, &NetworkClientMessage::Roster { peers }).await;
@@ -697,8 +704,8 @@ async fn network_peers(ws: &mut Socket) -> Vec<String> {
 async fn trusted_devices_exchange_ciphertext_only_while_both_allow_it() {
     let service = Service::start(true, false).await;
     let [a, b, c] = [1, 2, 3].map(NetworkDevice::new);
-    let mut to_a = a.join(&service, &[&b]).await;
-    let mut to_c = c.join(&service, &[&a, &b]).await;
+    let mut to_a = a.join_alone(&service, &[&b]).await;
+    let mut to_c = c.join_alone(&service, &[&a, &b]).await;
     let mut to_b = b.join(&service, &[&a]).await;
     assert_eq!(network_peers(&mut to_a).await, ["Mac 2"]);
     assert_eq!(network_peers(&mut to_b).await, ["Mac 1"]);

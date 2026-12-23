@@ -21,7 +21,7 @@ use openuu_core::network::{
 use openuu_mesh::frame;
 use openuu_mesh::model::RouteKey;
 use tokio::sync::{Notify, mpsc};
-use tokio::time::{Instant, interval, timeout};
+use tokio::time::{Instant, interval, sleep, timeout};
 
 const JOIN_TIMEOUT: Duration = Duration::from_secs(10);
 const PING_INTERVAL: Duration = Duration::from_secs(20);
@@ -32,10 +32,11 @@ const MAX_MESSAGE: usize = 16 * 1024;
 /// More than any datagram of a tunnel that carries 1280-byte packets.
 const MAX_DATAGRAM: usize = 1_500;
 const MAX_DEVICES: usize = 512;
-/// Datagrams waiting for one device. TCP inside the tunnel slows down when
-/// they are dropped, so a slow device neither blocks others nor fills memory.
-const QUEUED_DATAGRAMS: usize = 256;
-/// Per device, so that a file transfer leaves room for signaling.
+/// Datagrams waiting for one device, enough for a full window of one TCP
+/// connection. TCP inside the tunnel slows down when more are dropped, so a
+/// slow device neither blocks others nor fills memory.
+const QUEUED_DATAGRAMS: usize = 512;
+/// What one device can send, so that a file transfer leaves room for signaling.
 const BYTES_PER_SECOND: f64 = 4.0 * 1024.0 * 1024.0;
 const BURST_BYTES: f64 = 1024.0 * 1024.0;
 /// A roster makes the service compare devices, so it costs more than its size.
@@ -205,15 +206,13 @@ impl Allowance {
         }
     }
 
-    fn spend(&mut self, now: Instant, bytes: usize) -> bool {
+    /// Returns how long to stop reading. The device then slows down by itself,
+    /// while dropping datagrams would make it send them again.
+    fn spend(&mut self, now: Instant, bytes: usize) -> Duration {
         let earned = (now - self.since).as_secs_f64() * BYTES_PER_SECOND;
-        self.bytes = BURST_BYTES.min(self.bytes + earned);
+        self.bytes = BURST_BYTES.min(self.bytes + earned) - bytes as f64;
         self.since = now;
-        let enough = self.bytes >= bytes as f64;
-        if enough {
-            self.bytes -= bytes as f64;
-        }
-        enough
+        Duration::from_secs_f64((-self.bytes).max(0.0) / BYTES_PER_SECOND)
     }
 }
 
@@ -262,7 +261,9 @@ async fn deliver(
     connection: &mut Connection,
     sink: &mut (impl Sink<Message> + Unpin),
 ) -> Option<()> {
-    let mut known = Vec::new();
+    // The first list goes out even if it is empty. It tells the device that it
+    // has been let in.
+    let mut known = None;
     let mut ping = interval(PING_INTERVAL);
     loop {
         let message = tokio::select! {
@@ -271,10 +272,10 @@ async fn deliver(
                 let peers = service
                     .devices()
                     .peers(connection.route, connection.number)?;
-                if peers == known {
+                if known.as_ref() == Some(&peers) {
                     continue;
                 }
-                known.clone_from(&peers);
+                known = Some(peers.clone());
                 text(&NetworkServerMessage::Peers { cards: peers })
             }
             _ = ping.tick() => Message::Ping(Bytes::new()),
@@ -317,21 +318,26 @@ async fn receive(
 ) {
     let mut allowance = Allowance::new(Instant::now());
     while let Ok(Some(Ok(message))) = timeout(SILENT, stream.next()).await {
+        let cost = match &message {
+            Message::Binary(bytes) => bytes.len(),
+            _ => ROSTER_COST,
+        };
+        let pause = allowance.spend(Instant::now(), cost);
+        // Even an empty sleep takes a millisecond, too long for each datagram.
+        if !pause.is_zero() {
+            sleep(pause).await;
+        }
         match message {
             Message::Binary(bytes) => {
                 if let Some((RouteKey(target), datagram)) = frame::decode(&bytes)
                     && datagram.len() <= MAX_DATAGRAM
-                    && allowance.spend(Instant::now(), bytes.len())
                 {
                     let datagram = bytes.slice(frame::FRAME_HEADER_LEN..);
                     service.devices().forward(route, number, target, datagram);
                 }
             }
             Message::Text(message) => match serde_json::from_str(&message) {
-                Ok(NetworkClientMessage::Roster { peers })
-                    if peers.len() <= MAX_ROSTER
-                        && allowance.spend(Instant::now(), ROSTER_COST) =>
-                {
+                Ok(NetworkClientMessage::Roster { peers }) if peers.len() <= MAX_ROSTER => {
                     let allowed = peers.into_iter().collect();
                     service.devices().set_allowed(route, number, allowed);
                 }
@@ -476,22 +482,15 @@ mod tests {
     fn the_allowance_limits_the_average_rate_whatever_the_packet_size() {
         for size in [60, 1_400] {
             let start = Instant::now();
-            let mut allowance = Allowance::new(start);
-            let mut passed = 0.0;
-            // Ten seconds at about twice the limit.
-            let step = Duration::from_secs_f64(size as f64 / (2.0 * BYTES_PER_SECOND));
             let mut now = start;
+            let mut allowance = Allowance::new(start);
+            let mut sent = 0.0;
             while now < start + Duration::from_secs(10) {
-                if allowance.spend(now, size) {
-                    passed += size as f64;
-                }
-                now += step;
+                now += allowance.spend(now, size);
+                sent += size as f64;
             }
             let expected = 10.0 * BYTES_PER_SECOND + BURST_BYTES;
-            assert!(
-                (passed - expected).abs() < expected / 100.0,
-                "{size}: {passed}"
-            );
+            assert!((sent - expected).abs() < expected / 100.0, "{size}: {sent}");
         }
     }
 }

@@ -1783,6 +1783,7 @@ dependencies = [
  "ed25519-dalek",
  "futures-util",
  "openuu-core",
+ "openuu-mesh",
  "openuu-server",
  "rand 0.8.8",
  "reqwest",

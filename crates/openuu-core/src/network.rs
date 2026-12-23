@@ -292,7 +292,8 @@ pub enum NetworkServerMessage {
         #[serde(default)]
         stun: Vec<String>,
     },
-    /// Every connected device where both sides allow each other.
+    /// Every connected device where both sides allow each other. Follows the
+    /// first roster, then every change.
     Peers { cards: Vec<DeviceCard> },
 }
 
@@ -311,15 +312,6 @@ pub fn hostname_from_name(name: &str) -> Option<String> {
     }
     let label = label.trim_end_matches('-');
     (!label.is_empty()).then(|| label.to_string())
-}
-
-pub fn valid_hostname(label: &str) -> bool {
-    (1..=40).contains(&label.len())
-        && !label.starts_with('-')
-        && !label.ends_with('-')
-        && label
-            .bytes()
-            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-')
 }
 
 #[cfg(test)]
@@ -476,14 +468,10 @@ mod tests {
         ] {
             let hostname = hostname_from_name(name);
             assert_eq!(hostname.as_deref(), expected, "{name}");
-            assert!(hostname.is_none_or(|h| valid_hostname(&h)));
         }
         assert_eq!(
             hostname_from_name(&"a-".repeat(60)).map(|h| h.len()),
             Some(39)
         );
-        for invalid in ["", "-a", "a-", "A", "a.b", "a b"] {
-            assert!(!valid_hostname(invalid), "{invalid}");
-        }
     }
 }

@@ -242,7 +242,7 @@ impl World {
             let next = self
                 .devices
                 .iter_mut()
-                .map(|device| device.network.deadline(now))
+                .filter_map(|device| device.network.deadline(now))
                 .chain(self.wire.iter().map(|packet| packet.arrives))
                 .min()
                 .unwrap()
@@ -540,6 +540,22 @@ fn an_open_connection_survives_a_change_of_network() {
 }
 
 #[test]
+fn an_additional_socket_does_not_disturb_a_direct_path() {
+    let mut world = World::settled(ActivePath::Direct);
+    let relayed = world.relayed.len();
+    let socket = world.devices[A].socket;
+    // Starting a VPN, for example, adds an interface.
+    let sockets = vec![socket, "10.99.0.2:5000".parse().unwrap()];
+    let now = world.now;
+    world.devices[A]
+        .network
+        .set_addresses(now, sockets.clone(), sockets);
+    world.run(5 * SECOND);
+    world.assert_path(ActivePath::Direct);
+    assert_eq!(world.relayed.len(), relayed, "the relay carried nothing");
+}
+
+#[test]
 fn a_direct_path_outlives_the_relay() {
     let mut world = World::settled(ActivePath::Direct);
     let (caller, callee) = world.connect(A, 22);
@@ -551,8 +567,17 @@ fn a_direct_path_outlives_the_relay() {
     world.assert_path(ActivePath::Direct);
     world.transfer((A, caller), callee, 100_000, |_| {});
 
-    // Without either path the peer is offline, not merely slow.
+    // A peer that disappears from the service is checked right away.
+    let (now, peer) = (world.now, world.devices[B].key());
+    world.devices[A].network.set_relayed(now, &peer, true);
+    world.run(5 * SECOND);
     world.udp = [false; 2];
+    let now = world.now;
+    world.devices[A].network.set_relayed(now, &peer, false);
+    world.run(4 * SECOND);
+    assert_eq!(world.path(A), None);
+
+    // Without either path the peer is offline, not merely slow.
     world.run(20 * SECOND);
     assert_eq!([world.path(A), world.path(B)], [None; 2]);
 }
@@ -609,6 +634,20 @@ fn a_port_looks_closed_until_the_owner_lets_the_caller_in() {
     world.devices[B].network.refuse(now, request.id);
     let refused = world.wait(SECOND, |w| w.opened(A, caller));
     assert_eq!(refused, Err(ErrorKind::ConnectionRefused));
+}
+
+#[test]
+fn both_sides_can_use_a_connection_before_it_is_open() {
+    let mut world = World::settled(ActivePath::Relay);
+    let (caller, request) = world.request(A, 22);
+    let now = world.now;
+    assert!(world.devices[B].network.accept(now, request.id));
+    for (device, id) in [(A, caller), (B, request.id)] {
+        assert_eq!(world.read(device, id), None);
+        assert_eq!(world.write(device, id, b"early"), None);
+    }
+    world.transfer((B, request.id), caller, 10_000, |_| {});
+    world.transfer((A, caller), request.id, 10_000, |_| {});
 }
 
 #[test]

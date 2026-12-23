@@ -2352,6 +2352,210 @@ async fn private_codes_require_both_permissions_and_expire_on_lock_or_revocation
     std::fs::remove_dir_all(dir).unwrap();
 }
 
+/// The fields and codes the interface relies on, see section 8 of
+/// docs/superpowers/specs/2026-12-24-trusted-network-design.md.
+#[cfg(unix)]
+#[tokio::test]
+async fn control_socket_manages_the_trusted_device_network() {
+    use openuu_core::ledger::TrustedDeviceRecord;
+    use openuu_core::service::ServiceSettings;
+    use openuu_hostd::HostDaemonConfig;
+    use openuu_hostd::network::{NetworkConfig, NetworkService};
+    use openuu_hostd::runtime::{load_or_create_controller_identity, serve_control_socket};
+    use serde_json::{Value, json};
+    use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
+    use tokio::net::UnixStream;
+
+    async fn request(stream: &mut UnixStream, request: Value) -> Value {
+        let line = format!("{request}\n");
+        stream.write_all(line.as_bytes()).await.unwrap();
+        let mut reply = String::new();
+        BufReader::new(stream).read_line(&mut reply).await.unwrap();
+        serde_json::from_str(&reply).unwrap()
+    }
+    fn fields(value: &Value) -> Vec<&str> {
+        let object = value.as_object().unwrap();
+        let mut names: Vec<_> = object.keys().map(String::as_str).collect();
+        names.sort_unstable();
+        names
+    }
+
+    let dir = std::env::temp_dir().join(format!("ou-net-{:x}", rand::random::<u64>()));
+    let set_sharing = |sharing| {
+        ServiceSettings::update(&dir, |old| {
+            let new = || ServiceSettings::new("http://127.0.0.1:1", &"x".repeat(32));
+            let mut settings = old.map_or_else(new, Ok)?;
+            settings.sharing = sharing;
+            Ok(settings)
+        })
+        .unwrap()
+    };
+    let scope = set_sharing(true).trust_prefix();
+    let mut ledger = LedgerStore::open_in_memory().unwrap();
+    ledger
+        .upsert_trusted_device(&TrustedDeviceRecord {
+            device_id: format!("{scope}studio"),
+            name: "Studio".into(),
+            platform: DevicePlatform::MacOs,
+            pubkey_pem: HostIdentity::generate().public_key_bytes().to_vec(),
+            created_at: 1,
+            last_seen_at: 1,
+            revoked: false,
+        })
+        .unwrap();
+    let bridge = Arc::new(MockBridge::new(BridgePermissions {
+        screen_recording: true,
+        accessibility: true,
+        screen_locked: false,
+    }));
+    let daemon = HostDaemon::new(ledger, HostIdentity::generate(), bridge);
+    let network = NetworkService::start(
+        NetworkConfig {
+            data_dir: dir.clone(),
+            name: "This Mac".into(),
+            proxy_port: 0,
+            addresses: Vec::new,
+        },
+        &daemon.identity,
+        load_or_create_controller_identity(&dir).unwrap(),
+        Arc::clone(&daemon.ledger),
+    )
+    .unwrap();
+    let daemon = Arc::new(Mutex::new(daemon));
+    let cfg = HostDaemonConfig {
+        data_dir: dir.clone(),
+        signal_url: "ws://127.0.0.1:1/ws".into(),
+        host_id: "test".into(),
+        host_name: "Test Mac".into(),
+        bridge_bin: Default::default(),
+        helper_bin: Default::default(),
+    };
+    let path = dir.join("hostd.sock");
+    let server = tokio::spawn({
+        let (path, daemon) = (path.clone(), Arc::clone(&daemon));
+        async move { serve_control_socket(&path, daemon, cfg).await }
+    });
+    while !path.exists() {
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    let mut socket = UnixStream::connect(&path).await.unwrap();
+    let socket = &mut socket;
+    let status = json!({"op": "network_status"});
+    assert_eq!(
+        request(socket, status.clone()).await,
+        json!({"error": "network_unavailable"})
+    );
+    daemon.lock().unwrap().network = Some(Arc::new(network));
+
+    let reply = request(socket, status.clone()).await;
+    assert_eq!(fields(&reply), ["network"]);
+    let network = &reply["network"];
+    assert_eq!(
+        fields(network),
+        [
+            "address",
+            "auto_allow",
+            "peers",
+            "proxy",
+            "proxy_error",
+            "relay",
+            "sharing"
+        ]
+    );
+    assert_eq!(
+        (&network["relay"], &network["sharing"]),
+        (&json!("off"), &json!(true))
+    );
+    assert_eq!(network["auto_allow"], false);
+    let peer = &network["peers"][0];
+    assert_eq!(
+        fields(peer),
+        [
+            "address",
+            "allowed",
+            "device_id",
+            "fingerprint",
+            "forwards",
+            "host_id",
+            "hostname",
+            "name",
+            "path",
+            "peer_id",
+            "platform",
+            "ports",
+            "rtt_ms",
+            "state",
+        ]
+    );
+    assert_eq!(
+        (&peer["name"], &peer["platform"]),
+        (&json!("Studio"), &json!("mac_os"))
+    );
+    assert_eq!(
+        (&peer["device_id"], &peer["host_id"]),
+        (&json!("studio"), &Value::Null)
+    );
+    assert_eq!(
+        (&peer["allowed"], &peer["state"]),
+        (&json!(false), &json!("not_allowed"))
+    );
+    let id = peer["peer_id"].clone();
+
+    let ok = json!({"ok": true});
+    let forward = json!({"op": "network_add_forward", "peer_id": id, "remote_port": 445});
+    assert_eq!(
+        request(socket, forward.clone()).await,
+        json!({"error": "not_allowed"})
+    );
+    let allow = json!({"op": "network_allow", "peer_id": id, "ports": [22, 445]});
+    assert_eq!(request(socket, allow).await, ok);
+    let reply = request(socket, forward).await;
+    let local_port = reply["local_port"].as_u64().unwrap();
+    let peer = request(socket, status.clone()).await["network"]["peers"][0].clone();
+    assert_eq!(
+        (&peer["allowed"], &peer["state"]),
+        (&json!(true), &json!("waiting"))
+    );
+    assert_eq!(peer["ports"], json!([22, 445]));
+    assert_eq!(
+        peer["forwards"],
+        json!([{"local_port": local_port, "remote_port": 445, "error": null}])
+    );
+    let remove = json!({"op": "network_remove_forward", "local_port": local_port});
+    assert_eq!(request(socket, remove.clone()).await, ok);
+    assert_eq!(request(socket, remove).await, json!({"ok": false}));
+
+    let set_auto = json!({"op": "network_set_auto", "enabled": true});
+    assert_eq!(request(socket, set_auto).await, ok);
+    let revoke = json!({"op": "network_revoke", "peer_id": id});
+    assert_eq!(request(socket, revoke).await, ok);
+    let network = request(socket, status.clone()).await["network"].clone();
+    assert_eq!(network["auto_allow"], true);
+    assert_eq!(network["peers"][0]["allowed"], false);
+    let unknown = json!({"op": "network_allow", "peer_id": "unknown"});
+    assert_eq!(
+        request(socket, unknown).await,
+        json!({"error": "unknown_device"})
+    );
+
+    // Commands that existed before take effect on the network before they
+    // answer.
+    let allow = json!({"op": "network_allow", "peer_id": id});
+    assert_eq!(request(socket, allow).await, ok);
+    set_sharing(false);
+    assert_eq!(request(socket, json!({"op": "reload_service"})).await, ok);
+    let network = request(socket, status.clone()).await["network"].clone();
+    assert_eq!(network["sharing"], false);
+    assert_eq!(network["peers"][0]["allowed"], true);
+    let revoke = json!({"op": "revoke_device", "device_id": "studio"});
+    assert_eq!(request(socket, revoke).await, ok);
+    let network = request(socket, status).await["network"].clone();
+    assert_eq!(network["peers"], json!([]));
+
+    server.abort();
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 #[tokio::test]
 async fn control_socket_bind_account_persists_binding_and_blocks_legacy_pairing() {
     use base64::Engine as _;

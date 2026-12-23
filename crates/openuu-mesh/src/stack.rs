@@ -300,7 +300,7 @@ impl Stack {
     pub fn poll_open(&mut self, id: ConnectionId, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         let socket = self.socket(id)?;
         match socket.state() {
-            tcp::State::SynSent | tcp::State::SynReceived => {
+            _ if is_opening(socket) => {
                 socket.register_recv_waker(cx.waker());
                 Poll::Pending
             }
@@ -319,6 +319,10 @@ impl Stack {
         buf: &mut [u8],
     ) -> Poll<io::Result<usize>> {
         let socket = self.socket(id)?;
+        if is_opening(socket) {
+            socket.register_recv_waker(cx.waker());
+            return Poll::Pending;
+        }
         match socket.recv_slice(buf) {
             Ok(0) if !buf.is_empty() => {
                 socket.register_recv_waker(cx.waker());
@@ -339,6 +343,10 @@ impl Stack {
         data: &[u8],
     ) -> Poll<io::Result<usize>> {
         let socket = self.socket(id)?;
+        if is_opening(socket) {
+            socket.register_send_waker(cx.waker());
+            return Poll::Pending;
+        }
         match socket.send_slice(data) {
             Ok(0) if !data.is_empty() => {
                 socket.register_send_waker(cx.waker());
@@ -373,6 +381,15 @@ impl Stack {
             connection.released = true;
         }
     }
+}
+
+/// The other side has not confirmed the connection yet. The socket reports this
+/// like a closed connection, but its user only has to wait.
+fn is_opening(socket: &tcp::Socket) -> bool {
+    matches!(
+        socket.state(),
+        tcp::State::SynSent | tcp::State::SynReceived
+    )
 }
 
 fn following_port(port: u16) -> u16 {

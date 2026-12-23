@@ -208,6 +208,11 @@ impl Link {
         self.confirmed.then_some((self.route, self.rtt))
     }
 
+    /// Whether there is any way to the peer worth trying.
+    pub fn can_send(&self) -> bool {
+        self.relayed || self.route.is_direct()
+    }
+
     fn has_direct(&self) -> bool {
         self.confirmed && self.route.is_direct()
     }
@@ -231,7 +236,10 @@ impl Link {
             return;
         }
         self.relayed = relayed;
-        if !self.has_direct() {
+        if self.has_direct() {
+            // The peer may be gone. Find out now, not when the next ping is due.
+            self.last_ping = None;
+        } else {
             self.use_route(Route::Relay);
             self.search(now);
         }
@@ -373,7 +381,7 @@ impl Link {
 
     /// When the next ping on the current route is due.
     fn ping_at(&self, now: Instant) -> Option<Instant> {
-        if !self.route.is_direct() && !self.relayed {
+        if !self.can_send() {
             return None;
         }
         let pause = if self.unanswered.is_some() || (self.relayed && !self.confirmed) {
