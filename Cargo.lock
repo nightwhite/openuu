@@ -1826,6 +1826,7 @@ dependencies = [
  "hex",
  "hmac",
  "openuu-core",
+ "openuu-mesh",
  "p256",
  "rand 0.8.8",
  "reqwest",

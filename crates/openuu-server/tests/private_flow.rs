@@ -5,8 +5,12 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use futures_util::{SinkExt as _, StreamExt as _};
 use openuu_core::auth::{HostIdentity, MasterIdentity, device_auth_transcript};
+use openuu_core::network::{
+    DeviceCard, NETWORK_PATH, NetworkClientMessage, NetworkServerMessage, peer_id, proof_transcript,
+};
 use openuu_core::protocol::{DevicePlatform, SignalMessage as Signal};
 use openuu_core::service::{SERVICE_KEY_HEADER, private_host_id};
+use openuu_mesh::model::RouteKey;
 use openuu_server::account_api::now_unix;
 use openuu_server::testsupport::TestDatabase;
 use openuu_server::{AppState, HostPresence, SignalConfig, build_private_router};
@@ -576,4 +580,213 @@ async fn direct_pair_requests_and_http_lookups_share_a_limit_across_sockets() {
     .await;
     // Ordering barrier: no failed attempt was enqueued to the host.
     echo_signal(&mut host, publish(&presence, "87654321", now_unix() + 120)).await;
+}
+
+/// A device on the trusted network, driven message by message.
+struct NetworkDevice {
+    host: HostIdentity,
+    controller: MasterIdentity,
+    card: DeviceCard,
+}
+
+impl NetworkDevice {
+    fn new(id: u8) -> Self {
+        let host = HostIdentity::from_seed([id; 32]);
+        let controller = MasterIdentity::from_seed([id + 100; 32]);
+        let card = DeviceCard::issue(
+            &format!("Mac {id}"),
+            DevicePlatform::MacOs,
+            [id; 32],
+            &[
+                (host.public_key_bytes().to_vec(), &|m| host.sign_raw(m)),
+                (controller.public_key_bytes().to_vec(), &|m| {
+                    controller.sign(m)
+                }),
+            ],
+        );
+        Self {
+            host,
+            controller,
+            card,
+        }
+    }
+
+    fn id(&self) -> String {
+        peer_id(&self.host.public_key_bytes())
+    }
+
+    fn proofs(&self, service_key: &str, nonce: &str) -> Vec<String> {
+        let nonce = STANDARD.decode(nonce).unwrap().try_into().unwrap();
+        let transport = self.card.verify().unwrap().transport_key();
+        let message = proof_transcript(service_key, &nonce, &transport);
+        vec![
+            STANDARD.encode(self.host.sign_raw(&message)),
+            STANDARD.encode(self.controller.sign(&message)),
+        ]
+    }
+
+    async fn join(&self, service: &Service, allows: &[&NetworkDevice]) -> Socket {
+        let (mut ws, nonce) = network_socket(service).await;
+        let join = NetworkClientMessage::Join {
+            card: self.card.clone(),
+            proofs: self.proofs(&service.key, &nonce),
+        };
+        network_send(&mut ws, &join).await;
+        self.allow(&mut ws, allows).await;
+        ws
+    }
+
+    async fn allow(&self, ws: &mut Socket, allows: &[&NetworkDevice]) {
+        let peers = allows.iter().map(|device| device.id()).collect();
+        network_send(ws, &NetworkClientMessage::Roster { peers }).await;
+    }
+
+    fn frame(&self, datagram: &[u8]) -> Message {
+        let transport = self.card.verify().unwrap().transport_key();
+        let target = RouteKey::from_mesh_pubkey(&transport);
+        Message::Binary(openuu_mesh::frame::encode(&target, datagram).into())
+    }
+}
+
+async fn network_socket(service: &Service) -> (Socket, String) {
+    let mut request = service.ws(Some(&service.key));
+    *request.uri_mut() = format!("ws://{}{NETWORK_PATH}", service.addr)
+        .parse()
+        .unwrap();
+    let mut ws = connect_async(request).await.unwrap().0;
+    let Some(NetworkServerMessage::Challenge { nonce, .. }) = network_text(&mut ws).await else {
+        panic!("no challenge");
+    };
+    (ws, nonce)
+}
+
+async fn network_send(ws: &mut Socket, message: &NetworkClientMessage) {
+    let text = serde_json::to_string(message).unwrap();
+    ws.send(Message::Text(text.into())).await.unwrap();
+}
+
+/// The next message that is not a ping, or `None` once the service hangs up.
+async fn network_message(ws: &mut Socket) -> Option<Message> {
+    loop {
+        let message = timeout(Duration::from_secs(5), ws.next())
+            .await
+            .expect("the service stays silent");
+        match message {
+            Some(Ok(Message::Ping(_) | Message::Pong(_))) => {}
+            Some(Ok(Message::Close(_)) | Err(_)) | None => return None,
+            Some(Ok(message)) => return Some(message),
+        }
+    }
+}
+
+async fn network_text(ws: &mut Socket) -> Option<NetworkServerMessage> {
+    let message = network_message(ws).await?;
+    Some(serde_json::from_str(message.to_text().unwrap()).unwrap())
+}
+
+async fn network_peers(ws: &mut Socket) -> Vec<String> {
+    match network_text(ws).await {
+        Some(NetworkServerMessage::Peers { cards }) => {
+            cards.into_iter().map(|card| card.name).collect()
+        }
+        other => panic!("expected peers, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn trusted_devices_exchange_ciphertext_only_while_both_allow_it() {
+    let service = Service::start(true, false).await;
+    let [a, b, c] = [1, 2, 3].map(NetworkDevice::new);
+    let mut to_a = a.join(&service, &[&b]).await;
+    let mut to_c = c.join(&service, &[&a, &b]).await;
+    let mut to_b = b.join(&service, &[&a]).await;
+    assert_eq!(network_peers(&mut to_a).await, ["Mac 2"]);
+    assert_eq!(network_peers(&mut to_b).await, ["Mac 1"]);
+
+    // C is not allowed, so its frames disappear. Garbage does as well.
+    to_c.send(b.frame(b"from c")).await.unwrap();
+    to_a.send(Message::Binary(b"garbage".to_vec().into()))
+        .await
+        .unwrap();
+    to_a.send(b.frame(b"\x04ciphertext")).await.unwrap();
+    let received = network_message(&mut to_b).await.unwrap();
+    assert_eq!(received.into_data().as_ref(), b"\x04ciphertext");
+
+    // Withdrawing permission needs no cooperation from the other side.
+    a.allow(&mut to_a, &[]).await;
+    assert!(network_peers(&mut to_a).await.is_empty());
+    assert!(network_peers(&mut to_b).await.is_empty());
+    to_b.send(a.frame(b"late")).await.unwrap();
+    a.allow(&mut to_a, &[&b]).await;
+    // The late frame would have arrived before this list.
+    assert_eq!(network_peers(&mut to_a).await, ["Mac 2"]);
+    assert_eq!(network_peers(&mut to_b).await, ["Mac 1"]);
+
+    // A device that reconnects replaces its stale connection.
+    let mut again = b.join(&service, &[&a]).await;
+    assert_eq!(network_peers(&mut again).await, ["Mac 1"]);
+    assert!(network_message(&mut to_b).await.is_none());
+    to_a.send(b.frame(b"hello again")).await.unwrap();
+    let received = network_message(&mut again).await.unwrap();
+    assert_eq!(received.into_data().as_ref(), b"hello again");
+    drop(again);
+    // A may first see the device leave and return. In the end it is gone.
+    let mut last = network_peers(&mut to_a).await;
+    while let Ok(peers) = timeout(Duration::from_millis(300), network_peers(&mut to_a)).await {
+        last = peers;
+    }
+    assert!(last.is_empty());
+}
+
+#[tokio::test]
+async fn joining_the_network_takes_more_than_the_service_key() {
+    let service = Service::start(true, false).await;
+    let url = format!("ws://{}{NETWORK_PATH}", service.addr);
+    for key in [None, Some("wrong")] {
+        let mut request = service.ws(key);
+        *request.uri_mut() = url.parse().unwrap();
+        let Err(WsError::Http(response)) = connect_async(request).await else {
+            panic!("admitted without the service key");
+        };
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED.as_u16());
+    }
+
+    let [device, other] = [1, 2].map(NetworkDevice::new);
+    let (_open, earlier_nonce) = network_socket(&service).await;
+    type Attempt<'a> = &'a dyn Fn(&str) -> (DeviceCard, Vec<String>);
+    let attempts: [Attempt; 5] = [
+        // Someone else's card, which every peer of that device has seen.
+        &|nonce| (device.card.clone(), other.proofs(&service.key, nonce)),
+        &|_| (device.card.clone(), vec![]),
+        // A proof made for an earlier connection.
+        &|_| {
+            let proofs = device.proofs(&service.key, &earlier_nonce);
+            (device.card.clone(), proofs)
+        },
+        // A proof that another service has obtained from this device.
+        &|nonce| (device.card.clone(), device.proofs("other-service", nonce)),
+        // A changed card.
+        &|nonce| {
+            let mut card = device.card.clone();
+            card.name = "Other".into();
+            (card, device.proofs(&service.key, nonce))
+        },
+    ];
+    for (index, attempt) in attempts.iter().enumerate() {
+        let (mut ws, nonce) = network_socket(&service).await;
+        let (card, proofs) = attempt(&nonce);
+        network_send(&mut ws, &NetworkClientMessage::Join { card, proofs }).await;
+        assert!(network_message(&mut ws).await.is_none(), "attempt {index}");
+    }
+    // Nothing is possible before joining either.
+    let (mut ws, _) = network_socket(&service).await;
+    device.allow(&mut ws, &[&other]).await;
+    assert!(network_message(&mut ws).await.is_none());
+}
+
+#[tokio::test]
+async fn the_network_exists_only_on_a_private_service() {
+    let service = Service::start(false, false).await;
+    let response = service.get(NETWORK_PATH).await;
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
 }

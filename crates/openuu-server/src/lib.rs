@@ -1,4 +1,5 @@
 pub mod account_api;
+mod network;
 mod private;
 pub use private::build_private_router;
 pub mod storage;
