@@ -39,6 +39,8 @@ const QUEUED_DATAGRAMS: usize = 512;
 /// What one device can send, so that a file transfer leaves room for signaling.
 const BYTES_PER_SECOND: f64 = 4.0 * 1024.0 * 1024.0;
 const BURST_BYTES: f64 = 1024.0 * 1024.0;
+/// Handling a message takes time, no matter how small it is.
+const LEAST_COST: usize = 256;
 /// A roster makes the service compare devices, so it costs more than its size.
 const ROSTER_COST: usize = 64 * 1024;
 
@@ -179,13 +181,19 @@ impl Devices {
         Some(peers.map(|peer| peer.card.clone()).collect())
     }
 
-    fn forward(&self, connection: u64, target: RouteKey, datagram: &Bytes) {
+    /// The datagram is part of a buffer that also holds other messages. What
+    /// waits for a device is therefore a copy, or it would keep all of them.
+    fn forward(&self, connection: u64, target: RouteKey, datagram: &[u8]) {
         let Some(device) = self.connected.get(&connection) else {
             return;
         };
         for (number, peer) in &self.connected {
-            if peer.route == target && *number != connection && device.is_mutual(peer) {
-                let _ = peer.datagrams.try_send(datagram.clone());
+            if peer.route == target
+                && *number != connection
+                && device.is_mutual(peer)
+                && let Ok(place) = peer.datagrams.try_reserve()
+            {
+                place.send(Bytes::copy_from_slice(datagram));
             }
         }
     }
@@ -311,7 +319,7 @@ async fn receive(
     let mut allowance = Allowance::new(Instant::now());
     while let Ok(Some(Ok(message))) = timeout(SILENT, stream.next()).await {
         let cost = match &message {
-            Message::Binary(bytes) => bytes.len(),
+            Message::Binary(bytes) => bytes.len().max(LEAST_COST),
             _ => ROSTER_COST,
         };
         let pause = allowance.spend(Instant::now(), cost);
@@ -324,8 +332,7 @@ async fn receive(
                 if let Some((target, datagram)) = frame::decode(&bytes)
                     && datagram.len() <= MAX_DATAGRAM
                 {
-                    let datagram = bytes.slice(frame::FRAME_HEADER_LEN..);
-                    service.devices().forward(number, target, &datagram);
+                    service.devices().forward(number, target, datagram);
                 }
             }
             Message::Text(message) => match serde_json::from_str(&message) {
@@ -483,6 +490,22 @@ mod tests {
             assert_eq!(to_b.datagrams.try_recv().ok(), Some(hello));
             assert!(to_copy.datagrams.try_recv().is_err());
         }
+    }
+
+    #[test]
+    fn a_waiting_datagram_does_not_hold_the_buffer_it_arrived_in() {
+        let mut devices = Devices::default();
+        let (a, b) = (card(1), card(2));
+        let to_a = devices.join(&a).unwrap();
+        let mut to_b = devices.join(&b).unwrap();
+        devices.set_allowed(to_a.number, ids(&[&b]));
+        devices.set_allowed(to_b.number, ids(&[&a]));
+        // The WebSocket library cuts messages out of one large buffer. Tiny
+        // datagrams that wait for a slow device could keep many of those.
+        let buffer = Bytes::from(vec![7; 64 * 1024]);
+        devices.forward(to_a.number, route(&b), &buffer.slice(..100));
+        assert!(buffer.is_unique(), "64 KiB wait instead of 100 bytes");
+        assert_eq!(to_b.datagrams.try_recv().unwrap(), [7; 100][..]);
     }
 
     #[test]

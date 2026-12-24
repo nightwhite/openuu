@@ -817,6 +817,25 @@ async fn a_device_that_changes_its_mind_quickly_is_told_again_who_is_there() {
 }
 
 #[tokio::test]
+async fn a_flood_of_empty_messages_is_slowed_down() {
+    let service = Service::start(true, false).await;
+    let a = NetworkDevice::new(1);
+    let mut to_a = a.join_alone(&service, &[]).await;
+    for _ in 0..20_000 {
+        to_a.feed(Message::Binary(Default::default()))
+            .await
+            .unwrap();
+    }
+    let roster = NetworkClientMessage::Roster { peers: vec![] };
+    let text = serde_json::to_string(&roster).unwrap();
+    let start = std::time::Instant::now();
+    to_a.send(Message::Text(text.into())).await.unwrap();
+    assert_eq!(network_peers(&mut to_a).await, [] as [&str; 0]);
+    let waited = start.elapsed();
+    assert!(waited > Duration::from_millis(500), "{waited:?}");
+}
+
+#[tokio::test]
 async fn a_giant_frame_is_refused_before_it_arrives() {
     use tokio::io::AsyncWriteExt as _;
     let service = Service::start(true, false).await;
