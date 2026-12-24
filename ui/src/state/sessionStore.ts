@@ -1,4 +1,4 @@
-import { host, signal } from "nsh";
+import { Clipboard, computed, host, safeArea, signal } from "nsh";
 import {
   accountBridge,
   deriveFormFactor,
@@ -7,11 +7,13 @@ import {
   openuuBridge,
   type SessionBridge,
 } from "./bridge";
+import { type PointerMode, prefs, rememberMac } from "./prefs";
 
 export type AppScreen = "auth" | "devices" | "pairing" | "control" | "host" | "trusted" | "account_security";
 export type { FormFactor };
-export type PointerMode = "trackpad" | "direct";
-export type RailSide = "right" | "left";
+
+/** The session toolbar has a place of its own on phones and tablets, so it never covers the picture. */
+export const SESSION_BAR = 48;
 
 export interface HostItem {
   hostId: string;
@@ -84,6 +86,8 @@ export interface TrustedDevice {
   name: string;
   platform: string;
   revoked: boolean;
+  /** When it was paired, in seconds. */
+  created_at?: number;
   last_seen_at: number;
 }
 
@@ -157,82 +161,109 @@ export const sessionStats = signal<SessionStats>({
   bitrateKbps: 0,
 });
 
-export const pointerMode = signal<PointerMode>("trackpad");
+/** Phones and tablets start with one window of a Mac instead of a whole desktop too small to use. */
+function startingDisplay(): "main" | "virtual" {
+  return formFactor() !== "desktop" && activeHostPlatform() !== "windows" ? "virtual" : "main";
+}
+
+/** A tablet shows the picture near its real size, so a finger can point at things. On a phone it would cover them. */
+export const pointerMode = computed<PointerMode>(() => prefs().pointer ?? (initialFormFactor === "tablet" ? "direct" : "trackpad"));
 export const dragLocked = signal<boolean>(false);
-export const railSide = signal<RailSide>("right");
 export const drawerOpen = signal<boolean>(false);
 export const imeOpen = signal<boolean>(false);
-export const clipboardOpen = signal<boolean>(false);
 export const remoteClipboard = signal<string>("");
 export const audioEnabled = signal<boolean>(true);
-export const hudCollapsed = signal<boolean>(false);
 export const shortcutPassthrough = signal<boolean>(true);
-export const selectedDisplay = signal<"main" | "virtual">("main");
+/** A Mac shows either its own desktop or a virtual display with one window on it. */
+export const selectedDisplay = signal<"main" | "virtual">(startingDisplay());
 
-let cursorX = 0.5;
-let cursorY = 0.5;
+/** Where the pointer is, 0 to 1 across the picture. */
+export const cursor = signal({ x: 0.5, y: 0.5 });
+/** Where the last click went, which is where typed text goes. */
+export const typingAt = signal({ x: 0.5, y: 0.5 });
+/** An iPhone or iPad has a real keyboard attached. */
+export const hardwareKeyboard = signal(false);
+/** Two windows are open side by side in a native view of their own, or about to be. */
+export const pairOpen = signal(false);
+let pairReturnToDesktop = false;
 
-// Whether the remote session currently presents windows on the virtual display.
-// Rotations / viewport updates must preserve this mode instead of always
-// recreating the virtual display after the user switched back to the physical one.
-let virtualDisplayActive = initialFormFactor !== "desktop" && activeHostPlatform() !== "windows";
+function restorePairDesktopOnce(): void {
+  const restore = pairReturnToDesktop;
+  pairReturnToDesktop = false;
+  if (restore) restorePhysicalDisplayMode();
+}
+/** The size of the remote picture in pixels, once this device has shown one. */
+export const videoSize = signal<{ width: number; height: number } | null>(null);
+/** iPhone and iPad say when the first picture is on screen. Until then there is nothing to operate. */
+export const awaitingPicture = signal(false);
+
+/** One short line about what just happened, gone by itself. */
+export const sessionNote = signal("");
+let noteTimer: ReturnType<typeof setTimeout> | undefined;
+export function say(text: string): void {
+  clearTimeout(noteTimer);
+  sessionNote.set(text);
+  if (text) noteTimer = setTimeout(() => sessionNote.set(""), Math.max(4_000, text.length * 200));
+}
 
 export function restorePhysicalDisplayMode(): void {
   cancelAppLaunchFlow(appLaunchFlow);
   cancelManualSwitchFlow();
-  virtualDisplayActive = false;
   selectedDisplay.set("main");
   activeSession()?.restorePhysicalDisplay();
 }
 
-export function toggleDesktopDisplay(): void {
-  const session = activeSession();
-  if (!session || activeHostPlatform() !== "mac_os" || sessionStats().phase !== "connected") return;
-  if (virtualDisplayActive) {
-    restorePhysicalDisplayMode();
-    return;
-  }
-  session.connect(JSON.stringify(currentViewportPayload(true)));
-  virtualDisplayActive = true;
-  selectedDisplay.set("virtual");
+/** The person asked for the whole desktop: the next session with this Mac starts there too. */
+export function showWholeDesktop(): void {
+  rememberMac(activeHostId(), { desktop: true });
+  restorePhysicalDisplayMode();
 }
 
-export function getCursor(): { x: number; y: number } {
-  return { x: cursorX, y: cursorY };
-}
-
-function currentViewportPayload(virtualDisplay: boolean) {
-  const w = Math.max(320, viewportWidth());
-  const h = Math.max(320, viewportHeight());
+/** The virtual display is made for the room the picture really has. */
+function currentViewportPayload() {
+  const scale = viewportScale();
+  const inset = safeArea();
+  const mobile = formFactor() !== "desktop";
+  const w = Math.max(320, viewportWidth() - (mobile ? Math.round((inset.left + inset.right) * scale) : 0));
+  const h = Math.max(320, viewportHeight() - (mobile ? Math.round((inset.top + inset.bottom + SESSION_BAR) * scale) : 0));
   return {
     width: w,
     height: h,
-    scale: viewportScale(),
+    scale,
     orientation: w >= h ? "landscape" : "portrait",
-    virtual_display: virtualDisplay,
+    virtual_display: selectedDisplay() === "virtual",
   };
 }
 
-export function moveCursorRelative(dxNorm: number, dyNorm: number): void {
-  cursorX = Math.max(0, Math.min(1, cursorX + dxNorm));
-  cursorY = Math.max(0, Math.min(1, cursorY + dyNorm));
-  activeSession()?.sendPointerMove(cursorX, cursorY);
+export function moveCursor(nx: number, ny: number): void {
+  const x = Math.max(0, Math.min(1, nx));
+  const y = Math.max(0, Math.min(1, ny));
+  cursor.set({ x, y });
+  activeSession()?.sendPointerMove(x, y);
 }
 
-export function moveCursorDirect(nx: number, ny: number): void {
-  cursorX = Math.max(0, Math.min(1, nx));
-  cursorY = Math.max(0, Math.min(1, ny));
-  activeSession()?.sendPointerMove(cursorX, cursorY);
-}
+/** The button that is down on the Mac, held by a finger, a mouse or 「按住左键」. */
+let holding: "left" | "right" | null = null;
 
 export function clickMouseButton(button: "left" | "right", down?: boolean): void {
-  activeSession()?.sendMouseButton(cursorX, cursorY, button, down);
+  const { x, y } = cursor();
+  if (down) holding = button;
+  else if (holding === button) holding = null;
+  // A click ends with the button up, also when 「按住左键」 had it down.
+  if (button === "left" && !down) dragLocked.set(false);
+  if (button === "left" && down !== false) typingAt.set({ x, y });
+  activeSession()?.sendMouseButton(x, y, button, down);
 }
 
 export function toggleDragLock(): void {
   const next = !dragLocked();
   dragLocked.set(next);
   clickMouseButton("left", next);
+}
+
+/** Leaves no button down on a Mac that is about to be out of reach. */
+function letGo(): void {
+  if (holding) clickMouseButton(holding, false);
 }
 
 export function sendWheelDelta(dx: number, dy: number): void {
@@ -253,9 +284,20 @@ export function commitImeText(text: string): string | null {
   }
 }
 
-export function sendClipboardSync(text: string): void {
-  if (!text) return;
-  activeSession()?.sendClipboard(text);
+/** Puts what this device copied on the clipboard of the Mac. */
+export async function sendDeviceClipboard(): Promise<void> {
+  const session = activeSession();
+  let text = "";
+  try {
+    text = await Clipboard.readText();
+  } catch {
+    // Not allowed to read it. It ends the same as an empty clipboard: nothing to send.
+  }
+  if (!session) return;
+  if (session !== activeSession()) return say("连接已经变了，剪贴板没有发出");
+  if (!text) return say("没有读到文字。先拷贝一段文字，系统询问时允许粘贴。");
+  const sent = await session.sendClipboard(text);
+  say(sent && session === activeSession() ? "已发到对方的剪贴板，在那边粘贴就行" : "没能发到对方的剪贴板，请确认连接正常后再试");
 }
 
 export function toggleRemoteAudio(): void {
@@ -272,16 +314,22 @@ host.on("imeDismissed", () => {
   if (usesNativeKeyboard()) imeOpen.set(false);
 });
 
-export function toggleImeDrawer(): void {
-  const next = !imeOpen();
-  imeOpen.set(next);
-  activeSession()?.focusIme(next);
+host.on<{ attached: boolean }>("hardwareKeyboard", (keyboard) => hardwareKeyboard.set(keyboard?.attached === true));
+host.on("windowPairClosed", () => {
+  pairOpen.set(false);
+  restorePairDesktopOnce();
+});
+
+export function setImeOpen(open: boolean): void {
+  if (imeOpen() === open) return;
+  imeOpen.set(open);
+  activeSession()?.focusIme(open);
 }
 
-export function switchActiveWindow(windowId: number, fontDelta?: number): void {
+export function changeTextSize(windowId: number, steps: 1 | -1): void {
   cancelAppLaunchFlow(appLaunchFlow);
   cancelManualSwitchFlow();
-  sendWindowSwitch(windowId, fontDelta ?? defaultFontDelta());
+  sendWindowSwitch(windowId, steps);
 }
 
 // ---------------------------------------------------------------------------
@@ -305,6 +353,7 @@ export function switchActiveWindow(windowId: number, fontDelta?: number): void {
 
 const APP_WINDOW_POLL_MS = 500;
 const CONTROL_DEADLINE_MS = 20_000;
+const FIRST_WINDOW_DEADLINE_MS = 6_000;
 
 // Monotonic counter bumped on every accepted window_list update, used to tell
 // "state cached before a request was sent" from "state observed after it".
@@ -327,6 +376,10 @@ function setWindowsList(list: unknown[]): void {
   evaluateLaunchFlow(appLaunchFlow);
   evaluateManualSwitchFlow();
 }
+
+/** The window the picture shows, or null for the whole desktop. */
+export const currentWindow = computed(() =>
+  activeHostPlatform() !== "windows" && selectedDisplay() === "main" ? null : windowsList().find((w) => w.is_on_virtual_display) ?? null);
 
 function sendControlMessage(payload: Record<string, unknown>): Promise<boolean> {
   return activeSession()?.sendAppControl(payload) ?? Promise.resolve(false);
@@ -352,6 +405,10 @@ function cancelAppsRequest(): void {
 
 function publishAppsRequest(req: AppsRequestState): void {
   remoteAppList.set(Array.from(req.appsById.values()));
+}
+
+export function refreshWindows(): void {
+  void sendControlMessage({ type: "request_windows" });
 }
 
 export function requestInstalledApps(): void {
@@ -456,6 +513,7 @@ function finishAppLaunchSuccess(flow: AppLaunchFlow): void {
   if (flow.timer !== null) clearTimeout(flow.timer);
   appLaunchFlow = null;
   clearAppLaunchStatus(flow.appId);
+  rememberMac(activeHostId(), { desktop: false, ...(flow.selectedWindowId !== null ? { window: flow.selectedWindowId } : {}) });
   drawerOpen.set(false);
 }
 
@@ -479,12 +537,11 @@ function cancelAppLaunchFlow(flow: AppLaunchFlow | null): void {
 }
 
 function ensureVirtualDisplay(): void {
-  if (activeHostPlatform() === "windows" || virtualDisplayActive) return;
-  virtualDisplayActive = true;
+  if (activeHostPlatform() === "windows" || selectedDisplay() === "virtual") return;
   selectedDisplay.set("virtual");
   const s = activeSession();
   if (s && formFactor() !== "desktop") {
-    s.connect(JSON.stringify(currentViewportPayload(true)));
+    s.connect(JSON.stringify(currentViewportPayload()));
   }
 }
 
@@ -494,18 +551,31 @@ export function canOpenWindowPair(): boolean {
 
 export async function openWindowPair(first: WindowEntry, second: WindowEntry): Promise<void> {
   const session = activeSession();
-  if (!session || !canOpenWindowPair() || first.window_id === second.window_id) return;
+  if (!session || pairOpen() || !canOpenWindowPair() || first.window_id === second.window_id) return;
   cancelAppLaunchFlow(appLaunchFlow);
   cancelManualSwitchFlow();
-  if (dragLocked()) toggleDragLock();
-  if (imeOpen()) toggleImeDrawer();
+  letGo();
+  setImeOpen(false);
+  const wasDesktop = selectedDisplay() === "main";
+  pairReturnToDesktop = wasDesktop;
   ensureVirtualDisplay();
-  await host.call("openuu.openWindowPair", { streamId: session.streamId, windows: [first, second] });
-  if (session === activeSession()) drawerOpen.set(false);
+  pairOpen.set(true);
+  // iOS presents one thing at a time, so the list has to leave first.
+  drawerOpen.set(false);
+  try {
+    await host.call("openuu.openWindowPair", { streamId: session.streamId, windows: [first, second] });
+  } catch (e) {
+    if (session !== activeSession()) return;
+    pairOpen.set(false);
+    restorePairDesktopOnce();
+    say(e instanceof Error && e.message ? e.message : "没能并排打开，请再试一次");
+  }
 }
 
-function defaultFontDelta(): number {
-  return formFactor() === "phone" && activeHostPlatform() !== "windows" ? 2 : 0;
+/** A phone enlarges the text of a window as it opens. One that is open already keeps its size: each step adds up. */
+function openingTextSteps(windowId: number): number {
+  if (formFactor() !== "phone" || activeHostPlatform() === "windows") return 0;
+  return windowsList().find((w) => w.window_id === windowId)?.is_on_virtual_display ? 0 : 2;
 }
 
 function sendWindowSwitch(windowId: number, fontDelta: number): void {
@@ -544,7 +614,7 @@ function evaluateLaunchFlow(flow: AppLaunchFlow | null): void {
   if (flow.selectedWindowId === null) {
     flow.selectedWindowId = w.window_id;
     flow.switchVersion = windowsListVersion;
-    sendWindowSwitch(w.window_id, defaultFontDelta());
+    sendWindowSwitch(w.window_id, openingTextSteps(w.window_id));
   }
   // switch_window has no explicit receipt: a list observed before or at the
   // moment of sending never counts as confirmation; only a later one showing
@@ -660,6 +730,8 @@ export interface WindowSwitchState {
 
 interface ManualSwitchFlow {
   windowId: number;
+  /** Opened by the app itself on connecting, so it must never leave an empty screen behind. */
+  automatic: boolean;
   gen: number;
   sendVersion: number;
   deadline: number;
@@ -674,7 +746,8 @@ function finishManualSwitchSuccess(flow: ManualSwitchFlow): void {
   if (flow.timer !== null) clearTimeout(flow.timer);
   manualSwitchFlow = null;
   windowSwitchState.set(null);
-  drawerOpen.set(false);
+  rememberMac(activeHostId(), flow.automatic ? { window: flow.windowId } : { window: flow.windowId, desktop: false });
+  if (!flow.automatic) drawerOpen.set(false);
 }
 
 function cancelManualSwitchFlow(): void {
@@ -715,6 +788,11 @@ function pollManualSwitchFlow(flow: ManualSwitchFlow): void {
   }
   if (Date.now() > flow.deadline) {
     manualSwitchFlow = null;
+    if (flow.automatic) {
+      say("没能单独打开窗口，先显示整个桌面");
+      restorePhysicalDisplayMode();
+      return;
+    }
     windowSwitchState.set({
       windowId: flow.windowId,
       phase: "error",
@@ -728,20 +806,28 @@ function pollManualSwitchFlow(flow: ManualSwitchFlow): void {
 }
 
 export function switchWindowWithConfirmation(windowId: number): void {
+  openWindow(windowId, false);
+}
+
+function openWindow(windowId: number, automatic: boolean): void {
   if (!activeSession()) return;
-  if (manualSwitchFlow && manualSwitchFlow.windowId === windowId) return;
+  if (manualSwitchFlow && manualSwitchFlow.windowId === windowId) {
+    manualSwitchFlow.automatic &&= automatic;
+    return;
+  }
   cancelAppLaunchFlow(appLaunchFlow);
   cancelManualSwitchFlow();
   const flow: ManualSwitchFlow = {
     windowId,
+    automatic,
     gen: activeSessionGen,
     sendVersion: windowsListVersion,
-    deadline: Date.now() + CONTROL_DEADLINE_MS,
+    deadline: Date.now() + (automatic ? FIRST_WINDOW_DEADLINE_MS : CONTROL_DEADLINE_MS),
     timer: null,
   };
   manualSwitchFlow = flow;
   windowSwitchState.set({ windowId, phase: "switching", message: null });
-  sendWindowSwitch(windowId, defaultFontDelta());
+  sendWindowSwitch(windowId, openingTextSteps(windowId));
   scheduleManualSwitchPoll(flow);
 }
 
@@ -752,8 +838,6 @@ function abortActiveControlWork(): void {
   shortcutPassthrough.set(false);
   imeOpen.set(false);
   dragLocked.set(false);
-  clipboardOpen.set(false);
-  hudCollapsed.set(false);
   if (retryTarget) drawerOpen.set(false);
   cancelAppsRequest();
   if (appListState().phase === "loading") {
@@ -780,6 +864,7 @@ function handleSessionEvent(ev: { event: string; data: unknown }): void {
       const parsed = JSON.parse(ev.data) as SessionStats;
       if (parsed && typeof parsed.phase === "string") {
         sessionStats.set(parsed);
+        noteConnection();
         if (parsed.phase === "failed" || parsed.phase === "ended") {
           abortActiveControlWork();
         }
@@ -790,7 +875,7 @@ function handleSessionEvent(ev: { event: string; data: unknown }): void {
   } else if (ev.event === "windows" && typeof ev.data === "string") {
     try {
       const parsed = JSON.parse(ev.data) as WindowEntry[];
-      if (Array.isArray(parsed)) setWindowsList(parsed);
+      if (Array.isArray(parsed)) receiveWindows(parsed);
     } catch {
       // ignore
     }
@@ -814,6 +899,35 @@ function handleSessionEvent(ev: { event: string; data: unknown }): void {
 let activeSessionGen = 0;
 let retryTarget: HostItem | null = null;
 
+/** Only the native views of iPhone and iPad report their first picture. The Mac client reports it as a phase. */
+const reportsPicture = params.platform === "ios" || params.platform === "ipad_os";
+
+// A phone or tablet starts on an empty virtual display, so the first window
+// list of a session also picks what to show on it.
+let firstWindowGen = 0;
+
+function openFirstWindow(): void {
+  if (!firstWindowGen || firstWindowGen !== activeSessionGen) return;
+  firstWindowGen = 0;
+  const hostId = activeHostId();
+  // The list is front to back. OpenUU's own window on that Mac is never what someone came for.
+  const windows = windowsList().filter((w) => w.app_name.toLowerCase() !== "openuu");
+  const wanted = windows.find((w) => w.window_id === prefs().macs[hostId]?.window) ?? windows[0];
+  if (prefs().macs[hostId]?.desktop || !wanted) restorePhysicalDisplayMode();
+  else openWindow(wanted.window_id, true);
+}
+
+let notedGen = 0;
+/** Keeps what the home screen shows about this Mac: when it was used and which route it took. */
+function noteConnection(): void {
+  const { phase, path } = sessionStats();
+  if (phase !== "connected") return;
+  const hostId = activeHostId();
+  if (notedGen === activeSessionGen && prefs().macs[hostId]?.path === path) return;
+  notedGen = activeSessionGen;
+  rememberMac(hostId, { at: Date.now(), path });
+}
+
 export function canRetryControl(): boolean {
   return retryTarget !== null;
 }
@@ -827,19 +941,22 @@ export function retryControlSession(): void {
 
 export function startControlSession(hostItem: HostItem, retryable = false): void {
   const gen = ++activeSessionGen;
-  if (dragLocked()) toggleDragLock();
+  letGo();
   if (imeOpen()) activeSession()?.focusIme(false);
   activeSession()?.disconnect();
   retryTarget = retryable ? hostItem : null;
   drawerOpen.set(false);
-  clipboardOpen.set(false);
   remoteClipboard.set("");
   imeOpen.set(false);
-  hudCollapsed.set(false);
   shortcutPassthrough.set(true);
   audioEnabled.set(true);
-  cursorX = 0.5;
-  cursorY = 0.5;
+  cursor.set({ x: 0.5, y: 0.5 });
+  typingAt.set({ x: 0.5, y: 0.5 });
+  pairOpen.set(false);
+  pairReturnToDesktop = false;
+  videoSize.set(null);
+  awaitingPicture.set(reportsPicture);
+  say("");
   activeHostId.set(hostItem.hostId);
   activeHostName.set(hostItem.hostName);
   activeHostPlatform.set(hostItem.targetPlatform ?? "mac_os");
@@ -849,9 +966,7 @@ export function startControlSession(hostItem: HostItem, retryable = false): void
     if (activeSessionGen === gen && activeSession() === s) handleSessionEvent(event);
   });
 
-  const isMobile = formFactor() !== "desktop";
-  virtualDisplayActive = isMobile && activeHostPlatform() !== "windows";
-  selectedDisplay.set(virtualDisplayActive ? "virtual" : "main");
+  selectedDisplay.set(startingDisplay());
   // A fresh (or replaced) session must not inherit any in-flight control work
   // or stale window cache from the previous one.
   cancelAppsRequest();
@@ -861,6 +976,7 @@ export function startControlSession(hostItem: HostItem, retryable = false): void
   remoteAppList.set([]);
   appListState.set({ phase: "idle", message: null });
   setWindowsList([]);
+  firstWindowGen = selectedDisplay() === "virtual" ? gen : 0;
   sessionStats.set({
     phase: "probing_direct",
     path: "direct",
@@ -873,7 +989,7 @@ export function startControlSession(hostItem: HostItem, retryable = false): void
     if (activeSessionGen !== gen || activeSession() !== s) {
       return;
     }
-    s.connect(JSON.stringify(currentViewportPayload(virtualDisplayActive)), {
+    s.connect(JSON.stringify(currentViewportPayload()), {
       signalUrl: hostItem.signalUrl ?? "",
       hostId: hostItem.hostId,
       targetPlatform: activeHostPlatform(),
@@ -931,9 +1047,7 @@ export function endControlSession(): void {
   retryTarget = null;
   remoteClipboard.set("");
   selectedDisplay.set("main");
-  if (dragLocked()) {
-    toggleDragLock();
-  }
+  letGo();
   activeSession()?.focusIme(false);
   activeSession()?.disconnect();
   activeSession.set(null);
@@ -946,7 +1060,9 @@ export function endControlSession(): void {
   setWindowsList([]);
   drawerOpen.set(false);
   imeOpen.set(false);
-  clipboardOpen.set(false);
+  videoSize.set(null);
+  awaitingPicture.set(false);
+  say("");
   sessionStats.set({
     phase: "ended",
     path: "direct",
@@ -957,10 +1073,19 @@ export function endControlSession(): void {
   screen.set("devices");
 }
 
+function receiveWindows(list: unknown[]): void {
+  setWindowsList(list);
+  openFirstWindow();
+}
+
 host.on<WindowEntry[]>("windows", (list) => {
-  if (Array.isArray(list)) {
-    setWindowsList(list);
-  }
+  if (Array.isArray(list)) receiveWindows(list);
+});
+
+host.on<{ streamId: string; width: number; height: number }>("videoSize", (size) => {
+  if (!size || size.streamId !== activeSession()?.streamId || !(size.width > 0 && size.height > 0)) return;
+  videoSize.set({ width: size.width, height: size.height });
+  awaitingPicture.set(false);
 });
 
 function receiveHostStatus(next: SessionStats): void {
@@ -975,6 +1100,7 @@ function receiveHostStatus(next: SessionStats): void {
       bitrateKbps: Number(next.bitrateKbps ?? 0),
       reason: next.reason,
     });
+    noteConnection();
     if (next.phase === "failed" || next.phase === "ended") {
       abortActiveControlWork();
     }
@@ -987,7 +1113,7 @@ host.on<SessionStats>("sessionStatus", receiveHostStatus);
 host.on<Record<string, unknown>>("remoteControl", (msg) => {
   if (!activeSession() || !msg || typeof msg.type !== "string") return;
   if (msg.type === "window_list" && Array.isArray(msg.windows)) {
-    setWindowsList(msg.windows as WindowEntry[]);
+    receiveWindows(msg.windows);
     if (typeof msg.error === "string" && msg.error.length > 0) {
       windowsListError.set(msg.error);
     }
@@ -1010,6 +1136,7 @@ host.on<Record<string, unknown>>("remoteControl", (msg) => {
       fps: Math.round(Number(msg.fps ?? prev.fps)),
       bitrateKbps: Number(msg.bitrate_kbps ?? prev.bitrateKbps),
     });
+    noteConnection();
   } else if (msg.type === "clipboard_text" && typeof msg.text === "string") {
     remoteClipboard.set(msg.text);
   }
@@ -1028,7 +1155,7 @@ host.on<Record<string, unknown>>("viewportChanged", (vp) => {
   }
   const s = activeSession();
   if (s && formFactor() !== "desktop") {
-    s.connect(JSON.stringify(currentViewportPayload(virtualDisplayActive)));
+    s.connect(JSON.stringify(currentViewportPayload()));
   }
 });
 

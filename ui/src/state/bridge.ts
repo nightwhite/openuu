@@ -267,13 +267,15 @@ export interface SessionBridge {
   sendMouseButton(x: number, y: number, button: "left" | "right", down?: boolean): void;
   sendKey(keyCode: number, modifiers: number): void;
   sendTextCommit(text: string): void;
-  sendClipboard(text: string): void;
+  sendClipboard(text: string): Promise<boolean>;
   setAudioEnabled(enabled: boolean): void;
   setShortcutPassthrough(enabled: boolean): void;
   sendAppControl(payload: Record<string, unknown>): Promise<boolean>;
   switchWindow(windowId: number, fontDelta: number): void;
   restorePhysicalDisplay(): void;
   focusIme(focused: boolean): void;
+  /** Where the text being typed goes, in points of the app's view: an iPhone or iPad composes next to it. */
+  placeIme?(x: number, y: number): void;
   startEventLoop?(onEvent: (event: { event: string; data: unknown }) => void): void;
 }
 
@@ -531,7 +533,7 @@ export const openuuBridge = {
               if (!config) return; // Viewport update, not an initial connection.
               onEvent?.({ event: "state", data: JSON.stringify({
                 phase: "failed", path: "direct", rttMs: 0, fps: 0, bitrateKbps: 0,
-                reason: "连接失败，请确认远端 Mac 已开启共享",
+                reason: "没能连上。确认那台 Mac 打开了「共享这台 Mac」，再重新连接。",
               }) });
             });
         },
@@ -576,8 +578,13 @@ export const openuuBridge = {
         sendTextCommit(text: string) {
           void host.call("openuu.sendControl", { type: "text_commit", text }).catch(() => {});
         },
-        sendClipboard(text: string) {
-          void host.call("openuu.sendControl", { type: "clipboard_text", text }).catch(() => {});
+        async sendClipboard(text: string) {
+          try {
+            await host.call("openuu.sendControl", { type: "clipboard_text", text });
+            return true;
+          } catch {
+            return false;
+          }
         },
         setAudioEnabled(enabled: boolean) {
           void host.call("openuu.sendControl", { type: "audio_control", enabled }).catch(() => {});
@@ -607,6 +614,9 @@ export const openuuBridge = {
         },
         focusIme(focused: boolean) {
           void host.call("openuu.focusIme", { focused }).catch(() => {});
+        },
+        placeIme(x: number, y: number) {
+          void host.post("openuu.placeIme", { x, y });
         },
       };
     }
@@ -655,8 +665,13 @@ export const openuuBridge = {
       sendTextCommit(text: string) {
         nativeSess.sendTextCommit(text);
       },
-      sendClipboard(text: string) {
-        nativeSess.sendClipboard(text);
+      async sendClipboard(text: string) {
+        try {
+          nativeSess.sendClipboard(text);
+          return true;
+        } catch {
+          return false;
+        }
       },
       setAudioEnabled(enabled: boolean) {
         nativeSess.setAudioEnabled(enabled);

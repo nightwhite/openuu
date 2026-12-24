@@ -36,13 +36,15 @@ test("iOS rotation sends the current viewport to the active session", async () =
   expect(updates[0].signalUrl).toBe("");
   const viewport = JSON.parse(updates[0].viewportJson);
   expect(viewport.width).toBe(2556);
-  expect(viewport.height).toBe(1179);
+  // The toolbar has its own place, so the Mac makes a display for the rest.
+  expect(viewport.height).toBe((393 - 48) * 3);
   expect(viewport.orientation).toBe("landscape");
   expect(viewport.virtual_display).toBe(true);
 
   await app.press("窗口");
-  await app.waitFor("切回 Mac 物理屏");
-  await app.press("切回 Mac 物理屏");
+  await app.waitFor("整个桌面");
+  await app.press("整个桌面");
+  await app.wait(500);
   await app.host.send("viewportChanged", {
     platform: "ios", widthPt: 393, heightPt: 852, scale: 3,
   });
@@ -53,7 +55,7 @@ test("iOS rotation sends the current viewport to the active session", async () =
 
   await app.press("断开");
   await app.waitFor("连接服务器");
-  await app.press("更多");
+  await app.press("用旧版账户或 6 位配对码");
   await app.host.send("hosts", [{
     hostId: "mac-home", hostName: "Mac Home", fingerprint: "abc12345",
     signalUrl: "wss://example.invalid", hostPubkeyB64: "public-key",

@@ -43,7 +43,7 @@ final class WindowPairController: UIViewController {
         super.viewDidLoad()
         view.backgroundColor = .systemGroupedBackground
         let close = UIButton(type: .system)
-        close.setTitle("退出双窗", for: .normal)
+        close.setTitle("退出并排", for: .normal)
         close.addTarget(self, action: #selector(closePair), for: .touchUpInside)
         status.font = .preferredFont(forTextStyle: .footnote)
         status.textColor = .secondaryLabel
@@ -51,7 +51,8 @@ final class WindowPairController: UIViewController {
         status.numberOfLines = 2
         status.text = "正在打开两个窗口…"
         status.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
-        split.setTitle("独立窗口", for: .normal)
+        status.setContentHuggingPriority(.init(1), for: .horizontal)
+        split.setTitle("分成两个窗口", for: .normal)
         split.addTarget(self, action: #selector(separate), for: .touchUpInside)
         split.isHidden = !UIApplication.shared.supportsMultipleScenes
         split.isEnabled = false
@@ -72,7 +73,7 @@ final class WindowPairController: UIViewController {
             stack.topAnchor.constraint(equalTo: bar.bottomAnchor),
             stack.leadingAnchor.constraint(equalTo: guide.leadingAnchor, constant: 8),
             stack.trailingAnchor.constraint(equalTo: guide.trailingAnchor, constant: -8),
-            stack.bottomAnchor.constraint(equalTo: view.keyboardLayoutGuide.topAnchor, constant: -4),
+            stack.bottomAnchor.constraint(equalTo: guide.bottomAnchor, constant: -4),
         ])
         for pane in panes { embed(pane) }
     }
@@ -90,6 +91,7 @@ final class WindowPairController: UIViewController {
 
     func open(from owner: UIViewController, completion: @escaping (String?) -> Void) {
         self.completion = completion
+        armTimeout(after: 10_000_000_000)
         owner.present(self, animated: false) { [weak self] in
             guard let self, self.phase == .opening else { return }
             self.view.layoutIfNeeded()
@@ -102,12 +104,12 @@ final class WindowPairController: UIViewController {
         }
     }
 
-    private func armTimeout() {
+    private func armTimeout(after: UInt64 = 25_000_000_000) {
         timeout?.cancel()
         timeout = Task { [weak self] in
-            do { try await Task.sleep(nanoseconds: 25_000_000_000) } catch { return }
+            do { try await Task.sleep(nanoseconds: after) } catch { return }
             guard let self else { return }
-            self.abort("双窗请求超时，已断开连接。请确认 Mac 已更新。")
+            self.abort("并排打开没有回应，已经断开。确认那台 Mac 上的 OpenUU 是新版，再重新连接。")
         }
     }
 
@@ -123,7 +125,7 @@ final class WindowPairController: UIViewController {
         if type == "session_locked" {
             locked = json["locked"] as? Bool ?? true
             clearFocus()
-            status.text = locked ? "Mac 已锁屏" : "请重新轻点要操作的窗口"
+            status.text = locked ? "对方锁屏了，现在只能看" : "已解锁，轻点要操作的窗口"
             return
         }
         guard (json["request_id"] as? NSNumber)?.uint64Value == focus.requestID else { return }
@@ -134,7 +136,7 @@ final class WindowPairController: UIViewController {
         if type == "pair_input_rejected" {
             if (json["window_id"] as? NSNumber)?.uint32Value == focus.focused {
                 clearFocus()
-                status.text = "输入未送达，请重新轻点目标窗口"
+                status.text = "刚才的输入没有送到，请再点一次窗口"
             }
             return
         }
@@ -146,7 +148,7 @@ final class WindowPairController: UIViewController {
         }
         guard phase == .opening else { return }
         guard json["opened"] as? Bool == true, json["error"] as? String == nil else {
-            finish(error: json["error"] as? String ?? "未能打开双窗")
+            finish(error: json["error"] as? String ?? "没能并排打开，请再试一次")
             return
         }
         timeout?.cancel()
@@ -158,7 +160,7 @@ final class WindowPairController: UIViewController {
             return
         }
         split.isEnabled = true
-        status.text = "轻点远程输入位置，使用 iPad 键盘"
+        status.text = "轻点要操作的窗口，就能打字"
         completion?(nil)
         completion = nil
     }
@@ -178,10 +180,15 @@ final class WindowPairController: UIViewController {
     }
 
     fileprivate func send(_ pane: RemotePane, _ action: [String: Any]) {
-        guard phase == .ready, !locked, let payload = focus.input(for: pane.id, action: action) else { return }
+        guard phase == .ready, !locked else { return }
+        guard let payload = focus.input(for: pane.id, action: action) else {
+            // Only a scroll can start on a window nobody tapped, and the Mac only scrolls the one in front.
+            status.text = "先轻点这个窗口，再滚动"
+            return
+        }
         if !client.sendControl(payload) {
             clearFocus()
-            status.text = "输入未送达，控制连接不可用"
+            status.text = "刚才的输入没有送到，连接可能断了"
         }
     }
 
@@ -202,7 +209,7 @@ final class WindowPairController: UIViewController {
             // and close the same request instead of dropping the desktop peer.
             if phase == .opening {
                 cancelOpening = true
-                status.text = "正在取消双窗…"
+                status.text = "正在取消…"
             }
             return
         }
@@ -246,7 +253,7 @@ final class WindowPairController: UIViewController {
         let options = UIScene.ActivationRequestOptions()
         options.requestingScene = view.window?.windowScene
         UIApplication.shared.requestSceneSessionActivation(nil, userActivity: activity, options: options) { [weak self] _ in
-            self?.status.text = "无法打开独立窗口，仍可并排使用"
+            self?.status.text = "没能分成两个窗口，可以继续并排使用"
         }
     }
 
@@ -260,7 +267,7 @@ final class WindowPairController: UIViewController {
         second.removeFromParent()
         secondaryScene = scene
         scene.title = second.name
-        split.setTitle("合并窗口", for: .normal)
+        split.setTitle("合到一起", for: .normal)
         return second
     }
 
@@ -270,7 +277,7 @@ final class WindowPairController: UIViewController {
         if focus.focused == panes[1].id { clearFocus() }
         if phase == .ready { embed(panes[1]) }
         split.isEnabled = phase == .ready
-        split.setTitle("独立窗口", for: .normal)
+        split.setTitle("分成两个窗口", for: .normal)
     }
 
     private func hideSecondary() {
@@ -292,7 +299,7 @@ final class WindowPairController: UIViewController {
         }
         UIApplication.shared.requestSceneSessionDestruction(scene.session, options: nil) { [weak self] _ in
             self?.split.isEnabled = true
-            self?.status.text = "请在 iPad 上关闭第二个窗口以合并"
+            self?.status.text = "在 iPad 上关掉第二个窗口，就会合到一起"
         }
     }
 }
@@ -306,6 +313,8 @@ private final class RemotePane: UIViewController {
     let keyboard = RemoteKeyboardField(frame: .zero)
     weak var pair: WindowPairController?
     private let label = UILabel()
+    /// The part of the picture that has to stay above the keyboard, from its top.
+    private lazy var seen = view.keyboardLayoutGuide.topAnchor.constraint(greaterThanOrEqualTo: video.topAnchor)
 
     init?(target: [String: Any]) {
         guard let id = target["window_id"] as? UInt32, id != 0,
@@ -348,32 +357,49 @@ private final class RemotePane: UIViewController {
             self.pair?.send(self, ["type": "key", "key_code": code, "modifiers": flags])
         }
         keyboard.isUserInteractionEnabled = false
-        keyboard.font = .preferredFont(forTextStyle: .body)
-        keyboard.textColor = .systemBlue
-        keyboard.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
-        let bar = UIStackView(arrangedSubviews: [label, keyboard, keyboardButton])
+        let bar = UIStackView(arrangedSubviews: [label, keyboardButton])
         bar.spacing = 6
-        bar.translatesAutoresizingMaskIntoConstraints = false
-        video.translatesAutoresizingMaskIntoConstraints = false
+        // The picture keeps its size. It moves up behind this when the keyboard would cover what is typed.
+        let stage = UIView()
+        stage.clipsToBounds = true
+        for part in [bar, stage, video] { part.translatesAutoresizingMaskIntoConstraints = false }
         view.addSubview(bar)
-        view.addSubview(video)
+        view.addSubview(stage)
+        stage.addSubview(video)
+        view.addSubview(keyboard)
         let safe = view.safeAreaLayoutGuide
+        keyboard.compose(on: video, in: safe, above: view.keyboardLayoutGuide)
+        // It moves no further than the keyboard reaches, and not at all when the keyboard is somewhere below this window.
+        let filled = video.bottomAnchor.constraint(greaterThanOrEqualTo: view.keyboardLayoutGuide.topAnchor)
+        let still = video.topAnchor.constraint(equalTo: stage.topAnchor)
+        filled.priority = .init(999)
+        seen.priority = .init(998)
+        still.priority = .defaultHigh
         NSLayoutConstraint.activate([
             bar.leadingAnchor.constraint(equalTo: safe.leadingAnchor, constant: 10),
             bar.trailingAnchor.constraint(equalTo: safe.trailingAnchor, constant: -6),
             bar.topAnchor.constraint(equalTo: safe.topAnchor),
             bar.heightAnchor.constraint(equalToConstant: 44),
             keyboardButton.widthAnchor.constraint(equalToConstant: 44),
-            keyboard.widthAnchor.constraint(equalTo: bar.widthAnchor, multiplier: 0.35),
-            video.topAnchor.constraint(equalTo: bar.bottomAnchor),
-            video.leadingAnchor.constraint(equalTo: safe.leadingAnchor),
-            video.trailingAnchor.constraint(equalTo: safe.trailingAnchor),
-            video.bottomAnchor.constraint(equalTo: view.keyboardLayoutGuide.topAnchor),
+            stage.topAnchor.constraint(equalTo: bar.bottomAnchor),
+            stage.leadingAnchor.constraint(equalTo: safe.leadingAnchor),
+            stage.trailingAnchor.constraint(equalTo: safe.trailingAnchor),
+            stage.bottomAnchor.constraint(equalTo: safe.bottomAnchor),
+            video.leadingAnchor.constraint(equalTo: stage.leadingAnchor),
+            video.trailingAnchor.constraint(equalTo: stage.trailingAnchor),
+            video.heightAnchor.constraint(equalTo: stage.heightAnchor),
+            video.topAnchor.constraint(lessThanOrEqualTo: stage.topAnchor),
+            filled, seen, still,
         ])
         video.addGestureRecognizer(UITapGestureRecognizer(target: self, action: #selector(tap(_:))))
+        let otherButton = UITapGestureRecognizer(target: self, action: #selector(tap(_:)))
+        otherButton.buttonMaskRequired = .secondary
+        // A finger has no buttons, and would count as any of them.
+        otherButton.allowedTouchTypes = [UITouch.TouchType.indirectPointer.rawValue as NSNumber]
+        video.addGestureRecognizer(otherButton)
         video.addGestureRecognizer(UILongPressGestureRecognizer(target: self, action: #selector(contextTap(_:))))
         let scroll = UIPanGestureRecognizer(target: self, action: #selector(scroll(_:)))
-        scroll.minimumNumberOfTouches = 2
+        // One finger scrolls, as it does on a single window.
         scroll.allowedScrollTypesMask = .all
         video.addGestureRecognizer(scroll)
     }
@@ -390,13 +416,19 @@ private final class RemotePane: UIViewController {
         if keyboard.isFirstResponder { keyboard.cancelInput() } else { keyboard.beginInput() }
     }
 
-    @objc private func tap(_ gesture: UITapGestureRecognizer) { point(gesture, right: false) }
+    @objc private func tap(_ gesture: UITapGestureRecognizer) { point(gesture, right: gesture.buttonMaskRequired == .secondary) }
     @objc private func contextTap(_ gesture: UILongPressGestureRecognizer) {
         if gesture.state == .began { point(gesture, right: true) }
     }
 
     private func point(_ gesture: UIGestureRecognizer, right: Bool) {
-        guard let pt = PairFocus.normalized(gesture.location(in: video), view: video.bounds.size, video: video.videoSize) else { return }
+        let at = gesture.location(in: video)
+        guard let pt = PairFocus.normalized(at, view: video.bounds.size, video: video.videoSize) else { return }
+        if !right {
+            keyboard.move(to: at)
+            // While the keyboard is open the picture does not come back down under the finger.
+            seen.constant = max(at.y + 56, keyboard.isFirstResponder ? seen.constant : 0)
+        }
         pair?.tap(self, point: pt, right: right)
     }
 

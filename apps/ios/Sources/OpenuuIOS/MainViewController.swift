@@ -1,5 +1,6 @@
 @preconcurrency import AVFoundation
 import CryptoKit
+import GameController
 import NativeShell
 #if canImport(OpenuuIOSCore)
 import OpenuuIOSCore
@@ -71,22 +72,37 @@ public final class MainViewController: UIViewController {
             "heightPt": Double(view.bounds.height),
             "scale": Double(UIScreen.main.scale),
         ]
-        app.register(component: "openuu.video") { context in
-            OpenuuVideoView(context: context)
+        app.register(component: "openuu.video") { [weak self] context in
+            let video = OpenuuVideoView(context: context)
+            video.onPicture = { streamId, size in
+                self?.app.send("videoSize", ["streamId": streamId, "width": Double(size.width), "height": Double(size.height)])
+            }
+            video.onScroll = { delta, leaving in
+                var scroll = ["dx": Double(delta.x), "dy": Double(delta.y)]
+                if let leaving { scroll.merge(["vx": Double(leaving.x), "vy": Double(leaving.y)]) { $1 } }
+                self?.app.send("pictureScroll", scroll)
+            }
+            video.onMouse = { at, button in
+                var mouse: [String: Any] = ["x": Double(at.x), "y": Double(at.y)]
+                if let button { mouse.merge(["button": button.right ? "right" : "left", "down": button.down]) { $1 } }
+                self?.app.send("pictureMouse", mouse)
+            }
+            return video
         }
         registerHostHandlers()
+        for name in [Notification.Name.GCKeyboardDidConnect, .GCKeyboardDidDisconnect] {
+            NotificationCenter.default.addObserver(self, selector: #selector(keyboardsChanged), name: name, object: nil)
+        }
+        keyboardsChanged()
+        NotificationCenter.default.addObserver(
+            self, selector: #selector(startWithDigits(_:)), name: UITextField.textDidBeginEditingNotification, object: nil
+        )
 
         view.addSubview(app)
         imeField.isHidden = true
-        imeField.translatesAutoresizingMaskIntoConstraints = false
-        imeField.backgroundColor = .secondarySystemBackground
-        imeField.borderStyle = .roundedRect
         view.addSubview(imeField)
+        imeField.compose(on: view, in: view.safeAreaLayoutGuide, above: view.keyboardLayoutGuide)
         NSLayoutConstraint.activate([
-            imeField.bottomAnchor.constraint(equalTo: view.keyboardLayoutGuide.topAnchor, constant: -4),
-            imeField.centerXAnchor.constraint(equalTo: view.centerXAnchor),
-            imeField.widthAnchor.constraint(equalTo: view.widthAnchor, multiplier: 0.6),
-            imeField.heightAnchor.constraint(equalToConstant: 34),
             app.topAnchor.constraint(equalTo: view.topAnchor),
             app.leadingAnchor.constraint(equalTo: view.leadingAnchor),
             app.trailingAnchor.constraint(equalTo: view.trailingAnchor),
@@ -100,6 +116,21 @@ public final class MainViewController: UIViewController {
 
     public func open(_ url: URL) {
         app.openURL(url)
+    }
+
+    /// A new field has the focus before it has its keyboard type, and keeps the letters until it is asked again.
+    @objc private func startWithDigits(_ notification: Notification) {
+        guard let field = notification.object as? UITextField else { return }
+        DispatchQueue.main.async {
+            guard field.isFirstResponder, field.keyboardType == .numberPad else { return }
+            // An iPad has no number pad and shows the letters for one. This type shows the page with the digits.
+            if UIDevice.current.userInterfaceIdiom == .pad { field.keyboardType = .asciiCapableNumberPad }
+            field.reloadInputViews()
+        }
+    }
+
+    @objc private func keyboardsChanged() {
+        app.send("hardwareKeyboard", ["attached": GCKeyboard.coalesced != nil])
     }
 
     public override func viewWillTransition(to size: CGSize, with coordinator: UIViewControllerTransitionCoordinator) {
@@ -1021,26 +1052,31 @@ public final class MainViewController: UIViewController {
             reply.resolve(["ok": true])
         }
 
-        app.handle("openuu.openWindowPair") { [weak self] data, reply in
+        app.handle("openuu.openWindowPair") { [weak self] data in
+            // The list these were chosen from is still on its way out, and only one thing can be presented.
+            for _ in 0..<40 where self?.presentedViewController != nil { try await Task.sleep(nanoseconds: 50_000_000) }
             guard let self, UIDevice.current.userInterfaceIdiom == .pad, self.windowPair == nil,
                   self.presentedViewController == nil,
                   let dict = data as? [String: Any], let stream = dict["streamId"] as? String,
                   !stream.isEmpty, self.webRtc.activeStreamId == stream,
                   let targets = dict["windows"] as? [[String: Any]],
                   let pair = WindowPairController(client: self.webRtc, targets: targets) else {
-                reply.reject("请选择同一次连接里的两个窗口")
-                return
+                throw NSError(domain: "openuu", code: 1, userInfo: [NSLocalizedDescriptionKey: "请选择同一次连接里的两个窗口"])
             }
             guard self.webRtc.supportsWindowPair else {
-                reply.reject("未协商双路视频，请更新被控 Mac 后重新连接")
-                return
+                throw NSError(domain: "openuu", code: 1, userInfo: [
+                    NSLocalizedDescriptionKey: "那台 Mac 上的 OpenUU 版本太旧，不能并排打开。更新后再试。",
+                ])
             }
             self.imeField.cancelInput()
             self.windowPair = pair
-            pair.onFinish = { [weak self] in self?.windowPair = nil }
-            pair.open(from: self) { error in
-                if let error { reply.reject(error) } else { reply.resolve(["ok": true]) }
+            pair.onFinish = { [weak self] in
+                self?.windowPair = nil
+                self?.app.send("windowPairClosed")
             }
+            let error = await withCheckedContinuation { opened in pair.open(from: self) { opened.resume(returning: $0) } }
+            if let error { throw NSError(domain: "openuu", code: 1, userInfo: [NSLocalizedDescriptionKey: error]) }
+            return ["ok": true]
         }
 
         app.handle("openuu.sendControl") { [weak self] data, reply in
@@ -1049,7 +1085,8 @@ public final class MainViewController: UIViewController {
                 return
             }
             if ["switch_window", "restore_physical_display", "launch_app"].contains(dict["type"] as? String ?? "") {
-                self.imeField.cancelInput()
+                // The keyboard on screen makes room for the new window. A real one is not in the way.
+                if GCKeyboard.coalesced == nil { self.imeField.cancelInput() } else { self.imeField.startOver() }
             }
             guard self.webRtc.sendControl(dict) else {
                 reply.reject("控制连接不可用")
@@ -1078,6 +1115,11 @@ public final class MainViewController: UIViewController {
                 self?.imeField.cancelInput()
             }
             reply.resolve(["focused": self?.imeField.isFirstResponder == true])
+        }
+
+        app.handle("openuu.placeIme") { [weak self] data, _ in
+            guard let self, let point = data as? [String: Any], let x = point["x"] as? Double, let y = point["y"] as? Double else { return }
+            self.imeField.move(to: CGPoint(x: x, y: y))
         }
     }
 
@@ -1807,7 +1849,7 @@ extension MainViewController: WebRtcClientDelegate {
     public func webRtcClient(_ client: WebRtcClient, didUpdateStatus json: [String: Any]) {
         if let phase = json["phase"] as? String, ["failed", "ended", "switching_relay"].contains(phase) {
             resignRemoteInput()
-            windowPair?.finish(error: "连接已变更，请重新打开双窗")
+            windowPair?.finish(error: "连接断过一次，请重新并排打开")
         }
         app.send("sessionStatus", json)
     }

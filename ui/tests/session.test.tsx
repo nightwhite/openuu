@@ -1,0 +1,639 @@
+import { expect, open, test } from "nsh/test";
+
+const mac = {
+  hostId: "mac-home", hostName: "书房 Mac mini", hostPubkeyB64: "TEST_PUBLIC_KEY",
+  fingerprint: "AA-BB-CC", signalUrl: "wss://192.0.2.8:9443/ws", deviceId: "controller-1",
+};
+const settings = { serverUrl: "https://192.0.2.8:9443", configured: true, hosts: [mac], sharing: false, online: false };
+const picture = "label:远程画面";
+const leave = "role:button[断开]";
+const editor = { window_id: 7, pid: 70, app_name: "编辑器", title: "文稿", is_on_virtual_display: false };
+const own = { window_id: 5, pid: 50, app_name: "OpenUU", title: "", is_on_virtual_display: false };
+const devices = {
+  ios: { width: 393, height: 852, scale: 3, safeArea: { top: 59, bottom: 34 } },
+  ipad_os: { width: 1024, height: 768, scale: 2, safeArea: { top: 24, bottom: 20 } },
+};
+type App = Awaited<ReturnType<typeof open>>;
+type Finger = { type: "down" | "move" | "up" | "pause"; target?: string; position?: { x: number; y: number }; duration?: number };
+
+/** From the home screen into a session with the paired Mac, as a person does: one tap. */
+async function connect(platform: keyof typeof devices, options: { prefs?: unknown; clipboard?: string; ready?: boolean; pair?: () => unknown; sendControl?: (data: any) => unknown } = {}) {
+  const { width, height, scale, safeArea } = devices[platform];
+  const sent: any[] = [];
+  const sessions: any[] = [];
+  const app = await open("../App.tsx", {
+    width, height, safeArea, clock: {}, clipboard: options.clipboard,
+    storage: options.prefs ? { "openuu.prefs": JSON.stringify(options.prefs) } : {},
+    host: {
+      params: { platform, widthPt: width, heightPt: height, scale },
+      handlers: {
+        "openuu.account.loadLocalState": { signedIn: false, state: null },
+        "openuu.serviceSettings": settings,
+        "openuu.pairedHostStatus": "online",
+        "openuu.attachSession": (data: any) => { sessions.push(data); return { ok: true }; },
+        "openuu.sendControl": options.sendControl ?? ((data: any) => { sent.push(data); return { ok: true }; }),
+        "openuu.sendPointer": (data: any) => { sent.push(data); return { ok: true }; },
+        "openuu.focusIme": (data: any) => { sent.push({ type: "keyboard", on: data.focused }); return { focused: data.focused }; },
+        "openuu.placeIme": (data: any) => { sent.push({ type: "place", ...data }); },
+        "openuu.openWindowPair": options.pair ?? { ok: true },
+        "openuu.disconnectSession": { ok: true },
+      },
+    },
+  });
+  await app.waitFor(mac.hostName);
+  await app.press(mac.hostName);
+  await app.waitFor(leave);
+  /** The native view shows its first picture of this size. */
+  const show = (width: number, height: number) => app.host.send("videoSize", { streamId: sessions.at(-1).streamId, width, height });
+  const phase = (phase: string, more: Record<string, unknown> = {}) => app.host.send("sessionStatus", { phase, path: "direct", rttMs: 8, fps: 60, ...more });
+  if (options.ready ?? true) {
+    await phase("connected");
+    await app.host.send("windows", [editor]);
+    await app.host.send("windows", [{ ...editor, is_on_virtual_display: true }]);
+    const room = app.layout(picture)!;
+    await show(room.width * 2, room.height * 2);
+    await app.waitFor("可以操作");
+    sent.length = 0;
+  }
+  /** Moves the fingers and lets what they caused arrive. */
+  const touch = async (fingers: Parameters<App["touch"]>[0]) => {
+    await app.touch(fingers);
+    await app.wait(32);
+  };
+  return { app, sent, sessions, show, phase, touch };
+}
+
+const finger = (id: number, ...actions: Finger[]) => ({ id, actions: actions.map((a) => a.type === "down" ? { target: picture, ...a } : a) });
+const tap = (x: number, y: number) => [finger(1, { type: "down", position: { x, y } }, { type: "up" })];
+const buttons = (sent: any[]) => sent.filter((m) => m.type === "mouse_button").map((m) => `${m.button} ${m.action}`);
+const lastPoint = (sent: any[]) => sent.filter((m) => m.type === "mouse_move" || m.type === "mouse_button").at(-1);
+const near = (value: number, wanted: number) => expect(Math.abs(value - wanted)).toBeLessThan(0.01);
+
+test("a session shows what it waits for and takes no input before the first picture", async () => {
+  const { app, sent, sessions, show, phase, touch } = await connect("ios", { ready: false });
+  expect(app.shows("role:button[取消]")).toBe(true);
+  expect(app.count("正在连接…")).toBe(2);
+  await phase("switching_relay");
+  await app.waitFor("正在改走中转…");
+
+  // The control channel is open, yet there is nothing to see or press.
+  await phase("connected");
+  await app.waitFor("正在等画面…");
+  expect(app.shows("可以操作")).toBe(false);
+  for (const label of ["窗口", "键盘"]) expect(app.enabled(`role:button[${label}]`)).toBe(false);
+  await touch(tap(100, 100));
+  expect(buttons(sent)).toEqual([]);
+
+  // Only the picture of this session counts.
+  await app.host.send("videoSize", { streamId: "stream-of-another-session", width: 100, height: 100 });
+  expect(app.shows("正在等画面…")).toBe(true);
+  expect(sessions.length).toBe(1);
+  await show(786, 1422);
+  await app.waitFor("可以操作");
+  expect(app.shows("直连 8 ms")).toBe(true);
+  expect(app.shows("role:button[取消]")).toBe(false);
+  await touch(tap(100, 100));
+  expect(buttons(sent)).toEqual(["left down", "left up"]);
+});
+
+test("a locked Mac can only be watched, and works again once it is unlocked", async () => {
+  const { app, sent, touch } = await connect("ipad_os");
+  await app.host.send("remoteControl", { type: "session_locked", locked: true });
+  await app.waitFor("只能看");
+  expect(app.shows("text:/对方锁屏了，现在只能看/")).toBe(true);
+  expect(app.enabled("role:button[键盘]")).toBe(false);
+  await touch(tap(200, 200));
+  await touch([finger(1, { type: "down", position: { x: 200, y: 200 } }, { type: "move", position: { x: 200, y: 300 } }, { type: "up" })]);
+  await app.clock!.runFor(600);
+  expect(sent).toEqual([]);
+
+  await app.host.send("remoteControl", { type: "session_locked", locked: false });
+  await app.waitFor("可以操作");
+  await touch(tap(200, 200));
+  expect(buttons(sent)).toEqual(["left down", "left up"]);
+});
+
+test("each way a session ends says what to do next, and only offers a retry that can work", async () => {
+  const { app, sessions, phase } = await connect("ios");
+  const endings: Array<[reason: string, advice: string, retry: boolean]> = [
+    ["请先在远端 Mac 上解锁，再重新连接", "text:/锁着屏.*解锁/", true],
+    ["目标电脑已暂停远程共享", "text:/关掉了共享/", true],
+    ["请在远端 Mac 开启屏幕录制和辅助功能", "text:/还没给够系统权限/", true],
+    ["另一台已配对设备接管了会话", "text:/另一台设备正在控制那台 Mac/", true],
+    ["远端 Mac 已离线，请确认已开启共享", "text:/没有回应/", true],
+    ["信令连接失败，请检查服务设置和网络", "text:/连不上服务器/", true],
+    ["当前网络无法直连，服务器未配置中继", "text:/同一个 Wi-Fi/", true],
+    ["控制通道已关闭，请重新连接", "text:/连接断了/", true],
+    ["设备认证失败，请检查网络和设备授权", "text:/拒绝了连接.*重新添加/", true],
+    ["设备授权已撤销，请重新授权", "text:/不再允许这台设备/", false],
+    ["服务密钥无效，请重新配置", "text:/更改服务器/", false],
+    ["目标电脑身份验证失败，请重新确认设备授权", "text:/为了安全没有连接/", false],
+    ["服务、设备或 Mac 身份与配对记录不符，已停止连接", "text:/为了安全没有连接/", false],
+  ];
+  for (const [reason, advice, retry] of endings) {
+    await phase("failed", { reason });
+    await app.waitFor(advice);
+    expect(app.shows(`和「${mac.hostName}」断开了`)).toBe(true);
+    expect(app.shows("role:button[重新连接]")).toBe(retry);
+    expect(app.shows("role:button[返回首页]")).toBe(true);
+  }
+  // A reason nobody has words for yet is shown as it came.
+  await phase("failed", { reason: "一种新的原因" });
+  await app.waitFor("一种新的原因");
+  await app.press("重新连接");
+  await app.waitFor("role:button[取消]");
+  expect(sessions.length).toBe(2);
+  await app.press("取消");
+  await app.waitFor("可以控制的 Mac");
+});
+
+test("a phone opens the window in front by itself, with larger text, and never OpenUU's own", async () => {
+  const { app, sent, show, phase } = await connect("ios", { ready: false });
+  await phase("connected");
+  await show(786, 1422);
+  await app.host.send("windows", [own, editor, { ...editor, window_id: 8, app_name: "终端" }]);
+  await app.waitFor("正在打开「编辑器」…");
+  expect(sent.filter((m) => m.type === "switch_window")).toEqual([{ type: "switch_window", window_id: 7, font_delta: 2 }]);
+  await app.host.send("windows", [{ ...editor, is_on_virtual_display: true }, own]);
+  expect(app.shows("正在打开「编辑器」…")).toBe(false);
+  // Later lists change nothing on their own.
+  await app.host.send("windows", [{ ...editor, window_id: 9, app_name: "访达" }, { ...editor, is_on_virtual_display: true }]);
+  expect(sent.filter((m) => m.type === "switch_window").length).toBe(1);
+
+  // Coming back returns to that window. Its text is large already.
+  await phase("failed", { reason: "连接已中断，请重新连接" });
+  await app.press("重新连接");
+  await phase("connected");
+  await app.host.send("windows", [{ ...editor, window_id: 9, app_name: "访达" }, { ...editor, is_on_virtual_display: true }]);
+  expect(sent.filter((m) => m.type === "switch_window").at(-1)).toEqual({ type: "switch_window", window_id: 7, font_delta: 0 });
+});
+
+test("the window this Mac showed last is remembered after the app itself has restarted", async () => {
+  const first = await connect("ios", { ready: false, prefs: { macs: {}, keyBar: true } });
+  await first.phase("connected");
+  await first.show(786, 1422);
+  await first.app.waitFor("可以操作");
+  await first.app.host.send("windows", [editor, { ...editor, window_id: 8, app_name: "终端" }]);
+  await first.app.press("role:button[窗口]");
+  await first.app.waitFor("终端");
+  await first.app.press("label:终端");
+  await first.app.host.send("windows", [{ ...editor, window_id: 8, is_on_virtual_display: true }, editor]);
+  const saved = JSON.parse(first.app.storage()["openuu.prefs"]);
+  expect(saved.macs["mac-home"].window).toBe(8);
+  expect(saved.keyBar).toBe(true);
+
+  const reopened = await connect("ios", { ready: false, prefs: saved });
+  await reopened.phase("connected");
+  await reopened.app.host.send("windows", [editor, { ...editor, window_id: 8, app_name: "终端" }]);
+  expect(reopened.sent.filter((m) => m.type === "switch_window")[0]).toEqual({ type: "switch_window", window_id: 8, font_delta: 2 });
+});
+
+test("without a window to open the whole desktop shows, and that choice is remembered", async () => {
+  const whole = (sent: any[]) => sent.filter((m) => m.type === "restore_physical_display").length;
+  const empty = await connect("ipad_os", { ready: false });
+  await empty.phase("connected");
+  await empty.app.host.send("windows", [own]);
+  expect(whole(empty.sent)).toBe(1);
+  expect(empty.sent.some((m) => m.type === "switch_window")).toBe(false);
+
+  // The window never arrives: an empty screen would look broken.
+  const stuck = await connect("ipad_os", { ready: false });
+  await stuck.phase("connected");
+  await stuck.show(1600, 1000);
+  await stuck.app.host.send("windows", [editor]);
+  expect(stuck.sent.filter((m) => m.type === "switch_window")).toEqual([{ type: "switch_window", window_id: 7, font_delta: 0 }]);
+  await stuck.app.clock!.runFor(7_000);
+  expect(whole(stuck.sent)).toBe(1);
+  expect(stuck.app.shows("没能单独打开窗口，先显示整个桌面")).toBe(true);
+
+  // Asked for once, the desktop is where the next session starts.
+  await stuck.app.press("role:button[窗口]");
+  await stuck.app.waitFor("label:整个桌面");
+  await stuck.app.press("label:整个桌面");
+  const prefs = JSON.parse(stuck.app.storage()["openuu.prefs"]);
+  expect(prefs.macs["mac-home"].desktop).toBe(true);
+  const again = await connect("ipad_os", { ready: false, prefs });
+  await again.phase("connected");
+  await again.app.host.send("windows", [editor]);
+  expect(whole(again.sent)).toBe(1);
+  expect(again.sent.some((m) => m.type === "switch_window")).toBe(false);
+});
+
+test("on an iPad a finger points at the picture itself, also between black bars", async () => {
+  const { app, sent, show, touch } = await connect("ipad_os");
+  const room = app.layout(picture)!;
+  // Twice as wide as the room is high: bars above and below.
+  await show(room.width * 2, room.width);
+  const top = (room.height - room.width / 2) / 2;
+  await touch(tap(room.width / 4, top + room.width / 8));
+  expect(buttons(sent)).toEqual(["left down", "left up"]);
+  near(lastPoint(sent).x, 0.25);
+  near(lastPoint(sent).y, 0.25);
+  await touch(tap(room.width / 2, 2));
+  near(lastPoint(sent).y, 0);
+
+  // Two quick taps land on the same spot, so the Mac sees a double click.
+  await app.clock!.runFor(1_000);
+  sent.length = 0;
+  await touch(tap(300, 300));
+  await touch(tap(310, 306));
+  const downs = sent.filter((m) => m.type === "mouse_button" && m.action === "down");
+  expect(downs.length).toBe(2);
+  expect(downs[0].x).toBe(downs[1].x);
+  expect(downs[0].y).toBe(downs[1].y);
+});
+
+test("on an iPad one finger scrolls, a hold is the right button, and a hold that moves drags", async () => {
+  const { app, sent, touch } = await connect("ipad_os");
+  await touch([finger(1, { type: "down", position: { x: 400, y: 400 } }, { type: "move", position: { x: 400, y: 420 } },
+    { type: "move", position: { x: 400, y: 450 } }, { type: "pause", duration: 200 }, { type: "up" })]);
+  expect(buttons(sent)).toEqual([]);
+  const wheel = sent.filter((m) => m.type === "wheel");
+  // The picture has two pixels per Mac point here, so the content follows the finger one to one, from 400 all the way to 450.
+  near(wheel.reduce((sum, m) => sum + m.dy, 0), 50);
+  await app.clock!.runFor(500);
+  expect(sent.filter((m) => m.type === "wheel").length).toBe(wheel.length);
+
+  sent.length = 0;
+  await touch([finger(1, { type: "down", position: { x: 400, y: 400 } }, { type: "pause", duration: 600 }, { type: "up" })]);
+  expect(buttons(sent)).toEqual(["right down", "right up"]);
+
+  sent.length = 0;
+  await touch([finger(1, { type: "down", position: { x: 400, y: 400 } }, { type: "pause", duration: 600 },
+    { type: "move", position: { x: 440, y: 400 } }, { type: "move", position: { x: 500, y: 460 } }, { type: "up" })]);
+  expect(buttons(sent)).toEqual(["left down", "left up"]);
+  expect(sent.some((m) => m.type === "wheel")).toBe(false);
+
+  // The session ends in the middle of a drag: the button must not stay down on the Mac.
+  sent.length = 0;
+  await touch([finger(1, { type: "down", position: { x: 400, y: 400 } }, { type: "pause", duration: 600 }, { type: "move", position: { x: 440, y: 400 } })]);
+  await app.press(leave);
+  await app.waitFor("可以控制的 Mac");
+  expect(buttons(sent)).toEqual(["left down", "left up"]);
+});
+
+test("a swipe that arrives in one move still scrolls on an iPad and moves the pointer on a phone", async () => {
+  const ipad = await connect("ipad_os");
+  await ipad.touch([finger(1, { type: "down", position: { x: 400, y: 400 } }, { type: "pause", duration: 40 }, { type: "move", position: { x: 400, y: 430 } }, { type: "up" })]);
+  expect(ipad.sent.filter((m) => m.type === "wheel").length).toBeGreaterThan(0);
+
+  const phone = await connect("ios");
+  const before = phone.sent.length;
+  await phone.touch([finger(1, { type: "down", position: { x: 100, y: 100 } }, { type: "pause", duration: 40 }, { type: "move", position: { x: 130, y: 100 } }, { type: "up" })]);
+  const points = phone.sent.slice(before).filter((m) => m.type === "mouse_move");
+  expect(points.length).toBeGreaterThan(0);
+  // A 30 point move on a 393 point wide phone is 30 * 1.35 / roomWidth of the picture, never zero.
+  expect(points.at(-1).x - 0.5).toBeGreaterThan(0.03);
+});
+
+test("two fingers scroll or press the right button, whatever one finger does", async () => {
+  for (const platform of ["ios", "ipad_os"] as const) {
+    const { app, sent, touch } = await connect(platform);
+    await touch([
+      finger(1, { type: "down", position: { x: 100, y: 200 } }, { type: "up" }),
+      finger(2, { type: "down", position: { x: 160, y: 200 } }, { type: "up" }),
+    ]);
+    expect(buttons(sent)).toEqual(["right down", "right up"]);
+    sent.length = 0;
+    await touch([
+      finger(1, { type: "down", position: { x: 100, y: 200 } }, { type: "move", position: { x: 100, y: 240 } }, { type: "move", position: { x: 100, y: 260 } }, { type: "pause", duration: 200 }, { type: "up" }),
+      finger(2, { type: "down", position: { x: 160, y: 200 } }, { type: "move", position: { x: 160, y: 240 } }, { type: "move", position: { x: 160, y: 260 } }, { type: "pause", duration: 200 }, { type: "up" }),
+    ]);
+    expect(buttons(sent)).toEqual([]);
+    expect(sent.filter((m) => m.type === "wheel").reduce((sum, m) => sum + m.dy, 0)).toBeGreaterThan(40);
+  }
+});
+
+test("on a phone a finger moves the pointer like a trackpad, until pointing directly is chosen", async () => {
+  const { app, sent, touch } = await connect("ios");
+  const room = app.layout(picture)!;
+  await touch([finger(1, { type: "down", position: { x: 50, y: 50 } }, { type: "move", position: { x: 70, y: 50 } }, { type: "move", position: { x: 90, y: 50 } }, { type: "up" })]);
+  expect(buttons(sent)).toEqual([]);
+  const moved = lastPoint(sent);
+  expect(moved.x).toBeGreaterThan(0.5);
+  near(moved.y, 0.5);
+  expect(app.shows("id:local-pointer")).toBe(true);
+  await app.clock!.runFor(1_500);
+  expect(app.shows("id:local-pointer")).toBe(false);
+  // A tap anywhere clicks where the pointer is.
+  await touch(tap(20, 300));
+  expect(buttons(sent)).toEqual(["left down", "left up"]);
+  expect(lastPoint(sent).x).toBe(moved.x);
+
+  await app.press("role:button[更多]");
+  await app.press("label:直接点");
+  await app.clock!.runFor(600);
+  await touch(tap(room.width / 4, room.height / 2));
+  near(lastPoint(sent).x, 0.25);
+  expect(JSON.parse(app.storage()["openuu.prefs"]).pointer).toBe("direct");
+});
+
+test("the gestures are explained once", async () => {
+  const { app } = await connect("ipad_os");
+  expect(app.shows("text:/轻点是点击，单指滑动是滚动/")).toBe(true);
+  await app.press("知道了");
+  expect(app.shows("text:/轻点是点击/")).toBe(false);
+  const next = await connect("ipad_os", { prefs: JSON.parse(app.storage()["openuu.prefs"]) });
+  expect(next.app.shows("text:/轻点是点击/")).toBe(false);
+});
+
+test("the clipboard goes to the Mac only when asked, and says so", async () => {
+  const { app, sent } = await connect("ipad_os", { clipboard: "一段文字" });
+  await app.press("role:button[更多]");
+  await app.press("label:把剪贴板发给对方");
+  await app.waitFor("已发到对方的剪贴板，在那边粘贴就行");
+  expect(sent.filter((m) => m.text !== undefined).map((m) => m.text)).toEqual(["一段文字"]);
+  await app.clock!.runFor(4_500);
+  expect(app.shows("已发到对方的剪贴板，在那边粘贴就行")).toBe(false);
+
+  const empty = await connect("ipad_os");
+  await empty.app.press("role:button[更多]");
+  await empty.app.press("label:把剪贴板发给对方");
+  await empty.app.waitFor("text:/没有读到文字/");
+  expect(empty.sent.some((m) => m.text !== undefined)).toBe(false);
+});
+
+test("with a real keyboard attached typing just works, except where the text is not for the Mac", async () => {
+  const { app, sent, phase, sessions, show } = await connect("ipad_os", { ready: false });
+  const keyboard = () => sent.filter((m) => m.type === "keyboard").map((m) => m.on);
+  await app.host.send("hardwareKeyboard", { attached: true });
+  await phase("connected");
+  await app.host.send("windows", [editor]);
+  await app.host.send("windows", [{ ...editor, is_on_virtual_display: true }, { ...editor, window_id: 8, app_name: "终端" }]);
+  expect(keyboard()).toEqual([]);
+  await show(1600, 1000);
+  await app.waitFor("可以操作");
+  expect(keyboard()).toEqual([true]);
+
+  // Looking for an app must not type its name into the Mac.
+  await app.press("role:button[窗口]");
+  await app.waitFor("label:搜索应用");
+  expect(keyboard()).toEqual([true, false]);
+  await app.press("label:关闭");
+  await app.clock!.runFor(500);
+  expect(keyboard()).toEqual([true, false, true]);
+
+  // The menu leaves it alone: a real keyboard takes no room.
+  await app.press("role:button[更多]");
+  await app.waitFor("label:把剪贴板发给对方");
+  expect(keyboard()).toEqual([true, false, true]);
+  await app.press("label:播放对方的声音");
+  await app.clock!.runFor(500);
+  expect(keyboard()).toEqual([true, false, true]);
+
+  // Two windows side by side have keyboards of their own.
+  await app.press("role:button[窗口]");
+  await app.press("label:并排打开 终端");
+  await app.clock!.runFor(500);
+  expect(keyboard()).toEqual([true, false, true, false]);
+  await app.host.send("windowPairClosed");
+  expect(keyboard()).toEqual([true, false, true, false, true]);
+
+  // Turned off by hand it stays off, until something else brings the picture back.
+  await app.press("role:button[键盘]");
+  await app.clock!.runFor(500);
+  expect(keyboard().at(-1)).toBe(false);
+  await app.host.send("hardwareKeyboard", { attached: true });
+  expect(keyboard().at(-1)).toBe(false);
+  await app.setLifecycle("inactive");
+  await app.host.send("imeDismissed", { focused: false });
+  await app.setLifecycle("active");
+  expect(keyboard().at(-1)).toBe(true);
+  expect(sessions.length).toBe(1);
+});
+
+test("two windows that cannot open side by side leave the session as it was, and say why", async () => {
+  const tooOld = "那台 Mac 上的 OpenUU 版本太旧，不能并排打开。更新后再试。";
+  let asked = 0;
+  const { app, sent } = await connect("ipad_os", { pair: () => { asked += 1; throw new Error(tooOld); } });
+  const keyboard = () => sent.filter((m) => m.type === "keyboard").map((m) => m.on);
+  await app.host.send("hardwareKeyboard", { attached: true });
+  await app.host.send("windows", [{ ...editor, is_on_virtual_display: true }, { ...editor, window_id: 8, app_name: "终端" }]);
+  for (const times of [1, 2]) {
+    await app.press("role:button[窗口]");
+    await app.press("label:并排打开 终端");
+    await app.waitFor(tooOld);
+    await app.clock!.runFor(500);
+    expect(asked).toBe(times);
+    expect(app.shows("label:搜索应用")).toBe(false);
+    expect(app.shows("可以操作")).toBe(true);
+    expect(keyboard().at(-1)).toBe(true);
+  }
+  await app.clock!.runFor(8_000);
+  expect(app.shows(tooOld)).toBe(false);
+});
+
+test("a pair that does not open gives back the whole desktop the person had chosen", async () => {
+  const failure = "那台 Mac 上的 OpenUU 版本太旧，不能并排打开。更新后再试。";
+  const { app, sent } = await connect("ipad_os", { pair: () => { throw new Error(failure); } });
+  const desktops = () => sent.filter((m) => m.type === "restore_physical_display").length;
+  await app.host.send("windows", [{ ...editor, is_on_virtual_display: true }, { ...editor, window_id: 8, app_name: "终端" }]);
+  await app.press("role:button[窗口]");
+  await app.waitFor("label:整个桌面");
+  await app.press("label:整个桌面");
+  await app.wait(50);
+  expect(desktops()).toBe(1);
+
+  await app.press("role:button[窗口]");
+  await app.waitFor("label:并排打开 终端");
+  await app.press("label:并排打开 终端");
+  await app.waitFor(failure);
+  expect(desktops()).toBe(2);
+  await app.press("role:button[窗口]");
+  await app.waitFor("label:整个桌面");
+  expect(app.accessibility("label:整个桌面")?.selected).toBe(true);
+  await app.press("label:关闭");
+});
+
+test("without a real keyboard the one on screen waits for its button and leaves for the window list", async () => {
+  const { app, sent, touch } = await connect("ios");
+  const keyboard = () => sent.filter((m) => m.type === "keyboard").map((m) => m.on);
+  await app.host.send("hardwareKeyboard", { attached: false });
+  expect(keyboard()).toEqual([]);
+  await app.press("role:button[更多]");
+  await app.press("label:直接点");
+  await app.clock!.runFor(600);
+  const room = app.layout(picture)!;
+  await touch(tap(room.width / 4, 100));
+  await app.press("role:button[键盘]");
+  expect(keyboard()).toEqual([true]);
+  // The input method shows what it composes next to the last click.
+  const place = sent.filter((m) => m.type === "place").at(-1);
+  expect(Math.abs(place.x - (room.x + room.width / 4))).toBeLessThan(1);
+  expect(Math.abs(place.y - (room.y + 100))).toBeLessThan(1);
+  await app.press("role:button[窗口]");
+  await app.waitFor("label:搜索应用");
+  expect(keyboard()).toEqual([true, false]);
+  await app.press("label:关闭");
+  await app.clock!.runFor(500);
+  expect(keyboard()).toEqual([true, false]);
+
+  // The menu needs the room too.
+  await app.press("role:button[键盘]");
+  expect(keyboard()).toEqual([true, false, true]);
+  await app.press("role:button[更多]");
+  await app.waitFor("label:把剪贴板发给对方");
+  expect(keyboard()).toEqual([true, false, true, false]);
+});
+
+test("a mouse on an iPad is the Mac's mouse, though UIKit reports its buttons as fingers too", async () => {
+  const { app, sent, touch } = await connect("ipad_os");
+  const room = app.layout(picture)!;
+  const mouse = async (x: number, y: number, button?: "left" | "right", down?: boolean) => {
+    await app.host.send("pictureMouse", { x, y, ...(button && { button, down }) });
+    await app.wait(32);
+  };
+  const wheel = () => sent.some((m) => m.type === "wheel");
+
+  // It moves the Mac's pointer without a button. The system draws the one here.
+  await mouse(room.width / 4, room.height / 2);
+  near(lastPoint(sent).x, 0.25);
+  near(lastPoint(sent).y, 0.5);
+  expect(buttons(sent)).toEqual([]);
+  expect(app.shows("id:local-pointer")).toBe(false);
+
+  // Pressed and moved it drags. The same movement of a finger would scroll.
+  await mouse(300, 300, "left", true);
+  await touch([finger(1, { type: "down", position: { x: 300, y: 300 } }, { type: "move", position: { x: 340, y: 340 } }, { type: "move", position: { x: 400, y: 400 } }, { type: "up" })]);
+  await mouse(400, 400);
+  near(lastPoint(sent).x, 400 / room.width);
+  expect(buttons(sent)).toEqual(["left down"]);
+  await mouse(400, 400, "left", false);
+  await app.clock!.runFor(600);
+  expect(buttons(sent)).toEqual(["left down", "left up"]);
+
+  // The finger may also be reported first. The other button never clicks with the left one.
+  sent.length = 0;
+  await touch([finger(1, { type: "down", position: { x: 300, y: 300 } })]);
+  await mouse(300, 300, "right", true);
+  await app.clock!.runFor(600);
+  await mouse(300, 300, "right", false);
+  await touch([{ id: 1, actions: [{ type: "up" }] }]);
+  await app.clock!.runFor(600);
+  expect(buttons(sent)).toEqual(["right down", "right up"]);
+  expect(wheel()).toBe(false);
+
+  // A finger works as before afterwards.
+  sent.length = 0;
+  await touch(tap(200, 200));
+  expect(buttons(sent)).toEqual(["left down", "left up"]);
+
+  // Locked in the middle of a press: the button still comes up, and then nothing gets through.
+  sent.length = 0;
+  await mouse(300, 300, "left", true);
+  await app.host.send("remoteControl", { type: "session_locked", locked: true });
+  await mouse(300, 300, "left", false);
+  expect(buttons(sent)).toEqual(["left down", "left up"]);
+  await mouse(300, 300, "left", true);
+  await mouse(300, 300, "left", false);
+  await mouse(500, 500);
+  expect(buttons(sent)).toEqual(["left down", "left up"]);
+  near(lastPoint(sent).x, 300 / room.width);
+});
+
+test("a trackpad or wheel over the picture scrolls it, and glides on when let go", async () => {
+  const { app, sent } = await connect("ipad_os");
+  const down = () => sent.filter((m) => m.type === "wheel").reduce((sum, m) => sum + m.dy, 0);
+  await app.host.send("pictureScroll", { dx: 0, dy: 12 });
+  await app.clock!.runFor(300);
+  near(down(), 12);
+  await app.host.send("pictureScroll", { dx: 0, dy: 4, vx: 0, vy: 1200 });
+  await app.clock!.runFor(1_500);
+  expect(down()).toBeGreaterThan(100);
+  const settled = down();
+  await app.clock!.runFor(1_000);
+  expect(down()).toBe(settled);
+
+  await app.host.send("remoteControl", { type: "session_locked", locked: true });
+  await app.host.send("pictureScroll", { dx: 0, dy: 50 });
+  await app.clock!.runFor(100);
+  expect(down()).toBe(settled);
+});
+
+test("a mouse button press in the middle of a finger drag does not strand the Mac's left button", async () => {
+  const { app, sent, touch } = await connect("ipad_os");
+  await touch([finger(1, { type: "down", position: { x: 400, y: 400 } }, { type: "pause", duration: 500 }, { type: "move", position: { x: 430, y: 400 } })]);
+  expect(buttons(sent)).toEqual(["left down"]);
+  await app.host.send("pictureMouse", { x: 430, y: 400, button: "right", down: true });
+  await touch([finger(1, { type: "up" })]);
+  await app.host.send("pictureMouse", { x: 430, y: 400, button: "right", down: false });
+  expect(buttons(sent)).toEqual(["left down", "left up", "right down", "right up"]);
+});
+
+test("closing a pair opened from the whole desktop returns to that desktop once", async () => {
+  const { app, sent } = await connect("ipad_os");
+  const desktops = () => sent.filter((m) => m.type === "restore_physical_display").length;
+  await app.host.send("windows", [{ ...editor, is_on_virtual_display: true }, { ...editor, window_id: 8, app_name: "终端" }]);
+  await app.press("role:button[窗口]");
+  await app.waitFor("label:整个桌面");
+  await app.press("label:整个桌面");
+  await app.wait(50);
+  await app.press("role:button[窗口]");
+  await app.waitFor("label:并排打开 终端");
+  await app.press("label:并排打开 终端");
+  await app.wait(80);
+  const beforeClose = desktops();
+
+  await app.host.send("windowPairClosed", {});
+  await app.wait(30);
+  expect(desktops()).toBe(beforeClose + 1);
+  await app.host.send("windowPairClosed", {});
+  await app.wait(30);
+  expect(desktops()).toBe(beforeClose + 1);
+  await app.press("role:button[窗口]");
+  await app.waitFor("label:整个桌面");
+  expect(app.accessibility("label:整个桌面")?.selected).toBe(true);
+  await app.press("label:关闭");
+});
+
+test("overlapping left and right mouse buttons each release cleanly in any order", async () => {
+  const { app, sent } = await connect("ipad_os");
+  await app.host.send("pictureMouse", { x: 400, y: 400, button: "left", down: true });
+  await app.host.send("pictureMouse", { x: 400, y: 400, button: "right", down: true });
+  await app.host.send("pictureMouse", { x: 400, y: 400, button: "left", down: false });
+  await app.host.send("pictureMouse", { x: 400, y: 400, button: "right", down: false });
+  expect(buttons(sent)).toEqual(["left down", "right down", "left up", "right up"]);
+});
+
+test("a clipboard send that the wire rejects says it did not arrive", async () => {
+  const { app } = await connect("ipad_os", {
+    clipboard: "一段文字",
+    sendControl: (data: any) => {
+      if (data.type === "clipboard_text") throw new Error("peer closed");
+      return { ok: true };
+    },
+  });
+  await app.press("role:button[更多]");
+  await app.press("label:把剪贴板发给对方");
+  await app.waitFor("没能发到对方的剪贴板，请确认连接正常后再试");
+  expect(app.shows("已发到对方的剪贴板，在那边粘贴就行")).toBe(false);
+});
+
+test("a clipboard send finishing after the session changed never says it arrived", async () => {
+  let current: App;
+  let switched = false;
+  const { app, sessions } = await connect("ipad_os", {
+    clipboard: "一段文字",
+    sendControl: async (data: any) => {
+      if (data.type !== "clipboard_text" || switched) return { ok: true };
+      switched = true;
+      await current.press(leave);
+      await current.waitFor(mac.hostName);
+      await current.press(mac.hostName);
+      await current.waitFor(leave);
+      await current.host.send("sessionStatus", { phase: "connected", path: "direct", rttMs: 8, fps: 60 });
+      await current.host.send("windows", [editor, { ...editor, is_on_virtual_display: true }]);
+      const room = current.layout(picture)!;
+      await current.host.send("videoSize", { streamId: sessions.at(-1).streamId, width: room.width * 2, height: room.height * 2 });
+      await current.host.send("windows", [{ ...editor, is_on_virtual_display: true }]);
+      await current.waitFor("可以操作");
+      return { ok: true };
+    },
+  });
+  current = app;
+  await app.press("role:button[更多]");
+  await app.press("label:把剪贴板发给对方");
+  await app.waitFor("没能发到对方的剪贴板，请确认连接正常后再试");
+  expect(app.shows("已发到对方的剪贴板，在那边粘贴就行")).toBe(false);
+  expect(sessions.length).toBe(2);
+});

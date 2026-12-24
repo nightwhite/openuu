@@ -572,3 +572,89 @@ public enum OpenuuSignalURLMapper {
         return comps.url
     }
 }
+
+/// USB HID usage-page 0x07 virtual-key mapping and repeat policy, pure so `swift test` can exercise it.
+public enum MacHardwareKeys {
+    public static let shift = 1
+    public static let control = 2
+    public static let option = 4
+    public static let command = 8
+    public static let capsLockCode: UInt16 = 0x39
+
+    public static let codes: [UInt16?] = [
+        0x00, 0x0b, 0x08, 0x02, 0x0e, 0x03, 0x05, 0x04, 0x22, 0x26, 0x28, 0x25, 0x2e, // A to M
+        0x2d, 0x1f, 0x23, 0x0c, 0x0f, 0x01, 0x11, 0x20, 0x09, 0x0d, 0x07, 0x10, 0x06, // N to Z
+        0x12, 0x13, 0x14, 0x15, 0x17, 0x16, 0x1a, 0x1c, 0x19, 0x1d, // 1 to 0
+        0x24, 0x35, 0x33, 0x30, 0x31, // Return, Esc, Delete, Tab, Space
+        0x1b, 0x18, 0x21, 0x1e, 0x2a, 0x2a, 0x29, 0x27, 0x32, 0x2b, 0x2f, 0x2c, // - = [ ] \ \ ; ' ` , . /
+        0x39, 0x7a, 0x78, 0x63, 0x76, 0x60, 0x61, 0x62, 0x64, 0x65, 0x6d, 0x67, 0x6f, // Caps Lock, F1 to F12
+        nil, nil, nil, nil, 0x73, 0x74, 0x75, 0x77, 0x79, // Home, Page Up, Forward Delete, End, Page Down
+        0x7c, 0x7b, 0x7d, 0x7e, // Right, Left, Down, Up
+    ]
+
+    public static func code(forUsage usage: Int, modifiers: Int) -> UInt16? {
+        let index = usage - 4
+        guard codes.indices.contains(index), let code = codes[index] else { return nil }
+        if usage == 0x29 || usage == 0x2b || usage == 0x39 { return code }
+        if usage == 0x28 || usage == 0x2a { return modifiers == 0 ? nil : code }
+        if usage > 0x39 { return code }
+        return (modifiers & (command | control)) != 0 ? code : nil
+    }
+
+    public static func shouldRepeat(code: UInt16, modifiers: Int) -> Bool {
+        code != capsLockCode && (modifiers & (command | control)) == 0
+    }
+}
+
+/// Tracks which pointer touches are down and which button each started with, across overlapping presses.
+public struct ButtonPressLedger<Key: Hashable> {
+    private var rights: [Key: Bool] = [:]
+    public init() {}
+    public var isEmpty: Bool { rights.isEmpty }
+    public func right(for key: Key) -> Bool? { rights[key] }
+
+    @discardableResult
+    public mutating func down(_ key: Key, right: Bool) -> Bool {
+        let wasEmpty = rights.isEmpty
+        rights[key] = right
+        return wasEmpty
+    }
+
+    public mutating func release(_ key: Key) -> Bool? {
+        rights.removeValue(forKey: key)
+    }
+
+    public mutating func drainUps() -> [Bool] {
+        let all = Array(rights.values)
+        rights.removeAll()
+        return all
+    }
+}
+
+/// Tracks which hardware key is auto-repeating so ending another key never stops its repeat.
+public struct HardwareRepeatLedger {
+    public private(set) var repeatingHID: Int?
+    public init() {}
+
+    public mutating func began(hid: Int) {
+        repeatingHID = hid
+    }
+
+    public mutating func stop() {
+        repeatingHID = nil
+    }
+
+    @discardableResult
+    public mutating func ended<S: Sequence>(hids: S) -> Bool where S.Element == Int {
+        guard let active = repeatingHID, hids.contains(active) else { return false }
+        repeatingHID = nil
+        return true
+    }
+
+    @discardableResult
+    public mutating func cancelled() -> Bool {
+        guard repeatingHID != nil else { return false }
+        repeatingHID = nil
+        return true
+    }
+}

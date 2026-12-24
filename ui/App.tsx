@@ -1,6 +1,8 @@
-import { mount, Text, View } from "nsh";
+import { mount, View } from "nsh";
 import { Window } from "nsh/desktop";
+import { Notice } from "./src/components/UiPrimitives";
 import { AccountSecurityScreen } from "./src/screens/AccountSecurityScreen";
+import { AllowedDevicesScreen } from "./src/screens/AllowedDevicesScreen";
 import { AuthScreen } from "./src/screens/AuthScreen";
 import { DesktopViewer } from "./src/screens/DesktopViewer";
 import { DevicesScreen } from "./src/screens/DevicesScreen";
@@ -23,7 +25,7 @@ function Root() {
   return (
     <View class="flex-1 bg-background text-foreground" style={{ flex: 1 }}>
       {() => remoteApplicationNotice() ? (
-        <Text style={{ padding: 12, color: "#b91c1c" }}>{remoteApplicationNotice()}</Text>
+        <View style={{ padding: 12 }}><Notice>{remoteApplicationNotice()}</Notice></View>
       ) : null}
       {() => {
         const current = screen();
@@ -31,7 +33,8 @@ function Root() {
         if (current === "account_security") return <AccountSecurityScreen />;
         if (current === "devices") return <DevicesScreen />;
         if (current === "pairing") return <PairingWalletScreen />;
-        if (current === "host" || current === "trusted") return <HostMenuScreen devicesOnly={current === "trusted"} />;
+        if (current === "host") return <HostMenuScreen />;
+        if (current === "trusted") return <AllowedDevicesScreen />;
         if (current === "control") {
           return formFactor() === "desktop" ? <DesktopViewer /> : <MobileHud />;
         }
