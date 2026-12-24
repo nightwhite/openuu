@@ -377,6 +377,9 @@ test("one approval turns sharing on and shows the first code; everything after t
   await app.waitFor("显示授权码");
   expect(app.shows("0000 1111")).toBe(false);
 
+  const keepsRunning = "关掉窗口后，其他设备仍能连接。关闭共享后，后台程序会一起退出。";
+  expect(app.shows(keepsRunning)).toBe(true);
+
   await app.press("设置");
   expect(app.enabled("role:button[更改服务器]")).toBe(false);
   await app.press("查看服务密钥");
@@ -386,11 +389,19 @@ test("one approval turns sharing on and shows the first code; everything after t
   await app.press(sharing);
   await app.waitFor("text:/只用它控制别的 Mac，不用打开/");
   expect(shared(app)).toBe(false);
+  expect(app.shows(keepsRunning)).toBe(false);
   expect(app.shows("显示授权码")).toBe(false);
   const stopped = reads;
   await skip(app, 5000);
   expect(reads).toBe(stopped);
   expect(actions.at(-1)).toBe("disable");
+  // The list opens without the background service, which ended with sharing.
+  devices = [{ device_id: "dev-2", name: "另一台 iPad", platform: "ipad_os", revoked: false }];
+  await app.press("允许控制这台 Mac 的设备");
+  await app.waitFor("另一台 iPad");
+  expect(shared(app)).toBe(false);
+  await app.press("返回");
+  await app.waitFor("text:/只用它控制别的 Mac，不用打开/");
 });
 
 for (const change of ["locked", "late", "paired"]) {

@@ -243,31 +243,36 @@ export function SharingCard(props: { service: Service; onManage: () => void }) {
         </If>
 
         <If when={state() === "ready"}>
-          <If when={showing()} else={
-            <View style={{ gap: 14 }}>
-              <Text class="text-muted-foreground" style={muted}>配对过的设备点这台 Mac 的名字就能连，不用再输授权码。</Text>
-              <Button variant="outline" disabled={busy() || now().publishing} onPress={() => showCode()}>
-                {props.service.pending() === "code" ? "正在准备授权码…" : "显示授权码"}
-              </Button>
-            </View>
-          }>
-            <If when={!now().publishing && now().code} else={<Text class="text-muted-foreground" style={muted}>正在准备授权码…</Text>}>
-              <CodePanel code={now().code ?? ""} expiresAt={now().expiresAt ?? 0} onExpire={() => showing.set(false)} />
-              <Button variant="outline" disabled={busy()} onPress={() => showing.set(false)}>收起授权码</Button>
+          <View style={{ gap: 14 }}>
+            <Text class="text-muted-foreground" style={muted}>关掉窗口后，其他设备仍能连接。关闭共享后，后台程序会一起退出。</Text>
+            <If when={showing()} else={
+              <View style={{ gap: 14 }}>
+                <Text class="text-muted-foreground" style={muted}>配对过的设备点这台 Mac 的名字就能连，不用再输授权码。</Text>
+                <Button variant="outline" disabled={busy() || now().publishing} onPress={() => showCode()}>
+                  {props.service.pending() === "code" ? "正在准备授权码…" : "显示授权码"}
+                </Button>
+              </View>
+            }>
+              <If when={!now().publishing && now().code} else={<Text class="text-muted-foreground" style={muted}>正在准备授权码…</Text>}>
+                <CodePanel code={now().code ?? ""} expiresAt={now().expiresAt ?? 0} onExpire={() => showing.set(false)} />
+                <Button variant="outline" disabled={busy()} onPress={() => showing.set(false)}>收起授权码</Button>
+              </If>
             </If>
-          </If>
+          </View>
         </If>
 
         <If when={error()}>{(text) => <Notice>{text()}</Notice>}</If>
 
-        <If when={now().sharing}>
-          <Pressable disabled={busy()} onPress={props.onManage}
-            class="flex-row items-center gap-3 rounded-b-(--radius-container) border-t border-border px-4 hover:bg-hover focus-visible:bg-hover active:bg-track"
-            style={{ minHeight: 48, marginHorizontal: -16, marginBottom: -16 }}>
+        {/* Trusted devices can be listed and removed also while sharing is off: they are read from this Mac's own records. */}
+        <Pressable disabled={busy()} onPress={props.onManage}
+          class="flex-row items-center gap-3 rounded-b-(--radius-container) border-t border-border px-4 hover:bg-hover focus-visible:bg-hover active:bg-track"
+          style={{ minHeight: 48, marginHorizontal: -16, marginBottom: -16 }}>
+          {/* One view: a base button loses its other children when one of them comes or goes. */}
+          <View class="flex-row items-center gap-3" style={{ flex: 1, minWidth: 0 }}>
             <Text class="text-foreground" style={{ flex: 1, minWidth: 0, fontSize: 15 }}>允许控制这台 Mac 的设备</Text>
             <Icon icon={ChevronRight} size={18} class="tint-muted-foreground" />
-          </Pressable>
-        </If>
+          </View>
+        </Pressable>
       </View>
     </Card>
   );

@@ -16,6 +16,9 @@ struct MockBridge {
     permission_checks: std::sync::atomic::AtomicUsize,
     desktop_active: Mutex<Option<bool>>,
     calls: Mutex<Vec<String>>,
+    pointer: Mutex<bool>,
+    /// Whether each start of the desktop picture included the pointer.
+    captured_pointer: Mutex<Vec<bool>>,
     windows: Mutex<Vec<WindowSnapshot>>,
     virtual_rect: Mutex<DisplayRect>,
     minimum_window_size: Mutex<(f64, f64)>,
@@ -38,6 +41,8 @@ impl MockBridge {
             permission_checks: Default::default(),
             desktop_active: Mutex::new(None),
             calls: Mutex::new(Vec::new()),
+            pointer: Mutex::new(true),
+            captured_pointer: Mutex::default(),
             windows: Mutex::new(vec![WindowSnapshot {
                 window_id: 101,
                 pid: 500,
@@ -77,6 +82,13 @@ impl MockBridge {
 
     fn log(&self, entry: impl Into<String>) {
         self.calls.lock().unwrap().push(entry.into());
+    }
+}
+
+impl MockBridge {
+    fn capture_pointer(&self) {
+        let visible = *self.pointer.lock().unwrap();
+        self.captured_pointer.lock().unwrap().push(visible);
     }
 }
 
@@ -296,6 +308,12 @@ impl SystemBridge for MockBridge {
 
     fn start_media(&self, display_id: u32, width: u32, height: u32) -> Result<(), DaemonError> {
         self.log(format!("start_media:{display_id}:{width}x{height}"));
+        self.capture_pointer();
+        Ok(())
+    }
+
+    fn show_pointer(&self, visible: bool) -> Result<(), DaemonError> {
+        *self.pointer.lock().unwrap() = visible;
         Ok(())
     }
 
@@ -306,6 +324,7 @@ impl SystemBridge for MockBridge {
         height: u32,
     ) -> Result<(), DaemonError> {
         self.log(format!("reconfigure_media:{display_id}:{width}x{height}"));
+        self.capture_pointer();
         Ok(())
     }
 
@@ -606,6 +625,39 @@ fn authenticated_takeover_keeps_virtual_display_and_clears_old_input() {
             .iter()
             .any(|c| c.contains("pressed: false"))
     );
+}
+
+#[test]
+fn only_a_mac_controller_gets_a_picture_without_the_pointer() {
+    for virtual_display in [false, true] {
+        let bridge = Arc::new(MockBridge::new(BridgePermissions {
+            screen_recording: true,
+            accessibility: true,
+            screen_locked: false,
+        }));
+        let store = LedgerStore::open_in_memory().unwrap();
+        let mut daemon = HostDaemon::new(store, HostIdentity::generate(), bridge.clone());
+        for (device, platform) in [
+            ("mac", DevicePlatform::MacOs),
+            ("ipad", DevicePlatform::IpadOs),
+            ("mac", DevicePlatform::MacOs),
+            ("phone", DevicePlatform::Ios),
+        ] {
+            let viewport = ViewportSpec {
+                width: 2388,
+                height: 1668,
+                scale: 2.0,
+                orientation: Orientation::Landscape,
+                virtual_display,
+            };
+            daemon
+                .handle_handshake(device.into(), platform, viewport, 1_000, true)
+                .unwrap();
+            daemon.session.on_ice_state(false, 1_100, true, false, true);
+        }
+        let pictures = bridge.captured_pointer.lock().unwrap().clone();
+        assert_eq!(pictures, [false, true, false, true], "{virtual_display}");
+    }
 }
 
 #[test]

@@ -631,6 +631,8 @@ public final class MediaBridge: NSObject, SCStreamOutput, SCStreamDelegate, @unc
     /// before start() — the benchmark harness uses small values to exercise
     /// the mechanism on machines whose screens never go fully idle.
     public var idleRefeedIntervalNs: UInt64 = 1_000_000_000
+    /// Whether desktop pictures include the pointer. Takes effect at the next start or reconfigure.
+    var showsPointer = true
     /// Capture+encode frame-rate target. Configurable for the benchmark.
     public private(set) var targetFPS: Int32 = 60
 
@@ -877,7 +879,7 @@ public final class MediaBridge: NSObject, SCStreamOutput, SCStreamDelegate, @unc
         if let active = detachStream() { try? await active.stopCapture() }
     }
 
-    private func makeStreamConfig(width: Int, height: Int, fps: Int32) -> SCStreamConfiguration {
+    func makeStreamConfig(width: Int, height: Int, fps: Int32) -> SCStreamConfiguration {
         let config = SCStreamConfiguration()
         config.width = max(2, (width / 2) * 2)
         config.height = max(2, (height / 2) * 2)
@@ -889,7 +891,7 @@ public final class MediaBridge: NSObject, SCStreamOutput, SCStreamDelegate, @unc
         // beats against WindowServer's delivery clock and suppresses frames
         // that arrive marginally early (Sunshine sc_capture.mm:269-272).
         config.minimumFrameInterval = CMTime(value: 9, timescale: fps * 10)
-        config.showsCursor = true
+        config.showsCursor = showsPointer
         config.capturesAudio = true
         config.sampleRate = 48_000
         config.channelCount = 2

@@ -48,13 +48,17 @@ import Testing
     let plist = LaunchAgentPlistBuilder.render(
         label: "dev.openuu.hostd",
         hostdExecutablePath: "/Applications/openuu.app/Contents/MacOS/openuu-hostd",
-        dataDirPath: "/Users/test/Library/Application Support/openuu",
+        dataDirPath: "/Users/example/Library/Application Support/openuu",
         installedFile: "42 1700000000"
     )
     #expect((try? PropertyListSerialization.propertyList(from: Data(plist.utf8), format: nil)) is [String: Any])
     #expect(plist.contains("dev.openuu.hostd"))
     #expect(plist.contains("<key>KeepAlive</key><true/>"))
     #expect(plist.contains("openuu-hostd"))
+    // Without this macOS throttles the service, and remote input lags on a busy Mac.
+    #expect(plist.contains("<key>ProcessType</key><string>Interactive</string>"))
+    // Sharing off removes the agent, so nothing would put back the windows a killed service left.
+    #expect(plist.contains("<key>ExitTimeOut</key><integer>20</integer>"))
 }
 
 @Test func annexBNaluParserExtractsSpsPpsAndSliceUnits() {
@@ -92,14 +96,15 @@ import Testing
     }
     let manager = LaunchAgentManager(), agent = root.appendingPathComponent("agent.plist")
     let first = try app("Applications", "old")
-    // Without a service there is nothing to replace.
-    #expect(!manager.isOutdated(bundle: first, plistURL: agent))
+    // Without a service there is nothing to replace, unless sharing is on and needs one.
+    #expect(!manager.isOutdated(sharing: false, bundle: first, plistURL: agent))
+    #expect(manager.isOutdated(sharing: true, bundle: first, plistURL: agent))
     try manager.render(bundle: first).write(to: agent, atomically: true, encoding: .utf8)
-    #expect(!manager.isOutdated(bundle: first, plistURL: agent))
+    #expect(!manager.isOutdated(sharing: true, bundle: first, plistURL: agent))
     // Same path, same version and same date, but the service still runs from the removed file.
     try files.removeItem(at: first.bundleURL)
-    #expect(manager.isOutdated(bundle: try app("Applications", "old"), plistURL: agent))
-    #expect(manager.isOutdated(bundle: try app("Elsewhere", "old"), plistURL: agent))
+    #expect(manager.isOutdated(sharing: true, bundle: try app("Applications", "old"), plistURL: agent))
+    #expect(manager.isOutdated(sharing: true, bundle: try app("Elsewhere", "old"), plistURL: agent))
 }
 
 @MainActor
@@ -118,12 +123,14 @@ import Testing
     func isMarkedAsDownload(_ url: URL) -> Bool { getxattr(url.path, "com.apple.quarantine", nil, 0, 0, 0) >= 0 }
 
     let download = try app("Downloads", id: "dev.openuu.app", version: "new"), mark = Array("00c3;0;Safari;".utf8)
-    for item in [download, download.appendingPathComponent("Contents/version")] {
+    // An earlier copy that was dragged into Applications carries the mark as well.
+    let dragged = try app("Dragged", id: "dev.openuu.app", version: "old")
+    for item in [download, dragged].flatMap({ [$0, $0.appendingPathComponent("Contents/version")] }) {
         #expect(setxattr(item.path, "com.apple.quarantine", mark, mark.count, 0, 0) == 0)
     }
     let first = base.appendingPathComponent("Empty/OpenUU.app")
     try files.createDirectory(at: first.deletingLastPathComponent(), withIntermediateDirectories: true)
-    for target in [first, try app("Applications", id: "dev.openuu.app", version: "old")] {
+    for target in [first, try app("Applications", id: "dev.openuu.app", version: "old"), dragged] {
         try AppInstaller.install(download, to: target)
         #expect(try version(target) == "new")
         #expect(!isMarkedAsDownload(target) && !isMarkedAsDownload(target.appendingPathComponent("Contents/version")))
@@ -140,6 +147,15 @@ import Testing
     }
     #expect(!AppInstaller.isInstalled(try app("Other", id: "com.example.openuu", version: "other", build: "20270101.0000"), sameOrNewerThan: download))
     #expect(!AppInstaller.isInstalled(base.appendingPathComponent("Missing/OpenUU.app"), sameOrNewerThan: download))
+    // An older copy next to the installed one, or one downloaded again, leads to the installed one.
+    for (i, a) in builds.enumerated() { #expect(AppInstaller.installedInstead(of: a, shared: builds[2]) == (i < 2 ? builds[2] : nil)) }
+    // Unpacked right in Applications: the same build has to be installed over itself, once.
+    let unpacked = builds[2]
+    #expect(setxattr(unpacked.path, "com.apple.quarantine", mark, mark.count, 0, 0) == 0)
+    #expect(!AppInstaller.isInstalled(unpacked, sameOrNewerThan: unpacked))
+    #expect(AppInstaller.isInstalled(unpacked, sameOrNewerThan: builds[1]))
+    try AppInstaller.install(unpacked, to: unpacked)
+    #expect(try version(unpacked) == "20261224.1130" && AppInstaller.isInstalled(unpacked, sameOrNewerThan: unpacked))
 
     #expect(AppInstaller.isInstalled(URL(fileURLWithPath: "/Applications/OpenUU.app")))
     #expect(AppInstaller.isInstalled(files.homeDirectoryForCurrentUser.appendingPathComponent("Applications/OpenUU.app")))
@@ -171,6 +187,13 @@ import Testing
     #expect(opened.urls == ["x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility"])
     #expect(try String(contentsOf: calls, encoding: .utf8).split(separator: "\n").suffix(2) == ["--request-permission screen", "--request-permission accessibility"])
     #expect(!HostPrivacy.open(screenCapture: true, bridge: folder.appendingPathComponent("missing")) { _ in })
+    // The second request cannot start any more, but its press was accepted, so its pane still opens.
+    let late = Opened()
+    for (screen, program) in [(true, bridge), (false, folder.appendingPathComponent("missing"))] {
+        #expect(HostPrivacy.open(screenCapture: screen, bridge: program) { late.urls.append($0.absoluteString) })
+    }
+    for _ in 0..<60 where late.urls.isEmpty { try await Task.sleep(for: .milliseconds(50)) }
+    #expect(late.urls == ["x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility"])
 }
 
 @MainActor

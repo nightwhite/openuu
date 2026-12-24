@@ -367,14 +367,12 @@ impl HostControl {
 
     /// Lists paired devices authorized to control this Mac.
     pub async fn list_trusted_devices() -> Result<String, String> {
-        host_ipc::call_hostd(json!({ "op": "list_trusted_devices" }))
+        service::trusted_devices(&host_ipc::default_data_dir())
     }
 
     /// Revokes access for a previously paired device by ID.
     pub async fn revoke_device(device_id: String) -> Result<bool, String> {
-        let raw = host_ipc::call_hostd(json!({ "op": "revoke_device", "device_id": device_id }))?;
-        let val: serde_json::Value = serde_json::from_str(&raw).map_err(|e| e.to_string())?;
-        Ok(val.get("ok").and_then(|b| b.as_bool()).unwrap_or(false))
+        service::revoke_device(&host_ipc::default_data_dir(), &device_id)
     }
 
     /// Installs and starts the detached macOS host daemon LaunchAgent.
@@ -728,7 +726,7 @@ impl OpenuuAccount {
         let dir = host_ipc::default_data_dir();
         // The window reads this at every start, with or without an account.
         #[cfg(target_os = "macos")]
-        service::replace_old_host(&dir);
+        service::update_host(&dir);
         account_client::AccountClient::new(dir).load_local_state()
     }
 

@@ -1,5 +1,6 @@
 //! Admission to a private relay is separate from granting control of a Mac.
 use std::path::Path;
+use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use crate::{client, host_ipc};
@@ -8,7 +9,10 @@ use base64::{
     engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD},
 };
 use openuu_core::auth::PinnedHost;
-use openuu_core::service::{PairedHost, SERVICE_KEY_HEADER, ServiceSettings, private_host_id};
+use openuu_core::ledger::LedgerStore;
+use openuu_core::service::{
+    self as core_service, PairedHost, SERVICE_KEY_HEADER, ServiceSettings, private_host_id,
+};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -36,9 +40,72 @@ fn ipc(dir: &Path, op: &str) -> Result<Value, String> {
     Ok(reply)
 }
 
+/// The records the background service keeps between its runs. None if it never ran.
+fn ledger(dir: &Path) -> Result<Option<LedgerStore>, String> {
+    let file = dir.join("openuu.sqlite");
+    if !file.exists() {
+        return Ok(None);
+    }
+    LedgerStore::open(&file)
+        .map(Some)
+        .map_err(|_| "无法读取本机的授权记录".into())
+}
+
+/// Lists the devices that may control this computer, also while sharing is off.
+pub fn trusted_devices(dir: &Path) -> Result<String, String> {
+    if host_ipc::is_hostd_listening_in_dir(dir) {
+        return host_ipc::call_hostd_in_dir(dir, json!({"op":"list_trusted_devices"}));
+    }
+    let devices = match ledger(dir)? {
+        Some(ledger) => core_service::trusted_devices(dir, &ledger)?,
+        None => vec![],
+    };
+    serde_json::to_string(&devices).map_err(|e| e.to_string())
+}
+
+/// Revokes a device, also while sharing is off. A running service also ends its session.
+pub fn revoke_device(dir: &Path, device_id: &str) -> Result<bool, String> {
+    if host_ipc::is_hostd_listening_in_dir(dir) {
+        let request = json!({"op":"revoke_device","device_id":device_id});
+        let raw = host_ipc::call_hostd_in_dir(dir, request)?;
+        let reply: Value = serde_json::from_str(&raw).map_err(|e| e.to_string())?;
+        return Ok(reply["ok"] == true);
+    }
+    match ledger(dir)? {
+        Some(mut ledger) => core_service::revoke_trusted_device(dir, &mut ledger, device_id),
+        None => Ok(false),
+    }
+}
+
+/// Whether the background service has anything to do. While sharing is off, only an account of the
+/// older kind can still need it. When in doubt, it stays.
+fn host_needed(dir: &Path) -> bool {
+    if !matches!(ServiceSettings::load(dir), Ok(Some(profile)) if !profile.sharing) {
+        return true;
+    }
+    match ledger(dir) {
+        Ok(Some(ledger)) => !matches!(ledger.get_host_account_binding(), Ok(None)),
+        Ok(None) => false,
+        Err(_) => true,
+    }
+}
+
+/// The login item always serves the default directory, so a profile elsewhere must not touch it.
+fn uses_login_item(dir: &Path) -> bool {
+    cfg!(target_os = "macos")
+        && openuu_core::env::env_var_os("OPENUU_DATA_DIR").is_none()
+        && dir == openuu_core::migration::default_data_dir()
+}
+
+/// Starting, replacing and stopping the service must not overlap.
+fn lock_host() -> MutexGuard<'static, ()> {
+    static HOST: Mutex<()> = Mutex::new(());
+    HOST.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
 pub fn summary(dir: &Path) -> Result<String, String> {
     #[cfg(target_os = "macos")]
-    replace_old_host(dir);
+    update_host(dir);
     let Some(profile) = ServiceSettings::load(dir).map_err(|e| e.to_string())? else {
         return Ok(
             json!({"configured":false,"serverUrl":"","sharing":false,"online":false,"hosts":[]})
@@ -285,23 +352,31 @@ pub async fn pair_by_code(dir: &Path, code: &str) -> Result<String, String> {
 
 /// Opening a new copy of the app takes over from the service an earlier copy left running, unless
 /// someone is controlling this Mac through it or it is locked, which pauses a session without
-/// ending it. A later status read sees the new service.
+/// ending it. A later status read sees the new service. While sharing is off, the service ends:
+/// earlier versions kept it running.
 #[cfg(target_os = "macos")]
-pub(crate) fn replace_old_host(dir: &Path) {
+pub(crate) fn update_host(dir: &Path) {
     use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
     // Once per launch, so that two open copies do not keep taking the service from each other.
     static DONE: AtomicBool = AtomicBool::new(false);
-    // The agent always serves the default directory, so a profile elsewhere must not touch it.
-    if openuu_core::env::env_var_os("OPENUU_DATA_DIR").is_some() || DONE.swap(true, Relaxed) {
+    if !uses_login_item(dir) || DONE.swap(true, Relaxed) {
         return;
     }
     let dir = dir.to_path_buf();
     std::thread::spawn(move || {
-        if !crate::mac_ffi::launch_agent_outdated() {
+        let _host = lock_host();
+        if !host_needed(&dir) {
+            crate::mac_ffi::retire_launch_agent();
             return;
         }
-        if ipc(&dir, "service_status")
-            .is_ok_and(|s| s["controlling"] == true || s["screen_locked"] == true)
+        let sharing = matches!(ServiceSettings::load(&dir), Ok(Some(profile)) if profile.sharing);
+        if !crate::mac_ffi::launch_agent_outdated(sharing) {
+            return;
+        }
+        // On a busy Mac an answer can take too long. Only a service that never answers is not in use.
+        if (0..3)
+            .find_map(|_| ipc(&dir, "service_status").ok())
+            .is_some_and(|s| s["controlling"] == true || s["screen_locked"] == true)
         {
             DONE.store(false, Relaxed);
             return;
@@ -331,10 +406,24 @@ fn ensure_host(_dir: &Path) -> Result<(), String> {
     Err("仅 Mac 支持被控共享".into())
 }
 
+/// Ends the background service, also for the next login.
+#[cfg(target_os = "macos")]
+fn stop_host() -> Result<(), String> {
+    crate::mac_ffi::stop_launch_agent()
+}
+
+#[cfg(not(target_os = "macos"))]
+fn stop_host() -> Result<(), String> {
+    Ok(())
+}
+
 pub async fn set_sharing(dir: &Path, enabled: bool) -> Result<String, String> {
     let profile = required(dir)?;
     if enabled {
         check(&profile).await?;
+    }
+    let _host = lock_host();
+    if enabled {
         ensure_host(dir)?;
     }
     ServiceSettings::update(dir, |old| {
@@ -344,8 +433,16 @@ pub async fn set_sharing(dir: &Path, enabled: bool) -> Result<String, String> {
         current.sharing = enabled;
         Ok(current)
     })?;
-    if enabled || host_ipc::is_hostd_listening_in_dir(dir) {
-        ipc(dir, "reload_service")?;
+    // This also ends a running session, so that the controlling device learns about it.
+    let reloaded = if enabled || host_ipc::is_hostd_listening_in_dir(dir) {
+        ipc(dir, "reload_service").map(drop)
+    } else {
+        Ok(())
+    };
+    if !enabled && uses_login_item(dir) && !host_needed(dir) {
+        stop_host()?;
+    } else {
+        reloaded?;
     }
     // Resuming sharing only reopens access for already trusted devices.
     summary(dir)
@@ -355,7 +452,10 @@ pub fn new_code(dir: &Path) -> Result<String, String> {
     if !required(dir)?.sharing {
         return Err("请先开启共享".into());
     }
-    ensure_host(dir)?;
+    {
+        let _host = lock_host();
+        ensure_host(dir)?;
+    }
     ipc(dir, "new_service_code")?;
     summary(dir)
 }
@@ -368,4 +468,117 @@ pub async fn run(
         let _ = tx.send(client::block_on_future(task));
     });
     rx.await.map_err(|_| "服务连接任务中断".to_string())?
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use openuu_core::ledger::{HostAccountBinding, TrustedDeviceRecord};
+    use openuu_core::protocol::DevicePlatform;
+
+    const SERVICE_KEY: &str = "synthetic-service-key-for-tests";
+
+    struct Folder(std::path::PathBuf);
+
+    impl Folder {
+        fn new() -> Self {
+            let dir = std::env::temp_dir().join(format!("openuu-off-{}", uuid::Uuid::new_v4()));
+            std::fs::create_dir_all(&dir).unwrap();
+            Self(dir)
+        }
+
+        fn share(&self, sharing: bool) {
+            let mut profile = ServiceSettings::new("https://192.0.2.7:9443", SERVICE_KEY).unwrap();
+            profile.sharing = sharing;
+            ServiceSettings::update(&self.0, |_| Ok(profile)).unwrap();
+        }
+
+        fn records(&self) -> LedgerStore {
+            LedgerStore::open(&self.0.join("openuu.sqlite")).unwrap()
+        }
+    }
+
+    impl Drop for Folder {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn devices_can_be_listed_and_revoked_while_the_service_is_off() {
+        let folder = Folder::new();
+        let listed = || -> Vec<TrustedDeviceRecord> {
+            serde_json::from_str(&trusted_devices(&folder.0).unwrap()).unwrap()
+        };
+        // Reading must not leave records behind on a computer that never shared.
+        assert!(listed().is_empty());
+        assert!(!revoke_device(&folder.0, "phone").unwrap());
+        assert!(!folder.0.join("openuu.sqlite").exists());
+
+        let service = ServiceSettings::new("https://192.0.2.7:9443", SERVICE_KEY).unwrap();
+        let mine = format!("{}phone", service.trust_prefix());
+        let other = "private:another-service:tablet";
+        for id in [mine.as_str(), other, "older-pairing"] {
+            let device = TrustedDeviceRecord {
+                device_id: id.into(),
+                name: id.into(),
+                platform: DevicePlatform::Ios,
+                pubkey_pem: vec![1],
+                created_at: 1,
+                last_seen_at: 1,
+                revoked: false,
+            };
+            folder.records().upsert_trusted_device(&device).unwrap();
+        }
+        // Without a service only the older pairing counts.
+        assert_eq!(listed().len(), 1);
+        assert_eq!(listed()[0].device_id, "older-pairing");
+        assert!(revoke_device(&folder.0, &mine).is_err());
+
+        folder.share(false);
+        let devices = listed();
+        assert_eq!(devices.len(), 1);
+        assert_eq!(devices[0].device_id, "phone");
+        assert!(!devices[0].revoked);
+
+        assert!(revoke_device(&folder.0, "phone").unwrap());
+        assert!(listed()[0].revoked);
+        assert!(!revoke_device(&folder.0, "tablet").unwrap());
+        // The service reads the same records when it starts again.
+        let revoked = |id: &str| folder.records().is_device_revoked(id).unwrap();
+        assert_eq!(revoked(&mine), Some(true));
+        assert_eq!(revoked(other), Some(false));
+        assert_eq!(revoked("older-pairing"), Some(false));
+    }
+
+    #[test]
+    fn the_service_is_needed_only_for_sharing_or_an_account() {
+        let folder = Folder::new();
+        assert!(host_needed(&folder.0), "the older pairing has no switch");
+        folder.share(true);
+        assert!(host_needed(&folder.0));
+        folder.share(false);
+        assert!(!host_needed(&folder.0));
+        folder
+            .records()
+            .bind_host_account_clearing_legacy(&HostAccountBinding {
+                owner_id: "owner".into(),
+                owner_pubkey_b64: STANDARD.encode([1; 32]),
+                device_id: "mac".into(),
+                signal_url: "wss://192.0.2.7:9443/ws".into(),
+                display_name: "Mac".into(),
+                sharing_enabled: true,
+                device_cert_json: "{}".into(),
+                bound_at: 1,
+            })
+            .unwrap();
+        assert!(host_needed(&folder.0));
+        folder.records().unbind_host_account().unwrap();
+        assert!(!host_needed(&folder.0));
+        std::fs::write(folder.0.join("service.json"), "damaged").unwrap();
+        assert!(host_needed(&folder.0));
+
+        // Tests and development profiles must never stop the service of the installed app.
+        assert!(!uses_login_item(&folder.0));
+    }
 }

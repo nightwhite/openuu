@@ -37,6 +37,7 @@ private struct BridgeRequest: Decodable {
     let encodeWidth: Int?
     let encodeHeight: Int?
     let bitrateBps: Int?
+    let visible: Bool?
 }
 
 private struct DisplayRectPayload: Encodable {
@@ -274,14 +275,18 @@ let decoder = JSONDecoder()
 
     switch req.op {
     case "check_permissions":
-        let status = SecurityAndPermissions.checkStatus()
-        let snapshot = [
-            "screenRecording": status.screenRecording,
-            "accessibility": status.accessibility,
-            "screenLocked": status.screenLocked,
-            "desktopCaptureActive": media.desktopCaptureActive,
-        ]
-        writeJsonLine(BridgeResponse(id: req.id, ok: true, data: snapshot, error: nil))
+        // macOS can take a second to answer. Input that arrives meanwhile must not wait behind it.
+        let id = req.id, capturing = media.desktopCaptureActive
+        DispatchQueue.global().async {
+            let status = SecurityAndPermissions.checkStatus()
+            let snapshot = [
+                "screenRecording": status.screenRecording,
+                "accessibility": status.accessibility,
+                "screenLocked": status.screenLocked,
+                "desktopCaptureActive": capturing,
+            ]
+            writeJsonLine(BridgeResponse(id: id, ok: true, data: snapshot, error: nil))
+        }
     case "list_display_modes":
         let modes = DisplayModeNative.onlineDisplayIDs().compactMap { DisplayModeNative.currentPayload(for: $0) }
         writeJsonLine(BridgeResponse(id: req.id, ok: true, data: modes, error: nil))
@@ -378,14 +383,17 @@ let decoder = JSONDecoder()
         } catch {
             writeJsonLine(BridgeResponse<Bool>(id: req.id, ok: false, data: nil, error: "\(error)"))
         }
+    case "show_pointer":
+        media.showsPointer = req.visible ?? true
     case "start_media", "reconfigure_media":
+        let width = req.encodeWidth ?? 960, height = req.encodeHeight ?? 540
         do {
             try await media.startDesktop(
                 reconfigure: req.op == "reconfigure_media",
                 displayID: DisplayIDResolver.resolve(req.displayID, mainDisplayID: CGMainDisplayID()),
-                encodeWidth: req.encodeWidth ?? 960,
-                encodeHeight: req.encodeHeight ?? 540,
-                bitrateBps: req.bitrateBps ?? 4_000_000
+                encodeWidth: width,
+                encodeHeight: height,
+                bitrateBps: req.bitrateBps ?? MediaSession.desktopBitrate(width: width, height: height)
             )
             writeJsonLine(BridgeResponse(id: req.id, ok: true, data: true, error: nil))
         } catch {

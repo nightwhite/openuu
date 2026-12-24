@@ -53,7 +53,8 @@ unsafe extern "C" {
     pub fn openuu_mac_show_service_key(key: *const c_char) -> bool;
     pub fn openuu_mac_open_privacy_pane(screen_capture: bool) -> bool;
     pub fn openuu_mac_reveal_host_app() -> bool;
-    pub fn openuu_mac_launch_agent_outdated() -> bool;
+    pub fn openuu_mac_launch_agent_outdated(sharing: bool) -> bool;
+    pub fn openuu_mac_launch_agent_retire();
     pub fn openuu_mac_launch_agent_install(err_buf: *mut c_char, err_cap: usize) -> bool;
     pub fn openuu_mac_launch_agent_stop(err_buf: *mut c_char, err_cap: usize) -> bool;
     pub fn openuu_mac_remote_app_target(out_buf: *mut c_char, out_cap: usize) -> bool;
@@ -113,9 +114,14 @@ pub fn authorize_owner(reason: &str) -> bool {
     unsafe { openuu_mac_biometrics_authorize(cstr.as_ptr()) }
 }
 
-pub fn launch_agent_outdated() -> bool {
+pub fn launch_agent_outdated(sharing: bool) -> bool {
     // SAFETY: takes no arguments and only reads the app bundle and the installed agent file.
-    unsafe { openuu_mac_launch_agent_outdated() }
+    unsafe { openuu_mac_launch_agent_outdated(sharing) }
+}
+
+pub fn retire_launch_agent() {
+    // SAFETY: takes no arguments. It only touches the login item of the installed app.
+    unsafe { openuu_mac_launch_agent_retire() }
 }
 
 pub fn install_launch_agent() -> Result<(), String> {

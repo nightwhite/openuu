@@ -55,7 +55,7 @@ export function AllowedDevicesScreen() {
     <Page title="允许控制这台 Mac 的设备" onBack={() => screen.set("devices")}>
       <If when={error()}>{(text) => <Notice>{text()}</Notice>}</If>
       <If when={state() === "failed"}>
-        <Notice>没能读取设备列表。请确认首页的「共享这台 Mac」是打开的，再试一次。</Notice>
+        <Notice>没能读取设备列表，请再试一次。</Notice>
         <Button large onPress={() => void load()}>再试一次</Button>
       </If>
       <If when={state() === "loading" && !devices().length}>

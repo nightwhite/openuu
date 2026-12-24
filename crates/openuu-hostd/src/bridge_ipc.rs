@@ -77,6 +77,8 @@ pub struct SubprocessSystemBridge {
     helper_bin: PathBuf,
     process: Mutex<BridgeProcess>,
     pending: Arc<Mutex<HashMap<u64, mpsc::Sender<RawBridgeResponse>>>>,
+    /// Held during a status check. One can restart the bridge, which would leave another unanswered.
+    checking: Mutex<()>,
     next_id: AtomicU64,
     pub media_tx: broadcast::Sender<MediaEvent>,
 }
@@ -93,6 +95,7 @@ impl SubprocessSystemBridge {
             helper_bin: helper_bin.to_path_buf(),
             process: Mutex::new(process),
             pending,
+            checking: Mutex::new(()),
             next_id: AtomicU64::new(1),
             media_tx,
         })
@@ -174,28 +177,31 @@ impl SubprocessSystemBridge {
         })
     }
 
+    /// Replaces the bridge. Its captures ended with it, so tell a session that shows windows.
+    fn restart(&self, process: &mut BridgeProcess) -> Result<(), DaemonError> {
+        *process = Self::start_child(
+            &self.bridge_bin,
+            &self.helper_bin,
+            &self.pending,
+            &self.media_tx,
+        )?;
+        let stopped = MediaEvent::Error("the capture program restarted".into());
+        let _ = self.media_tx.send(stopped);
+        Ok(())
+    }
+
     fn write_line_supervised(&self, line: &str) -> Result<(), DaemonError> {
         let mut proc = self.process.lock().unwrap();
         let needs_restart = matches!(proc.child.try_wait(), Ok(Some(_)) | Err(_));
         if needs_restart {
-            *proc = Self::start_child(
-                &self.bridge_bin,
-                &self.helper_bin,
-                &self.pending,
-                &self.media_tx,
-            )?;
+            self.restart(&mut proc)?;
         }
         if let Err(err) = proc
             .stdin
             .write_all(line.as_bytes())
             .and_then(|_| proc.stdin.flush())
         {
-            *proc = Self::start_child(
-                &self.bridge_bin,
-                &self.helper_bin,
-                &self.pending,
-                &self.media_tx,
-            )?;
+            self.restart(&mut proc)?;
             proc.stdin
                 .write_all(line.as_bytes())
                 .and_then(|_| proc.stdin.flush())
@@ -317,6 +323,7 @@ impl SystemBridge for SubprocessSystemBridge {
     }
 
     fn check_session_status(&self) -> Result<(BridgePermissions, Option<bool>), DaemonError> {
+        let _checking = self.checking.lock().unwrap();
         let val = self
             .call(json!({"op": "check_permissions"}))?
             .ok_or_else(|| DaemonError::Bridge("missing check_permissions data".into()))?;
@@ -328,12 +335,7 @@ impl SystemBridge for SubprocessSystemBridge {
             // macOS may refuse the picture to a process that was running before access was granted.
             let _ = process.child.kill();
             let _ = process.child.wait();
-            *process = Self::start_child(
-                &self.bridge_bin,
-                &self.helper_bin,
-                &self.pending,
-                &self.media_tx,
-            )?;
+            self.restart(&mut process)?;
         }
         process.lacks_recording = !permissions.screen_recording;
         Ok((permissions, active))
@@ -653,6 +655,10 @@ impl SystemBridge for SubprocessSystemBridge {
         .map(|_| ())
     }
 
+    fn show_pointer(&self, visible: bool) -> Result<(), DaemonError> {
+        self.send_fire_and_forget(json!({"op": "show_pointer", "visible": visible}))
+    }
+
     fn set_clipboard(&self, text: &str) -> Result<(), DaemonError> {
         self.call(json!({"op": "set_clipboard", "text": text}))?;
         Ok(())
@@ -822,7 +828,7 @@ mod tests {
     fn newly_granted_screen_recording_restarts_the_bridge_once() {
         let fixture = FakeBridgeFixture::start(|dir| {
             format!(
-                "#!/bin/sh\necho start >> '{}'\nwhile IFS= read -r line; do\n  id=$(printf '%s' \"$line\" | sed -n 's/.*\"id\":\\([0-9]*\\).*/\\1/p')\n  granted=false; [ -f '{}' ] && granted=true\n  printf '{{\"id\":%s,\"ok\":true,\"data\":{{\"screenRecording\":%s,\"accessibility\":true,\"screenLocked\":false}},\"error\":null}}\\n' \"$id\" \"$granted\"\ndone\n",
+                "#!/bin/sh\necho start >> '{}'\nwhile IFS= read -r line; do\n  id=$(printf '%s' \"$line\" | sed -n 's/.*\"id\":\\([0-9]*\\).*/\\1/p')\n  granted=false; [ -f '{}' ] && granted=true\n  sleep 0.2\n  printf '{{\"id\":%s,\"ok\":true,\"data\":{{\"screenRecording\":%s,\"accessibility\":true,\"screenLocked\":false}},\"error\":null}}\\n' \"$id\" \"$granted\"\ndone\n",
                 dir.join("starts").display(),
                 dir.join("granted").display()
             )
@@ -836,12 +842,21 @@ mod tests {
 
         assert!(!recording() && !recording());
         assert_eq!(starts(), 1);
+        let mut events = bridge.media_tx.subscribe();
         std::fs::write(fixture.dir.join("granted"), "").unwrap();
-        assert!(recording() && recording() && recording());
+        // The app and the service can ask at the same moment.
+        std::thread::scope(|scope| {
+            let other = scope.spawn(recording);
+            assert!(recording() && other.join().unwrap());
+        });
+        assert!(recording());
         assert_eq!(starts(), 2);
         std::fs::remove_file(fixture.dir.join("granted")).unwrap();
         assert!(!recording());
         assert_eq!(starts(), 2);
+        // A session that shows windows has to learn that its pictures ended, once.
+        assert!(matches!(events.try_recv(), Ok(MediaEvent::Error(_))));
+        assert!(events.try_recv().is_err());
     }
 
     #[test]
