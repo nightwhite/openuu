@@ -16,6 +16,13 @@ public final class OpenuuVideoRegistry {
 
     public func register(view: OpenuuVideoView, streamId: String) {
         guard !streamId.isEmpty else { return }
+        // A view shows one stream at a time: leaving it in another stream's track and map would let frames
+        // of the old stream arrive labelled with the new stream's id.
+        for (otherId, box) in views where otherId != streamId && box.view === view {
+            views.removeValue(forKey: otherId)
+            activeTracks[otherId]?.remove(view)
+        }
+        view.noteNewPicture()
         if let previous = views[streamId]?.view {
             guard previous !== view else { return }
             activeTracks[streamId]?.remove(previous)
@@ -29,6 +36,7 @@ public final class OpenuuVideoRegistry {
         if let view {
             register(view: view, streamId: id)
         } else if let previous = views.removeValue(forKey: id)?.view {
+            previous.noteNewPicture()
             activeTracks[id]?.remove(previous)
         }
         return old
@@ -61,6 +69,22 @@ public final class OpenuuVideoRegistry {
 @MainActor
 public final class OpenuuVideoView: UIView, NshComponent, RTCVideoRenderer {
     public var view: UIView { self }
+    /// Bumped whenever which stream this view shows changes; frames on their way from before it are dropped.
+    /// Read off the main thread (WebRTC calls renderFrame on its own queue), so it is guarded by a lock.
+    private let frameLock = NSLock()
+    private nonisolated(unsafe) var frameGeneration: UInt64 = 0
+
+    nonisolated private func currentFrameGeneration() -> UInt64 {
+        frameLock.lock()
+        defer { frameLock.unlock() }
+        return frameGeneration
+    }
+
+    func noteNewPicture() {
+        frameLock.lock()
+        frameGeneration &+= 1
+        frameLock.unlock()
+    }
     private var streamId: String = ""
     /// A session's picture is on screen, or it has another size, in pixels.
     var onPicture: ((_ streamId: String, _ size: CGSize) -> Void)?
@@ -109,6 +133,7 @@ public final class OpenuuVideoView: UIView, NshComponent, RTCVideoRenderer {
         streamId = id
         // The view outlives a session. The next picture is news even if it has the size of the last one.
         videoSize = .zero
+        noteNewPicture()
         if #available(iOS 17.0, *) {
             displayLayer.sampleBufferRenderer.flush(removingDisplayedImage: true, completionHandler: nil)
         } else {
@@ -190,8 +215,9 @@ public final class OpenuuVideoView: UIView, NshComponent, RTCVideoRenderer {
         let box = SendableSampleBuffer(buffer: sampleBuffer)
         let size = CMVideoFormatDescriptionGetPresentationDimensions(formatDesc, usePixelAspectRatio: true, useCleanAperture: true)
 
+        let generation = currentFrameGeneration()
         DispatchQueue.main.async { [weak self] in
-            guard let self, OpenuuVideoRegistry.shared.shows(self) else { return }
+            guard let self, self.currentFrameGeneration() == generation, OpenuuVideoRegistry.shared.shows(self) else { return }
             if self.videoSize != size {
                 self.videoSize = size
                 if !self.streamId.isEmpty { self.onPicture?(self.streamId, size) }

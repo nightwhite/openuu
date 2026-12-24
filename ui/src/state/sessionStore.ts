@@ -502,8 +502,7 @@ function finishAppLaunchSuccess(flow: AppLaunchFlow): void {
   if (flow.timer !== null) clearTimeout(flow.timer);
   appLaunchFlow = null;
   clearAppLaunchStatus(flow.appId);
-  if (flow.selectedWindowId !== null) lastWindows.set(activeHostId(), flow.selectedWindowId);
-  rememberMac(activeHostId(), { desktop: false });
+  rememberMac(activeHostId(), { desktop: false, ...(flow.selectedWindowId !== null ? { window: flow.selectedWindowId } : {}) });
   drawerOpen.set(false);
 }
 
@@ -546,6 +545,7 @@ export async function openWindowPair(first: WindowEntry, second: WindowEntry): P
   cancelManualSwitchFlow();
   letGo();
   setImeOpen(false);
+  const wasDesktop = selectedDisplay() === "main";
   ensureVirtualDisplay();
   pairOpen.set(true);
   // iOS presents one thing at a time, so the list has to leave first.
@@ -555,6 +555,8 @@ export async function openWindowPair(first: WindowEntry, second: WindowEntry): P
   } catch (e) {
     if (session !== activeSession()) return;
     pairOpen.set(false);
+    // A pair that did not open must not leave the person off the desktop they had chosen.
+    if (wasDesktop) restorePhysicalDisplayMode();
     say(e instanceof Error && e.message ? e.message : "没能并排打开，请再试一次");
   }
 }
@@ -733,11 +735,8 @@ function finishManualSwitchSuccess(flow: ManualSwitchFlow): void {
   if (flow.timer !== null) clearTimeout(flow.timer);
   manualSwitchFlow = null;
   windowSwitchState.set(null);
-  lastWindows.set(activeHostId(), flow.windowId);
-  if (!flow.automatic) {
-    rememberMac(activeHostId(), { desktop: false });
-    drawerOpen.set(false);
-  }
+  rememberMac(activeHostId(), flow.automatic ? { window: flow.windowId } : { window: flow.windowId, desktop: false });
+  if (!flow.automatic) drawerOpen.set(false);
 }
 
 function cancelManualSwitchFlow(): void {
@@ -895,8 +894,6 @@ const reportsPicture = params.platform === "ios" || params.platform === "ipad_os
 // A phone or tablet starts on an empty virtual display, so the first window
 // list of a session also picks what to show on it.
 let firstWindowGen = 0;
-/** The window each Mac showed last, to come back to it when reconnecting. */
-const lastWindows = new Map<string, number>();
 
 function openFirstWindow(): void {
   if (!firstWindowGen || firstWindowGen !== activeSessionGen) return;
@@ -904,7 +901,7 @@ function openFirstWindow(): void {
   const hostId = activeHostId();
   // The list is front to back. OpenUU's own window on that Mac is never what someone came for.
   const windows = windowsList().filter((w) => w.app_name.toLowerCase() !== "openuu");
-  const wanted = windows.find((w) => w.window_id === lastWindows.get(hostId)) ?? windows[0];
+  const wanted = windows.find((w) => w.window_id === prefs().macs[hostId]?.window) ?? windows[0];
   if (prefs().macs[hostId]?.desktop || !wanted) restorePhysicalDisplayMode();
   else openWindow(wanted.window_id, true);
 }

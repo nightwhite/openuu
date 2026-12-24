@@ -427,6 +427,47 @@ for (const change of ["locked", "late", "paired"]) {
   });
 }
 
+test("the code input is closed while another action runs so a code typed there cannot be lost", async () => {
+  let current: App;
+  let disabledWhileOpening = "";
+  const paired: unknown[] = [];
+  const sessions: unknown[] = [];
+  const app = await open("../App.tsx", {
+    platform: "macos", width: 900, height: 680,
+    modules: { "openuu/native": {
+      "RemoteApplication.currentTarget": null,
+      "OpenuuAccount.loadLocalState": JSON.stringify(signedOut),
+      "HostControl.authorizeOwner": true,
+      "OpenuuAuth.serviceSettings": () => JSON.stringify({ ...configured, sharing: false, screenRecording: false, accessibility: true }),
+      "OpenuuAuth.setServiceSharing": async () => {
+        // The driver waits for native calls before a step completes, so look while this one is still running.
+        await current.waitFor("正在打开…");
+        disabledWhileOpening = String(current.accessibility(code)?.disabled);
+        // Sharing did not turn on, so the action ends with an error and the input comes back.
+        return JSON.stringify({ ...configured, sharing: false });
+      },
+      "OpenuuAuth.pairByCode": (value: unknown) => { paired.push(value); return JSON.stringify(mac); },
+    } },
+    host: {
+      params: { platform: "mac_os" },
+      handlers: {
+        "openuu.attachSession": (value: unknown) => { sessions.push(value); return { ok: true }; },
+      },
+    },
+  });
+  current = app;
+  await app.waitFor(code);
+  await app.press(sharing);
+  await app.waitFor("共享状态没有变，请再试一次");
+  expect(disabledWhileOpening).toBe("true");
+  expect(String(app.accessibility(code)?.disabled)).not.toBe("true");
+  expect(paired).toEqual([]);
+  await app.paste(code, { text: "87654321" });
+  await app.waitFor(leave);
+  expect(paired).toEqual(["87654321"]);
+  expect(sessions.length).toBe(1);
+});
+
 test("sharing from the wrong copy of the app says so instead of blaming permissions", async () => {
   const reasons = ["OpenUU 需要安装到「应用程序」才能共享这台 Mac", "请打开 OpenUU 来共享这台 Mac"];
   let reason = "";

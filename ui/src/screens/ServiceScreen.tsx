@@ -154,7 +154,8 @@ export function ServiceScreen(props: { onMore: () => void }) {
         outcome = { error: said, spent: said.startsWith("授权码不对") };
       }
     });
-    return outcome;
+    // `service.run` skips its task when another action is in flight: that is not a pairing that succeeded.
+    return outcome ?? { error: "正在处理其他操作，请稍后再试" };
   }
 
   const codeEntry = () => <CodeEntry busy={Boolean(pending())} pairing={pending() === "pair"} onPair={pair} />;

@@ -168,6 +168,25 @@ test("a phone opens the window in front by itself, with larger text, and never O
   expect(sent.filter((m) => m.type === "switch_window").at(-1)).toEqual({ type: "switch_window", window_id: 7, font_delta: 0 });
 });
 
+test("the window this Mac showed last is remembered after the app itself has restarted", async () => {
+  const first = await connect("ios", { ready: false });
+  await first.phase("connected");
+  await first.show(786, 1422);
+  await first.app.waitFor("可以操作");
+  await first.app.host.send("windows", [editor, { ...editor, window_id: 8, app_name: "终端" }]);
+  await first.app.press("role:button[窗口]");
+  await first.app.waitFor("终端");
+  await first.app.press("label:终端");
+  await first.app.host.send("windows", [{ ...editor, window_id: 8, is_on_virtual_display: true }, editor]);
+  const saved = JSON.parse(first.app.storage()["openuu.prefs"]);
+  expect(saved.macs["mac-home"].window).toBe(8);
+
+  const reopened = await connect("ios", { ready: false, prefs: saved });
+  await reopened.phase("connected");
+  await reopened.app.host.send("windows", [editor, { ...editor, window_id: 8, app_name: "终端" }]);
+  expect(reopened.sent.filter((m) => m.type === "switch_window")[0]).toEqual({ type: "switch_window", window_id: 8, font_delta: 2 });
+});
+
 test("without a window to open the whole desktop shows, and that choice is remembered", async () => {
   const whole = (sent: any[]) => sent.filter((m) => m.type === "restore_physical_display").length;
   const empty = await connect("ipad_os", { ready: false });
@@ -229,8 +248,8 @@ test("on an iPad one finger scrolls, a hold is the right button, and a hold that
     { type: "move", position: { x: 400, y: 450 } }, { type: "pause", duration: 200 }, { type: "up" })]);
   expect(buttons(sent)).toEqual([]);
   const wheel = sent.filter((m) => m.type === "wheel");
-  // The picture has two pixels per Mac point here, so the content follows the finger one to one.
-  near(wheel.reduce((sum, m) => sum + m.dy, 0), 30);
+  // The picture has two pixels per Mac point here, so the content follows the finger one to one, from 400 all the way to 450.
+  near(wheel.reduce((sum, m) => sum + m.dy, 0), 50);
   await app.clock!.runFor(500);
   expect(sent.filter((m) => m.type === "wheel").length).toBe(wheel.length);
 
@@ -250,6 +269,20 @@ test("on an iPad one finger scrolls, a hold is the right button, and a hold that
   await app.press(leave);
   await app.waitFor("可以控制的 Mac");
   expect(buttons(sent)).toEqual(["left down", "left up"]);
+});
+
+test("a swipe that arrives in one move still scrolls on an iPad and moves the pointer on a phone", async () => {
+  const ipad = await connect("ipad_os");
+  await ipad.touch([finger(1, { type: "down", position: { x: 400, y: 400 } }, { type: "pause", duration: 40 }, { type: "move", position: { x: 400, y: 430 } }, { type: "up" })]);
+  expect(ipad.sent.filter((m) => m.type === "wheel").length).toBeGreaterThan(0);
+
+  const phone = await connect("ios");
+  const before = phone.sent.length;
+  await phone.touch([finger(1, { type: "down", position: { x: 100, y: 100 } }, { type: "pause", duration: 40 }, { type: "move", position: { x: 130, y: 100 } }, { type: "up" })]);
+  const points = phone.sent.slice(before).filter((m) => m.type === "mouse_move");
+  expect(points.length).toBeGreaterThan(0);
+  // A 30 point move on a 393 point wide phone is 30 * 1.35 / roomWidth of the picture, never zero.
+  expect(points.at(-1).x - 0.5).toBeGreaterThan(0.03);
 });
 
 test("two fingers scroll or press the right button, whatever one finger does", async () => {
@@ -387,6 +420,28 @@ test("two windows that cannot open side by side leave the session as it was, and
   }
   await app.clock!.runFor(8_000);
   expect(app.shows(tooOld)).toBe(false);
+});
+
+test("a pair that does not open gives back the whole desktop the person had chosen", async () => {
+  const failure = "那台 Mac 上的 OpenUU 版本太旧，不能并排打开。更新后再试。";
+  const { app, sent } = await connect("ipad_os", { pair: () => { throw new Error(failure); } });
+  const desktops = () => sent.filter((m) => m.type === "restore_physical_display").length;
+  await app.host.send("windows", [{ ...editor, is_on_virtual_display: true }, { ...editor, window_id: 8, app_name: "终端" }]);
+  await app.press("role:button[窗口]");
+  await app.waitFor("label:整个桌面");
+  await app.press("label:整个桌面");
+  await app.wait(50);
+  expect(desktops()).toBe(1);
+
+  await app.press("role:button[窗口]");
+  await app.waitFor("label:并排打开 终端");
+  await app.press("label:并排打开 终端");
+  await app.waitFor(failure);
+  expect(desktops()).toBe(2);
+  await app.press("role:button[窗口]");
+  await app.waitFor("label:整个桌面");
+  expect(app.accessibility("label:整个桌面")?.selected).toBe(true);
+  await app.press("label:关闭");
 });
 
 test("without a real keyboard the one on screen waits for its button and leaves for the window list", async () => {

@@ -195,8 +195,8 @@ export function createGestures(options: {
         clearTimeout(holdTimer);
         phase = options.mode() === "direct" ? "scroll" : "move";
         tapped = null;
-        last = p;
-        sampledAt = Date.now();
+        // `last` and `sampledAt` stay at the touch: the travel before SLOP is real movement, and a single
+        // move past SLOP must still produce it.
       } else if (phase === "held" && far) {
         clickMouseButton("left", true);
         phase = "drag";

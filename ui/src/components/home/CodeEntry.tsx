@@ -27,7 +27,7 @@ export function CodeEntry(props: { busy: boolean; pairing: boolean; onPair: (cod
 
   return (
     <View style={{ gap: 14, maxWidth: 440 }}>
-      <OtpInput ref={(ref) => { field = ref; }} length={8} groups={2} value={code()} disabled={props.pairing}
+      <OtpInput ref={(ref) => { field = ref; }} length={8} groups={2} value={code()} disabled={props.busy}
         accessibilityLabel="Mac 授权码"
         onChange={({ value }) => { error.set(""); code.set(value); }} onComplete={({ value }) => void submit(value)}
         class="flex-row gap-3" groupClass="flex-1 flex-row gap-1.5"
