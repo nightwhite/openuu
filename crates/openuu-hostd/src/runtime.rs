@@ -8,6 +8,7 @@ use base64::engine::general_purpose::STANDARD;
 use openuu_core::account::{DeviceCertificate, OwnerId, RevocationEvent};
 use openuu_core::auth::{HostIdentity, MasterIdentity, PairingToken};
 use openuu_core::ledger::{HostAccountBinding, LedgerStore, TrustedDeviceRecord};
+use openuu_core::migration::CONTROLLER_SEED_FILE;
 use openuu_core::service::{ServiceSettings, private_host_id};
 use rand::Rng as _;
 use serde::{Deserialize, Serialize};
@@ -134,7 +135,7 @@ pub enum ControlSocketResponse {
 /// The identity with which this device controls others. The app creates it in
 /// the same place and format if it needs it first.
 pub fn load_or_create_controller_identity(data_dir: &Path) -> anyhow::Result<MasterIdentity> {
-    let seed = load_or_create_seed(&data_dir.join("controller_ed25519.seed"))?;
+    let seed = load_or_create_seed(&data_dir.join(CONTROLLER_SEED_FILE))?;
     Ok(MasterIdentity::from_seed(seed))
 }
 
@@ -331,6 +332,14 @@ fn network(daemon: &Mutex<HostDaemon>) -> Option<Arc<NetworkService>> {
     daemon.lock().unwrap().network.clone()
 }
 
+/// Take over what a command has changed. When this returns, nothing that is no
+/// longer permitted is possible.
+fn refresh_network(daemon: &Mutex<HostDaemon>) {
+    if let Some(network) = network(daemon) {
+        network.refresh();
+    }
+}
+
 fn dispatch_network(
     daemon: &Mutex<HostDaemon>,
     act: impl FnOnce(&NetworkService) -> Result<ControlSocketResponse, NetworkError>,
@@ -454,11 +463,8 @@ fn dispatch_control_line(
             d.pairing_published = false;
             d.service_online = false;
             d.account_reload_notify.notify_waiters();
-            let network = d.network.clone();
             drop(d);
-            if let Some(network) = network {
-                network.refresh();
-            }
+            refresh_network(daemon);
             ControlSocketResponse::Ack { ok: true }
         }
         Ok(ControlSocketRequest::ServiceStatus) => {
@@ -608,9 +614,7 @@ fn dispatch_control_line(
                 }
                 res
             };
-            if let Some(network) = network(daemon) {
-                network.refresh();
-            }
+            refresh_network(daemon);
             match outcome {
                 Ok(ok) => ControlSocketResponse::Ack { ok },
                 Err(e) => ControlSocketResponse::Error {
@@ -628,7 +632,7 @@ fn dispatch_control_line(
             sharing_enabled,
         }) => {
             let mut d = daemon.lock().unwrap();
-            match (|| -> anyhow::Result<()> {
+            let bound = (|| -> anyhow::Result<()> {
                 let owner_pk_vec = STANDARD.decode(&owner_pubkey_b64)?;
                 let owner_pk: [u8; 32] = owner_pk_vec
                     .try_into()
@@ -678,7 +682,10 @@ fn dispatch_control_line(
                 d.session_abort_notify.notify_waiters();
                 d.account_reload_notify.notify_waiters();
                 Ok(())
-            })() {
+            })();
+            drop(d);
+            refresh_network(daemon);
+            match bound {
                 Ok(()) => ControlSocketResponse::Ack { ok: true },
                 Err(e) => ControlSocketResponse::Error {
                     error: e.to_string(),
@@ -757,6 +764,8 @@ fn dispatch_control_line(
                 Ok(()) => {
                     d.session_abort_notify.notify_waiters();
                     d.account_reload_notify.notify_waiters();
+                    drop(d);
+                    refresh_network(daemon);
                     ControlSocketResponse::Ack { ok: true }
                 }
                 Err(e) => ControlSocketResponse::Error {

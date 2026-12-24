@@ -141,12 +141,12 @@ impl Network {
     /// Whether the relay can reach the peer. An existing direct path does not
     /// depend on it.
     pub fn set_relayed(&mut self, now: Instant, key: &X25519Pubkey, relayed: bool) {
-        if let Some(peer) = self.peers.get_mut(key) {
-            if relayed && !peer.link.can_send() {
-                // It may have been away for long. Do not wait for the retry.
-                peer.next_handshake = now;
-            }
-            peer.link.set_relayed(now, relayed);
+        if let Some(peer) = self.peers.get_mut(key)
+            && peer.link.set_relayed(now, relayed)
+            && relayed
+        {
+            // It may have been away for long. Do not wait for the retry.
+            peer.next_handshake = now;
         }
     }
 
@@ -194,6 +194,13 @@ impl Network {
 
     /// Process a datagram. From the relay it arrives without relay framing.
     pub fn receive(&mut self, now: Instant, route: Route, datagram: &[u8]) {
+        // The host may still hand over what a socket received before it was
+        // closed. An answer must not turn it into the path to the peer.
+        if let Route::Direct { local, .. } = route
+            && !self.local.sockets.contains(&local)
+        {
+            return;
+        }
         let source = endpoint(route);
         for action in self.node.ingest_udp(source, datagram) {
             match action {
@@ -256,7 +263,8 @@ impl Network {
                 self.send_messages(key, messages);
             } else if peer.link.can_send() && now >= peer.next_handshake {
                 peer.next_handshake = now + HANDSHAKE_RETRY;
-                let route = peer.applied;
+                let route = peer.link.route();
+                self.apply_route(key);
                 push(&mut self.outbox, route, self.node.handshake(key));
             }
         }
@@ -312,6 +320,14 @@ impl Network {
                 self.node.send_inner_to(key, &packet, endpoint(route)),
             );
         }
+        self.apply_route(key);
+    }
+
+    /// Make the node use the route that the link has chosen.
+    fn apply_route(&mut self, key: &X25519Pubkey) {
+        let Some(peer) = self.peers.get_mut(key) else {
+            return;
+        };
         let route = peer.link.route();
         if peer.applied != route {
             peer.applied = route;
@@ -476,4 +492,65 @@ fn message_packet(
         &checksums,
     );
     packet
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::frame;
+
+    /// WireGuard forgets a session after three minutes on its own clock, which
+    /// tests cannot advance. A session that never existed is just as useless.
+    #[test]
+    fn without_a_session_the_handshake_follows_the_link_back_to_the_relay() {
+        let start = Instant::now();
+        let mesh_ip = |id| MeshIp::new(Ipv4Addr::new(100, 64, 0, id)).unwrap();
+        let mut network = Network::new([1; 32], mesh_ip(1), 1, start);
+        let key = MeshNode::new([2; 32], owner(), mesh_ip(2), 25).local_pubkey();
+        network.add_peer(start, key, mesh_ip(2)).unwrap();
+        let _ = network.poll(start);
+
+        // The peer answers on a direct path.
+        let [local, remote] = ["10.0.1.2:5000", "192.0.2.2:30001"].map(|a| a.parse().unwrap());
+        let direct = Route::Direct { local, remote };
+        let addresses = LocalAddresses {
+            sockets: vec![local],
+            announced: vec![],
+        };
+        let mut out = Vec::new();
+        let link = &mut network.peers.get_mut(&key).unwrap().link;
+        let hello = Message::Ping {
+            token: 0,
+            search: true,
+            addresses: vec![remote],
+        };
+        link.on_message(start, Route::Relay, hello, &addresses, &mut out);
+        link.poll(start, &addresses, &mut out);
+        let token = out.iter().find_map(|(route, message)| match message {
+            Message::Ping { token, .. } if *route == direct => Some(*token),
+            _ => None,
+        });
+        let token = token.expect("the pair is probed");
+        link.on_message(start, direct, Message::Pong { token }, &addresses, &mut out);
+        network.send_messages(&key, vec![]);
+        assert_eq!(network.peers[&key].applied, direct);
+
+        // The service goes away, and then the direct path dies as well.
+        network.set_relayed(start, &key, false);
+        let link = &mut network.peers.get_mut(&key).unwrap().link;
+        for second in 1..=10 {
+            link.poll(start + second * TICK, &addresses, &mut out);
+        }
+        assert_eq!(link.online(), None);
+        assert_eq!(link.route(), direct, "there is nothing better to try");
+
+        // Only the service comes back.
+        let later = start + 300 * TICK;
+        let _ = network.poll(later);
+        network.set_relayed(later, &key, true);
+        let sent = network.poll(later);
+        assert_eq!(sent.len(), 1, "a handshake at once");
+        assert_eq!(sent[0].route, Route::Relay);
+        assert!(frame::decode(&sent[0].bytes).is_some());
+    }
 }

@@ -28,11 +28,16 @@ const PREFIX_LEN: u8 = 10;
 /// Bytes in flight per connection and direction. Reaches about 80 Mbit/s at a
 /// round trip of 50 ms. The memory is only committed once it is used.
 const WINDOW: usize = 512 * 1024;
-const MAX_CONNECTIONS: usize = 256;
+/// Each one is also a socket of the host, on both devices. macOS starts
+/// background programs with 256 file descriptors for everything they do.
+pub const MAX_CONNECTIONS: usize = 128;
 const FIRST_LOCAL_PORT: u16 = 49_152;
 /// An open but quiet connection survives an outage of this length.
 const CONNECTION_TIMEOUT: StackDuration = StackDuration::from_secs(600);
 const CONNECTION_KEEPALIVE: StackDuration = StackDuration::from_secs(60);
+/// Once nobody uses a connection any more, it is not worth waiting that long
+/// for the peer to confirm its end.
+const RELEASED_TIMEOUT: StackDuration = StackDuration::from_secs(60);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct ConnectionId(u64);
@@ -129,7 +134,7 @@ impl Stack {
                 // The caller retries while the decision is still pending.
                 return None;
             }
-            if self.connections.len() + self.held.len() < MAX_CONNECTIONS {
+            if self.has_room() {
                 let id = self.allocate_id();
                 self.held.insert(id, (tuple, packet));
                 return Some(Request {
@@ -144,6 +149,26 @@ impl Stack {
             self.drop_listeners();
         }
         None
+    }
+
+    /// Whether another connection may start. The side that closes first keeps a
+    /// finished connection for ten seconds, in case its last packet is lost.
+    /// That must not hold up new ones: without it the peer gets a reset for its
+    /// repeated packet, and by then it has received everything.
+    fn has_room(&mut self) -> bool {
+        if self.connections.len() + self.held.len() < MAX_CONNECTIONS {
+            return true;
+        }
+        let finished = self.connections.iter().find(|(_, connection)| {
+            let socket = self.sockets.get::<tcp::Socket>(connection.handle);
+            connection.released && socket.state() == tcp::State::TimeWait
+        });
+        let Some((&id, connection)) = finished else {
+            return false;
+        };
+        self.sockets.remove(connection.handle);
+        self.connections.remove(&id);
+        true
     }
 
     fn feed(&mut self, now: Instant, packet: Vec<u8>) {
@@ -198,7 +223,7 @@ impl Stack {
     }
 
     pub fn connect(&mut self, peer: Ipv4Addr, port: u16) -> io::Result<ConnectionId> {
-        if self.connections.len() + self.held.len() >= MAX_CONNECTIONS {
+        if !self.has_room() {
             return Err(io::Error::other("too many open connections"));
         }
         let mut tuple = Tuple {
@@ -377,6 +402,7 @@ impl Stack {
         ) {
             socket.abort();
         }
+        socket.set_timeout(Some(RELEASED_TIMEOUT));
         if let Some(connection) = self.connections.get_mut(&id) {
             connection.released = true;
         }

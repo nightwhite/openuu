@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 
 use openuu_mesh::model::RouteKey;
 use openuu_mesh::network::ConnectionRequest;
-use openuu_mesh::stack::ConnectionId;
+use openuu_mesh::stack::{ConnectionId, MAX_CONNECTIONS};
 use openuu_mesh::{ActivePath, MeshIp, Network, Route, frame};
 
 const MAPPING_LIFETIME: Duration = Duration::from_secs(25);
@@ -113,12 +113,16 @@ struct World {
     now: Instant,
     devices: [Device; 2],
     wire: Vec<Packet>,
+    /// Whether each device is connected to the service.
+    service: [bool; 2],
     /// Whether UDP sent by each device passes, and up to which size.
     udp: [bool; 2],
     largest_udp: usize,
     /// Drop one of this many datagrams.
     loss: Option<u64>,
     random: u64,
+    /// How long a connection may take to open.
+    patience: Duration,
     relayed: Vec<Vec<u8>>,
     direct_packets: usize,
     wakeups: usize,
@@ -131,10 +135,12 @@ impl World {
             now,
             devices: [Device::new(now, 1), Device::new(now, 2)],
             wire: Vec::new(),
+            service: [true; 2],
             udp: [udp; 2],
             largest_udp: 1_500,
             loss: None,
             random: 1,
+            patience: SECOND,
             relayed: Vec::new(),
             direct_packets: 0,
             wakeups: 0,
@@ -167,6 +173,34 @@ impl World {
             .unwrap();
     }
 
+    /// Connect a device to the service or cut it off. Both devices learn whether
+    /// the relay still reaches the other one.
+    fn set_service(&mut self, device: usize, connected: bool) {
+        self.service[device] = connected;
+        let relayed = self.service == [true; 2];
+        for device in [A, B] {
+            let (now, peer) = (self.now, self.devices[1 - device].key());
+            let network = &mut self.devices[device].network;
+            network.set_relayed(now, &peer, relayed);
+        }
+    }
+
+    /// Replace a device by one that has just started.
+    fn restart(&mut self, device: usize) {
+        let id = device as u8 + 1;
+        let seed = self.random;
+        let old = &self.devices[device];
+        let network = Network::new(old.secret, old.address, seed, self.now);
+        let new = Device {
+            network,
+            ..Device::new(self.now, id)
+        };
+        self.devices[device] = new;
+        self.devices[device].announce(self.now);
+        self.introduce(device);
+        self.set_service(device, self.service[device]);
+    }
+
     fn path(&self, device: usize) -> Option<ActivePath> {
         let peer = self.devices[1 - device].key();
         self.devices[device]
@@ -179,12 +213,17 @@ impl World {
         assert_eq!([self.path(A), self.path(B)], [Some(path); 2]);
     }
 
-    fn dropped(&mut self) -> bool {
-        // xorshift, so that every run sees the same losses.
+    fn next_random(&mut self) -> u64 {
+        // xorshift, so that every run is the same.
         self.random ^= self.random << 13;
         self.random ^= self.random >> 7;
         self.random ^= self.random << 17;
-        self.loss.is_some_and(|n| self.random.is_multiple_of(n))
+        self.random
+    }
+
+    fn dropped(&mut self) -> bool {
+        let random = self.next_random();
+        self.loss.is_some_and(|n| random.is_multiple_of(n))
     }
 
     fn send(&mut self, from: usize) {
@@ -195,7 +234,10 @@ impl World {
                     let (target, payload) = frame::decode(&transmit.bytes).expect("relay frame");
                     self.relayed.push(transmit.bytes.clone());
                     let to = 1 - from;
-                    if target == RouteKey::from_mesh_pubkey(&self.devices[to].key()) && !lost {
+                    if target == RouteKey::from_mesh_pubkey(&self.devices[to].key())
+                        && self.service == [true; 2]
+                        && !lost
+                    {
                         self.wire.push(Packet {
                             arrives: self.now + RELAY_DELAY,
                             to,
@@ -261,6 +303,7 @@ impl World {
                 }
                 !due
             });
+            // The receiver may have closed the socket in the meantime.
             for (to, route, bytes) in arrived {
                 self.devices[to].network.receive(next, route, &bytes);
             }
@@ -282,7 +325,9 @@ impl World {
     fn request(&mut self, from: usize, port: u16) -> (ConnectionId, ConnectionRequest) {
         let peer = self.devices[1 - from].key();
         let caller = self.devices[from].network.connect(&peer, port).unwrap();
-        let request = self.wait(SECOND, |w| w.devices[1 - from].network.next_request());
+        let request = self.wait(self.patience, |w| {
+            w.devices[1 - from].network.next_request()
+        });
         assert_eq!(request.peer, self.devices[from].key());
         assert_eq!(request.port, port);
         (caller, request)
@@ -294,7 +339,7 @@ impl World {
         let now = self.now;
         assert!(self.devices[1 - from].network.accept(now, request.id));
         for (device, id) in [(from, caller), (1 - from, request.id)] {
-            self.wait(SECOND, |w| w.opened(device, id).map(Result::unwrap));
+            self.wait(self.patience, |w| w.opened(device, id).map(Result::unwrap));
         }
         (caller, request.id)
     }
@@ -440,11 +485,12 @@ fn an_open_connection_moves_to_the_relay_within_eight_seconds() {
 
 #[test]
 fn a_path_that_fails_in_one_direction_is_given_up_by_both_sides() {
-    for broken in [A, B] {
+    for (phase, broken) in (0..8).flat_map(|phase| [(phase, A), (phase, B)]) {
         let mut world = World::settled(ActivePath::Direct);
+        world.run(phase * 250 * MS);
         let (caller, callee) = world.connect(A, 445);
         let outage = world.transfer((A, caller), callee, 2_000_000, |w| w.udp[broken] = false);
-        assert!(outage <= 16 * SECOND, "{outage:?}");
+        assert!(outage <= 8 * SECOND, "phase {phase}: {outage:?}");
         world.run(5 * SECOND);
         world.assert_path(ActivePath::Relay);
     }
@@ -673,18 +719,7 @@ fn changed_rules_reset_only_what_they_forbid() {
 fn a_restarted_device_is_reachable_again_and_old_connections_end() {
     let mut world = World::settled(ActivePath::Direct);
     let (caller, _) = world.connect(A, 22);
-    let restarted = Device {
-        network: Network::new(
-            world.devices[B].secret,
-            world.devices[B].address,
-            99,
-            world.now,
-        ),
-        ..Device::new(world.now, 2)
-    };
-    world.devices[B] = restarted;
-    world.devices[B].announce(world.now);
-    world.introduce(B);
+    world.restart(B);
     world.run(SECOND);
     world.write(A, caller, b"still there?").unwrap().unwrap();
     let error = world.wait(10 * SECOND, |w| w.read(A, caller));
@@ -738,4 +773,183 @@ fn a_stranger_gets_no_answer() {
     assert!(world.devices[A].network.poll(world.now).is_empty());
     assert_eq!(world.devices[A].network.next_request(), None);
     world.assert_path(ActivePath::Direct);
+}
+
+#[test]
+fn hundreds_of_short_connections_in_a_row_all_work() {
+    // Simple web servers close the connection after every answer. The side that
+    // closes first remembers it for another ten seconds.
+    for (first, second) in [(A, B), (B, A)] {
+        let mut world = World::settled(ActivePath::Direct);
+        let started = world.now;
+        for _ in 0..10 {
+            let peer = world.devices[B].key();
+            let mut ids = [Vec::new(), Vec::new()];
+            for _ in 0..40 {
+                let caller = world.devices[A].network.connect(&peer, 80);
+                ids[A].push(caller.expect("room for another connection"));
+            }
+            for _ in 0..40 {
+                let request = world.wait(SECOND, |w| w.devices[B].network.next_request());
+                let now = world.now;
+                assert!(world.devices[B].network.accept(now, request.id));
+                ids[B].push(request.id);
+            }
+            for device in [A, B] {
+                for &id in &ids[device] {
+                    world.wait(SECOND, |w| w.opened(device, id)).unwrap();
+                }
+            }
+            for (from, to) in [(first, second), (second, first)] {
+                for &id in &ids[from] {
+                    world.devices[from].network.shutdown(id);
+                }
+                for &id in &ids[to] {
+                    let end = world.wait(SECOND, |w| w.read(to, id));
+                    assert_eq!(end.unwrap(), b"");
+                }
+            }
+            for device in [A, B] {
+                for &id in &ids[device] {
+                    world.devices[device].network.release(id);
+                }
+            }
+        }
+        assert!(world.now - started < 10 * SECOND);
+    }
+}
+
+#[test]
+fn finished_connections_to_a_lost_device_soon_make_room() {
+    let mut world = World::settled(ActivePath::Direct);
+    let open: Vec<_> = (0..MAX_CONNECTIONS).map(|_| world.connect(A, 80)).collect();
+    let peer = world.devices[B].key();
+    let connect = |w: &mut World| w.devices[A].network.connect(&peer, 80);
+    assert!(connect(&mut world).is_err(), "all places are taken");
+    for &(caller, callee) in &open {
+        world.devices[B].network.shutdown(callee);
+        let end = world.wait(SECOND, |w| w.read(A, caller));
+        assert_eq!(end.unwrap(), b"");
+    }
+    // Nothing gets through any more, so nobody confirms that A is done as well.
+    world.loss = Some(1);
+    for &(caller, _) in &open {
+        world.devices[A].network.shutdown(caller);
+        world.devices[A].network.release(caller);
+    }
+    world.run(70 * SECOND);
+    connect(&mut world).expect("room again");
+}
+
+#[test]
+fn a_program_that_stops_reading_costs_nothing() {
+    let mut world = World::settled(ActivePath::Direct);
+    let (caller, callee) = world.connect(A, 445);
+    let data = [7; 64 * 1024];
+    let mut sent = 0;
+    // Until every buffer on the way is full.
+    for _ in 0..100 {
+        while let Some(written) = world.write(A, caller, &data) {
+            sent += written.unwrap();
+        }
+        world.run(50 * MS);
+    }
+    world.wakeups = 0;
+    world.run(60 * SECOND);
+    assert!(world.wakeups < 300, "woke {} times", world.wakeups);
+    let mut received = 0;
+    while received < sent {
+        let read = world.wait(10 * SECOND, |w| w.read(B, callee));
+        received += read.unwrap().len();
+    }
+}
+
+#[test]
+fn whatever_happened_before_devices_find_each_other_again() {
+    let seeds = std::env::var("SEEDS").map_or(1..60, |seeds| {
+        let (from, to) = seeds.split_once("..").unwrap();
+        from.parse().unwrap()..to.parse().unwrap()
+    });
+    for seed in seeds {
+        let mut world = World::new(true);
+        world.random = u64::wrapping_mul(seed, 0x9e37_79b9_7f4a_7c15) | 1;
+        // The host asks from time to time how its socket looks from outside.
+        let live = |world: &mut World, mut left: Duration| {
+            while !left.is_zero() {
+                let step = left.min(20 * SECOND);
+                world.run(step);
+                left -= step;
+                for device in [A, B] {
+                    if world.path(device) != Some(ActivePath::Direct) {
+                        world.devices[device].announce(world.now);
+                    }
+                }
+            }
+        };
+        world.run(SECOND);
+        let (caller, callee) = world.connect(A, 22);
+        let mut restarted = false;
+        for _ in 0..12 {
+            let random = world.next_random() >> 8;
+            let device = (random >> 8) as usize % 2;
+            let number = (random >> 16) as u8;
+            let event = random % 8;
+            match event {
+                0 => world.udp[device] ^= true,
+                1 => world.set_service(device, !world.service[device]),
+                2 => {
+                    let socket = ([10, 9, number, 2], 6_000).into();
+                    world.move_to(device, socket, [198, 51, 100, number]);
+                }
+                3 => {
+                    // It wakes up behind another router, at the same address.
+                    let socket = world.devices[device].socket;
+                    world.devices[device].network.network_changed(world.now);
+                    world.move_to(device, socket, [198, 51, 100, number]);
+                }
+                4 => world.largest_udp = [1_300, 1_500][usize::from(number % 2)],
+                5 => world.loss = [None, Some(2), Some(5), Some(50)][usize::from(number % 4)],
+                6 => {
+                    // The router forgets everything, and nobody notices.
+                    world.devices[device].router = Router::new([198, 51, 100, number]);
+                }
+                _ if number < 64 => {
+                    world.restart(device);
+                    restarted = true;
+                }
+                _ => {}
+            }
+            let pause = [10, 100, 700, 3_000, 9_000, 30_000][(random >> 24) as usize % 6];
+            println!("seed {seed}: event {event} device {device} number {number} pause {pause}");
+            live(&mut world, Duration::from_millis(pause));
+        }
+        // In the end the service works. UDP may work, only in one direction, or
+        // only for small packets.
+        let path;
+        (world.udp, world.largest_udp, path) = match world.next_random() % 4 {
+            0 => ([true, false], 1_500, ActivePath::Relay),
+            1 => ([true; 2], 1_300, ActivePath::Relay),
+            _ => ([true; 2], 1_500, ActivePath::Direct),
+        };
+        world.loss = None;
+        for device in [A, B] {
+            world.set_service(device, true);
+        }
+        world.patience = 30 * SECOND;
+        for from in [A, B] {
+            let (caller, callee) = world.connect(from, 80);
+            world.transfer((from, caller), callee, 10_000, |_| {});
+        }
+        live(&mut world, 130 * SECOND);
+        world.assert_path(path);
+        world.patience = SECOND;
+        for from in [A, B] {
+            let (caller, callee) = world.connect(from, 80);
+            world.transfer((from, caller), callee, 10_000, |_| {});
+        }
+        if !restarted {
+            world.transfer((A, caller), callee, 10_000, |_| {});
+            world.transfer((B, callee), caller, 10_000, |_| {});
+        }
+    }
 }

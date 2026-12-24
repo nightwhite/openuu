@@ -25,8 +25,9 @@ pub const NETWORK_PATH: &str = "/v1/network";
 /// Every device name on the network ends with this. `.internal` is reserved
 /// for private use, so it can never collide with a public domain.
 pub const NETWORK_DOMAIN: &str = "openuu.internal";
-/// Most devices one device can allow.
-pub const MAX_ROSTER: usize = 128;
+/// Most peer IDs on one roster. A device normally has two, so this is enough
+/// for 128 devices.
+pub const MAX_ROSTER: usize = 256;
 
 const CARD_DOMAIN: &[u8] = b"openuu-network-card-v1\0";
 const PROOF_DOMAIN: &[u8] = b"openuu-network-proof-v1\0";
@@ -292,8 +293,8 @@ pub enum NetworkServerMessage {
         #[serde(default)]
         stun: Vec<String>,
     },
-    /// Every connected device where both sides allow each other. Follows the
-    /// first roster, then every change.
+    /// Every connected device where both sides allow each other. Follows every
+    /// roster and every change.
     Peers { cards: Vec<DeviceCard> },
 }
 

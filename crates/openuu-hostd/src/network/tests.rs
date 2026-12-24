@@ -411,3 +411,89 @@ async fn a_device_cannot_take_the_place_of_another_one() {
     shared.introduce(&[one.card(), two.card()]);
     assert_eq!(desk.peer(&second).state, PeerState::Connecting);
 }
+
+#[tokio::test]
+async fn a_fixed_port_is_open_only_while_its_device_is_allowed() {
+    let desk = Desk::new();
+    let id = desk.pair_controller(&Other::new(10), DevicePlatform::MacOs);
+    desk.network.set_auto(true).unwrap();
+    // Not one of the usual ports, which another test could take meanwhile.
+    let free = TcpListener::bind("127.0.0.1:0").unwrap().local_addr();
+    let port = free.unwrap().port();
+    let added = desk.network.add_forward(&id, 445, Some(port));
+    assert_eq!(added, Ok(port));
+    let listed = |desk: &Desk| {
+        let forwards = desk.peer(&id).forwards;
+        assert_eq!((forwards.len(), forwards[0].local_port), (1, port));
+        forwards[0].error.clone()
+    };
+    desk.network.set_auto(false).unwrap();
+    ports_close().await;
+    assert_eq!(listed(&desk), None);
+    drop(TcpListener::bind(("127.0.0.1", port)).expect("closed"));
+    // It comes back together with the device.
+    desk.network.set_auto(true).unwrap();
+    assert_eq!(listed(&desk), None);
+    TcpListener::bind(("127.0.0.1", port)).expect_err("open again");
+}
+
+#[tokio::test]
+async fn the_service_is_told_about_every_allowed_device() {
+    let desk = Desk::new();
+    let count = 100;
+    let others: Vec<Other> = (3..3 + count).map(Other::new).collect();
+    let scope = desk.scope();
+    let mut ledger = desk.ledger.lock().unwrap();
+    for other in &others {
+        let key = other.controller.public_key_bytes().to_vec();
+        ledger
+            .upsert_trusted_device(&TrustedDeviceRecord {
+                device_id: format!("{scope}{}", other.id),
+                name: "Mac".into(),
+                platform: DevicePlatform::MacOs,
+                pubkey_pem: key,
+                created_at: other.id.into(),
+                last_seen_at: 1,
+                revoked: false,
+            })
+            .unwrap();
+    }
+    drop(ledger);
+    desk.network.set_auto(true).unwrap();
+    // Their cards show a second key each.
+    let cards: Vec<DeviceCard> = others.iter().map(Other::card).collect();
+    desk.network.shared.introduce(&cards);
+    let roster = desk.network.shared.state().target().unwrap().roster;
+    let told = |card: &DeviceCard| {
+        let card = card.verify().unwrap();
+        card.peer_ids().any(|id| roster.contains(&id))
+    };
+    assert_eq!(cards.iter().filter(|card| told(card)).count(), cards.len());
+}
+
+#[tokio::test]
+async fn the_card_follows_a_new_controller_key() {
+    let desk = Desk::new();
+    // Signing out of an account deletes the key. The app creates another one
+    // when it pairs the next time.
+    let new = crate::runtime::load_or_create_controller_identity(&desk.dir).unwrap();
+    desk.network.refresh();
+    let card = desk.network.shared.local().card.clone();
+    assert_eq!(
+        card.keys()[0],
+        HostIdentity::from_seed([1; 32]).public_key_bytes()
+    );
+    assert_eq!(card.keys()[1], new.public_key_bytes());
+}
+
+#[tokio::test]
+async fn the_entrances_of_another_user_of_this_mac_are_out_of_reach() {
+    // Both users run the daemon. The second one finds the usual ports taken,
+    // and they lead to devices that know nothing of the second one's peers.
+    let desk = Desk::new();
+    let state = desk.network.shared.state();
+    for port in [PROXY_PORT, *FORWARD_PORTS.start(), *FORWARD_PORTS.end()] {
+        assert!(state.is_entrance(port), "{port}");
+    }
+    assert!(!state.is_entrance(22));
+}

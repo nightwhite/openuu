@@ -73,14 +73,15 @@ pub(super) async fn run(shared: Arc<Shared>, mut targets: Targets) {
             () = shared.reconnect.notified() => None,
         };
         shared.engine.set_relay(None);
-        if targets.borrow().is_none() {
+        let Some(current) = targets.borrow().clone() else {
             continue;
-        }
+        };
         shared.relay_ended(status.unwrap_or(RelayStatus::Connecting));
-        if status.is_none() || started.elapsed() >= STABLE {
+        let at_once = status.is_none() || !current.same_service(&target);
+        if at_once || started.elapsed() >= STABLE {
             pause = FIRST_PAUSE;
         }
-        if status.is_none() {
+        if at_once {
             continue;
         }
         tokio::select! {
@@ -181,9 +182,10 @@ async fn join(
         return None;
     };
     let nonce = STANDARD.decode(nonce).ok()?.try_into().ok()?;
+    let local = shared.local();
     let join = NetworkClientMessage::Join {
-        card: shared.local.card.card().clone(),
-        proofs: shared.local.prove(&target.service_key, &nonce),
+        card: local.card.card().clone(),
+        proofs: local.prove(&target.service_key, &nonce),
     };
     sink.send(text(&join)).await.ok()?;
     sink.send(roster(target)).await.ok()?;

@@ -64,16 +64,21 @@ impl NetworkService {
     }
 }
 
-/// Connected devices by the key that relay frames use to address them.
+/// Connected devices by the number of their connection.
+///
+/// Relay frames address a device by its transport key. That key is on the card
+/// but proven only inside the tunnel, so anybody who has seen it can claim it.
+/// Such a claim must neither push out the real device nor receive its
+/// datagrams, which is why only proven identities count here.
 #[derive(Default)]
 struct Devices {
-    connected: BTreeMap<[u8; 16], Device>,
+    connected: BTreeMap<u64, Device>,
     next_connection: u64,
 }
 
 struct Device {
-    connection: u64,
     card: DeviceCard,
+    route: RouteKey,
     ids: Vec<String>,
     /// Peer IDs this device allows.
     allows: HashSet<String>,
@@ -84,7 +89,6 @@ struct Device {
 
 /// What one connection holds while its device is connected.
 struct Connection {
-    route: [u8; 16],
     number: u64,
     datagrams: mpsc::Receiver<Bytes>,
     peers_changed: Arc<Notify>,
@@ -94,14 +98,26 @@ impl Device {
     fn allows(&self, other: &Self) -> bool {
         other.ids.iter().any(|id| self.allows.contains(id))
     }
+
+    fn is_mutual(&self, other: &Self) -> bool {
+        self.allows(other) && other.allows(self)
+    }
 }
 
 impl Devices {
     /// The latest connection of a device wins. After a change of network the
     /// earlier one can take minutes to fail.
     fn join(&mut self, card: &VerifiedCard) -> Option<Connection> {
-        let route = RouteKey::from_mesh_pubkey(&card.transport_key()).0;
-        self.remove(route);
+        let ids: Vec<String> = card.peer_ids().collect();
+        let earlier: Vec<u64> = self
+            .connected
+            .iter()
+            .filter(|(_, device)| device.ids.iter().any(|id| ids.contains(id)))
+            .map(|(number, _)| *number)
+            .collect();
+        for number in earlier {
+            self.leave(number);
+        }
         if self.connected.len() >= MAX_DEVICES {
             return None;
         }
@@ -109,86 +125,68 @@ impl Devices {
         let peers_changed = Arc::new(Notify::new());
         self.next_connection += 1;
         self.connected.insert(
-            route,
+            self.next_connection,
             Device {
-                connection: self.next_connection,
                 card: card.card().clone(),
-                ids: card.peer_ids().collect(),
+                route: RouteKey::from_mesh_pubkey(&card.transport_key()),
+                ids,
                 allows: HashSet::new(),
                 datagrams: sender,
                 peers_changed: Arc::clone(&peers_changed),
             },
         );
         Some(Connection {
-            route,
             number: self.next_connection,
             datagrams,
             peers_changed,
         })
     }
 
-    fn device(&self, route: [u8; 16], connection: u64) -> Option<&Device> {
-        self.connected
-            .get(&route)
-            .filter(|device| device.connection == connection)
+    fn leave(&mut self, connection: u64) {
+        self.notify_allowed(connection);
+        self.connected.remove(&connection);
     }
 
-    fn leave(&mut self, route: [u8; 16], connection: u64) {
-        if self.device(route, connection).is_some() {
-            self.remove(route);
-        }
-    }
-
-    fn remove(&mut self, route: [u8; 16]) {
-        self.notify_allowed(route);
-        self.connected.remove(&route);
-    }
-
-    fn set_allowed(&mut self, route: [u8; 16], connection: u64, allows: HashSet<String>) {
-        if self.device(route, connection).is_none() {
-            return;
-        }
-        self.notify_allowed(route);
-        if let Some(device) = self.connected.get_mut(&route) {
+    fn set_allowed(&mut self, connection: u64, allows: HashSet<String>) {
+        self.notify_allowed(connection);
+        if let Some(device) = self.connected.get_mut(&connection) {
             device.allows = allows;
             device.peers_changed.notify_one();
         }
-        self.notify_allowed(route);
+        self.notify_allowed(connection);
+    }
+
+    /// The other devices where both sides allow each other.
+    fn allowed(&self, connection: u64, device: &Device) -> impl Iterator<Item = &Device> {
+        self.connected
+            .iter()
+            .filter(move |(number, peer)| **number != connection && device.is_mutual(peer))
+            .map(|(_, peer)| peer)
     }
 
     /// Tell the devices that may see a change of this one to look again.
-    fn notify_allowed(&self, route: [u8; 16]) {
-        if let Some(device) = self.connected.get(&route) {
-            for peer in self.connected.values() {
-                if device.allows(peer) && peer.allows(device) {
-                    peer.peers_changed.notify_one();
-                }
+    fn notify_allowed(&self, connection: u64) {
+        if let Some(device) = self.connected.get(&connection) {
+            for peer in self.allowed(connection, device) {
+                peer.peers_changed.notify_one();
             }
         }
     }
 
-    /// Connected devices where both sides allow each other.
-    fn peers(&self, route: [u8; 16], connection: u64) -> Option<Vec<DeviceCard>> {
-        let device = self.device(route, connection)?;
-        Some(
-            self.connected
-                .iter()
-                .filter(|(other, peer)| {
-                    **other != route && device.allows(peer) && peer.allows(device)
-                })
-                .map(|(_, peer)| peer.card.clone())
-                .collect(),
-        )
+    fn peers(&self, connection: u64) -> Option<Vec<DeviceCard>> {
+        let device = self.connected.get(&connection)?;
+        let peers = self.allowed(connection, device);
+        Some(peers.map(|peer| peer.card.clone()).collect())
     }
 
-    fn forward(&self, route: [u8; 16], connection: u64, target: [u8; 16], datagram: Bytes) {
-        if let Some(device) = self.device(route, connection)
-            && let Some(peer) = self.connected.get(&target)
-            && target != route
-            && device.allows(peer)
-            && peer.allows(device)
-        {
-            let _ = peer.datagrams.try_send(datagram);
+    fn forward(&self, connection: u64, target: RouteKey, datagram: &Bytes) {
+        let Some(device) = self.connected.get(&connection) else {
+            return;
+        };
+        for (number, peer) in &self.connected {
+            if peer.route == target && *number != connection && device.is_mutual(peer) {
+                let _ = peer.datagrams.try_send(datagram.clone());
+            }
         }
     }
 }
@@ -222,6 +220,7 @@ pub(crate) async fn connect(
 ) -> Response {
     upgrade
         .max_message_size(MAX_MESSAGE)
+        .max_frame_size(MAX_MESSAGE)
         .on_upgrade(move |socket| async move {
             let _ = serve(&service, socket).await;
         })
@@ -243,15 +242,15 @@ async fn serve(service: &NetworkService, mut socket: WebSocket) -> Option<()> {
         .await
         .ok()??;
     let mut connection = service.devices().join(&card)?;
-    let (route, number) = (connection.route, connection.number);
+    let number = connection.number;
     let (mut sink, mut stream) = socket.split();
     // Reading goes on while a slow device holds up writing, and the other way
     // round. Otherwise two full buffers would block each other for good.
     tokio::select! {
-        () = receive(service, route, number, &mut stream) => {}
+        () = receive(service, number, &mut stream) => {}
         _ = deliver(service, &mut connection, &mut sink) => {}
     }
-    service.devices().leave(route, number);
+    service.devices().leave(number);
     Some(())
 }
 
@@ -261,22 +260,16 @@ async fn deliver(
     connection: &mut Connection,
     sink: &mut (impl Sink<Message> + Unpin),
 ) -> Option<()> {
-    // The first list goes out even if it is empty. It tells the device that it
-    // has been let in.
-    let mut known = None;
     let mut ping = interval(PING_INTERVAL);
     loop {
         let message = tokio::select! {
             datagram = connection.datagrams.recv() => Message::Binary(datagram?),
+            // This also answers every roster, even if nobody is there or the
+            // list is the same as before. The device has ended everything with
+            // those it took off its roster for a moment.
             () = connection.peers_changed.notified() => {
-                let peers = service
-                    .devices()
-                    .peers(connection.route, connection.number)?;
-                if known.as_ref() == Some(&peers) {
-                    continue;
-                }
-                known = Some(peers.clone());
-                text(&NetworkServerMessage::Peers { cards: peers })
+                let cards = service.devices().peers(connection.number)?;
+                text(&NetworkServerMessage::Peers { cards })
             }
             _ = ping.tick() => Message::Ping(Bytes::new()),
         };
@@ -312,7 +305,6 @@ async fn joined(
 
 async fn receive(
     service: &NetworkService,
-    route: [u8; 16],
     number: u64,
     stream: &mut (impl Stream<Item = Result<Message, axum::Error>> + Unpin),
 ) {
@@ -329,17 +321,17 @@ async fn receive(
         }
         match message {
             Message::Binary(bytes) => {
-                if let Some((RouteKey(target), datagram)) = frame::decode(&bytes)
+                if let Some((target, datagram)) = frame::decode(&bytes)
                     && datagram.len() <= MAX_DATAGRAM
                 {
                     let datagram = bytes.slice(frame::FRAME_HEADER_LEN..);
-                    service.devices().forward(route, number, target, datagram);
+                    service.devices().forward(number, target, &datagram);
                 }
             }
             Message::Text(message) => match serde_json::from_str(&message) {
                 Ok(NetworkClientMessage::Roster { peers }) if peers.len() <= MAX_ROSTER => {
                     let allowed = peers.into_iter().collect();
-                    service.devices().set_allowed(route, number, allowed);
+                    service.devices().set_allowed(number, allowed);
                 }
                 _ => return,
             },
@@ -372,9 +364,13 @@ mod tests {
         cards.iter().map(|card| peer_id(&card.keys()[0])).collect()
     }
 
+    fn route(card: &VerifiedCard) -> RouteKey {
+        RouteKey::from_mesh_pubkey(&card.transport_key())
+    }
+
     fn names(devices: &Devices, of: &Connection) -> Vec<String> {
         let mut names: Vec<_> = devices
-            .peers(of.route, of.number)
+            .peers(of.number)
             .unwrap()
             .into_iter()
             .map(|card| card.name)
@@ -396,31 +392,31 @@ mod tests {
             [&a, &b, &c].map(|card| devices.join(card).expect("free slot"));
         let hello = Bytes::from_static(b"hello");
 
-        devices.set_allowed(to_a.route, to_a.number, ids(&[&b]));
+        devices.set_allowed(to_a.number, ids(&[&b]));
         // C wants everybody and knows every key the service knows.
-        devices.set_allowed(to_c.route, to_c.number, ids(&[&a, &b, &c]));
+        devices.set_allowed(to_c.number, ids(&[&a, &b, &c]));
         assert!(told(&to_a) && told(&to_c) && !told(&to_b));
         for connection in [&to_a, &to_b, &to_c] {
             assert!(names(&devices, connection).is_empty());
         }
-        devices.forward(to_a.route, to_a.number, to_b.route, hello.clone());
-        devices.forward(to_c.route, to_c.number, to_a.route, hello.clone());
+        devices.forward(to_a.number, route(&b), &hello);
+        devices.forward(to_c.number, route(&a), &hello);
         assert!(to_b.datagrams.try_recv().is_err());
         assert!(to_a.datagrams.try_recv().is_err());
 
-        devices.set_allowed(to_b.route, to_b.number, ids(&[&a]));
+        devices.set_allowed(to_b.number, ids(&[&a]));
         assert!(told(&to_a) && told(&to_b) && !told(&to_c));
         assert_eq!(names(&devices, &to_a), ["Mac 2"]);
         assert_eq!(names(&devices, &to_b), ["Mac 1"]);
         assert!(names(&devices, &to_c).is_empty());
-        devices.forward(to_a.route, to_a.number, to_b.route, hello.clone());
+        devices.forward(to_a.number, route(&b), &hello);
         assert_eq!(to_b.datagrams.try_recv().unwrap(), hello);
 
         // Either side can end it alone.
-        devices.set_allowed(to_a.route, to_a.number, HashSet::new());
+        devices.set_allowed(to_a.number, HashSet::new());
         assert!(told(&to_b));
         assert!(names(&devices, &to_b).is_empty());
-        devices.forward(to_b.route, to_b.number, to_a.route, hello);
+        devices.forward(to_b.number, route(&a), &hello);
         assert!(to_a.datagrams.try_recv().is_err());
     }
 
@@ -430,8 +426,8 @@ mod tests {
         let (a, b) = (card(1), card(2));
         let to_a = devices.join(&a).unwrap();
         let mut old = devices.join(&b).unwrap();
-        devices.set_allowed(to_a.route, to_a.number, ids(&[&b]));
-        devices.set_allowed(old.route, old.number, ids(&[&a]));
+        devices.set_allowed(to_a.number, ids(&[&b]));
+        devices.set_allowed(old.number, ids(&[&a]));
         while told(&to_a) {}
 
         let new = devices.join(&b).unwrap();
@@ -442,17 +438,51 @@ mod tests {
             Err(mpsc::error::TryRecvError::Disconnected)
         ));
         // Nothing the old connection still does affects the new one.
-        devices.set_allowed(old.route, old.number, ids(&[&a]));
-        devices.leave(old.route, old.number);
-        assert!(devices.peers(old.route, old.number).is_none());
+        devices.set_allowed(old.number, ids(&[&a]));
+        devices.leave(old.number);
+        assert!(devices.peers(old.number).is_none());
         assert!(names(&devices, &new).is_empty());
 
-        devices.set_allowed(new.route, new.number, ids(&[&a]));
+        devices.set_allowed(new.number, ids(&[&a]));
         assert_eq!(names(&devices, &to_a), ["Mac 2"]);
         while told(&to_a) {}
-        devices.leave(new.route, new.number);
+        devices.leave(new.number);
         assert!(told(&to_a));
         assert!(names(&devices, &to_a).is_empty());
+    }
+
+    #[test]
+    fn a_copied_transport_key_does_not_disturb_its_owner() {
+        // A device that was revoked still knows the card of the other one.
+        let (a, b) = (card(1), card(2));
+        let copy = {
+            let host = HostIdentity::from_seed([9; 32]);
+            let keys: [openuu_core::network::IdentitySigner<'_>; 1] =
+                [(host.public_key_bytes().to_vec(), &|m| host.sign_raw(m))];
+            DeviceCard::issue("Copy", DevicePlatform::MacOs, b.transport_key(), &keys)
+                .verify()
+                .unwrap()
+        };
+        for copy_first in [false, true] {
+            let mut devices = Devices::default();
+            let to_a = devices.join(&a).unwrap();
+            devices.set_allowed(to_a.number, ids(&[&b]));
+            let mut to_copy = copy_first.then(|| devices.join(&copy).unwrap());
+            let mut to_b = devices.join(&b).unwrap();
+            devices.set_allowed(to_b.number, ids(&[&a]));
+            if !copy_first {
+                to_copy = devices.join(&copy);
+            }
+            let mut to_copy = to_copy.expect("a place of its own");
+            devices.set_allowed(to_copy.number, ids(&[&a, &b]));
+
+            assert_eq!(names(&devices, &to_a), ["Mac 2"]);
+            assert_eq!(names(&devices, &to_b), ["Mac 1"]);
+            let hello = Bytes::from_static(b"hello");
+            devices.forward(to_a.number, route(&b), &hello);
+            assert_eq!(to_b.datagrams.try_recv().ok(), Some(hello));
+            assert!(to_copy.datagrams.try_recv().is_err());
+        }
     }
 
     #[test]
@@ -461,15 +491,10 @@ mod tests {
         let (a, b) = (card(1), card(2));
         let to_a = devices.join(&a).unwrap();
         let mut to_b = devices.join(&b).unwrap();
-        devices.set_allowed(to_a.route, to_a.number, ids(&[&b]));
-        devices.set_allowed(to_b.route, to_b.number, ids(&[&a]));
+        devices.set_allowed(to_a.number, ids(&[&b]));
+        devices.set_allowed(to_b.number, ids(&[&a]));
         for _ in 0..QUEUED_DATAGRAMS * 2 {
-            devices.forward(
-                to_a.route,
-                to_a.number,
-                to_b.route,
-                Bytes::from_static(b"x"),
-            );
+            devices.forward(to_a.number, route(&b), &Bytes::from_static(b"x"));
         }
         let mut waiting = 0;
         while to_b.datagrams.try_recv().is_ok() {

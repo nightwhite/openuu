@@ -233,7 +233,12 @@ async fn read_request(
             let [len] = read_array(stream).await?;
             let mut name = vec![0; len.into()];
             stream.read_exact(&mut name).await?;
-            ProxyHost::Name(String::from_utf8(name).map_err(|_| invalid())?)
+            let name = String::from_utf8(name).map_err(|_| invalid())?;
+            // Chrome sends addresses like names.
+            match name.parse() {
+                Ok(address) => ProxyHost::Address(address),
+                Err(_) => ProxyHost::Name(name),
+            }
         }
         _ => {
             write_reply(stream, Reply::UnknownAddress).await?;
@@ -310,9 +315,13 @@ mod tests {
         assert_eq!(request.unwrap(), (ProxyHost::Name(name), 22));
         assert_eq!(answer, [5, 0]);
 
-        let (request, _) = ask(&[5, 1, 0, 5, 1, 0, 1, 100, 64, 1, 2, 1, 187]).await;
-        let expected = ProxyHost::Address([100, 64, 1, 2].into());
-        assert_eq!(request.unwrap(), (expected, 443));
+        // Chrome sends an address like a name.
+        let as_name = [&[5, 1, 0, 5, 1, 0, 3, 10], &b"100.64.1.2"[..], &[1, 187]].concat();
+        for request in [&[5, 1, 0, 5, 1, 0, 1, 100, 64, 1, 2, 1, 187], &as_name[..]] {
+            let (request, _) = ask(request).await;
+            let expected = ProxyHost::Address([100, 64, 1, 2].into());
+            assert_eq!(request.unwrap(), (expected, 443));
+        }
     }
 
     #[tokio::test]

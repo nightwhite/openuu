@@ -481,6 +481,7 @@ impl LedgerStore {
             .prepare(
                 "SELECT k.scope, k.peer_id FROM network_keys k
                  JOIN trusted_devices d ON d.pubkey_pem = k.public_key
+                     AND substr(d.device_id, 1, length(k.scope)) = k.scope
                  WHERE d.device_id = ?1",
             )?
             .query_map(params![device_id], |row| Ok((row.get(0)?, row.get(1)?)))?
@@ -1394,6 +1395,23 @@ mod tests {
         assert_eq!(access(&mut store, &[]), [entry("ctrl", Automatic)]);
         assert_eq!(access(&mut store, &[b"host"])[1], entry("host", Automatic));
         assert!(!store.set_network_access("a:", "?", Allowed, None).unwrap());
+    }
+
+    #[test]
+    fn revoking_a_pairing_counts_only_for_its_own_service() {
+        let mut store = LedgerStore::open_in_memory().unwrap();
+        for scope in ["a:", "b:"] {
+            paired(&mut store, scope, "mac", b"ctrl");
+            store.sync_network_devices(scope, &[]).unwrap();
+        }
+        store.revoke_device("a:mac").unwrap();
+        assert_eq!(
+            access(&mut store, &[]),
+            [entry("ctrl", NetworkAccess::Revoked)]
+        );
+        let other = store.sync_network_devices("b:", &[]).unwrap();
+        assert_eq!(other[0].access, NetworkAccess::Automatic);
+        assert_eq!(store.is_device_revoked("b:mac").unwrap(), Some(false));
     }
 
     #[test]

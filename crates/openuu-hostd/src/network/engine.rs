@@ -26,7 +26,7 @@ pub(super) struct Engine {
 
 struct Inner {
     network: Network,
-    sockets: HashMap<SocketAddr, UdpSocket>,
+    sockets: HashMap<SocketAddr, Arc<UdpSocket>>,
     relay: Option<mpsc::Sender<Vec<u8>>>,
     deadline: Option<Instant>,
 }
@@ -119,7 +119,11 @@ impl Engine {
     }
 
     /// Replace the UDP sockets. `announced` is where peers may reach them.
-    pub fn set_sockets(&self, sockets: HashMap<SocketAddr, UdpSocket>, announced: Vec<SocketAddr>) {
+    pub fn set_sockets(
+        &self,
+        sockets: HashMap<SocketAddr, Arc<UdpSocket>>,
+        announced: Vec<SocketAddr>,
+    ) {
         let mut open: Vec<SocketAddr> = sockets.keys().copied().collect();
         open.sort_unstable();
         self.lock().sockets = sockets;

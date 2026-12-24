@@ -25,6 +25,7 @@ use openuu_core::auth::{HostIdentity, MasterIdentity, PinnedHost};
 use openuu_core::ledger::{
     LedgerError, LedgerStore, NetworkAccess, NetworkDeviceRecord, NetworkForwardRecord,
 };
+use openuu_core::migration::CONTROLLER_SEED_FILE;
 use openuu_core::network::{
     DeviceCard, MAX_ROSTER, NETWORK_DOMAIN, VerifiedCard, peer_id, proof_transcript,
     transport_public, transport_secret,
@@ -37,6 +38,7 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use tokio::sync::{Notify, watch};
 
+use crate::runtime::load_or_create_controller_identity;
 use access::{Listener, ProxyHost, Reply};
 use engine::Engine;
 use relay::Target;
@@ -186,7 +188,7 @@ impl NetworkService {
         let (targets, wanted) = watch::channel(None);
         let shared = Arc::new(Shared {
             config,
-            local,
+            local: Mutex::new(Arc::new(local)),
             ledger,
             engine,
             targets,
@@ -332,10 +334,10 @@ impl LocalDevice {
     }
 }
 
-/// Locks are taken in this order: state, then ledger or engine.
+/// Locks are taken in this order: state, then any one of the others.
 struct Shared {
     config: NetworkConfig,
-    local: LocalDevice,
+    local: Mutex<Arc<LocalDevice>>,
     ledger: Arc<Mutex<LedgerStore>>,
     engine: Arc<Engine>,
     targets: watch::Sender<Option<Target>>,
@@ -359,6 +361,8 @@ struct State {
     sockets: Sockets,
     stun_servers: Vec<SocketAddr>,
     asked_outside: Option<Instant>,
+    /// When the controller key was last written, as far as the card knows.
+    controller_written: Option<SystemTime>,
 }
 
 struct Service {
@@ -402,7 +406,8 @@ struct Peer {
 
 struct Forward {
     record: NetworkForwardRecord,
-    listener: io::Result<Listener>,
+    /// `None` while the device is not allowed. The port then stays closed.
+    listener: Option<io::Result<Listener>>,
 }
 
 impl State {
@@ -447,11 +452,16 @@ impl State {
             })
     }
 
+    /// Whether a port leads to other devices. Another user of this Mac may run
+    /// the daemon too, so the usual ports count even if they are not open here.
     fn is_entrance(&self, port: u16) -> bool {
+        if port == PROXY_PORT || FORWARD_PORTS.contains(&port) {
+            return true;
+        }
         let forwards = self.forwards.values().map(|forward| &forward.listener);
-        self.proxy
-            .iter()
+        std::iter::once(&self.proxy)
             .chain(forwards)
+            .flatten()
             .flatten()
             .any(|listener| listener.address.port() == port)
     }
@@ -478,6 +488,10 @@ impl Shared {
 
     fn ledger(&self) -> MutexGuard<'_, LedgerStore> {
         self.ledger.lock().unwrap()
+    }
+
+    fn local(&self) -> Arc<LocalDevice> {
+        Arc::clone(&self.local.lock().unwrap())
     }
 
     /// The state after taking over all changes.
@@ -508,6 +522,7 @@ impl Shared {
         if state.stopped {
             return;
         }
+        self.follow_controller_key(state);
         let mut forwards = Vec::new();
         state.service = None;
         state.devices.clear();
@@ -538,12 +553,34 @@ impl Shared {
         });
     }
 
+    /// Signing out of an account deletes the controller key, and the app makes
+    /// a new one for its next pairing. The device it pairs with knows this one
+    /// only by that key, so the card has to show it.
+    fn follow_controller_key(&self, state: &mut State) {
+        let file = self.config.data_dir.join(CONTROLLER_SEED_FILE);
+        let written = file.metadata().and_then(|file| file.modified()).ok();
+        if written == state.controller_written {
+            return;
+        }
+        state.controller_written = written;
+        let local = self.local();
+        if written.is_some()
+            && let Ok(controller) = load_or_create_controller_identity(&self.config.data_dir)
+            && controller.public_key_bytes() != local.controller.public_key_bytes()
+            && let Ok(changed) = LocalDevice::new(&local.host, controller, &self.config.name)
+        {
+            *self.local.lock().unwrap() = Arc::new(changed);
+            self.reconnect.notify_one();
+        }
+    }
+
     fn read(&self) -> Result<Option<Records>, NetworkError> {
         let settings = ServiceSettings::load(&self.config.data_dir);
         let Some(settings) = settings.map_err(|_| NetworkError::Storage)? else {
             return Ok(None);
         };
-        let own = self.local.card.keys();
+        let local = self.local();
+        let own = local.card.keys();
         let hosts: Vec<_> = settings
             .hosts
             .iter()
@@ -647,18 +684,22 @@ impl Shared {
                 access::serve_proxy(Arc::clone(&shared), stream)
             }));
         }
-        state
-            .forwards
-            .retain(|_, forward| wanted.contains(&forward.record));
+        let mut open = std::mem::take(&mut state.forwards);
+        open.retain(|_, forward| wanted.contains(&forward.record));
         for record in wanted {
-            let open = state.forwards.get(&record.local_port);
-            // The port may have become free since the last attempt.
-            if !open.is_some_and(|forward| forward.listener.is_ok()) {
-                let listener = self.open_forward(record.local_port);
-                state
-                    .forwards
-                    .insert(record.local_port, Forward { record, listener });
-            }
+            let allowed = state
+                .allowed_devices()
+                .any(|device| device.record.peer_id == record.peer_id);
+            let listener = open
+                .remove(&record.local_port)
+                .and_then(|forward| forward.listener)
+                // The port may have become free since the last attempt.
+                .filter(io::Result::is_ok)
+                .filter(|_| allowed)
+                .or_else(|| allowed.then(|| self.open_forward(record.local_port)));
+            state
+                .forwards
+                .insert(record.local_port, Forward { record, listener });
         }
     }
 
@@ -678,11 +719,10 @@ impl Shared {
         if state.sockets.update(self, &addresses) {
             state.asked_outside = None;
             // The connection to the service would take minutes to notice that
-            // its network is gone.
-            if state
-                .relay_address
-                .is_some_and(|address| !address.is_loopback() && !addresses.contains(&address))
-            {
+            // its network is gone. Without a connection, a new address is the
+            // moment to try again.
+            let gone = |address: IpAddr| !address.is_loopback() && !addresses.contains(&address);
+            if active && state.relay_address.is_none_or(gone) {
                 state.relay_address = None;
                 self.reconnect.notify_one();
             }
@@ -890,7 +930,7 @@ impl Shared {
                     ledger.add_network_forward(&scope, &record)?;
                     let forward = Forward {
                         record,
-                        listener: Ok(listener),
+                        listener: Some(Ok(listener)),
                     };
                     state.forwards.insert(local_port, forward);
                     return Ok(local_port);
@@ -1003,7 +1043,7 @@ impl Shared {
                     .map(|forward| ForwardStatus {
                         local_port: forward.record.local_port,
                         remote_port: forward.record.remote_port,
-                        error: error_code(&forward.listener),
+                        error: forward.listener.as_ref().and_then(error_code),
                     })
                     .collect(),
             }
@@ -1014,7 +1054,7 @@ impl Shared {
             relay: state.relay,
             sharing: service.is_some_and(|service| service.settings.sharing),
             auto_allow: service.is_some_and(|service| service.auto_allow),
-            address: self.local.card.address(),
+            address: self.local().card.address(),
             proxy: proxy.and_then(|proxy| Some(proxy.as_ref().ok()?.address)),
             proxy_error: proxy.and_then(error_code),
             peers: peers.collect(),

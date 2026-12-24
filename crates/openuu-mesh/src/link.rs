@@ -26,6 +26,7 @@ const SILENT: Duration = Duration::from_secs(3);
 const UNANSWERED: Duration = Duration::from_secs(5);
 /// Pauses between attempts to find a direct path. The last one repeats.
 const ROUNDS_MS: [u64; 8] = [500, 1_000, 2_000, 4_000, 8_000, 16_000, 32_000, 60_000];
+/// Pairs of addresses probed at once. If there are more, they take turns.
 const MAX_PAIRS: usize = 32;
 /// Unanswered pings expire after [`UNANSWERED`], so this also limits how many
 /// a peer can provoke per second.
@@ -174,6 +175,8 @@ pub(crate) struct Link {
     /// When to probe all pairs next.
     next_punch: Option<Instant>,
     last_punch: Option<Instant>,
+    /// Where the next round continues in the list of pairs.
+    next_pair: usize,
 }
 
 type Outbox = Vec<(Route, Message)>;
@@ -196,6 +199,7 @@ impl Link {
             next_round: Some(now),
             next_punch: None,
             last_punch: None,
+            next_pair: 0,
         }
     }
 
@@ -217,9 +221,12 @@ impl Link {
         self.confirmed && self.route.is_direct()
     }
 
+    /// Both sides start over with the most likely pairs, so that their probes
+    /// meet.
     fn search(&mut self, now: Instant) {
         self.round = 0;
         self.next_round = Some(now);
+        self.next_pair = 0;
     }
 
     fn use_route(&mut self, route: Route) {
@@ -230,10 +237,11 @@ impl Link {
         self.last_ping = None;
     }
 
-    /// The service gained or lost its connection to the peer.
-    pub fn set_relayed(&mut self, now: Instant, relayed: bool) {
+    /// The service gained or lost its connection to the peer. Returns whether
+    /// that is news.
+    pub fn set_relayed(&mut self, now: Instant, relayed: bool) -> bool {
         if self.relayed == relayed {
-            return;
+            return false;
         }
         self.relayed = relayed;
         if self.has_direct() {
@@ -243,6 +251,7 @@ impl Link {
             self.use_route(Route::Relay);
             self.search(now);
         }
+        true
     }
 
     /// This device is on a different network, so no direct path can be trusted.
@@ -434,7 +443,7 @@ impl Link {
         self.next_punch = Some(earliest.max(now));
     }
 
-    /// Probe every pair of sockets that could reach each other.
+    /// Probe pairs of sockets that could reach each other.
     fn punch(&mut self, now: Instant, local: &LocalAddresses, out: &mut Outbox) {
         let pairs: Vec<Route> = self
             .remotes
@@ -449,12 +458,14 @@ impl Link {
                     })
                 })
             })
-            .take(MAX_PAIRS)
             .collect();
-        if !pairs.is_empty() {
-            self.last_punch = Some(now);
+        if pairs.is_empty() {
+            return;
         }
-        for route in pairs {
+        self.last_punch = Some(now);
+        for _ in 0..pairs.len().min(MAX_PAIRS) {
+            let route = pairs[self.next_pair % pairs.len()];
+            self.next_pair = (self.next_pair + 1) % pairs.len();
             self.ping(now, route, false, local, out);
         }
     }
@@ -587,6 +598,40 @@ mod tests {
         }
         provoked.retain(|(_, message)| matches!(message, Message::Ping { .. }));
         assert!(provoked.len() <= MAX_PINGS);
+    }
+
+    #[test]
+    fn every_pair_gets_its_turn_when_there_are_many_interfaces() {
+        let now = Instant::now();
+        let local = LocalAddresses {
+            sockets: (1..=6).map(|n| ([10, 0, n, 1], 4000).into()).collect(),
+            announced: vec![],
+        };
+        // The address that works from anywhere comes after all the others.
+        let mut addresses: Vec<SocketAddr> =
+            (1..=6).map(|n| ([172, 16, n, 1], 5000).into()).collect();
+        addresses.push(addr("192.0.2.1:5000"));
+        let mut link = Link::new(now);
+        let mut tried = std::collections::HashSet::new();
+        let ping = Message::Ping {
+            token: 0,
+            search: false,
+            addresses: addresses.clone(),
+        };
+        let mut out = Vec::new();
+        link.on_message(now, Route::Relay, ping, &local, &mut out);
+        for quarter in 0..8 {
+            link.poll(now + quarter * PUNCH_PAUSE, &local, &mut out);
+            tried.extend(out.drain(..).map(|(route, _)| route));
+        }
+        let missing: Vec<_> = addresses
+            .iter()
+            .filter(|remote| {
+                let (local, remote) = (local.sockets[5], **remote);
+                !tried.contains(&Route::Direct { local, remote })
+            })
+            .collect();
+        assert!(missing.is_empty(), "never tried: {missing:?}");
     }
 
     #[test]

@@ -797,3 +797,35 @@ async fn the_network_exists_only_on_a_private_service() {
     let response = service.get(NETWORK_PATH).await;
     assert_eq!(response.status(), StatusCode::NOT_FOUND);
 }
+
+#[tokio::test]
+async fn a_device_that_changes_its_mind_quickly_is_told_again_who_is_there() {
+    let service = Service::start(true, false).await;
+    let [a, b] = [1, 2].map(NetworkDevice::new);
+    let mut to_a = a.join_alone(&service, &[&b]).await;
+    let _to_b = b.join(&service, &[&a]).await;
+    assert_eq!(network_peers(&mut to_a).await, ["Mac 2"]);
+    // On a slow line both lists arrive together. In the end nothing has
+    // changed, but A has ended everything with B in between.
+    for peers in [vec![], vec![b.id()]] {
+        let roster = NetworkClientMessage::Roster { peers };
+        let text = serde_json::to_string(&roster).unwrap();
+        to_a.feed(Message::Text(text.into())).await.unwrap();
+    }
+    to_a.flush().await.unwrap();
+    while network_peers(&mut to_a).await != ["Mac 2"] {}
+}
+
+#[tokio::test]
+async fn a_giant_frame_is_refused_before_it_arrives() {
+    use tokio::io::AsyncWriteExt as _;
+    let service = Service::start(true, false).await;
+    let (mut ws, _) = network_socket(&service).await;
+    // The header of a masked binary frame of ten megabytes, and nothing else.
+    let header = [&[0x82, 0xff][..], &10_000_000u64.to_be_bytes(), &[0; 4]].concat();
+    let MaybeTlsStream::Plain(stream) = ws.get_mut() else {
+        panic!("no encryption in tests");
+    };
+    stream.write_all(&header).await.unwrap();
+    assert!(network_message(&mut ws).await.is_none());
+}

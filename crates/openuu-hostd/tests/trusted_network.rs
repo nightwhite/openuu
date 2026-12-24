@@ -243,8 +243,17 @@ impl Drop for Echo {
 
 impl Echo {
     async fn start(name: &'static [u8; 4]) -> Self {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let port = listener.local_addr().unwrap().port();
+        let mut refused = Vec::new();
+        let (listener, port) = loop {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            // Linux also hands out ports that belong to the entrances of
+            // devices. Those are closed to others.
+            if !(42_001..=42_999).contains(&port) {
+                break (listener, port);
+            }
+            refused.push(listener);
+        };
         let task = tokio::spawn(async move {
             while let Ok((mut stream, _)) = listener.accept().await {
                 tokio::spawn(async move {
@@ -472,6 +481,39 @@ async fn a_restarted_service_is_found_again_without_losing_connections() {
     assert_eq!(&greeting, b"5678");
     for [a, _] in [direct, relayed] {
         exchange(a.open_peer(on_b.port).await.unwrap(), b"on B").await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_device_that_is_revoked_and_allowed_again_comes_back() {
+    let service = Service::start().await;
+    let [a, b] = pair(&service, loopback, ActivePath::Direct).await;
+    let on_b = Echo::start(b"on B").await;
+    let id = b.peer().peer_id;
+    b.network.revoke(&id).unwrap();
+    b.network.allow(&id, None).unwrap();
+    until("B is connected again", || {
+        b.peer().state == PeerState::Online
+    })
+    .await;
+    exchange(a.open_peer(on_b.port).await.unwrap(), b"on B").await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn another_service_is_used_without_delay() {
+    let services = [Service::start().await, Service::start().await];
+    let device = Device::new(&services[0], next_id(), Vec::new);
+    for index in [0, 1, 0, 1, 0] {
+        services[index].configure(&device.dir);
+        device.may_control([9; 32]);
+        device.network.set_auto(true).unwrap();
+        let started = Instant::now();
+        until("connected", || {
+            device.network.status().relay == RelayStatus::Connected
+        })
+        .await;
+        let waited = started.elapsed();
+        assert!(waited < Duration::from_millis(900), "{waited:?}");
     }
 }
 

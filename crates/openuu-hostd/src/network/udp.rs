@@ -65,7 +65,7 @@ pub(super) struct Sockets(BTreeMap<IpAddr, Socket>);
 
 struct Socket {
     local: SocketAddr,
-    sender: UdpSocket,
+    sender: Arc<UdpSocket>,
     /// The last question to a STUN server, and what the answer was.
     question: Option<TransactionId>,
     outside: Option<SocketAddr>,
@@ -96,7 +96,7 @@ impl Sockets {
         let sockets = self
             .0
             .values()
-            .filter_map(|socket| Some((socket.local, socket.sender.try_clone().ok()?)))
+            .map(|socket| (socket.local, Arc::clone(&socket.sender)))
             .collect();
         let own = |v4: bool| {
             self.0
@@ -168,7 +168,7 @@ fn open(shared: &Arc<Shared>, address: IpAddr) -> std::io::Result<Socket> {
     ];
     Ok(Socket {
         local,
-        sender,
+        sender: Arc::new(sender),
         question: None,
         outside: None,
         _tasks: tasks,

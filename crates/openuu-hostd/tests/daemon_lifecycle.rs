@@ -2562,7 +2562,9 @@ async fn control_socket_bind_account_persists_binding_and_blocks_legacy_pairing(
     use base64::engine::general_purpose::STANDARD;
     use openuu_core::account::{DeviceCapabilities, DeviceCertParams, DeviceCertificate, OwnerId};
     use openuu_core::auth::{DeviceSubkeyVerifyingKey, MasterIdentity};
+    use openuu_core::service::ServiceSettings;
     use openuu_hostd::HostDaemonConfig;
+    use openuu_hostd::network::{NetworkConfig, NetworkService};
     use openuu_hostd::runtime::{
         ControlSocketRequest, ControlSocketResponse, serve_control_socket,
     };
@@ -2582,7 +2584,22 @@ async fn control_socket_bind_account_persists_binding_and_blocks_legacy_pairing(
         accessibility: true,
         screen_locked: false,
     }));
-    let daemon = Arc::new(Mutex::new(HostDaemon::new(store, host_identity, bridge)));
+    let mut daemon = HostDaemon::new(store, host_identity, bridge);
+    let network = NetworkService::start(
+        NetworkConfig {
+            data_dir: tmp_dir.clone(),
+            name: "This Mac".into(),
+            proxy_port: 0,
+            addresses: Vec::new,
+        },
+        &daemon.identity,
+        MasterIdentity::generate(),
+        Arc::clone(&daemon.ledger),
+    )
+    .unwrap();
+    let network = Arc::new(network);
+    daemon.network = Some(Arc::clone(&network));
+    let daemon = Arc::new(Mutex::new(daemon));
     let cfg = HostDaemonConfig {
         data_dir: tmp_dir.clone(),
         signal_url: "ws://127.0.0.1:8443/ws".into(),
@@ -2623,6 +2640,27 @@ async fn control_socket_bind_account_persists_binding_and_blocks_legacy_pairing(
         serde_json::from_str(buf.trim()).unwrap()
     }
 
+    // A private service is in use, and a device on it may reach this one.
+    let settings = ServiceSettings::update(&tmp_dir, |_| {
+        Ok(ServiceSettings::new("http://127.0.0.1:1", &"x".repeat(32))?)
+    })
+    .unwrap();
+    let paired = openuu_core::ledger::TrustedDeviceRecord {
+        device_id: format!("{}studio", settings.trust_prefix()),
+        name: "Studio".into(),
+        platform: DevicePlatform::MacOs,
+        pubkey_pem: HostIdentity::generate().public_key_bytes().to_vec(),
+        created_at: 1,
+        last_seen_at: 1,
+        revoked: false,
+    };
+    let mut ledger = LedgerStore::open(&tmp_dir.join("openuu.sqlite")).unwrap();
+    ledger.upsert_trusted_device(&paired).unwrap();
+    drop(ledger);
+    network.refresh();
+    network.set_auto(true).unwrap();
+    assert!(network.status().peers[0].allowed && network.status().proxy.is_some());
+
     let owner = MasterIdentity::generate();
     let owner_id = OwnerId::from_owner_pubkey(&owner.public_key_bytes());
     let valid_cert = DeviceCertificate::sign(
@@ -2655,6 +2693,11 @@ async fn control_socket_bind_account_persists_binding_and_blocks_legacy_pairing(
     )
     .await;
     assert!(matches!(bind_resp, ControlSocketResponse::Ack { ok: true }));
+    // Private pairings do not count in the account mode, from this moment on.
+    let status = network.status();
+    assert_eq!((status.peers, status.proxy), (vec![], None));
+    // The rest is about a device that never used a private service.
+    std::fs::remove_file(tmp_dir.join(openuu_core::service::SERVICE_FILE)).unwrap();
 
     let status_resp = rpc(&mut stream, &ControlSocketRequest::Status).await;
     match status_resp {
