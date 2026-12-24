@@ -316,7 +316,7 @@ test("sharing requires owner approval, only shows registered live codes and stop
   expect(app.shows("请为 OpenUU 开启屏幕录制和辅助功能。")).toBe(true);
   expect(app.shows("等待授权")).toBe(true);
   expect(app.shows("允许新设备")).toBe(false);
-  expect(app.shows("text:/把浮窗里的蓝色图标拖进权限列表/")).toBe(true);
+  expect(app.shows("text:/在系统设置里打开 OpenUU 的开关/")).toBe(true);
   expect(app.shows("只用这台 Mac 控制其他设备时不需要授权，可以关闭共享。")).toBe(true);
   expect(app.shows("label:Mac 授权码")).toBe(false);
   expect(app.shows("role:button[添加新设备]")).toBe(true);
@@ -350,6 +350,7 @@ test("sharing requires owner approval, only shows registered live codes and stop
   expect(actions.slice(-2)).toEqual(["owner", "renew"]);
   state = { ...online, code: undefined, expiresAt: undefined };
   await app.wait(4100);
+  await app.waitFor("允许新设备");
   expect(app.shows("2222 3333")).toBe(false);
   expect(app.shows("本机授权码")).toBe(false);
   expect(actions.filter(a => a === "renew").length).toBe(1);
@@ -377,6 +378,27 @@ test("sharing requires owner approval, only shows registered live codes and stop
   await app.wait(5000);
   expect(reads).toBe(stopped);
   expect(actions.at(-1)).toBe("disable");
+});
+
+test("sharing from the wrong copy of the app says so instead of blaming permissions", async () => {
+  const reasons = ["OpenUU 需要安装到「应用程序」才能共享这台 Mac", "请打开 OpenUU 来共享这台 Mac"];
+  let reason = "";
+  const app = await open("../App.tsx", {
+    platform: "macos", width: 900, height: 680, clock: { time: 1_900_000_000_000 },
+    modules: { "openuu/native": {
+      "RemoteApplication.currentTarget": null,
+      "OpenuuAccount.loadLocalState": JSON.stringify(signedOut),
+      "HostControl.authorizeOwner": () => true,
+      "OpenuuAuth.serviceSettings": () => JSON.stringify(configured),
+      "OpenuuAuth.setServiceSharing": () => { throw new Error(reason); },
+    } },
+  });
+  await app.waitFor("开启共享");
+  for (reason of reasons) {
+    await app.press("开启共享");
+    await app.waitFor(reason);
+    expect(app.shows("开启共享")).toBe(true);
+  }
 });
 
 test("Mac permissions follow the host check, including unknown status and a return from Settings", async () => {

@@ -73,6 +73,13 @@ if args.contains("--check-permissions") {
     exit(0)
 }
 
+if let option = args.firstIndex(of: "--request-permission") {
+    guard let app = Bundle.main.bundleIdentifier, args.indices.contains(option + 1),
+          let bridge = Bundle.main.url(forAuxiliaryExecutable: "openuu-bridge-host") else { exit(2) }
+    PermissionRequest.run(screenCapture: args[option + 1] == "screen", bundleID: app, bridge: bridge)
+    exit(0)
+}
+
 if args.contains("--encode-selftest") {
     do {
         let bytes = try VideoToolboxH264Encoder.runHardwareSelfTest()
@@ -181,10 +188,36 @@ let helperPath = helperIdx.flatMap { idx in args.indices.contains(idx + 1) ? arg
     ?? CommandLine.arguments[0].replacingOccurrences(of: "openuu-bridge-host", with: "openuu-helper")
 let helperURL = URL(fileURLWithPath: helperPath)
 
+/// macOS counts this process as a running OpenUU, so opening the app while only the background
+/// service is up activates the bridge instead of starting the window. Pass the request on.
+@MainActor private final class ReopenForwarder: NSObject, NSApplicationDelegate {
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows: Bool) -> Bool {
+        // The activation gave this process a Dock icon.
+        sender.setActivationPolicy(.accessory)
+        let app = Bundle.main.bundleURL
+        let running = NSRunningApplication.runningApplications(withBundleIdentifier: Bundle.main.bundleIdentifier ?? "")
+        // A window of another copy, such as one still in Downloads, is not what was asked for.
+        let window = running.first {
+            $0.executableURL?.lastPathComponent == "openuu"
+                && $0.bundleURL?.path.caseInsensitiveCompare(app.path) == .orderedSame
+        }
+        if let window {
+            window.activate(options: [.activateAllWindows])
+        } else if app.pathExtension == "app" {
+            let configuration = NSWorkspace.OpenConfiguration()
+            configuration.createsNewApplicationInstance = true
+            NSWorkspace.shared.openApplication(at: app, configuration: configuration)
+        }
+        return false
+    }
+}
+
 // Only the interactive OpenUU app owns a Dock icon. The windowless bridge
 // still needs AppKit's event loop to finish launching and handle system events.
 let application = NSApplication.shared
 application.setActivationPolicy(.accessory)
+private let reopenForwarder = ReopenForwarder()
+application.delegate = reopenForwarder
 let vdm = VirtualDisplayManager(helperURL: helperURL)
 let axm = AXWindowManager()
 let appCatalog = ApplicationCatalog()

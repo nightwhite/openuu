@@ -33,7 +33,8 @@ function serviceError(cause: unknown, fallback: string): string {
   if (/429|频繁|次数过多/.test(message)) return "尝试次数过多，请稍后再试";
   if (/404|授权码无效|已过期/.test(message)) return "授权码无效或已过期，请在 Mac 上重新生成";
   if (message.includes("已绑定旧账户")) return "本机已绑定旧账户，请先从原账户关闭共享";
-  return fallback;
+  const otherCopy = /OpenUU 需要安装到「应用程序」才能共享这台 Mac|请打开 OpenUU 来共享这台 Mac/.exec(message);
+  return otherCopy ? otherCopy[0] : fallback;
 }
 
 function canIssueCode(local: ServiceSettings): boolean {
@@ -386,7 +387,7 @@ export function ServiceScreen(props: { onMore: () => void }) {
               {local.screenRecording !== true ? <Button large disabled={busy()} onPress={() => openPrivacy("screen")}>设置屏幕录制</Button> : null}
               {local.accessibility !== true ? <Button large variant={local.screenRecording ? "default" : "outline"} disabled={busy()} onPress={() => openPrivacy("accessibility")}>设置辅助功能</Button> : null}
             </View>
-            <Text class="text-muted-foreground" style={{ fontSize: 13 }}>把浮窗里的蓝色图标拖进权限列表，再打开开关。若系统提示重新打开，请按提示操作。</Text>
+            <Text class="text-muted-foreground" style={{ fontSize: 13 }}>在系统设置里打开 OpenUU 的开关。若系统提示重新打开，请按提示操作。</Text>
             <Button variant="outline" disabled={busy()} onPress={() => openPrivacy("finder")}>在访达中显示</Button>
           </View>
         ) : !ready ? <Text class="text-muted-foreground">正在连接服务器…</Text> : null}
