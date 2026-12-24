@@ -49,11 +49,17 @@ enum AppInstaller {
             .contains { app.path.hasPrefix($0.path + "/") }
     }
 
-    /// Whether `target` holds the same app as `app`, packaged no earlier.
+    /// Whether `target` holds the same app as `app`, packaged no earlier and ready to be used there.
     static func isInstalled(_ target: URL, sameOrNewerThan app: URL) -> Bool {
         let installed = info(target), app = info(app)
         guard installed.id == app.id, let build = installed.build, let other = app.build else { return false }
-        return build.compare(other, options: .numeric) != .orderedAscending
+        switch build.compare(other, options: .numeric) {
+        case .orderedAscending: return false
+        case .orderedDescending: return true
+        // A download unpacked right there is still marked as one, so macOS runs it from a temporary
+        // place and it never finds itself installed. Installing it over itself removes the mark.
+        case .orderedSame: return getxattr(target.path, "com.apple.quarantine", nil, 0, 0, 0) < 0
+        }
     }
 
     /// Read from the file, because `Bundle` keeps what it saw before a copy was replaced.

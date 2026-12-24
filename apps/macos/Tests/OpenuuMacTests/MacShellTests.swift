@@ -118,12 +118,14 @@ import Testing
     func isMarkedAsDownload(_ url: URL) -> Bool { getxattr(url.path, "com.apple.quarantine", nil, 0, 0, 0) >= 0 }
 
     let download = try app("Downloads", id: "dev.openuu.app", version: "new"), mark = Array("00c3;0;Safari;".utf8)
-    for item in [download, download.appendingPathComponent("Contents/version")] {
+    // An earlier copy that was dragged into Applications carries the mark as well.
+    let dragged = try app("Dragged", id: "dev.openuu.app", version: "old")
+    for item in [download, dragged].flatMap({ [$0, $0.appendingPathComponent("Contents/version")] }) {
         #expect(setxattr(item.path, "com.apple.quarantine", mark, mark.count, 0, 0) == 0)
     }
     let first = base.appendingPathComponent("Empty/OpenUU.app")
     try files.createDirectory(at: first.deletingLastPathComponent(), withIntermediateDirectories: true)
-    for target in [first, try app("Applications", id: "dev.openuu.app", version: "old")] {
+    for target in [first, try app("Applications", id: "dev.openuu.app", version: "old"), dragged] {
         try AppInstaller.install(download, to: target)
         #expect(try version(target) == "new")
         #expect(!isMarkedAsDownload(target) && !isMarkedAsDownload(target.appendingPathComponent("Contents/version")))
@@ -140,6 +142,13 @@ import Testing
     }
     #expect(!AppInstaller.isInstalled(try app("Other", id: "com.example.openuu", version: "other", build: "20270101.0000"), sameOrNewerThan: download))
     #expect(!AppInstaller.isInstalled(base.appendingPathComponent("Missing/OpenUU.app"), sameOrNewerThan: download))
+    // Unpacked right in Applications: the same build has to be installed over itself, once.
+    let unpacked = builds[2]
+    #expect(setxattr(unpacked.path, "com.apple.quarantine", mark, mark.count, 0, 0) == 0)
+    #expect(!AppInstaller.isInstalled(unpacked, sameOrNewerThan: unpacked))
+    #expect(AppInstaller.isInstalled(unpacked, sameOrNewerThan: builds[1]))
+    try AppInstaller.install(unpacked, to: unpacked)
+    #expect(try version(unpacked) == "20261224.1130" && AppInstaller.isInstalled(unpacked, sameOrNewerThan: unpacked))
 
     #expect(AppInstaller.isInstalled(URL(fileURLWithPath: "/Applications/OpenUU.app")))
     #expect(AppInstaller.isInstalled(files.homeDirectoryForCurrentUser.appendingPathComponent("Applications/OpenUU.app")))
