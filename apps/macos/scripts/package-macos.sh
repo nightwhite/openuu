@@ -91,6 +91,8 @@ fi
 # Preserve the lowercase executable and CI output path while using the product name in macOS.
 /usr/bin/plutil -replace CFBundleDisplayName -string 'OpenUU' "$APP_DIR/Contents/Info.plist"
 /usr/bin/plutil -replace CFBundleName -string 'OpenUU' "$APP_DIR/Contents/Info.plist"
+# An older download must not replace a newer installed copy, so number builds by time.
+/usr/bin/plutil -replace CFBundleVersion -string "$(date -u +%Y%m%d.%H%M)" "$APP_DIR/Contents/Info.plist"
 cp "$ROOT_DIR/apps/macos/Resources/OpenUU.icns" "$APP_DIR/Contents/Resources/OpenUU.icns"
 /usr/bin/plutil -replace CFBundleIconFile -string 'OpenUU.icns' "$APP_DIR/Contents/Info.plist"
 

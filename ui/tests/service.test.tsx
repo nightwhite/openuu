@@ -427,6 +427,27 @@ for (const change of ["locked", "late", "paired"]) {
   });
 }
 
+test("sharing from the wrong copy of the app says so instead of blaming permissions", async () => {
+  const reasons = ["OpenUU 需要安装到「应用程序」才能共享这台 Mac", "请打开 OpenUU 来共享这台 Mac"];
+  let reason = "";
+  const app = await open("../App.tsx", {
+    platform: "macos", width: 900, height: 680, clock: { time: 1_900_000_000_000 },
+    modules: { "openuu/native": {
+      "RemoteApplication.currentTarget": null,
+      "OpenuuAccount.loadLocalState": JSON.stringify(signedOut),
+      "HostControl.authorizeOwner": () => true,
+      "OpenuuAuth.serviceSettings": () => JSON.stringify(configured),
+      "OpenuuAuth.setServiceSharing": () => { throw new Error(reason); },
+    } },
+  });
+  await app.waitFor(sharing);
+  for (reason of reasons) {
+    await app.press(sharing);
+    await app.waitFor(reason);
+    expect(shared(app)).toBe(false);
+  }
+});
+
 test("Mac permissions follow the host check, including unknown status and a return from Settings", async () => {
   const state: typeof configured & { screenRecording?: boolean; accessibility?: boolean } = { ...configured, sharing: true, online: true };
   const app = await open("../App.tsx", {

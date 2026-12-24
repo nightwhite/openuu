@@ -69,6 +69,7 @@ struct BridgeSavedMode {
 struct BridgeProcess {
     stdin: ChildStdin,
     child: Child,
+    lacks_recording: bool,
 }
 
 pub struct SubprocessSystemBridge {
@@ -166,7 +167,11 @@ impl SubprocessSystemBridge {
             }
         });
 
-        Ok(BridgeProcess { stdin, child })
+        Ok(BridgeProcess {
+            stdin,
+            child,
+            lacks_recording: false,
+        })
     }
 
     fn write_line_supervised(&self, line: &str) -> Result<(), DaemonError> {
@@ -316,8 +321,21 @@ impl SystemBridge for SubprocessSystemBridge {
             .call(json!({"op": "check_permissions"}))?
             .ok_or_else(|| DaemonError::Bridge("missing check_permissions data".into()))?;
         let active = val["desktopCaptureActive"].as_bool();
-        let permissions =
+        let permissions: BridgePermissions =
             serde_json::from_value(val).map_err(|e| DaemonError::Bridge(e.to_string()))?;
+        let mut process = self.process.lock().unwrap();
+        if process.lacks_recording && permissions.screen_recording {
+            // macOS may refuse the picture to a process that was running before access was granted.
+            let _ = process.child.kill();
+            let _ = process.child.wait();
+            *process = Self::start_child(
+                &self.bridge_bin,
+                &self.helper_bin,
+                &self.pending,
+                &self.media_tx,
+            )?;
+        }
+        process.lacks_recording = !permissions.screen_recording;
         Ok((permissions, active))
     }
 
@@ -660,6 +678,28 @@ mod tests {
     }
 
     #[cfg(unix)]
+    impl FakeBridgeFixture {
+        /// Runs a shell script as the bridge. The script may keep files in the folder it is given.
+        fn start(script: impl FnOnce(&Path) -> String) -> Self {
+            let dir = std::env::temp_dir().join(format!(
+                "openuu-bridge-ipc-test-{}-{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_nanos()
+            ));
+            std::fs::create_dir_all(&dir).unwrap();
+            let mut fixture = Self { dir, bridge: None };
+            let path = fixture.dir.join("fake-bridge.sh");
+            std::fs::write(&path, script(&fixture.dir)).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            fixture.bridge = Some(SubprocessSystemBridge::spawn(&path, &path).unwrap());
+            fixture
+        }
+    }
+
+    #[cfg(unix)]
     impl Drop for FakeBridgeFixture {
         fn drop(&mut self) {
             if let Some(bridge) = self.bridge.take()
@@ -721,33 +761,18 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn request_keyframe_surfaces_rejections_and_bounds_wait() {
-        let dir = std::env::temp_dir().join(format!(
-            "openuu-bridge-ipc-test-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_nanos()
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
-        let mut fixture = FakeBridgeFixture { dir, bridge: None };
-
-        let script = fixture.dir.join("fake-bridge.sh");
-        let log = fixture.dir.join("stdin.log");
-        let reject_flag = fixture.dir.join("reject");
         // Replies exercise both ack success and rejection; a later invocation
         // that is never answered checks the independent 500 ms deadline.
-        let body = format!(
-            "#!/bin/sh\nwhile IFS= read -r line; do\n  printf '%s\\n' \"$line\" >> '{}'\n  id=$(printf '%s' \"$line\" | sed -n 's/.*\"id\":\\([0-9]*\\).*/\\1/p')\n  if [ -f '{}' ]; then\n    :\n  elif [ -f '{}' ]; then\n    printf '{{\"id\":%s,\"ok\":false,\"data\":null,\"error\":\"no capture is active\"}}\\n' \"${{id:-0}}\"\n  else\n    printf '{{\"id\":%s,\"ok\":true,\"data\":true,\"error\":null}}\\n' \"${{id:-0}}\"\n  fi\ndone\n",
-            log.display(),
-            fixture.dir.join("silent").display(),
-            reject_flag.display()
-        );
-        std::fs::write(&script, body).unwrap();
-        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
-
-        let bridge = SubprocessSystemBridge::spawn(&script, &script).unwrap();
-        fixture.bridge = Some(bridge);
+        let fixture = FakeBridgeFixture::start(|dir| {
+            format!(
+                "#!/bin/sh\nwhile IFS= read -r line; do\n  printf '%s\\n' \"$line\" >> '{}'\n  id=$(printf '%s' \"$line\" | sed -n 's/.*\"id\":\\([0-9]*\\).*/\\1/p')\n  if [ -f '{}' ]; then\n    :\n  elif [ -f '{}' ]; then\n    printf '{{\"id\":%s,\"ok\":false,\"data\":null,\"error\":\"no capture is active\"}}\\n' \"${{id:-0}}\"\n  else\n    printf '{{\"id\":%s,\"ok\":true,\"data\":true,\"error\":null}}\\n' \"${{id:-0}}\"\n  fi\ndone\n",
+                dir.join("stdin.log").display(),
+                dir.join("silent").display(),
+                dir.join("reject").display()
+            )
+        });
+        let log = fixture.dir.join("stdin.log");
+        let reject_flag = fixture.dir.join("reject");
         let bridge = fixture.bridge.as_ref().unwrap();
 
         bridge.request_keyframe().unwrap();
@@ -790,6 +815,33 @@ mod tests {
             "{recorded}"
         );
         assert!(bridge.pending.lock().unwrap().is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn newly_granted_screen_recording_restarts_the_bridge_once() {
+        let fixture = FakeBridgeFixture::start(|dir| {
+            format!(
+                "#!/bin/sh\necho start >> '{}'\nwhile IFS= read -r line; do\n  id=$(printf '%s' \"$line\" | sed -n 's/.*\"id\":\\([0-9]*\\).*/\\1/p')\n  granted=false; [ -f '{}' ] && granted=true\n  printf '{{\"id\":%s,\"ok\":true,\"data\":{{\"screenRecording\":%s,\"accessibility\":true,\"screenLocked\":false}},\"error\":null}}\\n' \"$id\" \"$granted\"\ndone\n",
+                dir.join("starts").display(),
+                dir.join("granted").display()
+            )
+        });
+        let bridge = fixture.bridge.as_ref().unwrap();
+        let recording = || bridge.check_permissions().unwrap().screen_recording;
+        let starts = || {
+            let log = std::fs::read_to_string(fixture.dir.join("starts")).unwrap();
+            log.lines().count()
+        };
+
+        assert!(!recording() && !recording());
+        assert_eq!(starts(), 1);
+        std::fs::write(fixture.dir.join("granted"), "").unwrap();
+        assert!(recording() && recording() && recording());
+        assert_eq!(starts(), 2);
+        std::fs::remove_file(fixture.dir.join("granted")).unwrap();
+        assert!(!recording());
+        assert_eq!(starts(), 2);
     }
 
     #[test]

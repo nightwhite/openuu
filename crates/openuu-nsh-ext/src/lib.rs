@@ -725,8 +725,11 @@ pub struct OpenuuAccount;
 impl OpenuuAccount {
     /// Loads cached local account metadata, device ID, server URL, and cached grouped device snapshot JSON.
     pub fn load_local_state() -> Result<String, String> {
-        let acct = account_client::AccountClient::new(host_ipc::default_data_dir());
-        acct.load_local_state()
+        let dir = host_ipc::default_data_dir();
+        // The window reads this at every start, with or without an account.
+        #[cfg(target_os = "macos")]
+        service::replace_old_host(&dir);
+        account_client::AccountClient::new(dir).load_local_state()
     }
 
     /// Probes the signaling server's `/v2/server-info` endpoint for protocol version and Passkey configuration.

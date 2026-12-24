@@ -37,6 +37,8 @@ fn ipc(dir: &Path, op: &str) -> Result<Value, String> {
 }
 
 pub fn summary(dir: &Path) -> Result<String, String> {
+    #[cfg(target_os = "macos")]
+    replace_old_host(dir);
     let Some(profile) = ServiceSettings::load(dir).map_err(|e| e.to_string())? else {
         return Ok(
             json!({"configured":false,"serverUrl":"","sharing":false,"online":false,"hosts":[]})
@@ -279,6 +281,34 @@ pub async fn pair_by_code(dir: &Path, code: &str) -> Result<String, String> {
         Ok(current)
     })?;
     serde_json::to_string(&host).map_err(|_| "设备保存失败".into())
+}
+
+/// Opening a new copy of the app takes over from the service an earlier copy left running, unless
+/// someone is controlling this Mac through it or it is locked, which pauses a session without
+/// ending it. A later status read sees the new service.
+#[cfg(target_os = "macos")]
+pub(crate) fn replace_old_host(dir: &Path) {
+    use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+    // Once per launch, so that two open copies do not keep taking the service from each other.
+    static DONE: AtomicBool = AtomicBool::new(false);
+    // The agent always serves the default directory, so a profile elsewhere must not touch it.
+    if openuu_core::env::env_var_os("OPENUU_DATA_DIR").is_some() || DONE.swap(true, Relaxed) {
+        return;
+    }
+    let dir = dir.to_path_buf();
+    std::thread::spawn(move || {
+        if !crate::mac_ffi::launch_agent_outdated() {
+            return;
+        }
+        if ipc(&dir, "service_status")
+            .is_ok_and(|s| s["controlling"] == true || s["screen_locked"] == true)
+        {
+            DONE.store(false, Relaxed);
+            return;
+        }
+        // On failure the page shows the service as offline, and its buttons report the reason.
+        let _ = crate::mac_ffi::install_launch_agent();
+    });
 }
 
 #[cfg(target_os = "macos")]

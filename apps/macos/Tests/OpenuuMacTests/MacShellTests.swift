@@ -48,8 +48,10 @@ import Testing
     let plist = LaunchAgentPlistBuilder.render(
         label: "dev.openuu.hostd",
         hostdExecutablePath: "/Applications/openuu.app/Contents/MacOS/openuu-hostd",
-        dataDirPath: "/Users/test/Library/Application Support/openuu"
+        dataDirPath: "/Users/test/Library/Application Support/openuu",
+        installedFile: "42 1700000000"
     )
+    #expect((try? PropertyListSerialization.propertyList(from: Data(plist.utf8), format: nil)) is [String: Any])
     #expect(plist.contains("dev.openuu.hostd"))
     #expect(plist.contains("<key>KeepAlive</key><true/>"))
     #expect(plist.contains("openuu-hostd"))
@@ -76,27 +78,99 @@ import Testing
     #expect(url.path == "/Users/example/Library/LaunchAgents/dev.openuu.hostd.plist")
 }
 
-@MainActor
-@Test func privacyButtonsReplaceOnlyAnEntryThatDoesNotCoverThisBuild() {
-    for screen in [true, false] {
-        for opened in [true, false] {
-            for granted in [true, false, nil] as [Bool?] {
-                var actions: [String] = []
-                let result = HostPrivacy.open(
-                    screenCapture: screen,
-                    granted: granted,
-                    forgetEntry: { actions.append("forget") },
-                    requestScreen: { actions.append("screen") },
-                    requestAccessibility: { actions.append("accessibility") },
-                    openSettings: { actions.append($0.absoluteString); return opened }
-                )
-                let pane = screen ? "Privacy_ScreenCapture" : "Privacy_Accessibility"
-                let request = [screen ? "screen" : "accessibility", "x-apple.systempreferences:com.apple.preference.security?\(pane)"]
-                #expect(actions == (granted == false ? ["forget"] : []) + request)
-                #expect(result == opened)
-            }
-        }
+@Test func serviceIsOutdatedOnceTheAppFilesAreReplacedOrMoved() throws {
+    let files = FileManager.default
+    let root = files.temporaryDirectory.appendingPathComponent("openuu-agent-\(UUID().uuidString)")
+    defer { try? files.removeItem(at: root) }
+    func app(_ folder: String, _ content: String) throws -> Bundle {
+        let macOS = root.appendingPathComponent("\(folder)/OpenUU.app/Contents/MacOS")
+        try files.createDirectory(at: macOS, withIntermediateDirectories: true)
+        let hostd = macOS.appendingPathComponent("openuu-hostd")
+        try Data(content.utf8).write(to: hostd)
+        try files.setAttributes([.posixPermissions: 0o755, .modificationDate: Date(timeIntervalSince1970: 1)], ofItemAtPath: hostd.path)
+        return try #require(Bundle(url: root.appendingPathComponent("\(folder)/OpenUU.app")))
     }
+    let manager = LaunchAgentManager(), agent = root.appendingPathComponent("agent.plist")
+    let first = try app("Applications", "old")
+    // Without a service there is nothing to replace.
+    #expect(!manager.isOutdated(bundle: first, plistURL: agent))
+    try manager.render(bundle: first).write(to: agent, atomically: true, encoding: .utf8)
+    #expect(!manager.isOutdated(bundle: first, plistURL: agent))
+    // Same path, same version and same date, but the service still runs from the removed file.
+    try files.removeItem(at: first.bundleURL)
+    #expect(manager.isOutdated(bundle: try app("Applications", "old"), plistURL: agent))
+    #expect(manager.isOutdated(bundle: try app("Elsewhere", "old"), plistURL: agent))
+}
+
+@MainActor
+@Test func installingReplacesAnEarlierCopyButNotAnotherApp() throws {
+    let files = FileManager.default
+    let base = files.temporaryDirectory.appendingPathComponent("openuu-install-\(UUID().uuidString)")
+    defer { try? files.removeItem(at: base) }
+    func app(_ folder: String, id: String, version: String, build: String = "1") throws -> URL {
+        let app = base.appendingPathComponent("\(folder)/OpenUU.app"), contents = app.appendingPathComponent("Contents")
+        try files.createDirectory(at: contents, withIntermediateDirectories: true)
+        try (["CFBundleIdentifier": id, "CFBundleVersion": build] as NSDictionary).write(to: contents.appendingPathComponent("Info.plist"))
+        try version.write(to: contents.appendingPathComponent("version"), atomically: true, encoding: .utf8)
+        return app
+    }
+    func version(_ app: URL) throws -> String { try String(contentsOf: app.appendingPathComponent("Contents/version"), encoding: .utf8) }
+    func isMarkedAsDownload(_ url: URL) -> Bool { getxattr(url.path, "com.apple.quarantine", nil, 0, 0, 0) >= 0 }
+
+    let download = try app("Downloads", id: "dev.openuu.app", version: "new"), mark = Array("00c3;0;Safari;".utf8)
+    for item in [download, download.appendingPathComponent("Contents/version")] {
+        #expect(setxattr(item.path, "com.apple.quarantine", mark, mark.count, 0, 0) == 0)
+    }
+    let first = base.appendingPathComponent("Empty/OpenUU.app")
+    try files.createDirectory(at: first.deletingLastPathComponent(), withIntermediateDirectories: true)
+    for target in [first, try app("Applications", id: "dev.openuu.app", version: "old")] {
+        try AppInstaller.install(download, to: target)
+        #expect(try version(target) == "new")
+        #expect(!isMarkedAsDownload(target) && !isMarkedAsDownload(target.appendingPathComponent("Contents/version")))
+        #expect(try files.contentsOfDirectory(atPath: target.deletingLastPathComponent().path) == ["OpenUU.app"])
+    }
+    let other = try app("Other", id: "com.example.openuu", version: "other")
+    #expect(throws: AppInstallerError.otherApp) { try AppInstaller.install(download, to: other) }
+    #expect(try version(other) == "other")
+
+    // Builds are numbered by date and time. Earlier ones were all numbered 1.
+    let builds = try ["1", "20261224.0915", "20261224.1130", "20261225.0005"].map { try app("Build \($0)", id: "dev.openuu.app", version: $0, build: $0) }
+    for (i, a) in builds.enumerated() {
+        for (j, b) in builds.enumerated() { #expect(AppInstaller.isInstalled(a, sameOrNewerThan: b) == (i >= j)) }
+    }
+    #expect(!AppInstaller.isInstalled(try app("Other", id: "com.example.openuu", version: "other", build: "20270101.0000"), sameOrNewerThan: download))
+    #expect(!AppInstaller.isInstalled(base.appendingPathComponent("Missing/OpenUU.app"), sameOrNewerThan: download))
+
+    #expect(AppInstaller.isInstalled(URL(fileURLWithPath: "/Applications/OpenUU.app")))
+    #expect(AppInstaller.isInstalled(files.homeDirectoryForCurrentUser.appendingPathComponent("Applications/OpenUU.app")))
+    #expect(!AppInstaller.isInstalled(download))
+}
+
+@MainActor
+@Test func privacyButtonsOpenSettingsAfterTheBridgeListedTheApp() async throws {
+    @MainActor final class Opened { var urls: [String] = [] }
+    let folder = FileManager.default.temporaryDirectory.appendingPathComponent("openuu-privacy-\(UUID().uuidString)")
+    try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: folder) }
+    let bridge = folder.appendingPathComponent("bridge"), calls = folder.appendingPathComponent("calls")
+    try "#!/bin/sh\necho \"$@\" >> '\(calls.path)'\nsleep 0.4\n".write(to: bridge, atomically: true, encoding: .utf8)
+    try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: bridge.path)
+    for (screen, pane) in [(true, "Privacy_ScreenCapture"), (false, "Privacy_Accessibility")] {
+        let opened = Opened()
+        // A second press while the first is still under way must not start another request.
+        for _ in 0..<2 { #expect(HostPrivacy.open(screenCapture: screen, bridge: bridge) { opened.urls.append($0.absoluteString) }) }
+        #expect(opened.urls.isEmpty)
+        for _ in 0..<200 where opened.urls.isEmpty { try await Task.sleep(for: .milliseconds(50)) }
+        #expect(opened.urls == ["x-apple.systempreferences:com.apple.preference.security?\(pane)"])
+    }
+    #expect(try String(contentsOf: calls, encoding: .utf8) == "--request-permission screen\n--request-permission accessibility\n")
+    // Pressing the other button meanwhile lists both permissions and opens the pane pressed last.
+    let opened = Opened()
+    for screen in [true, false] { #expect(HostPrivacy.open(screenCapture: screen, bridge: bridge) { opened.urls.append($0.absoluteString) }) }
+    for _ in 0..<200 where opened.urls.isEmpty { try await Task.sleep(for: .milliseconds(50)) }
+    #expect(opened.urls == ["x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility"])
+    #expect(try String(contentsOf: calls, encoding: .utf8).split(separator: "\n").suffix(2) == ["--request-permission screen", "--request-permission accessibility"])
+    #expect(!HostPrivacy.open(screenCapture: true, bridge: folder.appendingPathComponent("missing")) { _ in })
 }
 
 @MainActor
