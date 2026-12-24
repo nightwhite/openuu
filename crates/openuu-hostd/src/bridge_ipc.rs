@@ -653,6 +653,10 @@ impl SystemBridge for SubprocessSystemBridge {
         .map(|_| ())
     }
 
+    fn show_pointer(&self, visible: bool) -> Result<(), DaemonError> {
+        self.send_fire_and_forget(json!({"op": "show_pointer", "visible": visible}))
+    }
+
     fn set_clipboard(&self, text: &str) -> Result<(), DaemonError> {
         self.call(json!({"op": "set_clipboard", "text": text}))?;
         Ok(())

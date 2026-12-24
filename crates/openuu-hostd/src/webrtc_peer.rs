@@ -766,6 +766,7 @@ pub async fn run_signaling_loop(
 
     let mut last_publication: Option<(String, i64)> = None;
     let mut tick = interval(Duration::from_millis(500));
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
     loop {
         tokio::select! {
@@ -944,9 +945,9 @@ pub async fn run_signaling_loop(
                 }
             }
             _ = tick.tick() => {
-                let (lock_state, grace_expired, publication) = {
+                let lock_state = crate::poll_lock_state(&daemon).await;
+                let (grace_expired, publication) = {
                     let mut d = daemon.lock().unwrap();
-                    let lm = d.poll_lock_state();
                     let ge = d.tick_grace(now_millis()).unwrap_or(false);
                     let publication = service.as_ref().and_then(|_| {
                         d.current_pairing.as_ref()
@@ -954,7 +955,7 @@ pub async fn run_signaling_loop(
                                 && t.host_id == effective_host_id && t.signal_url == effective_signal_url)
                             .map(|t| (t.code_6digit.clone(), t.expires_at_unix))
                     });
-                    (lm, ge, publication)
+                    (ge, publication)
                 };
                 // Respect a system stop even when the data channel is healthy.
                 // Require a fresh connection instead of silently restarting capture.
@@ -2402,6 +2403,7 @@ async fn accept_webrtc_offer(
 
     let alive_media = Arc::clone(&peer_alive);
     let media_control = Arc::clone(&ctrl_dc_slot);
+    let media_bridge = Arc::clone(&bridge);
     tokio::spawn(async move {
         let mut opus = OpusPayloader;
         let mut a_seq = rand::random::<u16>();
@@ -2414,7 +2416,12 @@ async fn accept_webrtc_offer(
             }
             let ev = match media_rx.recv().await {
                 Ok(ev) => ev,
-                Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(broadcast::error::RecvError::Lagged(_)) => {
+                    // The controller cannot notice frames dropped here, and later ones build on them.
+                    let bridge = Arc::clone(&media_bridge);
+                    tokio::task::spawn_blocking(move || bridge.request_keyframe());
+                    continue;
+                }
                 Err(broadcast::error::RecvError::Closed) => break,
             };
             if !alive_media.load(Ordering::Relaxed) {
@@ -3135,6 +3142,29 @@ mod tests {
             Ok::<(), anyhow::Error>(())
         })
         .await??;
+        peers.peer_alive.store(false, Ordering::SeqCst);
+        peers.host_pc.close().await?;
+        peers.client_pc.close().await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn dropped_frames_are_followed_by_a_keyframe() -> anyhow::Result<()> {
+        let peers = connect_media_peers(false).await?;
+        assert_eq!(peers.bridge.keyframe_requests.load(Ordering::SeqCst), 0);
+        // Nothing reads the channel until the first await, so the oldest frames are lost.
+        for n in 0..100 {
+            peers.media_tx.send(MediaEvent::VideoH264 {
+                pts_us: n * 10_000,
+                annex_b: vec![0, 0, 0, 1, 0x61, 0x11],
+            })?;
+        }
+        timeout(Duration::from_secs(5), async {
+            while peers.bridge.keyframe_requests.load(Ordering::SeqCst) == 0 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await?;
         peers.peer_alive.store(false, Ordering::SeqCst);
         peers.host_pc.close().await?;
         peers.client_pc.close().await?;

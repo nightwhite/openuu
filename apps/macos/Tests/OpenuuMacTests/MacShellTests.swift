@@ -55,6 +55,8 @@ import Testing
     #expect(plist.contains("dev.openuu.hostd"))
     #expect(plist.contains("<key>KeepAlive</key><true/>"))
     #expect(plist.contains("openuu-hostd"))
+    // Without this macOS throttles the service, and remote input lags on a busy Mac.
+    #expect(plist.contains("<key>ProcessType</key><string>Interactive</string>"))
 }
 
 @Test func annexBNaluParserExtractsSpsPpsAndSliceUnits() {

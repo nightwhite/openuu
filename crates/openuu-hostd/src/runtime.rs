@@ -18,7 +18,7 @@ use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
 #[cfg(unix)]
 use tokio::net::UnixListener;
 
-use crate::{HostDaemon, HostDaemonConfig};
+use crate::{HostDaemon, HostDaemonConfig, read_permissions};
 
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
@@ -281,7 +281,12 @@ async fn serve_unix_control_socket(
             let (reader, mut writer) = stream.into_split();
             let mut lines = BufReader::new(reader).lines();
             while let Ok(Some(line)) = lines.next_line().await {
-                let resp = dispatch_control_line(&line, &daemon, &cfg);
+                // A request can wait a second for macOS. Keep that off the threads of a session.
+                let (daemon, cfg) = (Arc::clone(&daemon), cfg.clone());
+                let request = move || dispatch_control_line(&line, &daemon, &cfg);
+                let Ok(resp) = tokio::task::spawn_blocking(request).await else {
+                    break;
+                };
                 if let Ok(mut out) = serde_json::to_string(&resp) {
                     out.push('\n');
                     if writer.write_all(out.as_bytes()).await.is_err() {
@@ -300,6 +305,7 @@ fn dispatch_control_line(
 ) -> ControlSocketResponse {
     match serde_json::from_str::<ControlSocketRequest>(line) {
         Ok(ControlSocketRequest::Status) => {
+            let permissions = read_permissions(daemon);
             let d = daemon.lock().unwrap();
             let (binding, legacy_count) = {
                 let ledger = d.ledger.lock().unwrap();
@@ -307,7 +313,7 @@ fn dispatch_control_line(
                 let c = ledger.list_trusted_devices().map(|v| v.len()).unwrap_or(0);
                 (b, c)
             };
-            match d.bridge.check_permissions() {
+            match permissions {
                 Ok(perms) => {
                     let pinned = d.identity.pinned();
                     let (account_bound, owner_id, sharing_enabled, device_id, host_name) =
@@ -368,12 +374,12 @@ fn dispatch_control_line(
             ControlSocketResponse::Ack { ok: true }
         }
         Ok(ControlSocketRequest::ServiceStatus) => {
-            let mut d = daemon.lock().unwrap();
-            let Ok(perms) = d.check_pairing_permissions() else {
+            let Ok(perms) = read_permissions(daemon) else {
                 return ControlSocketResponse::Error {
                     error: "无法检查系统权限".into(),
                 };
             };
+            let mut d = daemon.lock().unwrap();
             if d.current_pairing
                 .as_ref()
                 .is_some_and(|t| t.expires_at_unix <= unix_now())
@@ -397,6 +403,7 @@ fn dispatch_control_line(
             }
         }
         Ok(ControlSocketRequest::NewServiceCode) => {
+            let permissions = read_permissions(daemon);
             let mut d = daemon.lock().unwrap();
             let Ok(Some(service)) = ServiceSettings::load(&cfg.data_dir) else {
                 return ControlSocketResponse::Error {
@@ -413,10 +420,7 @@ fn dispatch_control_line(
                     error: "请先开启本机共享".into(),
                 };
             }
-            if d.check_pairing_permissions()
-                .and_then(|p| p.require_control())
-                .is_err()
-            {
+            if permissions.and_then(|p| p.require_control()).is_err() {
                 return ControlSocketResponse::Error {
                     error: "请解锁本机并允许屏幕录制和辅助功能".into(),
                 };

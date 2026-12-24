@@ -72,6 +72,7 @@ cat > "$APP_DIR/Contents/Resources/dev.openuu.hostd.plist.template" <<'PLIST'
     <key>OPENUU_DATA_DIR</key><string>__OPENUU_DATA_DIR__</string>
   </dict>
   <key>RunAtLoad</key><true/>
+  <key>ProcessType</key><string>Interactive</string>
   <key>KeepAlive</key><true/>
 </dict>
 </plist>

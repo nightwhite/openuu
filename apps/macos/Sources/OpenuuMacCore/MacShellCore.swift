@@ -74,6 +74,7 @@ public enum LaunchAgentPlistBuilder {
             <key>OPENUU_DATA_DIR</key><string>\(dataDirPath)</string>
           </dict>
           <key>RunAtLoad</key><true/>
+          <key>ProcessType</key><string>Interactive</string>
           <key>KeepAlive</key><true/>
         </dict>
         </plist>

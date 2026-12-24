@@ -160,9 +160,13 @@ fn persistent_mac_controller_key_roundtrips_and_fails_on_corrupt_seed() {
 struct LoopbackBridge {
     desktop_active: std::sync::atomic::AtomicBool,
     actions: Mutex<Vec<openuu_core::input::InjectedAction>>,
+    /// How many milliseconds macOS takes to answer a permission check.
+    check_delay: std::sync::atomic::AtomicU64,
 }
 impl SystemBridge for LoopbackBridge {
     fn check_session_status(&self) -> Result<(BridgePermissions, Option<bool>), DaemonError> {
+        let delay = self.check_delay.load(std::sync::atomic::Ordering::Relaxed);
+        std::thread::sleep(std::time::Duration::from_millis(delay));
         let active = self
             .desktop_active
             .load(std::sync::atomic::Ordering::Relaxed);
@@ -274,7 +278,7 @@ impl SystemBridge for LoopbackBridge {
     }
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
 async fn mac_controller_pairs_authenticates_and_connects_over_webrtc() {
     let dir = std::env::temp_dir().join(format!("openuu-nsh-e2e-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
@@ -465,6 +469,36 @@ async fn mac_controller_pairs_authenticates_and_connects_over_webrtc() {
         InjectedAction::Key { key_code: 0, down: false, .. },
         InjectedAction::UnicodeText(text),
     ] if text == "你好"));
+
+    // macOS can take a second to answer the permission check that repeats during a session. Clicks
+    // must not wait for it.
+    let relaxed = std::sync::atomic::Ordering::Relaxed;
+    bridge.check_delay.store(1_000, relaxed);
+    let mut slowest = std::time::Duration::ZERO;
+    for click in 0..20 {
+        let before = bridge.actions.lock().unwrap().len();
+        let sent = std::time::Instant::now();
+        publish(
+            &stream,
+            ViewInputEvent::Button {
+                x: 0.25,
+                y: 0.5,
+                button: "left".into(),
+                down: click % 2 == 0,
+            },
+        );
+        while bridge.actions.lock().unwrap().len() == before {
+            assert!(sent.elapsed().as_secs() < 10, "a click never arrived");
+            tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+        }
+        slowest = slowest.max(sent.elapsed());
+        tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+    }
+    bridge.check_delay.store(0, relaxed);
+    assert!(
+        slowest.as_millis() < 500,
+        "a click waited {slowest:?} for a permission check"
+    );
 
     // Simulate macOS ending screen sharing while the data channel is healthy.
     // The host must end control, not restart capture on a repeating timer.
