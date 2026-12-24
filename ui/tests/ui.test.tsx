@@ -755,6 +755,36 @@ test("devices, pairing wallet, and host panel show clean end-user Chinese copy",
   }
 });
 
+test("a device list that cannot be read does not pretend the background service stopped, or that nothing is allowed", async () => {
+  let deviceReadFails = true;
+  const app = await open("../App.tsx", {
+    platform: "macos",
+    modules: { "openuu/native": {
+      "RemoteApplication.currentTarget": null,
+      "OpenuuAccount.loadLocalState": JSON.stringify({ signedIn: false, state: null }),
+      "OpenuuAuth.serviceSettings": JSON.stringify({ configured: false, serverUrl: "", sharing: false, online: false, hosts: [] }),
+      "HostControl.status": JSON.stringify({ host_id: "h1", host_name: "书房", host_pubkey_b64: "pk", fingerprint: "AA", active_virtual_display: null, screen_recording: true, accessibility: true, screen_locked: false }),
+      "HostControl.listTrustedDevices": () => {
+        if (deviceReadFails) throw new Error("无法读取本机的授权记录");
+        return JSON.stringify([{ device_id: "d1", name: "客厅 iPad", platform: "ipad_os", revoked: false }]);
+      },
+    } },
+  });
+  await app.waitFor("连接服务器");
+  await app.press("用旧版账户或 6 位配对码");
+  await app.press("本机共享设置");
+  await app.waitFor("无法读取已授权设备，请重试");
+  expect(app.shows("后台服务未启动")).toBe(false);
+  expect(app.shows("启动共享服务")).toBe(false);
+  expect(app.shows("暂无已授权的控制端设备")).toBe(false);
+  expect(app.shows("屏幕录制已开启")).toBe(true);
+
+  deviceReadFails = false;
+  await app.press("刷新状态");
+  await app.waitFor("客厅 iPad");
+  expect(app.shows("无法读取已授权设备，请重试")).toBe(false);
+});
+
 test("iPhone controls a single Mac window with the system keyboard", async () => {
   const keyboard: boolean[] = [];
   const controls: any[] = [];

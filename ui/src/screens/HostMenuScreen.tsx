@@ -16,15 +16,22 @@ export function HostMenuScreen() {
   const refresh = async () => {
     busy.set(true);
     statusMessage.set("");
+    // Whether the background service answers and whether this Mac's device records can be read are two separate facts.
+    // One failing must not claim the other stopped, and a failed read must not look like an empty list.
     try {
       status.set(JSON.parse(await openuuBridge.hostStatus()) as HostStatus);
       daemonOffline.set(false);
+    } catch {
+      status.set(null);
+      daemonOffline.set(true);
+    }
+    try {
       const parsed = JSON.parse(await openuuBridge.listTrustedDevices());
       if (!Array.isArray(parsed)) throw new Error();
       devices.set(parsed as TrustedDevice[]);
     } catch {
-      status.set(null);
-      daemonOffline.set(true);
+      devices.set([]);
+      statusMessage.set("无法读取已授权设备，请重试");
     } finally {
       busy.set(false);
     }
