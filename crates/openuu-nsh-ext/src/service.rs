@@ -369,11 +369,14 @@ pub(crate) fn update_host(dir: &Path) {
             crate::mac_ffi::retire_launch_agent();
             return;
         }
-        if !crate::mac_ffi::launch_agent_outdated() {
+        let sharing = matches!(ServiceSettings::load(&dir), Ok(Some(profile)) if profile.sharing);
+        if !crate::mac_ffi::launch_agent_outdated(sharing) {
             return;
         }
-        if ipc(&dir, "service_status")
-            .is_ok_and(|s| s["controlling"] == true || s["screen_locked"] == true)
+        // On a busy Mac an answer can take too long. Only a service that never answers is not in use.
+        if (0..3)
+            .find_map(|_| ipc(&dir, "service_status").ok())
+            .is_some_and(|s| s["controlling"] == true || s["screen_locked"] == true)
         {
             DONE.store(false, Relaxed);
             return;

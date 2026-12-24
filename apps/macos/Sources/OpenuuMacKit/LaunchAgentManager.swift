@@ -53,10 +53,12 @@ public struct LaunchAgentManager: Sendable {
 
     /// A replaced app leaves its old service running from files that are gone. macOS cannot tie that
     /// process to this copy, so permissions granted to OpenUU never reach it until it restarts.
-    public func isOutdated(bundle: Bundle = .main, plistURL: URL? = nil) -> Bool {
+    /// While sharing is on there must be an agent. Another open copy of the app can have removed it
+    /// at the moment sharing was turned on.
+    public func isOutdated(sharing: Bool, bundle: Bundle = .main, plistURL: URL? = nil) -> Bool {
         let plist = plistURL ?? LaunchAgentPathResolver.plistURL(label: label)
-        guard let installed = try? String(contentsOf: plist, encoding: .utf8),
-              let expected = try? render(bundle: bundle) else { return false }
+        guard let expected = try? render(bundle: bundle) else { return false }
+        guard let installed = try? String(contentsOf: plist, encoding: .utf8) else { return sharing }
         return installed != expected
     }
 
@@ -77,8 +79,8 @@ public struct LaunchAgentManager: Sendable {
         _ = runLaunchctl(["bootout", "\(domain)/\(label)"])
         var res = runLaunchctl(["bootstrap", domain, plistURL.path])
         // launchd refuses the new job until the previous one has put windows back and ended, for
-        // which it allows five seconds.
-        for _ in 0..<20 where res.status != 0 {
+        // which the agent allows 20 seconds.
+        for _ in 0..<70 where res.status != 0 {
             Thread.sleep(forTimeInterval: 0.3)
             res = runLaunchctl(["bootstrap", domain, plistURL.path])
         }

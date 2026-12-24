@@ -19,10 +19,10 @@ enum AppInstaller {
     /// Whether this copy may run the service. If not, offers to install it. The installed copy then
     /// opens and this one quits. Opening the same or an older download again leads to the installed copy.
     static func ready() -> Bool {
-        let app = Bundle.main.bundleURL
-        if isInstalled(app) { return true }
+        let app = Bundle.main.bundleURL, instead = installedInstead(of: app)
+        if instead == nil, isInstalled(app) { return true }
         do {
-            let target = try folder().appendingPathComponent("OpenUU.app")
+            let target = try instead ?? folder().appendingPathComponent("OpenUU.app")
             let done = isInstalled(target, sameOrNewerThan: app)
             let question = NSAlert()
             question.messageText = done ? "请打开「应用程序」里的 OpenUU" : "把 OpenUU 安装到「应用程序」？"
@@ -47,6 +47,13 @@ enum AppInstaller {
     static func isInstalled(_ app: URL) -> Bool {
         FileManager.default.urls(for: .applicationDirectory, in: [.localDomainMask, .userDomainMask])
             .contains { app.path.hasPrefix($0.path + "/") }
+    }
+
+    /// The shared installed copy, if `app` is another copy that is no newer. That one must neither
+    /// take over the service nor be installed for this account only.
+    static func installedInstead(of app: URL, shared: URL = URL(fileURLWithPath: "/Applications/OpenUU.app")) -> URL? {
+        let isShared = app.path.caseInsensitiveCompare(shared.path) == .orderedSame
+        return !isShared && isInstalled(shared, sameOrNewerThan: app) ? shared : nil
     }
 
     /// Whether `target` holds the same app as `app`, packaged no earlier and ready to be used there.

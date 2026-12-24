@@ -75,6 +75,7 @@ public enum LaunchAgentPlistBuilder {
           </dict>
           <key>RunAtLoad</key><true/>
           <key>ProcessType</key><string>Interactive</string>
+          <key>ExitTimeOut</key><integer>20</integer>
           <key>KeepAlive</key><true/>
         </dict>
         </plist>

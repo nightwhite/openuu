@@ -73,6 +73,7 @@ cat > "$APP_DIR/Contents/Resources/dev.openuu.hostd.plist.template" <<'PLIST'
   </dict>
   <key>RunAtLoad</key><true/>
   <key>ProcessType</key><string>Interactive</string>
+  <key>ExitTimeOut</key><integer>20</integer>
   <key>KeepAlive</key><true/>
 </dict>
 </plist>
@@ -93,7 +94,7 @@ fi
 /usr/bin/plutil -replace CFBundleDisplayName -string 'OpenUU' "$APP_DIR/Contents/Info.plist"
 /usr/bin/plutil -replace CFBundleName -string 'OpenUU' "$APP_DIR/Contents/Info.plist"
 # An older download must not replace a newer installed copy, so number builds by time.
-/usr/bin/plutil -replace CFBundleVersion -string "$(date -u +%Y%m%d.%H%M)" "$APP_DIR/Contents/Info.plist"
+/usr/bin/plutil -replace CFBundleVersion -string "$(date -u +%Y%m%d.%H%M%S)" "$APP_DIR/Contents/Info.plist"
 cp "$ROOT_DIR/apps/macos/Resources/OpenUU.icns" "$APP_DIR/Contents/Resources/OpenUU.icns"
 /usr/bin/plutil -replace CFBundleIconFile -string 'OpenUU.icns' "$APP_DIR/Contents/Info.plist"
 

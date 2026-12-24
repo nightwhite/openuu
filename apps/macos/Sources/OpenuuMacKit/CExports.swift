@@ -383,7 +383,10 @@ enum HostPrivacy {
             // Both permissions get listed. The button pressed last decides which pane opens.
             next = nil
             if request.arguments != arguments {
-                next = { _ = open(screenCapture: screenCapture, bridge: bridge, openSettings: openSettings) }
+                next = {
+                    let started = open(screenCapture: screenCapture, bridge: bridge, openSettings: openSettings)
+                    if !started { openSettings(url) }
+                }
             }
             return true
         }
@@ -473,8 +476,8 @@ public func openuu_mac_show_service_key(_ value: UnsafePointer<CChar>?) -> Bool 
 }
 
 @_cdecl("openuu_mac_launch_agent_outdated")
-public func openuu_mac_launch_agent_outdated() -> Bool {
-    Bundle.main.bundleIdentifier == "dev.openuu.app" && LaunchAgentManager().isOutdated()
+public func openuu_mac_launch_agent_outdated(_ sharing: Bool) -> Bool {
+    Bundle.main.bundleIdentifier == "dev.openuu.app" && LaunchAgentManager().isOutdated(sharing: sharing)
 }
 
 /// Ends a service that an earlier version left running although sharing is off. That version may

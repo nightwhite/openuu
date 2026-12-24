@@ -1213,20 +1213,29 @@ pub(crate) fn read_permissions(
 pub(crate) async fn poll_lock_state(
     daemon: &Mutex<HostDaemon>,
 ) -> Result<Option<ControlMessage>, DaemonError> {
-    let bridge = {
-        let mut d = daemon.lock().unwrap();
-        if !d.needs_status() {
-            return Ok(None);
+    let mut attempts = 0;
+    loop {
+        let (bridge, generation) = {
+            let mut d = daemon.lock().unwrap();
+            if !d.needs_status() {
+                return Ok(None);
+            }
+            (Arc::clone(&d.bridge), d.peer_generation)
+        };
+        let status = tokio::task::spawn_blocking(move || bridge.check_session_status())
+            .await
+            .unwrap_or_else(|e| Err(DaemonError::Bridge(e.to_string())));
+        let result = {
+            let mut d = daemon.lock().unwrap();
+            if !d.is_current_peer(generation) || !d.needs_status() {
+                return Ok(None);
+            }
+            d.apply_status(status)
+        };
+        attempts += 1;
+        // Capture may have started after the first query. Check once more without holding the input lock.
+        if attempts == 2 || !matches!(result, Err(DaemonError::CaptureStopped)) {
+            return result;
         }
-        Arc::clone(&d.bridge)
-    };
-    let status = tokio::task::spawn_blocking(move || bridge.check_session_status())
-        .await
-        .unwrap_or_else(|e| Err(DaemonError::Bridge(e.to_string())));
-    let mut d = daemon.lock().unwrap();
-    match d.apply_status(status) {
-        // Capture may have started after the question. Ask again before the session ends for it.
-        Err(DaemonError::CaptureStopped) => d.poll_lock_state(),
-        state => state,
     }
 }
