@@ -1,5 +1,4 @@
 import AppKit
-@preconcurrency import ApplicationServices
 @preconcurrency import AVFoundation
 import CoreMedia
 import Foundation
@@ -371,70 +370,63 @@ public func openuu_mac_biometrics_authorize(_ reasonPtr: UnsafePointer<CChar>?) 
 // Request only on a local button press. The bridge remains the authority on access.
 @MainActor
 enum HostPrivacy {
-    static func open(
-        screenCapture: Bool,
-        granted: Bool?,
-        forgetEntry: () -> Void,
-        requestScreen: () -> Void,
-        requestAccessibility: () -> Void,
-        openSettings: (URL) -> Bool
-    ) -> Bool {
+    private static var request: Process?
+    private static var next: (@MainActor () -> Void)?
+
+    /// The bridge first lists OpenUU in System Settings, which takes a few seconds and must not
+    /// freeze the window. Success means this is under way, not that the pane is open yet.
+    static func open(screenCapture: Bool, bridge: URL, openSettings: @escaping @MainActor (URL) -> Void) -> Bool {
         let pane = screenCapture ? "Privacy_ScreenCapture" : "Privacy_Accessibility"
         guard let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?\(pane)") else { return false }
-        // An entry made for an earlier signature still looks enabled but does not cover this build,
-        // and its switch never updates it. Remove it so the request adds a matching one.
-        if granted == false { forgetEntry() }
-        if screenCapture { requestScreen() } else { requestAccessibility() }
-        // A previous denial may suppress the system prompt. Always provide the pane.
-        return openSettings(url)
+        let arguments = ["--request-permission", screenCapture ? "screen" : "accessibility"]
+        if let request {
+            // Both permissions get listed. The button pressed last decides which pane opens.
+            next = nil
+            if request.arguments != arguments {
+                next = {
+                    let started = open(screenCapture: screenCapture, bridge: bridge, openSettings: openSettings)
+                    if !started { openSettings(url) }
+                }
+            }
+            return true
+        }
+        let process = Process()
+        process.executableURL = bridge
+        process.arguments = arguments
+        process.standardOutput = FileHandle.nullDevice
+        process.standardError = FileHandle.nullDevice
+        process.terminationHandler = { _ in
+            Task { @MainActor in
+                request = nil
+                if let queued = next {
+                    next = nil
+                    queued()
+                } else {
+                    openSettings(url)
+                }
+            }
+        }
+        guard (try? process.run()) != nil else { return false }
+        request = process
+        Task {
+            // Settings must open even if the request gets stuck.
+            try? await Task.sleep(for: .seconds(20))
+            if request === process { process.terminate() }
+        }
+        return true
     }
-}
-
-private func toolOutput(_ tool: URL, _ arguments: [String]) -> Data? {
-    let process = Process()
-    let output = Pipe()
-    process.executableURL = tool
-    process.arguments = arguments
-    process.standardOutput = output
-    process.standardError = FileHandle.nullDevice
-    guard (try? process.run()) != nil else { return nil }
-    let data = output.fileHandleForReading.readDataToEndOfFile()
-    process.waitUntilExit()
-    return process.terminationStatus == 0 ? data : nil
-}
-
-/// Ask through a new bridge process. A running one may still hold an earlier answer.
-private func currentAccess(screenCapture: Bool) -> Bool? {
-    guard let bridge = Bundle.main.url(forAuxiliaryExecutable: "openuu-bridge-host"),
-          let data = toolOutput(bridge, ["--check-permissions"]),
-          let status = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return nil }
-    return status[screenCapture ? "screenRecording" : "accessibility"] as? Bool
 }
 
 @_cdecl("openuu_mac_open_privacy_pane")
 public func openuu_mac_open_privacy_pane(_ screenCapture: Bool) -> Bool {
     runOnMainSync {
-        guard Bundle.main.bundleIdentifier == "dev.openuu.app" else { return false }
-        return HostPrivacy.open(
-            screenCapture: screenCapture,
-            granted: currentAccess(screenCapture: screenCapture),
-            forgetEntry: {
-                let service = screenCapture ? "ScreenCapture" : "Accessibility"
-                _ = toolOutput(URL(fileURLWithPath: "/usr/bin/tccutil"), ["reset", service, "dev.openuu.app"])
-            },
-            requestScreen: {
-                if !CGPreflightScreenCaptureAccess() { _ = CGRequestScreenCaptureAccess() }
-            },
-            requestAccessibility: {
-                let prompt = kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String
-                _ = AXIsProcessTrustedWithOptions([prompt: true] as CFDictionary)
-            },
-            openSettings: { url in
-                guard NSWorkspace.shared.open(url) else { return false }
-                PermissionGuide.present(screenCapture: screenCapture)
-                return true
-            }
-        )
+        guard Bundle.main.bundleIdentifier == "dev.openuu.app",
+              let bridge = Bundle.main.url(forAuxiliaryExecutable: "openuu-bridge-host") else { return false }
+        // Permissions only help the copy that runs the service.
+        guard AppInstaller.ready() else { return true }
+        return HostPrivacy.open(screenCapture: screenCapture, bridge: bridge) { url in
+            if NSWorkspace.shared.open(url) { PermissionGuide.present(screenCapture: screenCapture) }
+        }
     }
 }
 
@@ -483,12 +475,31 @@ public func openuu_mac_show_service_key(_ value: UnsafePointer<CChar>?) -> Bool 
     }
 }
 
+@_cdecl("openuu_mac_launch_agent_outdated")
+public func openuu_mac_launch_agent_outdated(_ sharing: Bool) -> Bool {
+    Bundle.main.bundleIdentifier == "dev.openuu.app" && LaunchAgentManager().isOutdated(sharing: sharing)
+}
+
+/// Ends a service that an earlier version left running although sharing is off. That version may
+/// still be installed, so a download offers to replace it now.
+@_cdecl("openuu_mac_launch_agent_retire")
+public func openuu_mac_launch_agent_retire() {
+    guard Bundle.main.bundleIdentifier == "dev.openuu.app", LaunchAgentManager().isInstalled else { return }
+    try? LaunchAgentManager().stopAndUninstall()
+    _ = runOnMainSync(AppInstaller.ready)
+}
+
 @_cdecl("openuu_mac_launch_agent_install")
 public func openuu_mac_launch_agent_install(
     _ errBuf: UnsafeMutablePointer<CChar>?,
     _ errCap: Int
 ) -> Bool {
     do {
+        // The window of a single remote app has an identity of its own, which would need its own permissions.
+        if Bundle.main.object(forInfoDictionaryKey: "OpenuuRemoteApp") != nil { throw AppInstallerError.remoteApp }
+        if Bundle.main.bundleIdentifier == "dev.openuu.app", !runOnMainSync(AppInstaller.ready) {
+            throw AppInstallerError.notInstalled
+        }
         try LaunchAgentManager().installAndStart(bundle: .main)
         return true
     } catch {

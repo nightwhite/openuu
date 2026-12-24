@@ -124,10 +124,11 @@ pub enum NetworkAccess {
     Revoked,
 }
 
-/// Most identity keys one device can ever show. It has two, and gets a new one
+/// Most identity keys one device can ever show. Public so that what the service
+/// is told never depends on a device showing fewer. It has two, and gets a new one
 /// when it signs out of an account. Without a limit, one device could fill the
 /// list of allowed keys that the service gets, and others would be left out.
-const MAX_DEVICE_KEYS: usize = 16;
+pub const MAX_DEVICE_KEYS: usize = 16;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NetworkDeviceRecord {
@@ -552,6 +553,19 @@ impl LedgerStore {
     /// Whether the owner allows all paired devices, including future ones.
     pub fn network_allows_all(&self, scope: &str) -> Result<bool, LedgerError> {
         allows_all(&self.conn, scope)
+    }
+
+    /// Whether any device is allowed on its own, as opposed to by the switch.
+    pub fn network_allows_specific(&self, scope: &str) -> Result<bool, LedgerError> {
+        let found: Option<i64> = self
+            .conn
+            .query_row(
+                "SELECT 1 FROM network_devices WHERE scope = ?1 AND access = ?2 LIMIT 1",
+                params![scope, access_to_str(NetworkAccess::Allowed)],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(found.is_some())
     }
 
     pub fn set_network_allows_all(

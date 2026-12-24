@@ -2,7 +2,7 @@
 
 use super::*;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use openuu_core::ledger::TrustedDeviceRecord;
+use openuu_core::ledger::{MAX_DEVICE_KEYS, TrustedDeviceRecord};
 use openuu_core::service::{PairedHost, private_host_id};
 use std::net::TcpListener;
 
@@ -395,6 +395,42 @@ async fn a_revoked_key_on_the_card_keeps_the_device_out() {
     shared.introduce(&[other.card()]);
     assert!(shared.state().peers.is_empty());
     assert_eq!(desk.allowed(), [false]);
+}
+
+#[tokio::test]
+async fn a_device_with_many_keys_does_not_crowd_others_off_the_roster() {
+    let desk = Desk::new();
+    // More devices than a third of the list, each carrying the most keys it may.
+    let count = 100;
+    let others: Vec<Other> = (0..count).map(|n| Other::new(n + 3)).collect();
+    let mut ids = Vec::new();
+    for other in &others {
+        ids.push(desk.pair_controller(other, DevicePlatform::MacOs));
+        let keys: Vec<Vec<u8>> = (0..MAX_DEVICE_KEYS)
+            .map(|n| {
+                if n == 0 {
+                    other.controller.public_key_bytes().to_vec()
+                } else {
+                    let mut key = vec![0xa0 | (other.id % 64); 16];
+                    key.extend_from_slice(&[other.id, n as u8][..]);
+                    key.extend_from_slice(&[0; 14]);
+                    key
+                }
+            })
+            .collect();
+        desk.ledger
+            .lock()
+            .unwrap()
+            .record_network_card(&desk.scope(), &keys, "Mac")
+            .unwrap();
+    }
+    desk.network.set_auto(true).unwrap();
+    desk.network.refresh();
+    let roster = desk.network.shared.state().target().unwrap().roster;
+    assert!(roster.len() <= MAX_ROSTER);
+    for id in &ids {
+        assert!(roster.contains(id), "{id} was left off the roster");
+    }
 }
 
 #[tokio::test]

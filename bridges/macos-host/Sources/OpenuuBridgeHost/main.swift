@@ -37,6 +37,7 @@ private struct BridgeRequest: Decodable {
     let encodeWidth: Int?
     let encodeHeight: Int?
     let bitrateBps: Int?
+    let visible: Bool?
 }
 
 private struct DisplayRectPayload: Encodable {
@@ -70,6 +71,13 @@ let args = Array(CommandLine.arguments.dropFirst())
 if args.contains("--check-permissions") {
     let status = SecurityAndPermissions.checkStatus()
     writeJsonLine(status)
+    exit(0)
+}
+
+if let option = args.firstIndex(of: "--request-permission") {
+    guard let app = Bundle.main.bundleIdentifier, args.indices.contains(option + 1),
+          let bridge = Bundle.main.url(forAuxiliaryExecutable: "openuu-bridge-host") else { exit(2) }
+    PermissionRequest.run(screenCapture: args[option + 1] == "screen", bundleID: app, bridge: bridge)
     exit(0)
 }
 
@@ -181,10 +189,36 @@ let helperPath = helperIdx.flatMap { idx in args.indices.contains(idx + 1) ? arg
     ?? CommandLine.arguments[0].replacingOccurrences(of: "openuu-bridge-host", with: "openuu-helper")
 let helperURL = URL(fileURLWithPath: helperPath)
 
+/// macOS counts this process as a running OpenUU, so opening the app while only the background
+/// service is up activates the bridge instead of starting the window. Pass the request on.
+@MainActor private final class ReopenForwarder: NSObject, NSApplicationDelegate {
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows: Bool) -> Bool {
+        // The activation gave this process a Dock icon.
+        sender.setActivationPolicy(.accessory)
+        let app = Bundle.main.bundleURL
+        let running = NSRunningApplication.runningApplications(withBundleIdentifier: Bundle.main.bundleIdentifier ?? "")
+        // A window of another copy, such as one still in Downloads, is not what was asked for.
+        let window = running.first {
+            $0.executableURL?.lastPathComponent == "openuu"
+                && $0.bundleURL?.path.caseInsensitiveCompare(app.path) == .orderedSame
+        }
+        if let window {
+            window.activate(options: [.activateAllWindows])
+        } else if app.pathExtension == "app" {
+            let configuration = NSWorkspace.OpenConfiguration()
+            configuration.createsNewApplicationInstance = true
+            NSWorkspace.shared.openApplication(at: app, configuration: configuration)
+        }
+        return false
+    }
+}
+
 // Only the interactive OpenUU app owns a Dock icon. The windowless bridge
 // still needs AppKit's event loop to finish launching and handle system events.
 let application = NSApplication.shared
 application.setActivationPolicy(.accessory)
+private let reopenForwarder = ReopenForwarder()
+application.delegate = reopenForwarder
 let vdm = VirtualDisplayManager(helperURL: helperURL)
 let axm = AXWindowManager()
 let appCatalog = ApplicationCatalog()
@@ -241,14 +275,18 @@ let decoder = JSONDecoder()
 
     switch req.op {
     case "check_permissions":
-        let status = SecurityAndPermissions.checkStatus()
-        let snapshot = [
-            "screenRecording": status.screenRecording,
-            "accessibility": status.accessibility,
-            "screenLocked": status.screenLocked,
-            "desktopCaptureActive": media.desktopCaptureActive,
-        ]
-        writeJsonLine(BridgeResponse(id: req.id, ok: true, data: snapshot, error: nil))
+        // macOS can take a second to answer. Input that arrives meanwhile must not wait behind it.
+        let id = req.id, capturing = media.desktopCaptureActive
+        DispatchQueue.global().async {
+            let status = SecurityAndPermissions.checkStatus()
+            let snapshot = [
+                "screenRecording": status.screenRecording,
+                "accessibility": status.accessibility,
+                "screenLocked": status.screenLocked,
+                "desktopCaptureActive": capturing,
+            ]
+            writeJsonLine(BridgeResponse(id: id, ok: true, data: snapshot, error: nil))
+        }
     case "list_display_modes":
         let modes = DisplayModeNative.onlineDisplayIDs().compactMap { DisplayModeNative.currentPayload(for: $0) }
         writeJsonLine(BridgeResponse(id: req.id, ok: true, data: modes, error: nil))
@@ -345,14 +383,17 @@ let decoder = JSONDecoder()
         } catch {
             writeJsonLine(BridgeResponse<Bool>(id: req.id, ok: false, data: nil, error: "\(error)"))
         }
+    case "show_pointer":
+        media.showsPointer = req.visible ?? true
     case "start_media", "reconfigure_media":
+        let width = req.encodeWidth ?? 960, height = req.encodeHeight ?? 540
         do {
             try await media.startDesktop(
                 reconfigure: req.op == "reconfigure_media",
                 displayID: DisplayIDResolver.resolve(req.displayID, mainDisplayID: CGMainDisplayID()),
-                encodeWidth: req.encodeWidth ?? 960,
-                encodeHeight: req.encodeHeight ?? 540,
-                bitrateBps: req.bitrateBps ?? 4_000_000
+                encodeWidth: width,
+                encodeHeight: height,
+                bitrateBps: req.bitrateBps ?? MediaSession.desktopBitrate(width: width, height: height)
             )
             writeJsonLine(BridgeResponse(id: req.id, ok: true, data: true, error: nil))
         } catch {

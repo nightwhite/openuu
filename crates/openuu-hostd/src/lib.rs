@@ -114,6 +114,9 @@ pub struct WindowSnapshot {
     pub is_on_virtual_display: bool,
 }
 
+/// Permissions and lock state, and whether the desktop is being captured if the bridge knows.
+type SessionStatus = Result<(BridgePermissions, Option<bool>), DaemonError>;
+
 pub trait SystemBridge: Send + Sync {
     fn check_permissions(&self) -> Result<BridgePermissions, DaemonError>;
     /// A Mac bridge can report desktop capture liveness in the same round trip.
@@ -189,6 +192,10 @@ pub trait SystemBridge: Send + Sync {
     ) -> Result<(), DaemonError>;
     fn stop_media(&self) -> Result<(), DaemonError>;
     fn request_keyframe(&self) -> Result<(), DaemonError>;
+    /// Whether captured desktop pictures include the pointer.
+    fn show_pointer(&self, _visible: bool) -> Result<(), DaemonError> {
+        Ok(())
+    }
     fn set_clipboard(&self, text: &str) -> Result<(), DaemonError>;
     fn release_stuck_inputs_on_recovery(&self) -> Result<(), DaemonError>;
 }
@@ -380,13 +387,7 @@ impl HostDaemon {
         self.check_desktop_capture(desktop)
     }
 
-    fn check_pairing_permissions(&mut self) -> Result<BridgePermissions, DaemonError> {
-        self.check_pairing_status()
-            .map(|(permissions, _)| permissions)
-    }
-
-    fn check_pairing_status(&mut self) -> Result<(BridgePermissions, Option<bool>), DaemonError> {
-        let status = self.bridge.check_session_status();
+    fn apply_pairing_status(&mut self, status: &SessionStatus) {
         // Legacy six-digit pairing predates control readiness checks. A private code
         // must stop working immediately if this Mac can no longer be controlled.
         if self.current_pairing.as_ref().is_some_and(|token| {
@@ -397,7 +398,6 @@ impl HostDaemon {
             self.current_pairing = None;
             self.pairing_published = false;
         }
-        status
     }
 
     fn inject_current_action(&self, action: &InjectedAction) -> Result<(), DaemonError> {
@@ -471,6 +471,9 @@ impl HostDaemon {
             return Ok(SessionDirective::Wait);
         }
         self.active_controller_id = Some(device_id);
+        // A Mac controller draws its own pointer. One in the picture would trail behind it.
+        self.bridge
+            .show_pointer(platform != DevicePlatform::MacOs)?;
 
         if self.bridge.captures_windows() {
             if !already_active {
@@ -1004,6 +1007,15 @@ impl HostDaemon {
     }
 
     pub fn poll_lock_state(&mut self) -> Result<Option<ControlMessage>, DaemonError> {
+        if !self.needs_status() {
+            return Ok(None);
+        }
+        let status = self.bridge.check_session_status();
+        self.apply_status(status)
+    }
+
+    /// Only a grant or an interactive session can change state on an idle tick.
+    fn needs_status(&mut self) -> bool {
         if self
             .current_pairing
             .as_ref()
@@ -1012,16 +1024,19 @@ impl HostDaemon {
             self.current_pairing = None;
             self.pairing_published = false;
         }
-        // No grant or interactive session can change state on an idle tick.
-        if self.current_pairing.is_none()
-            && !matches!(
+        self.current_pairing.is_some()
+            || matches!(
                 self.session.state(),
                 SessionState::Active { .. } | SessionState::Locked { .. }
             )
-        {
-            return Ok(None);
-        }
-        let (perms, desktop) = self.check_pairing_status()?;
+    }
+
+    fn apply_status(
+        &mut self,
+        status: SessionStatus,
+    ) -> Result<Option<ControlMessage>, DaemonError> {
+        self.apply_pairing_status(&status);
+        let (perms, desktop) = status?;
         self.check_desktop_capture(desktop)?;
         let changed = self.session.on_host_lock_changed(perms.screen_locked);
         if matches!(
@@ -1198,5 +1213,47 @@ impl HostDaemon {
                 is_on_virtual_display: w.is_on_virtual_display,
             })
             .collect())
+    }
+}
+
+/// Reads the permissions. macOS can take a second to answer, so this leaves the lock free that
+/// remote input needs.
+pub(crate) fn read_permissions(
+    daemon: &Mutex<HostDaemon>,
+) -> Result<BridgePermissions, DaemonError> {
+    let bridge = Arc::clone(&daemon.lock().unwrap().bridge);
+    let status = bridge.check_session_status();
+    daemon.lock().unwrap().apply_pairing_status(&status);
+    status.map(|(permissions, _)| permissions)
+}
+
+/// [`HostDaemon::poll_lock_state`] that leaves the lock free in the same way.
+pub(crate) async fn poll_lock_state(
+    daemon: &Mutex<HostDaemon>,
+) -> Result<Option<ControlMessage>, DaemonError> {
+    let mut attempts = 0;
+    loop {
+        let (bridge, generation) = {
+            let mut d = daemon.lock().unwrap();
+            if !d.needs_status() {
+                return Ok(None);
+            }
+            (Arc::clone(&d.bridge), d.peer_generation)
+        };
+        let status = tokio::task::spawn_blocking(move || bridge.check_session_status())
+            .await
+            .unwrap_or_else(|e| Err(DaemonError::Bridge(e.to_string())));
+        let result = {
+            let mut d = daemon.lock().unwrap();
+            if !d.is_current_peer(generation) || !d.needs_status() {
+                return Ok(None);
+            }
+            d.apply_status(status)
+        };
+        attempts += 1;
+        // Capture may have started after the first query. Check once more without holding the input lock.
+        if attempts == 2 || !matches!(result, Err(DaemonError::CaptureStopped)) {
+            return result;
+        }
     }
 }

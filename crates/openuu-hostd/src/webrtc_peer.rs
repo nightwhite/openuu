@@ -766,6 +766,7 @@ pub async fn run_signaling_loop(
 
     let mut last_publication: Option<(String, i64)> = None;
     let mut tick = interval(Duration::from_millis(500));
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
     loop {
         tokio::select! {
@@ -944,9 +945,9 @@ pub async fn run_signaling_loop(
                 }
             }
             _ = tick.tick() => {
-                let (lock_state, grace_expired, publication) = {
+                let lock_state = crate::poll_lock_state(&daemon).await;
+                let (grace_expired, publication) = {
                     let mut d = daemon.lock().unwrap();
-                    let lm = d.poll_lock_state();
                     let ge = d.tick_grace(now_millis()).unwrap_or(false);
                     let publication = service.as_ref().and_then(|_| {
                         d.current_pairing.as_ref()
@@ -954,7 +955,7 @@ pub async fn run_signaling_loop(
                                 && t.host_id == effective_host_id && t.signal_url == effective_signal_url)
                             .map(|t| (t.code_6digit.clone(), t.expires_at_unix))
                     });
-                    (lm, ge, publication)
+                    (ge, publication)
                 };
                 // Respect a system stop even when the data channel is healthy.
                 // Require a fresh connection instead of silently restarting capture.
@@ -1653,21 +1654,9 @@ pub async fn run_signaling_loop(
                         let now = now_unix_secs();
                         // One authenticated socket may retry with TURN after direct ICE fails.
                         let is_auth = authenticated_devices.get(&device_id).is_some_and(|&exp| now <= exp);
-                        let blocked = {
-                            let d = daemon.lock().unwrap();
-                            let ledger = d.ledger.lock().unwrap();
-                            if account_ctx.is_some() {
-                                let sharing_ok = ledger
-                                    .get_host_account_binding()
-                                    .ok()
-                                    .flatten()
-                                    .is_some_and(|b| b.sharing_enabled);
-                                !sharing_ok
-                                    || ledger.is_account_device_revoked(&device_id).unwrap_or(true)
-                            } else {
-                                ledger.is_device_revoked(&trusted_id(&device_id)).ok().flatten().unwrap_or(true)
-                            }
-                        };
+                        let blocked = controller_is_blocked(
+                            &daemon.lock().unwrap(), &device_id, &trust_prefix, account_ctx.is_some(),
+                        );
                         if !is_auth || blocked {
                             authenticated_devices.remove(&device_id);
                             let err = SignalMessage::Error {
@@ -1682,7 +1671,7 @@ pub async fn run_signaling_loop(
                         // Only a verified, trusted controller may learn the host's readiness.
                         // Reject before replacing the active peer or negotiating a blank stream.
                         if service.is_some() {
-                            let ready = daemon.lock().unwrap().require_permissions();
+                            let ready = check_offer_readiness(Arc::clone(&daemon)).await;
                             if let Err(reason) = ready {
                                 let (code, message) = if matches!(reason, DaemonError::SessionLocked) {
                                     ("host_locked", "请先在远端 Mac 上解锁，再重新连接")
@@ -1804,10 +1793,31 @@ pub async fn run_signaling_loop(
                             }
                         };
 
-                        if let Some(alive) = active_peer_alive.take() {
-                            alive.store(false, Ordering::SeqCst);
-                        }
-                        let peer_generation = daemon.lock().unwrap().begin_peer()?;
+                        // Authorization may have changed while permissions or ICE were being fetched.
+                        let peer_generation = {
+                            let mut d = daemon.lock().unwrap();
+                            let is_auth = authenticated_devices.get(&device_id)
+                                .is_some_and(|&exp| now_unix_secs() <= exp);
+                            if !is_auth || controller_is_blocked(&d, &device_id, &trust_prefix, account_ctx.is_some()) {
+                                None
+                            } else {
+                                if let Some(alive) = active_peer_alive.take() {
+                                    alive.store(false, Ordering::SeqCst);
+                                }
+                                Some(d.begin_peer()?)
+                            }
+                        };
+                        let Some(peer_generation) = peer_generation else {
+                            authenticated_devices.remove(&device_id);
+                            let err = SignalMessage::Error {
+                                code: "unauthorized".into(),
+                                message: "device authorization changed during connection".into(),
+                                host_id: Some(host_id),
+                                device_id: Some(device_id),
+                            };
+                            let _ = out_tx.send(serde_json::to_string(&err)?).await;
+                            continue;
+                        };
                         if let Some(prev) = active_pc.take() {
                             if let Some(prev_dev) = active_device.take()
                                 && prev_dev != device_id
@@ -1904,6 +1914,47 @@ pub async fn run_signaling_loop(
         .await;
     }
     Ok(())
+}
+
+async fn check_offer_readiness(daemon: Arc<Mutex<HostDaemon>>) -> Result<(), DaemonError> {
+    let (bridge, generation) = {
+        let d = daemon.lock().unwrap();
+        (Arc::clone(&d.bridge), d.peer_generation)
+    };
+    let (permissions, desktop) = tokio::task::spawn_blocking(move || bridge.check_session_status())
+        .await
+        .map_err(|e| DaemonError::Bridge(e.to_string()))??;
+    permissions.require_control()?;
+    let d = daemon.lock().unwrap();
+    if !d.is_current_peer(generation) {
+        return Err(DaemonError::Auth(
+            "session changed while checking permissions".into(),
+        ));
+    }
+    d.check_desktop_capture(desktop)
+}
+
+fn controller_is_blocked(
+    daemon: &HostDaemon,
+    device_id: &str,
+    trust_prefix: &str,
+    account_mode: bool,
+) -> bool {
+    let ledger = daemon.ledger.lock().unwrap();
+    if account_mode {
+        let sharing = ledger
+            .get_host_account_binding()
+            .ok()
+            .flatten()
+            .is_some_and(|binding| binding.sharing_enabled);
+        !sharing || ledger.is_account_device_revoked(device_id).unwrap_or(true)
+    } else {
+        ledger
+            .is_device_revoked(&format!("{trust_prefix}{device_id}"))
+            .ok()
+            .flatten()
+            .unwrap_or(true)
+    }
 }
 
 const APP_LIST_BATCH_SIZE: usize = 32;
@@ -2402,6 +2453,7 @@ async fn accept_webrtc_offer(
 
     let alive_media = Arc::clone(&peer_alive);
     let media_control = Arc::clone(&ctrl_dc_slot);
+    let media_bridge = Arc::clone(&bridge);
     tokio::spawn(async move {
         let mut opus = OpusPayloader;
         let mut a_seq = rand::random::<u16>();
@@ -2414,7 +2466,12 @@ async fn accept_webrtc_offer(
             }
             let ev = match media_rx.recv().await {
                 Ok(ev) => ev,
-                Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(broadcast::error::RecvError::Lagged(_)) => {
+                    // The controller cannot notice frames dropped here, and later ones build on them.
+                    let bridge = Arc::clone(&media_bridge);
+                    tokio::task::spawn_blocking(move || bridge.request_keyframe());
+                    continue;
+                }
                 Err(broadcast::error::RecvError::Closed) => break,
             };
             if !alive_media.load(Ordering::Relaxed) {
@@ -2525,10 +2582,20 @@ mod tests {
     use super::*;
     use crate::{BridgePermissions, SystemBridge, WindowSnapshot};
 
+    type StatusGate = (
+        usize,
+        std::sync::mpsc::Sender<()>,
+        std::sync::mpsc::Receiver<()>,
+    );
+
     struct PliTestBridge {
         keyframe_attempts: AtomicUsize,
         keyframe_requests: AtomicUsize,
         failures_remaining: AtomicUsize,
+        status_checks: AtomicUsize,
+        status_gate: Mutex<Option<StatusGate>>,
+        /// How many of the next status checks report that the capture has stopped.
+        stopped_answers: AtomicUsize,
         commits: Mutex<Vec<(u32, String)>>,
         media_tx: Option<broadcast::Sender<MediaEvent>>,
         pts_us: Arc<AtomicI64>,
@@ -2540,6 +2607,9 @@ mod tests {
                 keyframe_attempts: AtomicUsize::new(0),
                 keyframe_requests: AtomicUsize::new(0),
                 failures_remaining: AtomicUsize::new(0),
+                status_checks: AtomicUsize::new(0),
+                status_gate: Mutex::new(None),
+                stopped_answers: AtomicUsize::new(0),
                 commits: Mutex::new(Vec::new()),
                 media_tx,
                 pts_us,
@@ -2554,6 +2624,26 @@ mod tests {
                 accessibility: true,
                 screen_locked: false,
             })
+        }
+        fn check_session_status(&self) -> Result<(BridgePermissions, Option<bool>), DaemonError> {
+            let count = self.status_checks.fetch_add(1, Ordering::SeqCst) + 1;
+            let gate = {
+                let mut gate = self.status_gate.lock().unwrap();
+                if gate.as_ref().is_some_and(|(at, _, _)| *at == count) {
+                    gate.take()
+                } else {
+                    None
+                }
+            };
+            if let Some((_, started, release)) = gate {
+                let _ = started.send(());
+                let _ = release.recv_timeout(Duration::from_secs(5));
+            }
+            let stopped = self
+                .stopped_answers
+                .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+                .is_ok();
+            Ok((self.check_permissions()?, Some(!stopped)))
         }
         fn list_display_modes(&self) -> Result<Vec<SavedDisplayModeRecord>, DaemonError> {
             Ok(vec![])
@@ -3135,6 +3225,154 @@ mod tests {
             Ok::<(), anyhow::Error>(())
         })
         .await??;
+        peers.peer_alive.store(false, Ordering::SeqCst);
+        peers.host_pc.close().await?;
+        peers.client_pc.close().await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_slow_offer_permission_check_does_not_block_input() {
+        let bridge = Arc::new(PliTestBridge::new(None, Arc::new(AtomicI64::new(0))));
+        let daemon = Arc::new(Mutex::new(HostDaemon::new(
+            LedgerStore::open_in_memory().unwrap(),
+            HostIdentity::from_seed([7u8; 32]),
+            Arc::clone(&bridge) as Arc<dyn SystemBridge>,
+        )));
+        for new_peer in [false, true] {
+            bridge.status_checks.store(0, Ordering::SeqCst);
+            let (started_tx, started_rx) = std::sync::mpsc::channel();
+            let (release_tx, release_rx) = std::sync::mpsc::channel();
+            *bridge.status_gate.lock().unwrap() = Some((1, started_tx, release_rx));
+            let check = tokio::spawn(check_offer_readiness(Arc::clone(&daemon)));
+            let started = tokio::task::spawn_blocking(move || {
+                started_rx.recv_timeout(Duration::from_secs(3))
+            })
+            .await
+            .unwrap();
+            let input_lock_available = if let Ok(mut d) = daemon.try_lock() {
+                if new_peer {
+                    d.begin_peer().unwrap();
+                }
+                true
+            } else {
+                false
+            };
+            let _ = release_tx.send(());
+            let result = timeout(Duration::from_secs(5), check)
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(started.is_ok(), "the permission check did not start");
+            assert!(input_lock_available, "the permission check blocked input");
+            if new_peer {
+                assert!(matches!(result, Err(DaemonError::Auth(_))));
+            } else {
+                assert!(result.is_ok());
+            }
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_slow_capture_recheck_does_not_block_input() {
+        use openuu_core::protocol::{DevicePlatform, Orientation, ViewportSpec};
+        let bridge = Arc::new(PliTestBridge::new(None, Arc::new(AtomicI64::new(0))));
+        let daemon = Arc::new(Mutex::new(HostDaemon::new(
+            LedgerStore::open_in_memory().unwrap(),
+            HostIdentity::from_seed([7u8; 32]),
+            Arc::clone(&bridge) as Arc<dyn SystemBridge>,
+        )));
+        {
+            let mut d = daemon.lock().unwrap();
+            d.handle_handshake(
+                "mac".into(),
+                DevicePlatform::MacOs,
+                ViewportSpec {
+                    width: 1920,
+                    height: 1080,
+                    scale: 1.0,
+                    orientation: Orientation::Landscape,
+                    virtual_display: false,
+                },
+                1_000,
+                true,
+            )
+            .unwrap();
+            d.session.on_ice_state(false, 1_100, true, false, true);
+        }
+        bridge.status_checks.store(0, Ordering::SeqCst);
+        bridge.stopped_answers.store(1, Ordering::SeqCst);
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        *bridge.status_gate.lock().unwrap() = Some((2, started_tx, release_rx));
+        let check_daemon = Arc::clone(&daemon);
+        let check = tokio::spawn(async move { crate::poll_lock_state(&check_daemon).await });
+        let started =
+            tokio::task::spawn_blocking(move || started_rx.recv_timeout(Duration::from_secs(3)))
+                .await
+                .unwrap();
+        let input_lock_available = daemon.try_lock().is_ok();
+        let _ = release_tx.send(());
+        let result = timeout(Duration::from_secs(5), check)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(started.is_ok(), "the capture recheck did not start");
+        assert!(input_lock_available, "the capture recheck blocked input");
+        assert!(result.is_ok());
+    }
+
+    #[tokio::test]
+    async fn a_session_ends_only_if_capture_is_still_stopped_when_asked_once_more() {
+        use openuu_core::protocol::{DevicePlatform, Orientation, ViewportSpec};
+        let bridge = Arc::new(PliTestBridge::new(None, Arc::new(AtomicI64::new(0))));
+        let daemon = Mutex::new(HostDaemon::new(
+            LedgerStore::open_in_memory().unwrap(),
+            HostIdentity::from_seed([7u8; 32]),
+            Arc::clone(&bridge) as Arc<dyn SystemBridge>,
+        ));
+        let viewport = ViewportSpec {
+            width: 1920,
+            height: 1080,
+            scale: 1.0,
+            orientation: Orientation::Landscape,
+            virtual_display: false,
+        };
+        {
+            let mut d = daemon.lock().unwrap();
+            d.handle_handshake("mac".into(), DevicePlatform::MacOs, viewport, 1_000, true)
+                .unwrap();
+            d.session.on_ice_state(false, 1_100, true, false, true);
+        }
+        for (stopped_answers, checks, ends) in [(0, 1, false), (1, 2, false), (usize::MAX, 2, true)]
+        {
+            bridge
+                .stopped_answers
+                .store(stopped_answers, Ordering::SeqCst);
+            bridge.status_checks.store(0, Ordering::SeqCst);
+            let state = crate::poll_lock_state(&daemon).await;
+            assert_eq!(matches!(state, Err(DaemonError::CaptureStopped)), ends);
+            assert_eq!(bridge.status_checks.load(Ordering::SeqCst), checks);
+        }
+    }
+
+    #[tokio::test]
+    async fn dropped_frames_are_followed_by_a_keyframe() -> anyhow::Result<()> {
+        let peers = connect_media_peers(false).await?;
+        assert_eq!(peers.bridge.keyframe_requests.load(Ordering::SeqCst), 0);
+        // Nothing reads the channel until the first await, so the oldest frames are lost.
+        for n in 0..100 {
+            peers.media_tx.send(MediaEvent::VideoH264 {
+                pts_us: n * 10_000,
+                annex_b: vec![0, 0, 0, 1, 0x61, 0x11],
+            })?;
+        }
+        timeout(Duration::from_secs(5), async {
+            while peers.bridge.keyframe_requests.load(Ordering::SeqCst) == 0 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await?;
         peers.peer_alive.store(false, Ordering::SeqCst);
         peers.host_pc.close().await?;
         peers.client_pc.close().await?;

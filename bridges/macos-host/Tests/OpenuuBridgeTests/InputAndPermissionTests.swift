@@ -1,6 +1,7 @@
 import CoreGraphics
 import Testing
 @testable import OpenuuBridgeCore
+@testable import OpenuuSystem
 
 @Test func dragMoveSynthesizesDraggedEventType() {
     #expect(PointerMath.eventTypeForMove(activeButton: .left) == .leftMouseDragged)
@@ -56,4 +57,20 @@ import Testing
     #expect(PointerMath.clampedWheelDelta(Double.nan) == 0)
     #expect(PointerMath.clampedWheelDelta(Double.infinity) == 0)
     #expect(PointerMath.clampedWheelDelta(3.6) == 4)
+}
+
+@MainActor
+@Test func permissionRequestRebuildsTheEntryOnlyWithoutAccess() {
+    for granted in [true, false, nil] {
+        var steps: [String] = []
+        PermissionRequest.list(
+            quitHelper: { steps.append("quit helper") },
+            granted: { steps.append("check"); return granted },
+            forgetEntry: { steps.append("forget") },
+            ask: { steps.append("ask") },
+            waitForEntry: { steps.append("wait") }
+        )
+        // The check starts a new helper. Quitting that one again would make macOS delay the next by seconds.
+        #expect(steps == ["quit helper", "check"] + (granted == false ? ["forget", "ask", "wait", "quit helper"] : []))
+    }
 }

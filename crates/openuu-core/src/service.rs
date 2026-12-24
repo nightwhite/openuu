@@ -2,6 +2,7 @@
 //! The WebSocket URL never contains the admission key. Only the desktop writes
 //! this file. The daemon reads an atomic snapshot on startup or explicit reload.
 use crate::file_lock::FileLock;
+use crate::ledger::{LedgerStore, TrustedDeviceRecord};
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -203,9 +204,112 @@ impl ServiceSettings {
     }
 }
 
+/// The devices that may control this Mac over its current service, or, without one, over the older
+/// pairing. Their IDs come without the scope that keeps the grants of different services apart.
+pub fn trusted_devices(
+    dir: &Path,
+    ledger: &LedgerStore,
+) -> Result<Vec<TrustedDeviceRecord>, String> {
+    let profile = ServiceSettings::load(dir).map_err(|_| "无法读取服务配置")?;
+    let mut devices = ledger.list_trusted_devices().map_err(|e| e.to_string())?;
+    match profile {
+        Some(profile) => {
+            let scope = profile.trust_prefix();
+            devices.retain_mut(|device| match device.device_id.strip_prefix(&scope) {
+                Some(id) => {
+                    device.device_id = id.to_owned();
+                    true
+                }
+                None => false,
+            });
+        }
+        None => devices.retain(|device| !device.device_id.starts_with("private:")),
+    }
+    Ok(devices)
+}
+
+/// Whether the trusted-device network still has anything to do on this
+/// computer: the switch for all paired devices is on, or a device was allowed on
+/// its own. Sharing being off does not stop it, only in the direction of this
+/// computer reaching others; so the background service has to stay running.
+/// When the records cannot be read it counts as in use, because stopping would
+/// be the irreversible choice.
+pub fn network_in_use(dir: &Path, ledger: &LedgerStore) -> bool {
+    let Ok(Some(profile)) = ServiceSettings::load(dir) else {
+        return false;
+    };
+    let scope = profile.trust_prefix();
+    let (Ok(all), Ok(specific)) = (
+        ledger.network_allows_all(&scope),
+        ledger.network_allows_specific(&scope),
+    ) else {
+        return true;
+    };
+    all || specific
+}
+
+/// Revokes a device by the ID that [`trusted_devices`] gave it.
+pub fn revoke_trusted_device(
+    dir: &Path,
+    ledger: &mut LedgerStore,
+    device_id: &str,
+) -> Result<bool, String> {
+    let device_id = match ServiceSettings::load(dir) {
+        Ok(Some(profile)) => format!("{}{device_id}", profile.trust_prefix()),
+        Ok(None) if !device_id.starts_with("private:") => device_id.to_owned(),
+        _ => return Err("无法确定授权所属的服务".into()),
+    };
+    ledger.revoke_device(&device_id).map_err(|e| e.to_string())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ledger::NetworkAccess;
+
+    #[test]
+    fn network_in_use_asks_about_the_switch_and_single_devices() {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir =
+            std::env::temp_dir().join(format!("openuu-net-in-use-{}-{stamp}", std::process::id()));
+        let mut profile = ServiceSettings::new("https://192.0.2.7:9443", &"k".repeat(32)).unwrap();
+        profile.sharing = false;
+        ServiceSettings::update(&dir, |_| Ok(profile.clone())).unwrap();
+        let mut ledger = LedgerStore::open_in_memory().unwrap();
+        let scope = profile.trust_prefix();
+        let keys = vec![b"one".to_vec()];
+        ledger.sync_network_devices(&scope, &keys).unwrap();
+        // Merely being paired is not using the network.
+        assert!(!network_in_use(&dir, &ledger));
+
+        ledger.set_network_allows_all(&scope, true).unwrap();
+        assert!(network_in_use(&dir, &ledger));
+        ledger.set_network_allows_all(&scope, false).unwrap();
+        assert!(!network_in_use(&dir, &ledger));
+
+        ledger
+            .set_network_access(
+                &scope,
+                &crate::network::peer_id(&keys[0]),
+                NetworkAccess::Allowed,
+                None,
+            )
+            .unwrap();
+        assert!(network_in_use(&dir, &ledger));
+        ledger
+            .set_network_access(
+                &scope,
+                &crate::network::peer_id(&keys[0]),
+                NetworkAccess::Revoked,
+                None,
+            )
+            .unwrap();
+        assert!(!network_in_use(&dir, &ledger));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
     #[test]
     fn service_endpoints_require_tls_and_never_include_credential_material() {
         for url in [

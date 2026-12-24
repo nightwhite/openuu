@@ -79,6 +79,8 @@ public final class MediaSession {
     public var pairDisplayID: UInt32? { pair?.displayID }
     public var desktopCaptureActive: Bool { pair == nil && streams.first?.isCapturing == true }
     public private(set) var metrics = MediaPipelineMetrics()
+    /// Off when the controller draws the pointer itself.
+    public var showsPointer = true
 
     public init(displays: VirtualDisplayManager, windows: AXWindowManager, injector: InputInjector,
                 onVideoFrame: @escaping @Sendable (String, Data, Int64) -> Void,
@@ -109,9 +111,16 @@ public final class MediaSession {
         })
     }
 
+    /// `--encode-bench` at 3024×1964 gets 25 frames a second out of 4 Mbps, 44 out of 8 and 47 out
+    /// of 12, where the encoder itself is the limit.
+    public static func desktopBitrate(width: Int, height: Int) -> Int {
+        min(8_000_000, max(4_000_000, width * height * 3 / 2))
+    }
+
     public func startDesktop(reconfigure: Bool, displayID: UInt32, encodeWidth: Int,
                              encodeHeight: Int, bitrateBps: Int) async throws {
         if reconfigure, pair == nil, let desktop = streams.first {
+            desktop.showsPointer = showsPointer
             try await desktop.reconfigure(displayID: displayID, encodeWidth: encodeWidth,
                                           encodeHeight: encodeHeight, bitrateBps: bitrateBps)
             return
@@ -119,6 +128,7 @@ public final class MediaSession {
         await stop()
         let output = MediaDelivery(pair: false)
         let desktop = makeBridge(.primary, output: output, paired: false)
+        desktop.showsPointer = showsPointer
         delivery = output
         streams = [desktop]
         metrics = desktop.metrics

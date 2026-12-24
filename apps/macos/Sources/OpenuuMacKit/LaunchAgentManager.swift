@@ -27,14 +27,44 @@ public struct LaunchAgentManager: Sendable {
         self.label = label
     }
 
-    public func installAndStart(bundle: Bundle = .main) throws {
+    private var dataDir: URL {
+        FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("openuu", isDirectory: true)
+    }
+
+    /// The agent this copy of the app would install. It names the exact file, so it differs once the app is replaced.
+    func render(bundle: Bundle) throws -> String {
         guard let hostdURL = bundle.url(forAuxiliaryExecutable: "openuu-hostd") else {
             throw LaunchAgentError.missingHostdExecutable(bundle.bundleURL)
         }
-        let appSupport = FileManager.default
-            .urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
-            .appendingPathComponent("openuu", isDirectory: true)
-        try FileManager.default.createDirectory(at: appSupport, withIntermediateDirectories: true)
+        let file = try FileManager.default.attributesOfItem(atPath: hostdURL.path)
+        let modified = (file[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0
+        return LaunchAgentPlistBuilder.render(
+            label: label,
+            hostdExecutablePath: hostdURL.path,
+            dataDirPath: dataDir.path,
+            installedFile: "\(file[.systemFileNumber] ?? 0) \(Int(modified))"
+        )
+    }
+
+    public var isInstalled: Bool {
+        FileManager.default.fileExists(atPath: LaunchAgentPathResolver.plistURL(label: label).path)
+    }
+
+    /// A replaced app leaves its old service running from files that are gone. macOS cannot tie that
+    /// process to this copy, so permissions granted to OpenUU never reach it until it restarts.
+    /// While sharing is on there must be an agent. Another open copy of the app can have removed it
+    /// at the moment sharing was turned on.
+    public func isOutdated(sharing: Bool, bundle: Bundle = .main, plistURL: URL? = nil) -> Bool {
+        let plist = plistURL ?? LaunchAgentPathResolver.plistURL(label: label)
+        guard let expected = try? render(bundle: bundle) else { return false }
+        guard let installed = try? String(contentsOf: plist, encoding: .utf8) else { return sharing }
+        return installed != expected
+    }
+
+    public func installAndStart(bundle: Bundle = .main) throws {
+        let plist = try render(bundle: bundle)
+        try FileManager.default.createDirectory(at: dataDir, withIntermediateDirectories: true)
 
         let plistURL = LaunchAgentPathResolver.plistURL(label: label)
         try FileManager.default.createDirectory(
@@ -42,17 +72,18 @@ public struct LaunchAgentManager: Sendable {
             withIntermediateDirectories: true
         )
 
-        let plist = LaunchAgentPlistBuilder.render(
-            label: label,
-            hostdExecutablePath: hostdURL.path,
-            dataDirPath: appSupport.path
-        )
         try plist.write(to: plistURL, atomically: true, encoding: .utf8)
 
         let domain = "gui/\(getuid())"
         cleanLegacyAgent(domain: domain)
         _ = runLaunchctl(["bootout", "\(domain)/\(label)"])
-        let res = runLaunchctl(["bootstrap", domain, plistURL.path])
+        var res = runLaunchctl(["bootstrap", domain, plistURL.path])
+        // launchd refuses the new job until the previous one has put windows back and ended, for
+        // which the agent allows 20 seconds.
+        for _ in 0..<70 where res.status != 0 {
+            Thread.sleep(forTimeInterval: 0.3)
+            res = runLaunchctl(["bootstrap", domain, plistURL.path])
+        }
         if res.status != 0 {
             throw LaunchAgentError.launchctlFailed(res.status, res.stderr)
         }
@@ -66,10 +97,7 @@ public struct LaunchAgentManager: Sendable {
         if FileManager.default.fileExists(atPath: plistURL.path) {
             try FileManager.default.removeItem(at: plistURL)
         }
-        let appSupport = FileManager.default
-            .urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
-            .appendingPathComponent("openuu", isDirectory: true)
-        let sockURL = appSupport.appendingPathComponent("hostd.sock")
+        let sockURL = dataDir.appendingPathComponent("hostd.sock")
         if FileManager.default.fileExists(atPath: sockURL.path) {
             try? FileManager.default.removeItem(at: sockURL)
         }

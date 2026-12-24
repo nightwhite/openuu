@@ -385,6 +385,7 @@ struct Device {
     platform: DevicePlatform,
     host_id: Option<String>,
     host_key: Option<Vec<u8>>,
+    controller_key: Option<Vec<u8>>,
     device_id: Option<String>,
     supported: bool,
     allowed: bool,
@@ -393,6 +394,24 @@ struct Device {
 impl Device {
     fn shows(&self, card: &VerifiedCard) -> bool {
         card.keys().iter().any(|key| self.record.keys.contains(key))
+    }
+
+    /// The keys to tell the service about, keys of a current pairing first.
+    /// Those are on the card the device shows now; keys from before an account
+    /// change only take a place.
+    fn roster_keys(&self) -> Vec<&[u8]> {
+        let mut keys: Vec<&[u8]> = Vec::new();
+        for key in self.host_key.iter().chain(self.controller_key.iter()) {
+            if !keys.contains(&key.as_slice()) {
+                keys.push(key.as_slice());
+            }
+        }
+        for key in &self.record.keys {
+            if !keys.contains(&key.as_slice()) {
+                keys.push(key.as_slice());
+            }
+        }
+        keys
     }
 }
 
@@ -468,11 +487,25 @@ impl State {
 
     fn target(&self) -> Option<Target> {
         let service = self.service.as_ref()?;
-        let roster: Vec<String> = self
-            .allowed_devices()
-            .flat_map(|device| device.record.keys.iter().map(|key| peer_id(key)))
-            .take(MAX_ROSTER)
-            .collect();
+        // A turn at a time, so that a device with many old keys cannot crowd
+        // other devices off the list. Every device gets its pairing key first.
+        let candidates: Vec<Vec<&[u8]>> = self.allowed_devices().map(Device::roster_keys).collect();
+        let rounds = candidates.iter().map(Vec::len).max().unwrap_or(0);
+        let mut seen = std::collections::HashSet::new();
+        let mut roster: Vec<String> = Vec::new();
+        'turns: for round in 0..rounds {
+            for keys in &candidates {
+                if let Some(key) = keys.get(round) {
+                    let id = peer_id(key);
+                    if seen.insert(id.clone()) {
+                        roster.push(id);
+                        if roster.len() == MAX_ROSTER {
+                            break 'turns;
+                        }
+                    }
+                }
+            }
+        }
         (!roster.is_empty()).then(|| Target {
             signal_url: service.settings.signal_url.clone(),
             service_key: service.settings.service_key.clone(),
@@ -609,6 +642,7 @@ impl Shared {
                 (!device.revoked && record.keys.contains(&device.pubkey_pem))
                     .then_some((id, device))
             });
+            let controller_key = controller.map(|(_, device)| device.pubkey_pem.clone());
             let (name, platform) = match (host, controller) {
                 (Some((_, host)), None) => (&host.host_name, DevicePlatform::MacOs),
                 (Some((_, host)), Some((_, device))) => (&host.host_name, device.platform),
@@ -630,6 +664,7 @@ impl Shared {
                 platform,
                 host_id: host.map(|(_, host)| host.host_id.clone()),
                 host_key: host.map(|(key, _)| key.clone()),
+                controller_key,
                 device_id: controller.map(|(id, _)| id.to_owned()),
                 supported,
                 allowed: supported && permitted,

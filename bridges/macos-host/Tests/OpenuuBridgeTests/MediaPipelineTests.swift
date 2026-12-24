@@ -53,6 +53,19 @@ import Testing
     }
 }
 
+@Test func thePictureLeavesOutAPointerTheControllerDraws() {
+    let media = MediaBridge(onVideoFrame: { _, _ in }, onAudioPcm: { _, _ in }, onError: { _ in })
+    #expect(media.makeStreamConfig(width: 640, height: 480, fps: 60).showsCursor)
+    media.showsPointer = false
+    #expect(!media.makeStreamConfig(width: 640, height: 480, fps: 60).showsCursor)
+}
+
+@Test @MainActor func largerDesktopsGetMoreBitrateWithinLimits() {
+    #expect(MediaSession.desktopBitrate(width: 1512, height: 982) == 4_000_000)
+    #expect(MediaSession.desktopBitrate(width: 2388, height: 1668) == 5_974_776)
+    #expect(MediaSession.desktopBitrate(width: 3024, height: 1964) == 8_000_000)
+}
+
 @Test func keyframeRefeedPolicyDefersOnlyWithinTwoFrameIntervals() {
     #expect(KeyframeRefeedPolicy.delayNs(elapsedNs: 0, targetFPS: 60) == 33_333_332)
     #expect(KeyframeRefeedPolicy.delayNs(elapsedNs: 33_333_331, targetFPS: 60) == 1)

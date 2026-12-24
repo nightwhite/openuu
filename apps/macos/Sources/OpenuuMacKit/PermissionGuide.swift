@@ -151,8 +151,9 @@ final class PermissionGuide: NSObject {
 
     func configure(screenCapture: Bool) {
         title.stringValue = screenCapture ? "允许 OpenUU 录制屏幕" : "允许 OpenUU 使用辅助功能"
-        // The pane has a second list that only grants system audio.
-        detail.stringValue = screenCapture ? "拖进「录屏与系统录音」列表，再打开开关。" : "把左侧图标拖进权限列表，再打开开关。"
+        // The request already lists OpenUU, so dragging is the fallback.
+        // The screen recording pane has a second, lower list that only grants system audio.
+        detail.stringValue = "打开\(screenCapture ? "上方" : "列表里") OpenUU 的开关，没有就拖入图标。"
     }
 
     static func present(screenCapture: Bool) {
