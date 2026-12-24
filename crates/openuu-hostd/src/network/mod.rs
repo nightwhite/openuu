@@ -974,7 +974,7 @@ impl Shared {
                 name: peer
                     .map_or(&device.name, |peer| &peer.card.card().name)
                     .clone(),
-                platform: device.platform,
+                platform: peer.map_or(device.platform, |peer| peer.card.card().platform),
                 host_id: device.host_id.clone(),
                 device_id: device.device_id.clone(),
                 fingerprint: host_key

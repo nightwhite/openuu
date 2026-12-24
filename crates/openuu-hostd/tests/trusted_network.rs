@@ -6,7 +6,7 @@
 
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -76,6 +76,17 @@ impl Service {
         self.runtime = Some(runtime);
     }
 
+    /// Make the device that owns `dir` use this service and share itself.
+    fn configure(&self, dir: &Path) {
+        ServiceSettings::update(dir, |_| {
+            let url = format!("http://{}", self.address);
+            let mut settings = ServiceSettings::new(&url, SERVICE_KEY)?;
+            settings.sharing = true;
+            Ok(settings)
+        })
+        .unwrap();
+    }
+
     fn stop(&mut self) {
         if let Some(runtime) = self.runtime.take() {
             runtime.shutdown_background();
@@ -110,13 +121,7 @@ fn loopback() -> Vec<IpAddr> {
 impl Device {
     fn new(service: &Service, id: u8, addresses: fn() -> Vec<IpAddr>) -> Self {
         let dir = std::env::temp_dir().join(format!("openuu-trusted-{:x}", rand::random::<u64>()));
-        ServiceSettings::update(&dir, |_| {
-            let url = format!("http://{}", service.address);
-            let mut settings = ServiceSettings::new(&url, SERVICE_KEY)?;
-            settings.sharing = true;
-            Ok(settings)
-        })
-        .unwrap();
+        service.configure(&dir);
         let host = HostIdentity::from_seed([id; 32]);
         let ledger = Arc::new(Mutex::new(LedgerStore::open_in_memory().unwrap()));
         let network = NetworkService::start(
@@ -142,8 +147,16 @@ impl Device {
 
     /// What pairing leaves behind when this device may control `target`.
     fn pair_with(&self, target: &Device) {
-        let host_key = target.host.public_key_bytes();
-        let settings = ServiceSettings::update(&self.dir, |settings| {
+        self.may_control(target.host.public_key_bytes());
+        let record = self.as_controller();
+        let mut ledger = target.ledger.lock().unwrap();
+        ledger.upsert_trusted_device(&record).unwrap();
+        drop(ledger);
+        target.network.refresh();
+    }
+
+    fn may_control(&self, host_key: [u8; 32]) {
+        ServiceSettings::update(&self.dir, |settings| {
             let mut settings = settings.unwrap();
             settings.hosts.push(PairedHost {
                 host_id: private_host_id(&host_key),
@@ -156,7 +169,13 @@ impl Device {
             Ok(settings)
         })
         .unwrap();
-        let record = TrustedDeviceRecord {
+        self.network.refresh();
+    }
+
+    /// How the ledger of another device remembers that this one may control it.
+    fn as_controller(&self) -> TrustedDeviceRecord {
+        let settings = ServiceSettings::load(&self.dir).unwrap().unwrap();
+        TrustedDeviceRecord {
             device_id: format!("{}controller", settings.trust_prefix()),
             name: "Mac".into(),
             platform: DevicePlatform::MacOs,
@@ -164,12 +183,7 @@ impl Device {
             created_at: 1,
             last_seen_at: 1,
             revoked: false,
-        };
-        let mut ledger = target.ledger.lock().unwrap();
-        ledger.upsert_trusted_device(&record).unwrap();
-        drop(ledger);
-        self.network.refresh();
-        target.network.refresh();
+        }
     }
 
     fn peer(&self) -> PeerStatus {
@@ -459,4 +473,69 @@ async fn a_restarted_service_is_found_again_without_losing_connections() {
     for [a, _] in [direct, relayed] {
         exchange(a.open_peer(on_b.port).await.unwrap(), b"on B").await;
     }
+}
+
+/// The program itself. Only the bridge to the screen is replaced, by one that
+/// does nothing.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn the_daemon_takes_part_from_its_start() {
+    use openuu_hostd::runtime::load_or_create_host_identity;
+    use serde_json::{Value, json};
+    use tokio::io::{AsyncBufReadExt as _, BufReader};
+    use tokio::net::UnixStream;
+
+    async fn ask(dir: &Path, request: Value) -> Value {
+        let mut socket = loop {
+            match UnixStream::connect(dir.join("hostd.sock")).await {
+                Ok(socket) => break socket,
+                Err(_) => sleep(Duration::from_millis(20)).await,
+            }
+        };
+        let line = format!("{request}\n");
+        socket.write_all(line.as_bytes()).await.unwrap();
+        let mut reply = String::new();
+        BufReader::new(socket).read_line(&mut reply).await.unwrap();
+        serde_json::from_str(&reply).unwrap()
+    }
+
+    let service = Service::start().await;
+    let device = Device::new(&service, next_id(), Vec::new);
+    device.network.set_auto(true).unwrap();
+    let dir = std::env::temp_dir().join(format!("ou-hostd-{:x}", rand::random::<u32>()));
+    service.configure(&dir);
+    let identity = load_or_create_host_identity(&dir).unwrap();
+    device.may_control(identity.public_key_bytes());
+    LedgerStore::open(&dir.join("openuu.sqlite"))
+        .unwrap()
+        .upsert_trusted_device(&device.as_controller())
+        .unwrap();
+    let mut daemon = tokio::process::Command::new(env!("CARGO_BIN_EXE_openuu-hostd"))
+        .env_clear()
+        .env("HOME", &dir)
+        .env("OPENUU_DATA_DIR", &dir)
+        .env("OPENUU_BRIDGE_BIN", "/usr/bin/false")
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+
+    let set_auto = json!({"op": "network_set_auto", "enabled": true});
+    let reply = timeout(2 * SHORT, ask(&dir, set_auto)).await;
+    assert_eq!(reply.expect("the daemon answers"), json!({"ok": true}));
+    until("the daemon is online", || {
+        device.peer().state == PeerState::Online
+    })
+    .await;
+    let echo = Echo::start(b"echo").await;
+    exchange(device.open_peer(echo.port).await.unwrap(), b"echo").await;
+    let status = ask(&dir, json!({"op": "network_status"})).await;
+    assert_eq!(status["network"]["relay"], "connected");
+    assert_eq!(status["network"]["peers"][0]["state"], "online");
+
+    daemon.kill().await.unwrap();
+    until("the daemon is gone", || {
+        device.peer().state == PeerState::Waiting
+    })
+    .await;
+    std::fs::remove_dir_all(dir).unwrap();
 }
