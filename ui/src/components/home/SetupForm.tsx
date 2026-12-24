@@ -37,11 +37,11 @@ export function SetupForm(props: { serverUrl: string; mac: boolean; notice?: str
       const saved = openuuBridge.configureService(serverUrl, serviceKey);
       key.set("");
       const settings = await saved;
-      if (!disposed) props.onSaved(settings);
+      props.onSaved(settings);
     } catch (cause) {
-      error.set(setupError(cause));
+      if (!disposed) error.set(setupError(cause));
     } finally {
-      connecting.set(false);
+      if (!disposed) connecting.set(false);
     }
   }
 

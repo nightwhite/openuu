@@ -185,6 +185,13 @@ export const typingAt = signal({ x: 0.5, y: 0.5 });
 export const hardwareKeyboard = signal(false);
 /** Two windows are open side by side in a native view of their own, or about to be. */
 export const pairOpen = signal(false);
+let pairReturnToDesktop = false;
+
+function restorePairDesktopOnce(): void {
+  const restore = pairReturnToDesktop;
+  pairReturnToDesktop = false;
+  if (restore) restorePhysicalDisplayMode();
+}
 /** The size of the remote picture in pixels, once this device has shown one. */
 export const videoSize = signal<{ width: number; height: number } | null>(null);
 /** iPhone and iPad say when the first picture is on screen. Until then there is nothing to operate. */
@@ -286,10 +293,11 @@ export async function sendDeviceClipboard(): Promise<void> {
   } catch {
     // Not allowed to read it. It ends the same as an empty clipboard: nothing to send.
   }
-  if (!session || session !== activeSession()) return;
+  if (!session) return;
+  if (session !== activeSession()) return say("连接已经变了，剪贴板没有发出");
   if (!text) return say("没有读到文字。先拷贝一段文字，系统询问时允许粘贴。");
-  session.sendClipboard(text);
-  say("已发到对方的剪贴板，在那边粘贴就行");
+  const sent = await session.sendClipboard(text);
+  say(sent && session === activeSession() ? "已发到对方的剪贴板，在那边粘贴就行" : "没能发到对方的剪贴板，请确认连接正常后再试");
 }
 
 export function toggleRemoteAudio(): void {
@@ -307,7 +315,10 @@ host.on("imeDismissed", () => {
 });
 
 host.on<{ attached: boolean }>("hardwareKeyboard", (keyboard) => hardwareKeyboard.set(keyboard?.attached === true));
-host.on("windowPairClosed", () => pairOpen.set(false));
+host.on("windowPairClosed", () => {
+  pairOpen.set(false);
+  restorePairDesktopOnce();
+});
 
 export function setImeOpen(open: boolean): void {
   if (imeOpen() === open) return;
@@ -546,6 +557,7 @@ export async function openWindowPair(first: WindowEntry, second: WindowEntry): P
   letGo();
   setImeOpen(false);
   const wasDesktop = selectedDisplay() === "main";
+  pairReturnToDesktop = wasDesktop;
   ensureVirtualDisplay();
   pairOpen.set(true);
   // iOS presents one thing at a time, so the list has to leave first.
@@ -555,8 +567,7 @@ export async function openWindowPair(first: WindowEntry, second: WindowEntry): P
   } catch (e) {
     if (session !== activeSession()) return;
     pairOpen.set(false);
-    // A pair that did not open must not leave the person off the desktop they had chosen.
-    if (wasDesktop) restorePhysicalDisplayMode();
+    restorePairDesktopOnce();
     say(e instanceof Error && e.message ? e.message : "没能并排打开，请再试一次");
   }
 }
@@ -942,6 +953,7 @@ export function startControlSession(hostItem: HostItem, retryable = false): void
   cursor.set({ x: 0.5, y: 0.5 });
   typingAt.set({ x: 0.5, y: 0.5 });
   pairOpen.set(false);
+  pairReturnToDesktop = false;
   videoSize.set(null);
   awaitingPicture.set(reportsPicture);
   say("");

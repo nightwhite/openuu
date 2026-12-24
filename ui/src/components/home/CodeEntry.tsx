@@ -1,12 +1,9 @@
 import { cleanup, effect, signal, Text, View } from "nsh";
 import { OtpInput, type OtpInputRef } from "nsh/base";
 import { Button, Notice } from "../UiPrimitives";
+import type { PairOutcome } from "../../state/service";
 
-export interface PairOutcome {
-  error: string;
-  /** Sending the same code again cannot help, so it is cleared for the next one. */
-  spent?: boolean;
-}
+export type { PairOutcome };
 
 /** Eight cells for the code a Mac shows. The last digit connects, so there is nothing else to press. */
 export function CodeEntry(props: { busy: boolean; pairing: boolean; onPair: (code: string) => Promise<PairOutcome | null> }) {

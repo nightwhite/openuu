@@ -2,6 +2,9 @@ import AVFoundation
 @preconcurrency import CoreMedia
 import NativeShell
 import UIKit
+#if canImport(OpenuuIOSCore)
+import OpenuuIOSCore
+#endif
 import WebRTC
 
 @MainActor
@@ -93,15 +96,20 @@ public final class OpenuuVideoView: UIView, NshComponent, RTCVideoRenderer {
     var onScroll: ((_ delta: CGPoint, _ leaving: CGPoint?) -> Void)?
     /// A mouse or a trackpad is over the picture, in points, and maybe one of its buttons went down or up.
     var onMouse: ((_ at: CGPoint, _ button: (right: Bool, down: Bool)?) -> Void)?
-    private lazy var pointing: [UIGestureRecognizer] = [
-        UIHoverGestureRecognizer(target: self, action: #selector(hovered(_:))),
-        MouseButtonRecognizer(target: self, action: #selector(pressed(_:))),
-    ] + [UIScrollTypeMask.continuous, .discrete].map { type in
-        let scroll = UIPanGestureRecognizer(target: self, action: #selector(scrolled(_:)))
-        scroll.allowedScrollTypesMask = type
-        scroll.allowedTouchTypes = []
-        return scroll
-    }
+    private lazy var pointing: [UIGestureRecognizer] = {
+        let buttons = MouseButtonRecognizer(target: nil, action: nil)
+        buttons.onButton = { [weak self] at, right, down in self?.onMouse?(at, (right, down)) }
+        buttons.onMove = { [weak self] at in self?.onMouse?(at, nil) }
+        return [
+            UIHoverGestureRecognizer(target: self, action: #selector(hovered(_:))),
+            buttons,
+        ] + [UIScrollTypeMask.continuous, .discrete].map { type in
+            let scroll = UIPanGestureRecognizer(target: self, action: #selector(scrolled(_:)))
+            scroll.allowedScrollTypesMask = type
+            scroll.allowedTouchTypes = []
+            return scroll
+        }
+    }()
 
     public override class var layerClass: AnyClass {
         AVSampleBufferDisplayLayer.self
@@ -156,16 +164,6 @@ public final class OpenuuVideoView: UIView, NshComponent, RTCVideoRenderer {
         if [.began, .changed].contains(gesture.state) { onMouse?(gesture.location(in: self), nil) }
     }
 
-    @objc private func pressed(_ gesture: MouseButtonRecognizer) {
-        let at = gesture.location(in: self)
-        switch gesture.state {
-        case .began: onMouse?(at, (gesture.right, true))
-        case .changed: onMouse?(at, nil)
-        case .ended, .cancelled: onMouse?(at, (gesture.right, false))
-        default: break
-        }
-    }
-
     @objc private func scrolled(_ gesture: UIPanGestureRecognizer) {
         guard [.began, .changed, .ended].contains(gesture.state) else { return }
         let delta = gesture.translation(in: self)
@@ -179,6 +177,7 @@ public final class OpenuuVideoView: UIView, NshComponent, RTCVideoRenderer {
     nonisolated public func setSize(_ size: CGSize) {}
 
     nonisolated public func renderFrame(_ frame: RTCVideoFrame?) {
+        let generation = currentFrameGeneration()
         guard let frame,
               let cvWrapper = frame.buffer as? RTCCVPixelBuffer else {
             return
@@ -215,7 +214,6 @@ public final class OpenuuVideoView: UIView, NshComponent, RTCVideoRenderer {
         let box = SendableSampleBuffer(buffer: sampleBuffer)
         let size = CMVideoFormatDescriptionGetPresentationDimensions(formatDesc, usePixelAspectRatio: true, useCleanAperture: true)
 
-        let generation = currentFrameGeneration()
         DispatchQueue.main.async { [weak self] in
             guard let self, self.currentFrameGeneration() == generation, OpenuuVideoRegistry.shared.shows(self) else { return }
             if self.videoSize != size {
@@ -234,22 +232,61 @@ public final class OpenuuVideoView: UIView, NshComponent, RTCVideoRenderer {
     }
 }
 
-/// One button of a mouse or a trackpad, from down to up. Its touch does not say which button it is, the event does.
+/// Mouse or trackpad buttons from down to up; overlapping presses each release their own button.
 private final class MouseButtonRecognizer: UIGestureRecognizer {
-    private(set) var right = false
+    var onButton: ((CGPoint, Bool, Bool) -> Void)?
+    var onMove: ((CGPoint) -> Void)?
+    private var ledger = ButtonPressLedger<ObjectIdentifier>()
 
     override init(target: Any?, action: Selector?) {
         super.init(target: target, action: action)
         allowedTouchTypes = [UITouch.TouchType.indirectPointer.rawValue as NSNumber]
     }
 
-    override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent) {
-        // Control and a click is the right button on a Mac.
-        right = event.buttonMask.contains(.secondary) || event.modifierFlags.contains(.control)
-        state = .began
+    private func isRight(_ event: UIEvent) -> Bool {
+        event.buttonMask.contains(.secondary) || event.modifierFlags.contains(.control)
     }
 
-    override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent) { state = .changed }
-    override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent) { state = .ended }
-    override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent) { state = .cancelled }
+    override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent) {
+        let at = location(in: view)
+        let right = isRight(event)
+        let wasEmpty = ledger.isEmpty
+        for touch in touches { ledger.down(ObjectIdentifier(touch), right: right) }
+        for _ in touches { onButton?(at, right, true) }
+        state = wasEmpty ? .began : .changed
+    }
+
+    override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent) {
+        if !ledger.isEmpty { state = .changed }
+        onMove?(location(in: view))
+    }
+
+    override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent) {
+        let at = location(in: view)
+        for touch in touches {
+            let id = ObjectIdentifier(touch)
+            let right = ledger.right(for: id) ?? isRight(event)
+            ledger.up(id)
+            onButton?(at, right, false)
+        }
+        state = ledger.isEmpty ? .ended : .changed
+    }
+
+    override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent) {
+        releaseAll()
+        state = .cancelled
+    }
+
+    override func reset() {
+        releaseAll()
+        super.reset()
+    }
+
+    private func releaseAll() {
+        guard !ledger.isEmpty else { return }
+        let rights = ledger.activeRights
+        ledger.removeAll()
+        let at = location(in: view)
+        for right in rights { onButton?(at, right, false) }
+    }
 }

@@ -21,3 +21,9 @@ export function hasLiveCode(local: ServiceSettings): boolean {
   return /^\d{8}$/.test(local.code ?? "") && Number.isSafeInteger(local.expiresAt)
     && (local.expiresAt ?? 0) * 1000 > Date.now();
 }
+
+export interface PairOutcome {
+  error: string;
+  /** Sending the same code again cannot help, so it is cleared for the next one. */
+  spent?: boolean;
+}

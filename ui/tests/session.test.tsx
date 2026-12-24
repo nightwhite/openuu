@@ -169,7 +169,7 @@ test("a phone opens the window in front by itself, with larger text, and never O
 });
 
 test("the window this Mac showed last is remembered after the app itself has restarted", async () => {
-  const first = await connect("ios", { ready: false });
+  const first = await connect("ios", { ready: false, prefs: { macs: {}, keyBar: true } });
   await first.phase("connected");
   await first.show(786, 1422);
   await first.app.waitFor("可以操作");
@@ -180,6 +180,7 @@ test("the window this Mac showed last is remembered after the app itself has res
   await first.app.host.send("windows", [{ ...editor, window_id: 8, is_on_virtual_display: true }, editor]);
   const saved = JSON.parse(first.app.storage()["openuu.prefs"]);
   expect(saved.macs["mac-home"].window).toBe(8);
+  expect(saved.keyBar).toBe(true);
 
   const reopened = await connect("ios", { ready: false, prefs: saved });
   await reopened.phase("connected");
@@ -547,4 +548,49 @@ test("a trackpad or wheel over the picture scrolls it, and glides on when let go
   await app.host.send("pictureScroll", { dx: 0, dy: 50 });
   await app.clock!.runFor(100);
   expect(down()).toBe(settled);
+});
+
+test("a mouse button press in the middle of a finger drag does not strand the Mac's left button", async () => {
+  const { app, sent, touch } = await connect("ipad_os");
+  await touch([finger(1, { type: "down", position: { x: 400, y: 400 } }, { type: "pause", duration: 500 }, { type: "move", position: { x: 430, y: 400 } })]);
+  expect(buttons(sent)).toEqual(["left down"]);
+  await app.host.send("pictureMouse", { x: 430, y: 400, button: "right", down: true });
+  await touch([finger(1, { type: "up" })]);
+  await app.host.send("pictureMouse", { x: 430, y: 400, button: "right", down: false });
+  expect(buttons(sent)).toEqual(["left down", "left up", "right down", "right up"]);
+});
+
+test("closing a pair opened from the whole desktop returns to that desktop once", async () => {
+  const { app, sent } = await connect("ipad_os");
+  const desktops = () => sent.filter((m) => m.type === "restore_physical_display").length;
+  await app.host.send("windows", [{ ...editor, is_on_virtual_display: true }, { ...editor, window_id: 8, app_name: "终端" }]);
+  await app.press("role:button[窗口]");
+  await app.waitFor("label:整个桌面");
+  await app.press("label:整个桌面");
+  await app.wait(50);
+  await app.press("role:button[窗口]");
+  await app.waitFor("label:并排打开 终端");
+  await app.press("label:并排打开 终端");
+  await app.wait(80);
+  const beforeClose = desktops();
+
+  await app.host.send("windowPairClosed", {});
+  await app.wait(30);
+  expect(desktops()).toBe(beforeClose + 1);
+  await app.host.send("windowPairClosed", {});
+  await app.wait(30);
+  expect(desktops()).toBe(beforeClose + 1);
+  await app.press("role:button[窗口]");
+  await app.waitFor("label:整个桌面");
+  expect(app.accessibility("label:整个桌面")?.selected).toBe(true);
+  await app.press("label:关闭");
+});
+
+test("overlapping left and right mouse buttons each release cleanly in any order", async () => {
+  const { app, sent } = await connect("ipad_os");
+  await app.host.send("pictureMouse", { x: 400, y: 400, button: "left", down: true });
+  await app.host.send("pictureMouse", { x: 400, y: 400, button: "right", down: true });
+  await app.host.send("pictureMouse", { x: 400, y: 400, button: "left", down: false });
+  await app.host.send("pictureMouse", { x: 400, y: 400, button: "right", down: false });
+  expect(buttons(sent)).toEqual(["left down", "right down", "left up", "right up"]);
 });

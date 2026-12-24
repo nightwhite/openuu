@@ -4,32 +4,13 @@ import UIKit
 import OpenuuIOSCore
 #endif
 
-/// The keys of a hardware keyboard, as a Mac numbers them.
-private enum MacKeys {
-    /// From USB usage 4 on, in the order of `UIKeyboardHIDUsage`.
-    private static let codes: [UInt16?] = [
-        0x00, 0x0b, 0x08, 0x02, 0x0e, 0x03, 0x05, 0x04, 0x22, 0x26, 0x28, 0x25, 0x2e, // A to M
-        0x2d, 0x1f, 0x23, 0x0c, 0x0f, 0x01, 0x11, 0x20, 0x09, 0x0d, 0x07, 0x10, 0x06, // N to Z
-        0x12, 0x13, 0x14, 0x15, 0x17, 0x16, 0x1a, 0x1c, 0x19, 0x1d, // 1 to 0
-        0x24, 0x35, 0x33, 0x30, 0x31, // Return, Esc, Delete, Tab, Space
-        0x1b, 0x18, 0x21, 0x1e, 0x2a, 0x2a, 0x29, 0x27, 0x32, 0x2b, 0x2f, 0x2c, // - = [ ] \ \ ; ' ` , . /
-        nil, 0x7a, 0x78, 0x63, 0x76, 0x60, 0x61, 0x62, 0x64, 0x65, 0x6d, 0x67, 0x6f, // Caps Lock, F1 to F12
-        nil, nil, nil, nil, 0x73, 0x74, 0x75, 0x77, 0x79, // Home, Page Up, Forward Delete, End, Page Down
-        0x7c, 0x7b, 0x7d, 0x7e, // Right, Left, Down, Up
-    ]
-
-    /// The key this is for the Mac, or nil when it types text, which goes through the input method.
-    static func code(_ key: UIKey, _ flags: UIKeyModifierFlags) -> UInt16? {
-        let index = key.keyCode.rawValue - UIKeyboardHIDUsage.keyboardA.rawValue
-        guard codes.indices.contains(index), let code = codes[index] else { return nil }
-        switch key.keyCode {
-        case .keyboardEscape, .keyboardTab: return code
-        // Alone these also end what the input method has. With a modifier they mean something else to a Mac.
-        case .keyboardReturnOrEnter, .keyboardDeleteOrBackspace: return flags.isEmpty ? nil : code
-        case let usage where usage.rawValue > UIKeyboardHIDUsage.keyboardCapsLock.rawValue: return code
-        default: return flags.isDisjoint(with: [.command, .control]) ? nil : code
-        }
-    }
+private func hardwareModifierBits(_ flags: UIKeyModifierFlags) -> Int {
+    var bits = 0
+    if flags.contains(.shift) { bits |= MacHardwareKeys.shift }
+    if flags.contains(.control) { bits |= MacHardwareKeys.control }
+    if flags.contains(.alternate) { bits |= MacHardwareKeys.option }
+    if flags.contains(.command) { bits |= MacHardwareKeys.command }
+    return bits
 }
 
 /// UIKit, not the remote Mac, owns selection and marked text. Only committed
@@ -42,6 +23,7 @@ final class RemoteKeyboardField: UITextField, UITextFieldDelegate {
     var onEnd: (() -> Void)?
     private var accepting = false
     private var repeating: Task<Void, Error>?
+    private var repeatingHID: Int?
     private var place: (x: NSLayoutConstraint, y: NSLayoutConstraint)?
     /// What a Mac needs and the keyboard on screen does not have. A real keyboard does.
     private lazy var keys: UIView = makeKeys()
@@ -180,13 +162,15 @@ final class RemoteKeyboardField: UITextField, UITextFieldDelegate {
     override func pressesBegan(_ presses: Set<UIPress>, with event: UIPressesEvent?) {
         if accepting, markedTextRange == nil, presses.count == 1, let key = presses.first?.key {
             let flags = key.modifierFlags.intersection([.command, .control, .alternate, .shift])
-            if let code = MacKeys.code(key, flags) { return hold(code, flags) }
+            if let code = MacHardwareKeys.code(forUsage: key.keyCode.rawValue, modifiers: hardwareModifierBits(flags)) {
+                return hold(code, flags, hid: key.keyCode.rawValue)
+            }
         }
         super.pressesBegan(presses, with: event)
     }
 
     override func pressesEnded(_ presses: Set<UIPress>, with event: UIPressesEvent?) {
-        release()
+        if let hid = repeatingHID, presses.contains(where: { $0.key.map { $0.keyCode.rawValue == hid } ?? false }) { release() }
         super.pressesEnded(presses, with: event)
     }
 
@@ -195,11 +179,12 @@ final class RemoteKeyboardField: UITextField, UITextFieldDelegate {
         super.pressesCancelled(presses, with: event)
     }
 
-    /// Presses a key, and presses it again and again while it is held. A shortcut only counts once.
-    private func hold(_ code: UInt16, _ flags: UIKeyModifierFlags = []) {
+    /// Presses a key, and presses it again and again while it is held. A shortcut or Caps Lock only counts once.
+    private func hold(_ code: UInt16, _ flags: UIKeyModifierFlags = [], hid: Int = -1) {
         release()
         onKey?(code, UInt64(flags.rawValue))
-        guard flags.isDisjoint(with: [.command, .control]) else { return }
+        guard MacHardwareKeys.shouldRepeat(code: code, modifiers: hardwareModifierBits(flags)) else { return }
+        repeatingHID = hid
         repeating = Task { [weak self] in
             try await Task.sleep(nanoseconds: 400_000_000)
             // Let go just as the wait ends, it is not cancelled any more.
@@ -213,6 +198,7 @@ final class RemoteKeyboardField: UITextField, UITextFieldDelegate {
     private func release() {
         repeating?.cancel()
         repeating = nil
+        repeatingHID = nil
     }
 
     private func makeKeys() -> UIView {

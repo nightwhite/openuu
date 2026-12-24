@@ -44,25 +44,24 @@ export function FieldLabel(props: { children?: JSX.Element }) {
   );
 }
 
-export function Badge(props: {
-  variant?: "success" | "warning" | "secondary";
-  children?: JSX.Element;
-}) {
-  const cls =
-    props.variant === "success"
-      ? "rounded-full bg-success-tint px-2.5 py-0.5"
-      : props.variant === "warning"
-        ? "rounded-full bg-warn-tint px-2.5 py-0.5"
-        : "rounded-full bg-secondary px-2.5 py-0.5";
-  const textCls =
-    props.variant === "success"
-      ? "text-success-foreground"
-      : props.variant === "warning"
-        ? "text-warning-foreground"
-        : "text-secondary-foreground";
+type BadgeVariant = "success" | "warning" | "secondary";
+
+function badgeBoxClass(variant?: BadgeVariant): string {
+  if (variant === "success") return "rounded-full bg-success-tint px-2.5 py-0.5";
+  if (variant === "warning") return "rounded-full bg-warn-tint px-2.5 py-0.5";
+  return "rounded-full bg-secondary px-2.5 py-0.5";
+}
+
+function badgeTextClass(variant?: BadgeVariant): string {
+  if (variant === "success") return "text-success-foreground";
+  if (variant === "warning") return "text-warning-foreground";
+  return "text-secondary-foreground";
+}
+
+export function Badge(props: { variant?: BadgeVariant; children?: JSX.Element }) {
   return (
-    <View class={cls}>
-      <Text class={textCls} style={{ fontSize: 12, fontWeight: "600" }}>
+    <View class={badgeBoxClass(props.variant)}>
+      <Text class={badgeTextClass(props.variant)} style={{ fontSize: 12, fontWeight: "600" }}>
         {props.children}
       </Text>
     </View>
@@ -86,25 +85,23 @@ export function Button(props: {
   onPress?: () => void;
   children?: JSX.Element;
 }) {
-  const look = BUTTONS[props.variant ?? "default"];
-  const height = props.large ? 48 : 36;
   return (
     <BaseButton
       disabled={props.disabled}
       accessibilityLabel={props.accessibilityLabel}
       onPress={() => props.onPress?.()}
       hitSlop={props.large ? undefined : { top: 4, bottom: 4 }}
-      class={`rounded-(--radius-control) flex-row items-center justify-center gap-1.5 ${look.box}`}
+      class={`rounded-(--radius-control) flex-row items-center justify-center gap-1.5 ${BUTTONS[props.variant ?? "default"].box}`}
       style={{
         alignSelf: props.large ? "stretch" : "flex-start",
-        minHeight: height,
+        minHeight: props.large ? 48 : 36,
         paddingHorizontal: props.large ? 18 : 14,
         paddingVertical: 6,
         opacity: props.disabled ? 0.5 : 1,
       }}
     >
-      {props.icon ? <Icon icon={props.icon} size={16} class={look.icon} /> : null}
-      <Text class={look.text} style={{ fontSize: props.large ? 16 : 14, fontWeight: "600", numberOfLines: 1 }}>
+      {props.icon ? <Icon icon={props.icon} size={16} class={BUTTONS[props.variant ?? "default"].icon} /> : null}
+      <Text class={BUTTONS[props.variant ?? "default"].text} style={{ fontSize: props.large ? 16 : 14, fontWeight: "600", numberOfLines: 1 }}>
         {props.children}
       </Text>
     </BaseButton>

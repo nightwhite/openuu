@@ -871,3 +871,122 @@ test("a pending status read cannot restart sharing or restore an expired code", 
   expect(shared(app)).toBe(false);
   expect(app.shows("0000 1111")).toBe(false);
 });
+
+test("the sharing status badge changes color when the state changes without leaving the card", async () => {
+  const state: typeof configured & { screenRecording?: boolean; accessibility?: boolean } = {
+    ...configured, sharing: true, online: true, screenRecording: false, accessibility: false,
+  };
+  const app = await open("../App.tsx", {
+    platform: "macos", width: 900, height: 680, clock: { time: 1_900_000_000_000 },
+    modules: { "openuu/native": {
+      "RemoteApplication.currentTarget": null,
+      "OpenuuAccount.loadLocalState": JSON.stringify(signedOut),
+      "OpenuuAuth.serviceSettings": () => JSON.stringify(state),
+    } },
+  });
+  await app.waitFor("还差 2 项权限");
+  const warnColor = app.spanStyle("text:还差 2 项权限")?.color;
+  state.screenRecording = true;
+  state.accessibility = true;
+  await app.wait(4100);
+  await app.waitFor("可以被控制");
+  const readyColor = app.spanStyle("text:可以被控制")?.color;
+  expect(warnColor).toBeTruthy();
+  expect(readyColor).toBeTruthy();
+  expect(readyColor).not.toBe(warnColor);
+});
+
+test("going back while changing the server still applies the saved server in the app", async () => {
+  const newOrigin = "https://192.0.2.99:9443";
+  let state = { ...configured };
+  let current: App;
+  const app = await open("../App.tsx", {
+    platform: "macos", width: 900, height: 680,
+    modules: { "openuu/native": {
+      "RemoteApplication.currentTarget": null,
+      "OpenuuAccount.loadLocalState": JSON.stringify(signedOut),
+      "OpenuuAuth.serviceSettings": () => JSON.stringify(state),
+      "OpenuuAuth.configureService": async () => {
+        await current.press("返回");
+        state = { ...configured, serverUrl: newOrigin, hosts: [] };
+        return JSON.stringify(state);
+      },
+    } },
+  });
+  current = app;
+  await app.waitFor("设置");
+  await app.press("设置");
+  await app.waitFor("更改服务器");
+  await app.press("更改服务器");
+  await app.waitFor("label:服务器地址");
+  await app.clear("label:服务器地址");
+  await app.type("label:服务器地址", newOrigin);
+  await app.type("label:服务密钥", sample);
+  await app.press("连接服务器");
+  await app.waitFor(`text:${newOrigin}`);
+  expect(app.shows("更改服务器")).toBe(true);
+  expect(app.shows(`text:${serverUrl}`)).toBe(false);
+});
+
+test("going back from Add Mac while a code is checked never opens a session afterwards", async () => {
+  let current: App;
+  const sessions: unknown[] = [];
+  const app = await open("../App.tsx", {
+    platform: "macos", width: 900, height: 680,
+    modules: { "openuu/native": {
+      "RemoteApplication.currentTarget": null,
+      "OpenuuAccount.loadLocalState": JSON.stringify(signedOut),
+      "OpenuuAuth.serviceSettings": () => JSON.stringify({ ...configured, hosts: [mac] }),
+      "OpenuuAuth.pairByCode": async () => {
+        await current.press("返回");
+        return JSON.stringify(mac);
+      },
+    } },
+    host: {
+      params: { platform: "mac_os" },
+      handlers: {
+        "openuu.attachSession": (value: unknown) => { sessions.push(value); return { ok: true }; },
+      },
+    },
+  });
+  current = app;
+  await app.waitFor("添加 Mac");
+  await app.press("添加 Mac");
+  await app.waitFor(code);
+  await app.paste(code, { text: "87654321" });
+  await app.waitFor(mac.hostName);
+  await app.wait(50);
+  expect(sessions.length).toBe(0);
+  expect(app.shows(leave)).toBe(false);
+});
+
+test("a failed device reload after removing a device never keeps stale removable rows on screen", async () => {
+  let reads = 0;
+  const devices = [
+    { device_id: "dev-1", name: "家里的 iPad", platform: "ipad_os", created_at: 1_700_000_000, revoked: false },
+    { device_id: "dev-2", name: "另一台 iPad", platform: "ipad_os", created_at: 1_700_000_100, revoked: false },
+  ];
+  const app = await open("../App.tsx", {
+    platform: "macos", width: 900, height: 680,
+    modules: { "openuu/native": {
+      "RemoteApplication.currentTarget": null,
+      "OpenuuAccount.loadLocalState": JSON.stringify(signedOut),
+      "OpenuuAuth.serviceSettings": () => JSON.stringify(configured),
+      "HostControl.authorizeOwner": () => true,
+      "HostControl.revokeDevice": () => true,
+      "HostControl.listTrustedDevices": () => {
+        reads += 1;
+        if (reads === 1) return JSON.stringify(devices);
+        throw new Error("read failed");
+      },
+    } },
+  });
+  await app.waitFor("允许控制这台 Mac 的设备");
+  await app.press("允许控制这台 Mac 的设备");
+  await app.waitFor("家里的 iPad");
+  await app.press("label:移除 家里的 iPad");
+  await app.waitFor("没能读取设备列表，请再试一次。");
+  expect(app.shows("家里的 iPad")).toBe(false);
+  expect(app.shows("另一台 iPad")).toBe(false);
+  expect(app.shows("label:移除 另一台 iPad")).toBe(false);
+});

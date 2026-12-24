@@ -30,20 +30,24 @@ export function TouchStage(props: { children?: JSX.Element }) {
     x: picture().x + cursor().x * picture().width,
     y: picture().y + cursor().y * picture().height,
   }));
-  // Text appears near the pointer, so keep that above the keyboard.
+  // Keep the composition point (not the cursor, which moves on hover) above the keyboard.
+  const typingSpot = computed(() => ({
+    x: picture().x + typingAt().x * picture().width,
+    y: picture().y + typingAt().y * picture().height,
+  }));
   const lift = computed<number>((previous = 0) => {
     const below = windowSize().height - safeArea().top - SESSION_BAR - room().height;
     const covered = keyboardFrame().height - Math.max(0, below);
     if (!keyboardFrame().height || covered <= 0) return 0;
-    const lowest = spot().y + KEYBOARD_MARGIN - (room().height - covered);
-    const highest = Math.max(0, spot().y - KEYBOARD_MARGIN);
+    const lowest = typingSpot().y + KEYBOARD_MARGIN - (room().height - covered);
+    const highest = Math.max(0, typingSpot().y - KEYBOARD_MARGIN);
     return Math.max(0, Math.min(covered, Math.min(highest, Math.max(previous, lowest))));
   });
   effect(() => {
     if (!imeOpen()) return;
     activeSession()?.placeIme?.(
-      safeArea().left + picture().x + typingAt().x * picture().width,
-      safeArea().top + SESSION_BAR + picture().y + typingAt().y * picture().height - lift(),
+      safeArea().left + typingSpot().x,
+      safeArea().top + SESSION_BAR + typingSpot().y - lift(),
     );
   });
 

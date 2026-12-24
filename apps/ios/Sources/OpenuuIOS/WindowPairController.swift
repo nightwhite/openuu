@@ -91,6 +91,7 @@ final class WindowPairController: UIViewController {
 
     func open(from owner: UIViewController, completion: @escaping (String?) -> Void) {
         self.completion = completion
+        armTimeout(after: 10_000_000_000)
         owner.present(self, animated: false) { [weak self] in
             guard let self, self.phase == .opening else { return }
             self.view.layoutIfNeeded()
@@ -103,10 +104,10 @@ final class WindowPairController: UIViewController {
         }
     }
 
-    private func armTimeout() {
+    private func armTimeout(after: UInt64 = 25_000_000_000) {
         timeout?.cancel()
         timeout = Task { [weak self] in
-            do { try await Task.sleep(nanoseconds: 25_000_000_000) } catch { return }
+            do { try await Task.sleep(nanoseconds: after) } catch { return }
             guard let self else { return }
             self.abort("并排打开没有回应，已经断开。确认那台 Mac 上的 OpenUU 是新版，再重新连接。")
         }

@@ -28,6 +28,7 @@ export function AllowedDevicesScreen() {
       devices.set(list.filter((device) => !device.revoked));
       state.set("ready");
     } catch {
+      devices.set([]);
       state.set("failed");
     }
   }
@@ -43,6 +44,7 @@ export function AllowedDevicesScreen() {
         return;
       }
       if (!await openuuBridge.revokeDevice(device.device_id)) throw new Error();
+      devices.update((list) => list.filter((item) => item.device_id !== device.device_id));
       await load();
     } catch {
       error.set(`没能移除「${device.name}」，请再试一次`);

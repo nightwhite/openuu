@@ -267,7 +267,7 @@ export interface SessionBridge {
   sendMouseButton(x: number, y: number, button: "left" | "right", down?: boolean): void;
   sendKey(keyCode: number, modifiers: number): void;
   sendTextCommit(text: string): void;
-  sendClipboard(text: string): void;
+  sendClipboard(text: string): Promise<boolean>;
   setAudioEnabled(enabled: boolean): void;
   setShortcutPassthrough(enabled: boolean): void;
   sendAppControl(payload: Record<string, unknown>): Promise<boolean>;
@@ -578,8 +578,13 @@ export const openuuBridge = {
         sendTextCommit(text: string) {
           void host.call("openuu.sendControl", { type: "text_commit", text }).catch(() => {});
         },
-        sendClipboard(text: string) {
-          void host.call("openuu.sendControl", { type: "clipboard_text", text }).catch(() => {});
+        async sendClipboard(text: string) {
+          try {
+            await host.call("openuu.sendControl", { type: "clipboard_text", text });
+            return true;
+          } catch {
+            return false;
+          }
         },
         setAudioEnabled(enabled: boolean) {
           void host.call("openuu.sendControl", { type: "audio_control", enabled }).catch(() => {});
@@ -660,8 +665,13 @@ export const openuuBridge = {
       sendTextCommit(text: string) {
         nativeSess.sendTextCommit(text);
       },
-      sendClipboard(text: string) {
-        nativeSess.sendClipboard(text);
+      async sendClipboard(text: string) {
+        try {
+          nativeSess.sendClipboard(text);
+          return true;
+        } catch {
+          return false;
+        }
       },
       setAudioEnabled(enabled: boolean) {
         nativeSess.setAudioEnabled(enabled);
