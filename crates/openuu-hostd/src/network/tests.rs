@@ -2,7 +2,7 @@
 
 use super::*;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use openuu_core::ledger::{MAX_DEVICE_KEYS, TrustedDeviceRecord};
+use openuu_core::ledger::{MAX_DEVICE_KEYS, NetworkForwardRecord, TrustedDeviceRecord};
 use openuu_core::service::{PairedHost, private_host_id};
 use std::net::TcpListener;
 
@@ -292,12 +292,20 @@ async fn commands_say_why_they_fail() {
         network.add_forward(&mac, 0, None),
         Err(NetworkError::InvalidPort)
     );
-    let holder = TcpListener::bind("127.0.0.1:0").unwrap();
+    // An explicit local port has to be in the reserved range of entrances.
+    let holder = free_port_holder(FORWARD_PORTS);
     let taken = holder.local_addr().unwrap().port();
     assert_eq!(
         network.add_forward(&mac, 22, Some(taken)),
         Err(NetworkError::PortInUse)
     );
+    for outside in [*FORWARD_PORTS.start() - 1, *FORWARD_PORTS.end() + 1, 22] {
+        assert_eq!(
+            network.add_forward(&mac, 22, Some(outside)),
+            Err(NetworkError::InvalidPort),
+            "{outside}"
+        );
+    }
     assert_eq!(network.remove_forward(taken), Ok(false));
 
     std::fs::remove_file(desk.dir.join(openuu_core::service::SERVICE_FILE)).unwrap();
@@ -495,9 +503,7 @@ async fn a_fixed_port_is_open_only_while_its_device_is_allowed() {
     let desk = Desk::new();
     let id = desk.pair_controller(&Other::new(10), DevicePlatform::MacOs);
     desk.network.set_auto(true).unwrap();
-    // Not one of the usual ports, which another test could take meanwhile.
-    let free = TcpListener::bind("127.0.0.1:0").unwrap().local_addr();
-    let port = free.unwrap().port();
+    let port = free_forward_port();
     let added = desk.network.add_forward(&id, 445, Some(port));
     assert_eq!(added, Ok(port));
     let listed = |desk: &Desk| {
@@ -564,6 +570,63 @@ async fn the_card_follows_a_new_controller_key() {
     assert_eq!(card.keys()[1], new.public_key_bytes());
 }
 
+/// A port inside `range` (or any free port when `None`) with its listener.
+fn free_port_holder(range: RangeInclusive<u16>) -> TcpListener {
+    free_in_range(range).0
+}
+
+fn free_in_range(range: RangeInclusive<u16>) -> (TcpListener, u16) {
+    let len = *range.end() - *range.start() + 1;
+    let start = rand::random::<u16>() % len;
+    for offset in 0..len {
+        let port = *range.start() + (start + offset) % len;
+        if let Ok(listener) = TcpListener::bind(("127.0.0.1", port)) {
+            return (listener, port);
+        }
+    }
+    panic!("no free port in {range:?}");
+}
+
+fn free_forward_port() -> u16 {
+    free_in_range(FORWARD_PORTS).1
+}
+
+#[tokio::test]
+async fn a_forward_record_outside_the_reserved_range_is_not_opened() {
+    let desk = Desk::new();
+    let id = desk.pair_controller(&Other::new(10), DevicePlatform::MacOs);
+    desk.network.set_auto(true).unwrap();
+    // As an older version or a hand-edited database could have left it.
+    let local = free_port_outside();
+    desk.ledger
+        .lock()
+        .unwrap()
+        .add_network_forward(
+            &desk.scope(),
+            &NetworkForwardRecord {
+                local_port: local,
+                peer_id: id.clone(),
+                remote_port: 445,
+            },
+        )
+        .unwrap();
+    desk.network.refresh();
+    assert_eq!(desk.peer(&id).forwards, []);
+    // The port is not held by this program.
+    let bound = TcpListener::bind(("127.0.0.1", local));
+    assert!(bound.is_ok(), "{:?}", bound.err());
+}
+
+fn free_port_outside() -> u16 {
+    loop {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        if !FORWARD_PORTS.contains(&port) && port != PROXY_PORT {
+            return port;
+        }
+    }
+}
+
 #[tokio::test]
 async fn the_entrances_of_another_user_of_this_mac_are_out_of_reach() {
     // Both users run the daemon. The second one finds the usual ports taken,
@@ -574,4 +637,116 @@ async fn the_entrances_of_another_user_of_this_mac_are_out_of_reach() {
         assert!(state.is_entrance(port), "{port}");
     }
     assert!(!state.is_entrance(22));
+}
+
+/// Every attempt opens a TCP connection to the service, which closes it again.
+struct Attempts {
+    port: u16,
+    count: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    task: tokio::task::AbortHandle,
+}
+
+impl Attempts {
+    async fn start() -> Self {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let count = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let task = {
+            let count = std::sync::Arc::clone(&count);
+            tokio::spawn(async move {
+                while let Ok((stream, _)) = listener.accept().await {
+                    count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    drop(stream);
+                }
+            })
+            .abort_handle()
+        };
+        Self { port, count, task }
+    }
+
+    fn seen(&self) -> usize {
+        self.count.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    fn url(&self) -> String {
+        format!("ws://127.0.0.1:{}/ws", self.port)
+    }
+}
+
+impl Drop for Attempts {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn backoff_starts_over_when_there_is_nothing_left_to_connect_to() {
+    let desk = Desk::new();
+    let attempts = Attempts::start().await;
+    // Point at the closed service before anything is paired with it, because
+    // the address is part of which service a pairing belongs to.
+    let url = attempts.url();
+    ServiceSettings::update(&desk.dir, |old| {
+        let mut current = old.unwrap();
+        current.signal_url = url.clone();
+        Ok(current)
+    })
+    .unwrap();
+    desk.network.refresh();
+    desk.pair_controller(&Other::new(10), DevicePlatform::MacOs);
+    desk.network.set_auto(true).unwrap();
+
+    // Let it fail until two attempts are 25 s or more apart, which happens
+    // only once the pause has grown to 30 s.
+    let start = tokio::time::Instant::now();
+    let mut last = attempts.seen();
+    let mut times = Vec::new();
+    while start.elapsed() < Duration::from_secs(600) {
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let now = attempts.seen();
+        if now > last {
+            times.push(tokio::time::Instant::now());
+            last = now;
+            if times
+                .windows(2)
+                .any(|w| w[1] - w[0] >= Duration::from_secs(25))
+            {
+                break;
+            }
+        }
+    }
+    assert!(
+        times
+            .windows(2)
+            .any(|w| w[1] - w[0] >= Duration::from_secs(25)),
+        "the pause never reached half a minute: {times:?}"
+    );
+    let just_tried = last;
+
+    // Nobody is allowed any more: it stops trying and forgets the pause.
+    desk.network.set_auto(false).unwrap();
+    tokio::time::sleep(Duration::from_secs(30)).await;
+    assert_eq!(attempts.seen(), just_tried, "nothing to connect to");
+
+    // Someone is allowed again. The pauses between the first attempts after
+    // that must start over from a second, not carry on at half a minute.
+    desk.network.set_auto(true).unwrap();
+    let start = tokio::time::Instant::now();
+    let (mut seen_at, mut stamps) = (attempts.seen(), Vec::new());
+    while start.elapsed() < Duration::from_secs(60) && stamps.len() < 4 {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let now = attempts.seen();
+        if now > seen_at {
+            stamps.push(tokio::time::Instant::now());
+            seen_at = now;
+        }
+    }
+    assert_eq!(stamps.len(), 4, "not trying again: {stamps:?}");
+    for pair in stamps.windows(2) {
+        let gap = pair[1] - pair[0];
+        assert!(
+            gap < Duration::from_secs(12),
+            "pause after allowing: {gap:?}"
+        );
+    }
 }

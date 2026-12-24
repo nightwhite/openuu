@@ -722,6 +722,11 @@ impl Shared {
         let mut open = std::mem::take(&mut state.forwards);
         open.retain(|_, forward| wanted.contains(&forward.record));
         for record in wanted {
+            // A record from before ports were restricted, or written into the
+            // database by hand, must not become an entrance nobody protects.
+            if !FORWARD_PORTS.contains(&record.local_port) {
+                continue;
+            }
             let allowed = state
                 .allowed_devices()
                 .any(|device| device.record.peer_id == record.peer_id);
@@ -934,7 +939,10 @@ impl Shared {
         remote_port: u16,
         local_port: Option<u16>,
     ) -> Result<u16, NetworkError> {
-        if remote_port == 0 || local_port == Some(0) {
+        // Only the reserved range of entrances may be named, because those
+        // ports are the ones another daemon on this Mac refuses to open for a
+        // device of its own.
+        if remote_port == 0 || local_port.is_some_and(|port| !FORWARD_PORTS.contains(&port)) {
             return Err(NetworkError::InvalidPort);
         }
         let mut state = self.current();

@@ -18,7 +18,9 @@ use openuu_core::auth::{HostIdentity, MasterIdentity};
 use openuu_core::ledger::{LedgerStore, TrustedDeviceRecord};
 use openuu_core::protocol::DevicePlatform;
 use openuu_core::service::{PairedHost, ServiceSettings, private_host_id};
-use openuu_hostd::network::{NetworkConfig, NetworkService, PeerState, PeerStatus, RelayStatus};
+use openuu_hostd::network::{
+    NetworkConfig, NetworkError, NetworkService, PeerState, PeerStatus, RelayStatus,
+};
 use openuu_mesh::ActivePath;
 use openuu_server::testsupport::TestDatabase;
 use openuu_server::{AppState, SignalConfig, build_private_router};
@@ -444,6 +446,76 @@ async fn a_device_is_neither_a_way_to_third_ones_nor_to_the_internet() {
     }
     let unknown = a.open("nobody.openuu.internal", 80).await.unwrap_err();
     assert_eq!(unknown.to_string(), "reply 4");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn another_users_forward_cannot_be_reached_through_this_user() {
+    let service = Service::start().await;
+    // Two users of one Mac, each with a background service of their own and a
+    // device only that service trusts.
+    let [_u1, mine] = pair(&service, loopback, ActivePath::Direct).await;
+    let [u2, _theirs] = pair(&service, loopback, ActivePath::Direct).await;
+    let on_theirs = Echo::start(b"thei").await;
+    let u2_peer = u2.peer().peer_id;
+
+    // Their fixed port from the reserved range is refused by this user's
+    // service, even though this user's service did not open it.
+    let reserved = u2
+        .network
+        .add_forward(&u2_peer, on_theirs.port, None)
+        .unwrap();
+    assert_eq!(
+        mine.open_peer(reserved).await.unwrap_err().kind(),
+        io::ErrorKind::ConnectionRefused
+    );
+
+    // An older version also took a local port outside the reserved range,
+    // which this user's service then mistook for an ordinary local service.
+    let outside = free_local_port().await;
+    let requested = u2
+        .network
+        .add_forward(&u2_peer, on_theirs.port, Some(outside));
+    assert_eq!(requested, Err(NetworkError::InvalidPort), "{requested:?}");
+
+    // Even a record left in the database from before the rule opens nothing.
+    let legacy = free_local_port().await;
+    let scope = ServiceSettings::load(&u2.dir)
+        .unwrap()
+        .unwrap()
+        .trust_prefix();
+    u2.ledger
+        .lock()
+        .unwrap()
+        .add_network_forward(
+            &scope,
+            &openuu_core::ledger::NetworkForwardRecord {
+                local_port: legacy,
+                peer_id: u2_peer,
+                remote_port: on_theirs.port,
+            },
+        )
+        .unwrap();
+    u2.network.refresh();
+    let refused = mine.open_peer(legacy).await.unwrap_err();
+    assert_eq!(refused.kind(), io::ErrorKind::ConnectionRefused);
+    let listed: Vec<u16> = u2.network.status().peers[0]
+        .forwards
+        .iter()
+        .map(|forward| forward.local_port)
+        .collect();
+    assert_eq!(listed, [reserved]);
+    let free = TcpListener::bind(("127.0.0.1", legacy)).await;
+    assert!(free.is_ok(), "legacy forward is still listening");
+}
+
+async fn free_local_port() -> u16 {
+    loop {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        if !(42_001..=42_999).contains(&port) {
+            return port;
+        }
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]

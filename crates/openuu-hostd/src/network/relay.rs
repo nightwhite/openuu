@@ -60,6 +60,8 @@ pub(super) async fn run(shared: Arc<Shared>, mut targets: Targets) {
     loop {
         let target = targets.borrow_and_update().clone();
         let Some(target) = target else {
+            // With nothing to connect to there is nothing to back off from.
+            pause = FIRST_PAUSE;
             shared.relay_ended(RelayStatus::Off);
             if targets.changed().await.is_err() {
                 return;
@@ -86,7 +88,9 @@ pub(super) async fn run(shared: Arc<Shared>, mut targets: Targets) {
         }
         tokio::select! {
             () = sleep(pause) => pause = (pause * 2).min(LONGEST_PAUSE),
-            _ = targets.changed() => {}
+            // A change of target or service gets a fresh start, not the old
+            // target's wait.
+            _ = targets.changed() => pause = FIRST_PAUSE,
             () = shared.reconnect.notified() => pause = FIRST_PAUSE,
         }
     }

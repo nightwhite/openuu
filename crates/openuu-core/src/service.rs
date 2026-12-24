@@ -232,11 +232,13 @@ pub fn trusted_devices(
 /// computer: the switch for all paired devices is on, or a device was allowed on
 /// its own. Sharing being off does not stop it, only in the direction of this
 /// computer reaching others; so the background service has to stay running.
-/// When the records cannot be read it counts as in use, because stopping would
-/// be the irreversible choice.
+/// When the settings cannot be read or cannot be understood it counts as in use,
+/// because stopping would be the choice that cannot be undone.
 pub fn network_in_use(dir: &Path, ledger: &LedgerStore) -> bool {
-    let Ok(Some(profile)) = ServiceSettings::load(dir) else {
-        return false;
+    let profile = match ServiceSettings::load(dir) {
+        Ok(Some(profile)) => profile,
+        Ok(None) => return false,
+        Err(_) => return true,
     };
     let scope = profile.trust_prefix();
     let (Ok(all), Ok(specific)) = (
@@ -307,6 +309,11 @@ mod tests {
                 None,
             )
             .unwrap();
+        assert!(!network_in_use(&dir, &ledger));
+        // Settings that cannot be read never stop the background service.
+        std::fs::write(dir.join(SERVICE_FILE), "damaged").unwrap();
+        assert!(network_in_use(&dir, &ledger));
+        std::fs::remove_file(dir.join(SERVICE_FILE)).unwrap();
         assert!(!network_in_use(&dir, &ledger));
         std::fs::remove_dir_all(dir).unwrap();
     }

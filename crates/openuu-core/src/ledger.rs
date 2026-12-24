@@ -251,6 +251,8 @@ fn write_network_access(
     access: NetworkAccess,
     ports: Option<&[u16]>,
 ) -> Result<bool, LedgerError> {
+    // Taking access away takes the port rule with it, whoever calls this.
+    let ports = ports.filter(|_| access != NetworkAccess::Revoked);
     let ports = ports.map(serde_json::to_string).transpose()?;
     let known = conn.execute(
         "UPDATE network_devices SET access = ?3, ports = ?4 WHERE scope = ?1 AND peer_id = ?2",
@@ -1610,6 +1612,40 @@ mod tests {
             .unwrap();
         assert_eq!(devices.len(), 1);
         assert_eq!(devices[0].keys.len(), MAX_DEVICE_KEYS);
+    }
+
+    #[test]
+    fn a_revoked_device_never_keeps_ports_whatever_set_them() {
+        use NetworkAccess::{Allowed, Revoked};
+        let mut store = LedgerStore::open_in_memory().unwrap();
+        paired(&mut store, "a:", "mac", b"ctrl");
+        access(&mut store, &[b"host"]);
+        let entry = |store: &mut LedgerStore| {
+            store
+                .sync_network_devices("a:", &[b"host".to_vec()])
+                .unwrap()
+                .into_iter()
+                .find(|device| device.keys.contains(&b"host".to_vec()))
+                .unwrap()
+        };
+        decide(&mut store, b"host", Allowed, Some(&[22, 445]));
+        assert_eq!(entry(&mut store).ports, Some(vec![22, 445]));
+
+        // Whatever a caller leaves behind, a revoked entry has no ports.
+        assert!(
+            store
+                .set_network_access("a:", &peer_id(b"host"), Revoked, Some(&[22]))
+                .unwrap()
+        );
+        assert_eq!(entry(&mut store).ports, None);
+        decide(&mut store, b"host", Allowed, Some(&[22, 445]));
+        assert_eq!(entry(&mut store).access, Allowed);
+
+        // And a card that meets a revoked key gives it none either.
+        store.revoke_device("a:mac").unwrap();
+        card(&mut store, &[b"host", b"ctrl"], "Studio");
+        let after = entry(&mut store);
+        assert_eq!((after.access, after.ports), (Revoked, None));
     }
 
     #[test]
