@@ -477,6 +477,15 @@ public func openuu_mac_launch_agent_outdated() -> Bool {
     Bundle.main.bundleIdentifier == "dev.openuu.app" && LaunchAgentManager().isOutdated()
 }
 
+/// Ends a service that an earlier version left running although sharing is off. That version may
+/// still be installed, so a download offers to replace it now.
+@_cdecl("openuu_mac_launch_agent_retire")
+public func openuu_mac_launch_agent_retire() {
+    guard Bundle.main.bundleIdentifier == "dev.openuu.app", LaunchAgentManager().isInstalled else { return }
+    try? LaunchAgentManager().stopAndUninstall()
+    _ = runOnMainSync(AppInstaller.ready)
+}
+
 @_cdecl("openuu_mac_launch_agent_install")
 public func openuu_mac_launch_agent_install(
     _ errBuf: UnsafeMutablePointer<CChar>?,

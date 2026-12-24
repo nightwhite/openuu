@@ -369,8 +369,11 @@ test("sharing requires owner approval, only shows registered live codes and stop
   await app.press("返回");
   await app.waitFor("关闭共享");
   expect(app.shows("0000 1111")).toBe(false);
+  const keepsRunning = "关掉窗口后，其他设备仍能连接。关闭共享后，后台程序会一起退出。";
+  expect(app.shows(keepsRunning)).toBe(true);
   await app.press("关闭共享");
   await app.waitFor("开启共享");
+  expect(app.shows(keepsRunning)).toBe(false);
   expect(app.shows("本机授权码")).toBe(false);
   expect(app.shows("label:Mac 授权码")).toBe(false);
   expect(app.shows("role:button[添加新设备]")).toBe(true);
@@ -378,6 +381,9 @@ test("sharing requires owner approval, only shows registered live codes and stop
   await app.wait(5000);
   expect(reads).toBe(stopped);
   expect(actions.at(-1)).toBe("disable");
+  // The list must open without the background service, which ended with sharing.
+  await app.press("管理已配对设备");
+  await app.waitFor("家里的 iPad");
 });
 
 test("sharing from the wrong copy of the app says so instead of blaming permissions", async () => {

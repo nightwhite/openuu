@@ -8,7 +8,9 @@ use base64::engine::general_purpose::STANDARD;
 use openuu_core::account::{DeviceCertificate, OwnerId, RevocationEvent};
 use openuu_core::auth::{HostIdentity, PairingToken};
 use openuu_core::ledger::{HostAccountBinding, LedgerStore, TrustedDeviceRecord};
-use openuu_core::service::{ServiceSettings, private_host_id};
+use openuu_core::service::{
+    ServiceSettings, private_host_id, revoke_trusted_device, trusted_devices,
+};
 use rand::Rng as _;
 use serde::{Deserialize, Serialize};
 #[cfg(unix)]
@@ -467,46 +469,16 @@ fn dispatch_control_line(
         Ok(ControlSocketRequest::ListTrustedDevices) => {
             let d = daemon.lock().unwrap();
             let ledger = d.ledger.lock().unwrap();
-            let Ok(profile) = ServiceSettings::load(&cfg.data_dir) else {
-                return ControlSocketResponse::Error {
-                    error: "无法读取服务配置".into(),
-                };
-            };
-            match ledger.list_trusted_devices() {
-                Ok(mut list) => {
-                    if let Some(settings) = profile {
-                        let scope = settings.trust_prefix();
-                        list.retain_mut(|dev| {
-                            if let Some(id) = dev.device_id.strip_prefix(&scope) {
-                                dev.device_id = id.to_owned();
-                                true
-                            } else {
-                                false
-                            }
-                        });
-                    } else {
-                        list.retain(|dev| !dev.device_id.starts_with("private:"));
-                    }
-                    ControlSocketResponse::Devices(list)
-                }
-                Err(e) => ControlSocketResponse::Error {
-                    error: e.to_string(),
-                },
+            match trusted_devices(&cfg.data_dir, &ledger) {
+                Ok(list) => ControlSocketResponse::Devices(list),
+                Err(error) => ControlSocketResponse::Error { error },
             }
         }
         Ok(ControlSocketRequest::RevokeDevice { device_id }) => {
-            let device_id = match ServiceSettings::load(&cfg.data_dir) {
-                Ok(Some(profile)) => format!("{}{device_id}", profile.trust_prefix()),
-                Ok(None) if !device_id.starts_with("private:") => device_id,
-                _ => {
-                    return ControlSocketResponse::Error {
-                        error: "无法确定授权所属的服务".into(),
-                    };
-                }
-            };
             let outcome = {
                 let d = daemon.lock().unwrap();
-                let res = d.ledger.lock().unwrap().revoke_device(&device_id);
+                let res =
+                    revoke_trusted_device(&cfg.data_dir, &mut d.ledger.lock().unwrap(), &device_id);
                 if matches!(res, Ok(true)) {
                     d.session_abort_notify.notify_waiters();
                 }
@@ -514,9 +486,7 @@ fn dispatch_control_line(
             };
             match outcome {
                 Ok(ok) => ControlSocketResponse::Ack { ok },
-                Err(e) => ControlSocketResponse::Error {
-                    error: e.to_string(),
-                },
+                Err(error) => ControlSocketResponse::Error { error },
             }
         }
         Ok(ControlSocketRequest::BindAccount {
@@ -668,6 +638,27 @@ fn dispatch_control_line(
         Err(e) => ControlSocketResponse::Error {
             error: e.to_string(),
         },
+    }
+}
+
+/// Ends a running session and puts windows and displays back, because this process may never start
+/// again. The signaling loop closes the connection first, so the controlling device learns about it
+/// at once instead of after a network timeout.
+pub async fn settle_before_exit(daemon: &Mutex<HostDaemon>) {
+    if let Ok(d) = daemon.lock() {
+        d.account_reload_notify.notify_waiters();
+    }
+    for _ in 0..50 {
+        if !daemon
+            .lock()
+            .is_ok_and(|d| d.active_controller_id.is_some())
+        {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    if let Ok(mut d) = daemon.lock() {
+        let _ = d.end_session_and_restore();
     }
 }
 

@@ -10,6 +10,19 @@ use openuu_hostd::runtime::{
 use openuu_hostd::webrtc_peer::run_signaling_loop;
 use openuu_hostd::{HostDaemon, HostDaemonConfig};
 
+/// launchd ends this process when sharing is turned off, the app is replaced, or the person logs out.
+#[cfg(unix)]
+fn settle_when_terminated(daemon: Arc<Mutex<HostDaemon>>) -> std::io::Result<()> {
+    use tokio::signal::unix::{SignalKind, signal};
+    let mut terminate = signal(SignalKind::terminate())?;
+    tokio::spawn(async move {
+        terminate.recv().await;
+        openuu_hostd::runtime::settle_before_exit(&daemon).await;
+        std::process::exit(0);
+    });
+    Ok(())
+}
+
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     let data_dir = openuu_core::migration::default_data_dir();
@@ -137,6 +150,8 @@ async fn main() -> anyhow::Result<()> {
         }
     });
 
+    #[cfg(unix)]
+    settle_when_terminated(Arc::clone(&daemon))?;
     serve_control_socket(&sock_path, daemon, config).await?;
     Ok(())
 }

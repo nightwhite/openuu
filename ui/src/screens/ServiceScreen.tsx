@@ -390,7 +390,8 @@ export function ServiceScreen(props: { onMore: () => void }) {
             <Text class="text-muted-foreground" style={{ fontSize: 13 }}>在系统设置里打开 OpenUU 的开关。若系统提示重新打开，请按提示操作。</Text>
             <Button variant="outline" disabled={busy()} onPress={() => openPrivacy("finder")}>在访达中显示</Button>
           </View>
-        ) : !ready ? <Text class="text-muted-foreground">正在连接服务器…</Text> : null}
+        ) : !ready ? <Text class="text-muted-foreground">正在连接服务器…</Text>
+          : <Text class="text-muted-foreground" style={{ fontSize: 14 }}>关掉窗口后，其他设备仍能连接。关闭共享后，后台程序会一起退出。</Text>}
         {() => ready && panel() === "allow" ? (
           <View class="border-t border-border" style={{ ...row, paddingTop: 14, flexWrap: "wrap" }}>
             <LocalCode settings={local} onExpire={() => panel.set("home")} />

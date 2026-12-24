@@ -861,6 +861,36 @@ async fn private_service_code_connects_only_the_selected_mac_and_survives_restar
     .await
     .unwrap();
     session.disconnect();
+
+    // A host that is about to exit closes the connection itself. Otherwise the controlling device
+    // would keep the last picture until its network timeout, which takes at least five seconds.
+    let (host, id, code, ..) = &macs[0];
+    let paired = service::pair_by_code(&controller, code).await.unwrap();
+    let paired: serde_json::Value = serde_json::from_str(&paired).unwrap();
+    let mut session = OpenuuSession::new(id.clone());
+    session.configure(serde_json::json!({"signal_url":paired["signalUrl"],"host_pubkey_b64":paired["hostPubkeyB64"],"device_id":paired["deviceId"],"data_dir":controller}).to_string()).unwrap();
+    session.connect(serde_json::json!({"width":1280,"height":720,"scale":1.0,"orientation":"landscape","virtual_display":false}).to_string());
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while host.lock().unwrap().active_controller_id.is_none() {
+            tokio::time::sleep(Duration::from_millis(40)).await;
+        }
+    })
+    .await
+    .expect("the second Mac must accept its own code");
+    openuu_hostd::runtime::settle_before_exit(host).await;
+    assert!(host.lock().unwrap().active_controller_id.is_none());
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            let raw = session.recv_event().await.expect("event stream closed");
+            let event: serde_json::Value = serde_json::from_str(&raw).unwrap();
+            if event["event"] == "state" && event["data"].as_str().unwrap().contains("failed") {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("the controlling device must learn about the exit at once");
+    session.disconnect();
     for (_, _, _, relay, local) in macs {
         relay.abort();
         local.abort();

@@ -25,7 +25,7 @@ export function HostMenuScreen(props: { devicesOnly?: boolean }) {
       devices.set(parsed as TrustedDevice[]);
     } catch {
       if (props.devicesOnly) {
-        statusMessage.set("无法读取已授权设备，请确认本机已开启共享后重试");
+        statusMessage.set("无法读取已授权设备，请重试");
       } else {
         status.set(null);
         daemonOffline.set(true);

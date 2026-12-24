@@ -47,6 +47,10 @@ public struct LaunchAgentManager: Sendable {
         )
     }
 
+    public var isInstalled: Bool {
+        FileManager.default.fileExists(atPath: LaunchAgentPathResolver.plistURL(label: label).path)
+    }
+
     /// A replaced app leaves its old service running from files that are gone. macOS cannot tie that
     /// process to this copy, so permissions granted to OpenUU never reach it until it restarts.
     public func isOutdated(bundle: Bundle = .main, plistURL: URL? = nil) -> Bool {
@@ -72,8 +76,9 @@ public struct LaunchAgentManager: Sendable {
         cleanLegacyAgent(domain: domain)
         _ = runLaunchctl(["bootout", "\(domain)/\(label)"])
         var res = runLaunchctl(["bootstrap", domain, plistURL.path])
-        // launchd refuses the new job until the previous one has finished exiting.
-        for _ in 0..<10 where res.status != 0 {
+        // launchd refuses the new job until the previous one has put windows back and ended, for
+        // which it allows five seconds.
+        for _ in 0..<20 where res.status != 0 {
             Thread.sleep(forTimeInterval: 0.3)
             res = runLaunchctl(["bootstrap", domain, plistURL.path])
         }
