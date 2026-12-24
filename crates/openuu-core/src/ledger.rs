@@ -119,10 +119,15 @@ pub enum NetworkAccess {
     /// No decision about this device. It follows the switch that allows all
     /// paired devices.
     Automatic,
-    /// The owner took access away, on its own or together with the pairing.
+    /// The owner took access away, on its own or together with a pairing.
     /// Only allowing this very device brings it back, the switch does not.
     Revoked,
 }
+
+/// Most identity keys one device can ever show. It has two, and gets a new one
+/// when it signs out of an account. Without a limit, one device could fill the
+/// list of allowed keys that the service gets, and others would be left out.
+const MAX_DEVICE_KEYS: usize = 16;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NetworkDeviceRecord {
@@ -281,6 +286,17 @@ fn controller_keys(conn: &Connection, scope: &str) -> Result<Vec<(Vec<u8>, bool)
     )?;
     let rows = stmt.query_map(params![scope], |row| Ok((row.get(0)?, row.get(1)?)))?;
     Ok(rows.collect::<Result<_, _>>()?)
+}
+
+fn allows_all(conn: &Connection, scope: &str) -> Result<bool, LedgerError> {
+    Ok(conn
+        .query_row(
+            "SELECT allow_all FROM network_settings WHERE scope = ?1",
+            params![scope],
+            |row| row.get(0),
+        )
+        .optional()?
+        .unwrap_or(false))
 }
 
 impl LedgerStore {
@@ -471,23 +487,63 @@ impl LedgerStore {
 
     /// Revoke a paired device. Its network access ends in the same step and
     /// does not come back when the device is paired again.
+    ///
+    /// Two computers can be paired both ways, and each pairing knows another key
+    /// of the same device. Only its card tells that they belong together. If the
+    /// revoked device has never shown one, it could be any of those that this
+    /// one merely controls. They all lose their access until the owner allows
+    /// them again.
     pub fn revoke_device(&mut self, device_id: &str) -> Result<bool, LedgerError> {
+        use NetworkAccess::{Allowed, Automatic, Revoked};
         let tx = self.conn.transaction()?;
         let affected = tx.execute(
             "UPDATE trusted_devices SET revoked = 1 WHERE device_id = ?1",
             params![device_id],
         )?;
-        let known: Vec<(String, String)> = tx
+        // The device may be so new that the network does not know it yet.
+        let services: Vec<(String, Option<String>, String)> = tx
             .prepare(
-                "SELECT k.scope, k.peer_id FROM network_keys k
-                 JOIN trusted_devices d ON d.pubkey_pem = k.public_key
-                     AND substr(d.device_id, 1, length(k.scope)) = k.scope
+                "SELECT DISTINCT n.scope, k.peer_id, d.platform FROM network_devices n
+                 JOIN trusted_devices d
+                     ON substr(d.device_id, 1, length(n.scope)) = n.scope
+                 LEFT JOIN network_keys k
+                     ON k.scope = n.scope AND k.public_key = d.pubkey_pem
                  WHERE d.device_id = ?1",
             )?
-            .query_map(params![device_id], |row| Ok((row.get(0)?, row.get(1)?)))?
+            .query_map(params![device_id], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+            })?
             .collect::<Result<_, _>>()?;
-        for (scope, peer_id) in known {
-            write_network_access(&tx, &scope, &peer_id, NetworkAccess::Revoked, None)?;
+        for (scope, revoked, platform) in services {
+            if let Some(peer_id) = &revoked {
+                write_network_access(&tx, &scope, peer_id, Revoked, None)?;
+            }
+            let devices = read_network_devices(&tx, &scope)?;
+            // Nobody controls a phone, and a card names all keys of a device.
+            let is_computer = matches!(
+                platform_from_str(&platform)?,
+                DevicePlatform::MacOs | DevicePlatform::Windows
+            );
+            let has_shown_its_card = devices
+                .iter()
+                .any(|device| Some(&device.peer_id) == revoked.as_ref() && device.keys.len() > 1);
+            if !is_computer || has_shown_its_card {
+                continue;
+            }
+            let controllers = controller_keys(&tx, &scope)?;
+            let automatic = allows_all(&tx, &scope)?;
+            for device in devices {
+                let open = device.access == Allowed || device.access == Automatic && automatic;
+                let is_controller = |key: &Vec<u8>| controllers.contains(&(key.clone(), true));
+                if open && !device.keys.iter().any(is_controller) {
+                    // Its fixed ports stay, in case it was another device.
+                    tx.execute(
+                        "UPDATE network_devices SET access = ?3, ports = NULL
+                         WHERE scope = ?1 AND peer_id = ?2",
+                        params![scope, device.peer_id, access_to_str(Revoked)],
+                    )?;
+                }
+            }
         }
         tx.commit()?;
         Ok(affected > 0)
@@ -495,15 +551,7 @@ impl LedgerStore {
 
     /// Whether the owner allows all paired devices, including future ones.
     pub fn network_allows_all(&self, scope: &str) -> Result<bool, LedgerError> {
-        Ok(self
-            .conn
-            .query_row(
-                "SELECT allow_all FROM network_settings WHERE scope = ?1",
-                params![scope],
-                |row| row.get(0),
-            )
-            .optional()?
-            .unwrap_or(false))
+        allows_all(&self.conn, scope)
     }
 
     pub fn set_network_allows_all(
@@ -595,7 +643,8 @@ impl LedgerStore {
     /// If the device was paired more than once, by different keys, its entries
     /// become one. A revocation wins over everything, and an explicit decision
     /// wins over the switch. A key that turns out to belong to a revoked
-    /// pairing counts as a revocation as well.
+    /// pairing counts as a revocation as well. A device that keeps showing new
+    /// keys is refused at some point.
     pub fn record_network_card(
         &mut self,
         scope: &str,
@@ -643,8 +692,15 @@ impl LedgerStore {
             )?;
             merged.keys.extend(other.keys);
         }
+        let new: Vec<&Vec<u8>> = keys
+            .iter()
+            .filter(|key| !merged.keys.contains(key))
+            .collect();
+        if !new.is_empty() && merged.keys.len() + new.len() > MAX_DEVICE_KEYS {
+            return Err(LedgerError::InvalidData("too many identity keys".into()));
+        }
         let controllers = controller_keys(&tx, scope)?;
-        for key in keys.iter().filter(|key| !merged.keys.contains(key)) {
+        for key in new {
             if controllers.contains(&(key.clone(), false)) {
                 merged.access = Revoked;
             }
@@ -1452,6 +1508,97 @@ mod tests {
     }
 
     #[test]
+    fn revoking_a_computer_that_never_showed_its_card_closes_all_it_could_be() {
+        use NetworkAccess::{Allowed, Automatic, Revoked};
+        let mut store = LedgerStore::open_in_memory().unwrap();
+        for (id, key) in [
+            ("mac", b"ctrl" as &[u8]),
+            ("shown", b"shown"),
+            ("own", b"own"),
+        ] {
+            paired(&mut store, "a:", id, key);
+        }
+        store
+            .upsert_trusted_device(&TrustedDeviceRecord {
+                device_id: "a:phone".into(),
+                name: "iPhone".into(),
+                platform: DevicePlatform::Ios,
+                pubkey_pem: b"phone".to_vec(),
+                created_at: 1,
+                last_seen_at: 1,
+                revoked: false,
+            })
+            .unwrap();
+        // This computer may control all three, and one of them has said that it
+        // is also the one that may control this computer.
+        let hosts: [&[u8]; 3] = [b"host", b"other", b"studio"];
+        access(&mut store, &hosts);
+        card(&mut store, &[b"studio", b"shown"], "Studio");
+        decide(&mut store, b"host", Allowed, Some(&[22]));
+        let fixed = forward(42001, b"host", 445);
+        store.add_network_forward("a:", &fixed).unwrap();
+        store.set_network_allows_all("a:", true).unwrap();
+        let mut expected = [
+            entry("host", Allowed),
+            entry("other", Automatic),
+            entry("studio+shown", Automatic),
+            entry("ctrl", Automatic),
+            entry("own", Automatic),
+            entry("phone", Automatic),
+        ];
+        assert_eq!(access(&mut store, &hosts), expected);
+
+        // Nobody else can be a phone, or a device that has shown its card.
+        for (id, index) in [("a:phone", 5), ("a:shown", 2)] {
+            store.revoke_device(id).unwrap();
+            expected[index].1 = Revoked;
+            assert_eq!(access(&mut store, &hosts), expected);
+        }
+        // This one could be either of the two that only this computer controls.
+        store.revoke_device("a:mac").unwrap();
+        for index in [0, 1, 3] {
+            expected[index].1 = Revoked;
+        }
+        assert_eq!(access(&mut store, &hosts), expected);
+        // If it was none of them, allowing them again restores everything.
+        assert_eq!(store.list_network_forwards("a:").unwrap(), [fixed]);
+
+        // What was not open at that moment is a later decision.
+        store.set_network_allows_all("a:", false).unwrap();
+        access(&mut store, &[b"host", b"later"]);
+        store.revoke_device("a:own").unwrap();
+        let later = access(&mut store, &[b"host", b"later"]);
+        assert!(later.contains(&entry("later", Automatic)));
+
+        // It makes no difference whether anybody has looked at the network
+        // between the pairing and its end.
+        store.set_network_allows_all("a:", true).unwrap();
+        paired(&mut store, "a:", "quick", b"quick");
+        store.revoke_device("a:quick").unwrap();
+        let after = access(&mut store, &[b"host", b"later"]);
+        assert!(after.contains(&entry("later", Revoked)));
+        assert!(after.contains(&entry("quick", Revoked)));
+    }
+
+    #[test]
+    fn a_device_cannot_fill_the_ledger_with_keys() {
+        let mut store = LedgerStore::open_in_memory().unwrap();
+        access(&mut store, &[b"host"]);
+        let accepted = (0..=255)
+            .filter(|key| {
+                let keys = [b"host".to_vec(), vec![*key]];
+                store.record_network_card("a:", &keys, "Studio").is_ok()
+            })
+            .count();
+        assert_eq!(accepted, MAX_DEVICE_KEYS - 1);
+        let devices = store
+            .sync_network_devices("a:", &[b"host".to_vec()])
+            .unwrap();
+        assert_eq!(devices.len(), 1);
+        assert_eq!(devices[0].keys.len(), MAX_DEVICE_KEYS);
+    }
+
+    #[test]
     fn a_card_that_shows_a_revoked_key_ends_access() {
         use NetworkAccess::{Allowed, Revoked};
         let mut store = LedgerStore::open_in_memory().unwrap();
@@ -1459,8 +1606,8 @@ mod tests {
         paired(&mut store, "a:", "mac", b"ctrl");
         paired(&mut store, "b:", "mac", b"ctrl");
         access(&mut store, &[b"host"]);
-        decide(&mut store, b"host", Allowed, None);
         store.revoke_device("a:mac").unwrap();
+        decide(&mut store, b"host", Allowed, None);
         card(&mut store, &[b"host", b"ctrl"], "Studio");
         assert_eq!(
             access(&mut store, &[b"host"]),

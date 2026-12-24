@@ -8,6 +8,7 @@
 //! All messages travel inside the encrypted tunnel. The service therefore never
 //! learns which addresses the devices tell each other.
 
+use std::collections::HashSet;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::time::{Duration, Instant};
 
@@ -31,7 +32,8 @@ const MAX_PAIRS: usize = 32;
 /// Unanswered pings expire after [`UNANSWERED`], so this also limits how many
 /// a peer can provoke per second.
 const MAX_PINGS: usize = 4 * MAX_PAIRS;
-/// A peer can ask for a round of probes, but not for a flood of them.
+/// A peer can ask for a round of probes or make this side start over, but not
+/// more often than this.
 const PUNCH_PAUSE: Duration = Duration::from_millis(250);
 
 /// How a datagram travels between two devices.
@@ -172,6 +174,7 @@ pub(crate) struct Link {
     remotes: Vec<SocketAddr>,
     round: usize,
     next_round: Option<Instant>,
+    last_round: Option<Instant>,
     /// When to probe all pairs next.
     next_punch: Option<Instant>,
     last_punch: Option<Instant>,
@@ -197,6 +200,7 @@ impl Link {
             remotes: Vec::new(),
             round: 0,
             next_round: Some(now),
+            last_round: None,
             next_punch: None,
             last_punch: None,
             next_pair: 0,
@@ -225,7 +229,7 @@ impl Link {
     /// meet.
     fn search(&mut self, now: Instant) {
         self.round = 0;
-        self.next_round = Some(now);
+        self.next_round = Some(not_before(self.last_round, now));
         self.next_pair = 0;
     }
 
@@ -295,7 +299,8 @@ impl Link {
                 mut addresses,
             } => {
                 out.push((route, Message::Pong { token }));
-                addresses.retain(|address| plausible(*address));
+                let mut seen = HashSet::new();
+                addresses.retain(|address| plausible(*address) && seen.insert(*address));
                 let direct = self.has_direct();
                 if self.remotes != addresses {
                     self.remotes = addresses;
@@ -313,7 +318,7 @@ impl Link {
                 // The peer got through on this pair, so its router is open now.
                 // An earlier ping may have arrived too early and been dropped.
                 if !direct && route.is_direct() {
-                    self.ping(now, route, false, local, out);
+                    self.probe(now, route, local, out);
                 }
             }
             Message::Pong { token } => {
@@ -358,6 +363,7 @@ impl Link {
         if self.next_round.is_some_and(|at| at <= now) {
             let pause = ROUNDS_MS[self.round.min(ROUNDS_MS.len() - 1)];
             self.round += 1;
+            self.last_round = Some(now);
             self.next_round = Some(now + Duration::from_millis(pause));
             if self.relayed {
                 self.ping(now, Route::Relay, true, local, out);
@@ -411,9 +417,6 @@ impl Link {
         local: &LocalAddresses,
         out: &mut Outbox,
     ) {
-        if self.pings.len() >= MAX_PINGS && route != self.route {
-            return;
-        }
         let token = self.next_token;
         self.next_token += 1;
         self.pings.push(Ping {
@@ -436,11 +439,18 @@ impl Link {
         ));
     }
 
+    /// Find out whether a pair of sockets works. A peer can provoke this, so
+    /// there is a limit, even for the pair in use.
+    fn probe(&mut self, now: Instant, route: Route, local: &LocalAddresses, out: &mut Outbox) {
+        if self.pings.len() < MAX_PINGS {
+            self.ping(now, route, false, local, out);
+        }
+    }
+
     /// Probe as soon as the pause since the last time is over. Skipping the
     /// probes instead would lose the ones for an address that just arrived.
     fn want_punch(&mut self, now: Instant) {
-        let earliest = self.last_punch.map_or(now, |last| last + PUNCH_PAUSE);
-        self.next_punch = Some(earliest.max(now));
+        self.next_punch = Some(not_before(self.last_punch, now));
     }
 
     /// Probe pairs of sockets that could reach each other.
@@ -466,9 +476,14 @@ impl Link {
         for _ in 0..pairs.len().min(MAX_PAIRS) {
             let route = pairs[self.next_pair % pairs.len()];
             self.next_pair = (self.next_pair + 1) % pairs.len();
-            self.ping(now, route, false, local, out);
+            self.probe(now, route, local, out);
         }
     }
+}
+
+/// Now, unless the last time was less than a pause ago.
+fn not_before(last: Option<Instant>, now: Instant) -> Instant {
+    last.map_or(now, |last| now.max(last + PUNCH_PAUSE))
 }
 
 /// Reject addresses that can never be one device's UDP socket. A peer must not
@@ -598,6 +613,81 @@ mod tests {
         }
         provoked.retain(|(_, message)| matches!(message, Message::Ping { .. }));
         assert!(provoked.len() <= MAX_PINGS);
+    }
+
+    #[test]
+    fn a_peer_cannot_provoke_a_flood_on_the_path_in_use_either() {
+        let start = Instant::now();
+        let local = LocalAddresses {
+            sockets: vec![addr("198.51.100.1:4000")],
+            announced: vec![],
+        };
+        let peer = addr("192.0.2.1:5000");
+        let direct = Route::Direct {
+            local: local.sockets[0],
+            remote: peer,
+        };
+        let ping = |search, addresses| Message::Ping {
+            token: 0,
+            search,
+            addresses,
+        };
+        let pings = |out: &Outbox| {
+            let is_ping = |(_, message): &&_| matches!(message, Message::Ping { .. });
+            out.iter().filter(is_ping).count()
+        };
+        // The peer names the address in use many times.
+        let mut link = Link::new(start);
+        let mut out = Vec::new();
+        let many = ping(true, vec![peer; MAX_ADDRESSES]);
+        link.on_message(start, Route::Relay, many, &local, &mut out);
+        link.poll(start, &local, &mut out);
+        let to_peer = out.iter().filter(|(route, _)| *route == direct).count();
+        assert_eq!(to_peer, 1, "once is enough");
+        let token = out.iter().find_map(|(route, message)| match message {
+            Message::Ping { token, .. } if *route == direct => Some(*token),
+            _ => None,
+        });
+        let pong = Message::Pong {
+            token: token.unwrap(),
+        };
+        link.on_message(start, direct, pong, &local, &mut out);
+        assert_eq!(link.online().unwrap().0, direct);
+
+        // Without the service, a direct path stays selected when it is lost.
+        link.set_relayed(start, false);
+        let lost = start + 10 * UNANSWERED;
+        for second in 0..50 {
+            link.poll(start + second * PING_RETRY, &local, &mut out);
+        }
+        assert_eq!((link.route(), link.online()), (direct, None));
+        out.clear();
+        for _ in 0..1_000 {
+            link.on_message(lost, direct, ping(false, vec![]), &local, &mut out);
+        }
+        assert!(pings(&out) <= MAX_PINGS, "{}", pings(&out));
+
+        // New addresses start a new search, but not one after the other.
+        let mut link = Link::new(start);
+        out.clear();
+        for port in 1..=1_000 {
+            let addresses = vec![SocketAddr::new(peer.ip(), port)];
+            link.on_message(
+                start,
+                Route::Relay,
+                ping(false, addresses),
+                &local,
+                &mut out,
+            );
+            link.poll(start, &local, &mut out);
+        }
+        assert!(pings(&out) <= 3, "{}", pings(&out));
+        link.poll(start + PUNCH_PAUSE, &local, &mut out);
+        let latest = Route::Direct {
+            local: local.sockets[0],
+            remote: SocketAddr::new(peer.ip(), 1_000),
+        };
+        assert!(out.iter().any(|(route, _)| *route == latest));
     }
 
     #[test]

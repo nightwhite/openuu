@@ -811,6 +811,12 @@ impl Shared {
             let Some(card) = known.or_else(|| card.verify().ok()) else {
                 continue;
             };
+            // Every computer has one key for controlling and one for being
+            // controlled. A card that hides one could belong to a device whose
+            // pairing by the other key was revoked.
+            if card.keys().len() < 2 {
+                continue;
+            }
             let shown: Vec<&Device> = state.devices.iter().filter(|d| d.shows(&card)).collect();
             let recorded = match shown[..] {
                 [] => continue,
@@ -898,7 +904,11 @@ impl Shared {
         }
         let mut state = self.current();
         let scope = state.scope()?;
-        if !state.device(peer_id)?.allowed {
+        let device = state.device(peer_id)?;
+        if !device.supported {
+            return Err(NetworkError::UnsupportedDevice);
+        }
+        if !device.allowed {
             return Err(NetworkError::NotAllowed);
         }
         let existing = state.forwards.values().map(|forward| &forward.record);

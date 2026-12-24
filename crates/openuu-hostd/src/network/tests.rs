@@ -274,6 +274,10 @@ async fn commands_say_why_they_fail() {
         Err(NetworkError::UnsupportedDevice)
     );
     assert_eq!(
+        network.add_forward(&phone, 22, None),
+        Err(NetworkError::UnsupportedDevice)
+    );
+    assert_eq!(
         network.allow(&mac, Some(vec![0])),
         Err(NetworkError::InvalidPort)
     );
@@ -381,17 +385,55 @@ async fn a_revoked_key_on_the_card_keeps_the_device_out() {
     let other = Other::new(10);
     desk.pair_controller(&other, DevicePlatform::MacOs);
     let id = desk.pair_host(&other);
-    desk.network.set_auto(true).unwrap();
     let revoked = desk.controller_id(&other);
     desk.ledger.lock().unwrap().revoke_device(&revoked).unwrap();
-    desk.network.refresh();
     // Nobody knows yet that both pairings belong to the same device.
+    desk.network.set_auto(true).unwrap();
     assert!(desk.peer(&id).allowed);
 
     let shared = &desk.network.shared;
     shared.introduce(&[other.card()]);
     assert!(shared.state().peers.is_empty());
     assert_eq!(desk.allowed(), [false]);
+}
+
+#[tokio::test]
+async fn hiding_a_key_does_not_help_a_revoked_device() {
+    let desk = Desk::new();
+    let other = Other::new(10);
+    let controller = desk.pair_controller(&other, DevicePlatform::MacOs);
+    let host = desk.pair_host(&other);
+    let bystander = desk.pair_host(&Other::new(11));
+    desk.network.set_auto(true).unwrap();
+    let shared = &desk.network.shared;
+
+    // Every computer has two keys. A card with one of them hides the other.
+    let sign = |message: &[u8]| other.host.sign_raw(message);
+    let key = other.host.public_key_bytes().to_vec();
+    let half = DeviceCard::issue("Studio", DevicePlatform::MacOs, [10; 32], &[(key, &sign)]);
+    shared.introduce(&[half]);
+    assert!(shared.state().peers.is_empty());
+    assert_eq!(desk.peer(&host).state, PeerState::Waiting);
+
+    // It can still show a key that nobody has ever seen.
+    let disguised = Other {
+        controller: MasterIdentity::from_seed([99; 32]),
+        ..Other::new(10)
+    };
+    shared.introduce(&[disguised.card()]);
+    assert_eq!(desk.peer(&host).state, PeerState::Connecting);
+    assert_eq!(desk.peer(&controller).state, PeerState::Waiting);
+    let id = desk.controller_id(&other);
+    desk.ledger.lock().unwrap().revoke_device(&id).unwrap();
+    desk.network.refresh();
+    assert!(shared.state().peers.is_empty());
+    shared.introduce(&[disguised.card()]);
+    assert!(shared.state().peers.is_empty());
+    assert_eq!(desk.allowed(), [false, false]);
+
+    // The owner brings back the one that was a different device after all.
+    desk.network.allow(&bystander, None).unwrap();
+    assert!(desk.peer(&bystander).allowed && !desk.peer(&host).allowed);
 }
 
 #[tokio::test]

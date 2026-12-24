@@ -20,17 +20,18 @@
 //!    broke on the first rekey).
 //! 2. **Inbound handshake initiations carry no usable index** (the initiator
 //!    cannot know the responder's). `hi24_of_datagram` returns `None` for
-//!    them; the node falls back to a trial decrypt per peer — bounded by peer
-//!    count, fine at personal-mesh scale, and only ever exercised for
-//!    initiations.
+//!    them. The node checks their first MAC and decrypts the sender's key
+//!    once, so a stranger's datagram costs the same with any number of peers.
 //! 3. **Timed events.** `update_timers` surfaces rekey and keepalive
 //!    datagrams. Callers must send them through the *same* relay-framing egress
 //!    path as everything else (meshnet lesson #3 — bare timer packets poisoned
 //!    relay endpoint state).
 
+use boringtun::noise::rate_limiter::RateLimiter;
 use boringtun::noise::{Packet, Tunn, TunnResult};
 use boringtun::x25519::{PublicKey, StaticSecret};
 use std::net::IpAddr;
+use std::sync::Arc;
 
 /// Owned output produced by one session operation.
 #[derive(Debug)]
@@ -85,7 +86,17 @@ impl PeerSession {
         if !secret.diffie_hellman(&public).was_contributory() {
             return Err(SessionError::InvalidPublicKey);
         }
-        let tunn = Tunn::new(secret, public, None, Some(keepalive_secs), hi24, None);
+        // The node limits handshakes before they get here. A second limit would
+        // ask for a cookie of its own, and a handshake can only carry one.
+        let unlimited = Arc::new(RateLimiter::new(&PublicKey::from(&secret), u64::MAX));
+        let tunn = Tunn::new(
+            secret,
+            public,
+            None,
+            Some(keepalive_secs),
+            hi24,
+            Some(unlimited),
+        );
         Ok(Self {
             tunn,
             hi24,
@@ -223,8 +234,7 @@ pub struct SessionStats {
 /// the high 24 bits of its receiver index for response/data/cookie packets.
 ///
 /// Handshake *initiations* return `None` — the initiator cannot know the
-/// responder's index, so the receiver must trial-decrypt per peer (the
-/// caller's responsibility; only initiations ever need it).
+/// responder's index. The node finds their peer by the key they name.
 pub fn hi24_of_datagram(datagram: &[u8]) -> Option<u32> {
     let packet = Tunn::parse_incoming_packet(datagram).ok()?;
     let idx = match packet {
@@ -234,14 +244,6 @@ pub fn hi24_of_datagram(datagram: &[u8]) -> Option<u32> {
         Packet::PacketData(p) => p.receiver_idx,
     };
     Some(idx >> 8)
-}
-
-/// True if the datagram parses as a WireGuard handshake initiation.
-pub fn is_handshake_initiation(datagram: &[u8]) -> bool {
-    matches!(
-        Tunn::parse_incoming_packet(datagram),
-        Ok(Packet::HandshakeInit(_))
-    )
 }
 
 #[cfg(test)]
@@ -273,7 +275,6 @@ mod tests {
         };
         // initiation carries no usable receiver index
         assert_eq!(hi24_of_datagram(&init), None);
-        assert!(is_handshake_initiation(&init));
         let resp = match b.decrypt_datagram(src_a, &init) {
             SessionOutput::Send(d) => d,
             other => panic!("expected response, got {other:?}"),
