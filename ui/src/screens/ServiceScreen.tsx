@@ -2,7 +2,7 @@ import { computed, signal, Text, View } from "nsh";
 import { openuuBridge, type PairedHost, type PairedHostStatus, type ServiceSettings } from "../state/bridge";
 import { initialFormFactor } from "../state/sessionStore";
 import type { PairOutcome } from "../state/service";
-import { createHomeService, type HomeView } from "../state/homeService";
+import { applyHomeServerSaved, createHomeService, type HomeView } from "../state/homeService";
 import { loadHomeSettings, sameMacTargets, watchMacStatus, watchSharingSettings } from "../state/homePolling";
 import { pairMacWithCode, reconnectPairedMac, type HomeActionContext } from "../state/homeActions";
 import { HomeContent, codeEntryElement } from "../components/home/HomeContent";
@@ -24,10 +24,10 @@ export function ServiceScreen(props: { onMore: () => void }) {
     service: hs.service, status, view, error,
     isDisposed: hs.isDisposed,
   };
-  const go = (next: HomeView) => { error.set(""); view.set(next); };
+  const go = (next: HomeView) => { if (!hs.isDisposed()) { error.set(""); view.set(next); } };
   const reconnect = (target: PairedHost) => reconnectPairedMac(actx, target);
   const pair = (code: string): Promise<PairOutcome | null> => pairMacWithCode(actx, code);
-  const onSaved = (next: ServiceSettings) => { hs.service.apply(next); if (view() === "server") go("home"); };
+  const onSaved = (next: ServiceSettings) => applyHomeServerSaved(hs, next, () => view() === "server", () => go("home"));
 
   watchMacStatus(hs, macs, setup, status);
   watchSharingSettings(hs, setup);

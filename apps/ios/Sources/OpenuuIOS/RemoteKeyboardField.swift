@@ -23,7 +23,7 @@ final class RemoteKeyboardField: UITextField, UITextFieldDelegate {
     var onEnd: (() -> Void)?
     private var accepting = false
     private var repeating: Task<Void, Error>?
-    private var repeatingHID: Int?
+    private var repeatLedger = HardwareRepeatLedger()
     private var place: (x: NSLayoutConstraint, y: NSLayoutConstraint)?
     /// What a Mac needs and the keyboard on screen does not have. A real keyboard does.
     private lazy var keys: UIView = makeKeys()
@@ -170,7 +170,7 @@ final class RemoteKeyboardField: UITextField, UITextFieldDelegate {
     }
 
     override func pressesEnded(_ presses: Set<UIPress>, with event: UIPressesEvent?) {
-        if let hid = repeatingHID, presses.contains(where: { $0.key.map { $0.keyCode.rawValue == hid } ?? false }) { release() }
+        if repeatLedger.ended(hids: presses.compactMap { $0.key?.keyCode.rawValue }) { release() }
         super.pressesEnded(presses, with: event)
     }
 
@@ -184,7 +184,7 @@ final class RemoteKeyboardField: UITextField, UITextFieldDelegate {
         release()
         onKey?(code, UInt64(flags.rawValue))
         guard MacHardwareKeys.shouldRepeat(code: code, modifiers: hardwareModifierBits(flags)) else { return }
-        repeatingHID = hid
+        repeatLedger.began(hid: hid)
         repeating = Task { [weak self] in
             try await Task.sleep(nanoseconds: 400_000_000)
             // Let go just as the wait ends, it is not cancelled any more.
@@ -196,9 +196,9 @@ final class RemoteKeyboardField: UITextField, UITextFieldDelegate {
     }
 
     private func release() {
+        repeatLedger.stop()
         repeating?.cancel()
         repeating = nil
-        repeatingHID = nil
     }
 
     private func makeKeys() -> UIView {

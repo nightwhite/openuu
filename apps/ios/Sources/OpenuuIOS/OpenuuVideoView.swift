@@ -264,10 +264,7 @@ private final class MouseButtonRecognizer: UIGestureRecognizer {
     override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent) {
         let at = location(in: view)
         for touch in touches {
-            let id = ObjectIdentifier(touch)
-            let right = ledger.right(for: id) ?? isRight(event)
-            ledger.up(id)
-            onButton?(at, right, false)
+            if let right = ledger.release(ObjectIdentifier(touch)) { onButton?(at, right, false) }
         }
         state = ledger.isEmpty ? .ended : .changed
     }
@@ -283,9 +280,8 @@ private final class MouseButtonRecognizer: UIGestureRecognizer {
     }
 
     private func releaseAll() {
-        guard !ledger.isEmpty else { return }
-        let rights = ledger.activeRights
-        ledger.removeAll()
+        let rights = ledger.drainUps()
+        guard !rights.isEmpty else { return }
         let at = location(in: view)
         for right in rights { onButton?(at, right, false) }
     }

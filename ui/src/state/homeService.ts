@@ -42,3 +42,10 @@ export function createHomeService(mac: boolean): HomeService {
     isDisposed: () => state.disposed,
   };
 }
+
+/** Applies a finished server save only while the home screen that started it is still mounted. */
+export function applyHomeServerSaved(hs: HomeService, next: ServiceSettings, onServer: () => boolean, goHome: () => void): void {
+  if (hs.isDisposed()) return;
+  hs.service.apply(next);
+  if (onServer()) goHome();
+}

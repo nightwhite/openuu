@@ -1,4 +1,6 @@
+import { signal } from "nsh";
 import { expect, open, test } from "nsh/test";
+import { applyHomeServerSaved, type HomeService } from "../src/state/homeService";
 
 const signedOut = { signedIn: false, state: null };
 const unconfigured = { serverUrl: "", configured: false, hosts: [], sharing: false, online: false };
@@ -989,4 +991,41 @@ test("a failed device reload after removing a device never keeps stale removable
   expect(app.shows("家里的 iPad")).toBe(false);
   expect(app.shows("另一台 iPad")).toBe(false);
   expect(app.shows("label:移除 另一台 iPad")).toBe(false);
+});
+
+test("a server save finishing after ServiceScreen unmounts touches none of its local signals", async () => {
+  await open("../App.tsx", {
+    platform: "macos", width: 900, height: 680,
+    modules: { "openuu/native": {
+      "RemoteApplication.currentTarget": null,
+      "OpenuuAccount.loadLocalState": JSON.stringify(signedOut),
+      "OpenuuAuth.serviceSettings": () => JSON.stringify(unconfigured),
+    } },
+  });
+  let disposed = false;
+  let applies = 0, serverReads = 0, homeGos = 0;
+  const hs: HomeService = {
+    isDisposed: () => disposed,
+    lastUpdate: () => 0,
+    service: {
+      mac: false,
+      settings: signal(unconfigured),
+      pending: signal(""),
+      apply: () => { applies += 1; },
+      run: async () => {},
+    },
+  };
+  const onServer = () => { serverReads += 1; return true; };
+  const goHome = () => { homeGos += 1; };
+  disposed = true;
+  applyHomeServerSaved(hs, configured, onServer, goHome);
+  expect({ applies, serverReads, homeGos }).toEqual({ applies: 0, serverReads: 0, homeGos: 0 });
+
+  disposed = false;
+  applyHomeServerSaved(hs, configured, onServer, goHome);
+  expect({ applies, serverReads, homeGos }).toEqual({ applies: 1, serverReads: 1, homeGos: 1 });
+
+  applyHomeServerSaved(hs, configured, () => false, goHome);
+  expect(applies).toBe(2);
+  expect(homeGos).toBe(1);
 });

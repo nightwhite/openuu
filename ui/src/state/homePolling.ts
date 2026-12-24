@@ -12,7 +12,10 @@ export function sameMacTargets(a: PairedHost[], b: PairedHost[]): boolean {
 }
 
 export function loadHomeSettings(hs: HomeService, fail: () => void, done: () => void): void {
-  void openuuBridge.serviceSettings().then(hs.service.apply).catch(fail).finally(done);
+  void openuuBridge.serviceSettings()
+    .then((next) => { if (!hs.isDisposed()) hs.service.apply(next); })
+    .catch(() => { if (!hs.isDisposed()) fail(); })
+    .finally(() => { if (!hs.isDisposed()) done(); });
 }
 
 interface StatusRun {

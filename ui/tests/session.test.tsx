@@ -17,7 +17,7 @@ type App = Awaited<ReturnType<typeof open>>;
 type Finger = { type: "down" | "move" | "up" | "pause"; target?: string; position?: { x: number; y: number }; duration?: number };
 
 /** From the home screen into a session with the paired Mac, as a person does: one tap. */
-async function connect(platform: keyof typeof devices, options: { prefs?: unknown; clipboard?: string; ready?: boolean; pair?: () => unknown } = {}) {
+async function connect(platform: keyof typeof devices, options: { prefs?: unknown; clipboard?: string; ready?: boolean; pair?: () => unknown; sendControl?: (data: any) => unknown } = {}) {
   const { width, height, scale, safeArea } = devices[platform];
   const sent: any[] = [];
   const sessions: any[] = [];
@@ -31,7 +31,7 @@ async function connect(platform: keyof typeof devices, options: { prefs?: unknow
         "openuu.serviceSettings": settings,
         "openuu.pairedHostStatus": "online",
         "openuu.attachSession": (data: any) => { sessions.push(data); return { ok: true }; },
-        "openuu.sendControl": (data: any) => { sent.push(data); return { ok: true }; },
+        "openuu.sendControl": options.sendControl ?? ((data: any) => { sent.push(data); return { ok: true }; }),
         "openuu.sendPointer": (data: any) => { sent.push(data); return { ok: true }; },
         "openuu.focusIme": (data: any) => { sent.push({ type: "keyboard", on: data.focused }); return { focused: data.focused }; },
         "openuu.placeIme": (data: any) => { sent.push({ type: "place", ...data }); },
@@ -593,4 +593,47 @@ test("overlapping left and right mouse buttons each release cleanly in any order
   await app.host.send("pictureMouse", { x: 400, y: 400, button: "left", down: false });
   await app.host.send("pictureMouse", { x: 400, y: 400, button: "right", down: false });
   expect(buttons(sent)).toEqual(["left down", "right down", "left up", "right up"]);
+});
+
+test("a clipboard send that the wire rejects says it did not arrive", async () => {
+  const { app } = await connect("ipad_os", {
+    clipboard: "一段文字",
+    sendControl: (data: any) => {
+      if (data.type === "clipboard_text") throw new Error("peer closed");
+      return { ok: true };
+    },
+  });
+  await app.press("role:button[更多]");
+  await app.press("label:把剪贴板发给对方");
+  await app.waitFor("没能发到对方的剪贴板，请确认连接正常后再试");
+  expect(app.shows("已发到对方的剪贴板，在那边粘贴就行")).toBe(false);
+});
+
+test("a clipboard send finishing after the session changed never says it arrived", async () => {
+  let current: App;
+  let switched = false;
+  const { app, sessions } = await connect("ipad_os", {
+    clipboard: "一段文字",
+    sendControl: async (data: any) => {
+      if (data.type !== "clipboard_text" || switched) return { ok: true };
+      switched = true;
+      await current.press(leave);
+      await current.waitFor(mac.hostName);
+      await current.press(mac.hostName);
+      await current.waitFor(leave);
+      await current.host.send("sessionStatus", { phase: "connected", path: "direct", rttMs: 8, fps: 60 });
+      await current.host.send("windows", [editor, { ...editor, is_on_virtual_display: true }]);
+      const room = current.layout(picture)!;
+      await current.host.send("videoSize", { streamId: sessions.at(-1).streamId, width: room.width * 2, height: room.height * 2 });
+      await current.host.send("windows", [{ ...editor, is_on_virtual_display: true }]);
+      await current.waitFor("可以操作");
+      return { ok: true };
+    },
+  });
+  current = app;
+  await app.press("role:button[更多]");
+  await app.press("label:把剪贴板发给对方");
+  await app.waitFor("没能发到对方的剪贴板，请确认连接正常后再试");
+  expect(app.shows("已发到对方的剪贴板，在那边粘贴就行")).toBe(false);
+  expect(sessions.length).toBe(2);
 });

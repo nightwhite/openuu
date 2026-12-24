@@ -611,7 +611,6 @@ public struct ButtonPressLedger<Key: Hashable> {
     private var rights: [Key: Bool] = [:]
     public init() {}
     public var isEmpty: Bool { rights.isEmpty }
-    public var activeRights: [Bool] { Array(rights.values) }
     public func right(for key: Key) -> Bool? { rights[key] }
 
     @discardableResult
@@ -621,13 +620,41 @@ public struct ButtonPressLedger<Key: Hashable> {
         return wasEmpty
     }
 
-    @discardableResult
-    public mutating func up(_ key: Key) -> Bool {
+    public mutating func release(_ key: Key) -> Bool? {
         rights.removeValue(forKey: key)
-        return rights.isEmpty
     }
 
-    public mutating func removeAll() {
+    public mutating func drainUps() -> [Bool] {
+        let all = Array(rights.values)
         rights.removeAll()
+        return all
+    }
+}
+
+/// Tracks which hardware key is auto-repeating so ending another key never stops its repeat.
+public struct HardwareRepeatLedger {
+    public private(set) var repeatingHID: Int?
+    public init() {}
+
+    public mutating func began(hid: Int) {
+        repeatingHID = hid
+    }
+
+    public mutating func stop() {
+        repeatingHID = nil
+    }
+
+    @discardableResult
+    public mutating func ended<S: Sequence>(hids: S) -> Bool where S.Element == Int {
+        guard let active = repeatingHID, hids.contains(active) else { return false }
+        repeatingHID = nil
+        return true
+    }
+
+    @discardableResult
+    public mutating func cancelled() -> Bool {
+        guard repeatingHID != nil else { return false }
+        repeatingHID = nil
+        return true
     }
 }
