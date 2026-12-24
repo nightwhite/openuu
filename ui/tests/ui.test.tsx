@@ -22,7 +22,7 @@ test("app catalog batches aggregate, launch resolves by pid, and drawer closes o
   });
 
   await app.press("窗口");
-  await app.waitFor("启动应用");
+  await app.waitFor("打开应用");
   const requestAppsCall = sentControls.find((c) => c && c.type === "request_apps");
   expect(Boolean(requestAppsCall)).toBe(true);
 
@@ -132,7 +132,7 @@ test("app catalog batches aggregate, launch resolves by pid, and drawer closes o
   );
   expect(switchCalls.length >= 1).toBe(true);
   expect(switchCalls[0].font_delta).toBe(2);
-  expect(app.shows("切换窗口")).toBe(true);
+  expect(app.shows("打开应用")).toBe(true);
 
   // Confirmation arrives: the window is now on the virtual display.
   await app.host.send("remoteControl", {
@@ -148,7 +148,7 @@ test("app catalog batches aggregate, launch resolves by pid, and drawer closes o
     ],
   });
   await new Promise((r) => setTimeout(r, 700));
-  expect(app.shows("切换窗口")).toBe(false);
+  expect(app.shows("打开应用")).toBe(false);
   // switch_window must not be sent repeatedly after success.
   const switchCallsAfter = sentControls.filter(
     (c) => c && c.type === "switch_window" && c.window_id === 909,
@@ -169,7 +169,7 @@ test("a launched app with several windows requires an explicit window choice", a
   });
 
   await app.press("窗口");
-  await app.waitFor("启动应用");
+  await app.waitFor("打开应用");
   const request = sent.find((message) => message?.type === "request_apps");
   await app.host.send("remoteControl", {
     type: "app_list",
@@ -198,14 +198,14 @@ test("a launched app with several windows requires an explicit window choice", a
   expect(sent.some((message) => message?.type === "switch_window")).toBe(false);
 
   await app.press("文稿 B");
-  await app.waitFor("正在切换…");
+  await app.waitFor("正在打开…");
   expect(sent.filter((message) => message?.type === "switch_window").map((message) => message.window_id)).toEqual([12]);
   await app.host.send("remoteControl", {
     type: "window_list",
     windows: [windows[0], { ...windows[1], is_on_virtual_display: true }],
   });
-  await app.wait(30);
-  expect(app.shows("切换窗口")).toBe(false);
+  await app.wait(500);
+  expect(app.shows("打开应用")).toBe(false);
 });
 
 test("launch error surfaces user-readable message and ignores unrelated device replies", async () => {
@@ -230,7 +230,7 @@ test("launch error surfaces user-readable message and ignores unrelated device r
   });
 
   await app.press("窗口");
-  await app.waitFor("启动应用");
+  await app.waitFor("打开应用");
   const requestAppsCall = sentControls.find((c) => c && c.type === "request_apps");
   await app.host.send("remoteControl", {
     type: "app_list",
@@ -265,7 +265,7 @@ test("launch error surfaces user-readable message and ignores unrelated device r
     error: "应用已损坏",
   });
   await app.waitFor("启动失败：应用已损坏");
-  expect(app.shows("切换窗口")).toBe(true);
+  expect(app.shows("打开应用")).toBe(true);
 
   // After the error the flow is finished: late window_list updates must not
   // resurrect a switch, and tapping again issues a fresh launch request.
@@ -334,14 +334,14 @@ test("manual window switch closes the drawer only after a confirming window_list
     },
   ]);
   await app.press("窗口");
-  await app.waitFor("切回 Mac 物理屏");
+  await app.waitFor("整个桌面");
 
   // Tapping a window sends switch_window but must NOT close the drawer:
   // switch_window has no receipt, only a later window_list confirms.
   await app.press("Safari");
-  await app.waitFor("正在切换…");
+  await app.waitFor("正在打开…");
   expect(sentControls.some((c) => c && c.type === "switch_window" && c.window_id === 101)).toBe(true);
-  expect(app.shows("切换窗口")).toBe(true);
+  expect(app.shows("打开应用")).toBe(true);
 
   // A list without confirmation (same content) keeps the drawer open and
   // must not trigger a duplicate switch.
@@ -355,7 +355,7 @@ test("manual window switch closes the drawer only after a confirming window_list
     },
   ]);
   await new Promise((r) => setTimeout(r, 700));
-  expect(app.shows("切换窗口")).toBe(true);
+  expect(app.shows("打开应用")).toBe(true);
   expect(sentControls.filter((c) => c && c.type === "switch_window").length).toBe(1);
 
   // The confirming list arrives: drawer closes, still exactly one switch.
@@ -369,7 +369,7 @@ test("manual window switch closes the drawer only after a confirming window_list
     },
   ]);
   await new Promise((r) => setTimeout(r, 700));
-  expect(app.shows("切换窗口")).toBe(false);
+  expect(app.shows("打开应用")).toBe(false);
   expect(sentControls.filter((c) => c && c.type === "switch_window").length).toBe(1);
 });
 
@@ -395,7 +395,7 @@ test("launch uses only window lists newer than the receipt and keeps only the ne
   });
 
   await app.press("窗口");
-  await app.waitFor("启动应用");
+  await app.waitFor("打开应用");
   const requestAppsCall = sentControls.find((c) => c && c.type === "request_apps");
   await app.host.send("remoteControl", {
     type: "app_list",
@@ -464,7 +464,7 @@ test("launch uses only window lists newer than the receipt and keeps only the ne
   );
   expect(switchCalls.length).toBe(1);
   expect(switchCalls[0].font_delta).toBe(2);
-  expect(app.shows("切换窗口")).toBe(true);
+  expect(app.shows("打开应用")).toBe(true);
 
   // Repeating the same (unconfirmed) list must not resend the switch.
   await app.host.send("remoteControl", {
@@ -475,7 +475,7 @@ test("launch uses only window lists newer than the receipt and keeps only the ne
   });
   await new Promise((r) => setTimeout(r, 700));
   expect(sentControls.filter((c) => c && c.type === "switch_window").length).toBe(1);
-  expect(app.shows("切换窗口")).toBe(true);
+  expect(app.shows("打开应用")).toBe(true);
 
   // A different window of the same process cannot confirm the selected one.
   await app.host.send("remoteControl", {
@@ -486,7 +486,7 @@ test("launch uses only window lists newer than the receipt and keeps only the ne
     ],
   });
   await app.wait(30);
-  expect(app.shows("切换窗口")).toBe(true);
+  expect(app.shows("打开应用")).toBe(true);
 
   // Confirmation: the window is on the virtual display in a later list.
   await app.host.send("remoteControl", {
@@ -496,7 +496,7 @@ test("launch uses only window lists newer than the receipt and keeps only the ne
     ],
   });
   await new Promise((r) => setTimeout(r, 700));
-  expect(app.shows("切换窗口")).toBe(false);
+  expect(app.shows("打开应用")).toBe(false);
   expect(sentControls.filter((c) => c && c.type === "switch_window").length).toBe(1);
 });
 
@@ -540,7 +540,7 @@ test("choosing another window or physical display cancels a pending app launch",
   await app.waitFor("待启动应用");
   await app.press("待启动应用 >> nth=1");
   const launches = sent.filter((item) => item.type === "launch_app");
-  await app.press("切回 Mac 物理屏");
+  await app.press("整个桌面");
   await app.host.send("remoteControl", { type: "app_launch_result", request_id: launches[1].request_id, app_id: "app.late", pid: 777 });
   await app.host.send("remoteControl", {
     type: "window_list", windows: [
@@ -589,7 +589,7 @@ test("sessionStatus failure ends in-flight app list and launch work with visible
 
   // Retry the list, launch an app, then fail the session again: the launch
   // flow must end with an error and late window lists must not switch.
-  await app.press("刷新");
+  await app.press("label:刷新应用列表");
   await app.waitFor("正在获取应用列表…");
   const requestAppsCall = sentControls.filter((c) => c && c.type === "request_apps").at(-1);
   await app.host.send("remoteControl", {
@@ -623,47 +623,32 @@ test("sessionStatus failure ends in-flight app list and launch work with visible
 });
 
 
-test("mobile HUD renders virtual mouse buttons, drag lock, edge scroll wheel, and window drawer", async () => {
+test("a phone keeps the mouse buttons and keys out of the way until they are asked for", async () => {
+  const controls: any[] = [];
   const app = await open("../App.tsx", {
     host: {
-      params: {
-        formFactor: "phone",
-        initialScreen: "control",
-        hostName: "Mac Studio",
-      },
+      params: { formFactor: "phone", initialScreen: "control", hostName: "Mac Studio" },
+      handlers: { "openuu.sendControl": (data: unknown) => { controls.push(data); return { ok: true }; } },
     },
   });
-
-  await app.host.send("windows", [
-    {
-      window_id: 101,
-      pid: 500,
-      app_name: "Safari",
-      title: "设计文档",
-      is_on_virtual_display: true,
-    },
-  ]);
-
+  for (const label of ["断开", "窗口", "键盘", "更多"]) expect(app.shows(`role:button[${label}]`)).toBe(true);
   expect(app.shows("Mac Studio")).toBe(true);
-  expect(app.shows("窗口")).toBe(true);
-  expect(app.shows("断开")).toBe(true);
-  expect(app.shows("左键")).toBe(true);
-  expect(app.shows("右键")).toBe(true);
-  expect(app.shows("拖拽")).toBe(true);
-  expect(app.shows("触控板")).toBe(true);
-  expect(app.shows("滚轮")).toBe(true);
-  expect(app.shows("换侧")).toBe(true);
-  expect(app.shows("键盘")).toBe(true);
+  expect(app.shows("可以操作")).toBe(true);
+  expect(app.shows("role:button[左键]")).toBe(false);
 
-  await app.press("拖拽");
-  await app.waitFor("拖拽锁定");
+  await app.press("role:button[更多]");
+  await app.press("label:显示鼠标按钮和快捷键");
+  await app.waitFor("role:button[左键]");
+  await app.press("role:button[右键]");
+  await app.press("role:button[按住左键]");
+  await app.press("role:button[松开左键]");
+  expect(controls.filter((c) => c.type === "mouse_button").map((c) => `${c.button} ${c.action}`))
+    .toEqual(["right down", "right up", "left down", "left up"]);
 
-  await app.press("触控板");
-  await app.waitFor("直点");
-
-  await app.press("窗口");
-  await app.waitFor("切回 Mac 物理屏");
-  expect(app.shows("Safari")).toBe(true);
+  await app.press("role:button[关闭窗口]");
+  const keys = controls.filter((c) => c.type === "key_event");
+  expect(keys.length).toBeGreaterThan(0);
+  expect(keys.every((key) => key.key_code === 0x0d)).toBe(true);
 });
 
 test("desktop viewer exposes the remote application catalog", async () => {
@@ -674,7 +659,7 @@ test("desktop viewer exposes the remote application catalog", async () => {
       handlers: { "openuu.sendControl": (data: unknown) => { sent.push(data); return { ok: true }; } },
     },
   });
-  await app.press("窗口与应用");
+  await app.press("窗口");
   await app.waitFor("正在获取应用列表…");
   const request = sent.find((item) => item.type === "request_apps");
   await app.host.send("remoteControl", {
@@ -687,25 +672,53 @@ test("desktop viewer exposes the remote application catalog", async () => {
   expect(launch.app_id).toBe("test.finder");
 });
 
-test("mac viewer renders display switcher and shortcut passthrough without mobile bar", async () => {
+test("a Mac shows the whole desktop, one window of it, and says where shortcuts go", async () => {
+  const controls: any[] = [];
   const app = await open("../App.tsx", {
     host: {
-      params: {
-        formFactor: "desktop",
-        initialScreen: "control",
-        hostName: "Mac Studio",
-      },
+      params: { formFactor: "desktop", initialScreen: "control", hostName: "Mac Studio" },
+      handlers: { "openuu.sendControl": (data: unknown) => { controls.push(data); return { ok: true }; } },
     },
   });
+  await app.press("快捷键发给对方");
+  await app.waitFor("快捷键留在本机");
+  expect(app.shows("role:button[键盘]")).toBe(false);
 
-  expect(app.shows("快捷键直达")).toBe(true);
-  expect(app.shows("切换到虚拟屏")).toBe(true);
-  expect(app.shows("副显示器")).toBe(false);
-  await app.press("切换到虚拟屏");
-  await app.waitFor("切回主显示器");
-  await app.press("切回主显示器");
-  await app.waitFor("切换到虚拟屏");
-  expect(app.shows("拖拽")).toBe(false);
+  const editor = { window_id: 7, pid: 70, app_name: "编辑器", title: "文稿", is_on_virtual_display: false };
+  await app.host.send("windows", [editor]);
+  expect(controls.some((c) => c.type === "switch_window")).toBe(false);
+  await app.press("窗口");
+  await app.waitFor("编辑器");
+  expect(app.accessibility("label:整个桌面")?.selected).toBe(true);
+  await app.press("编辑器");
+  // Text keeps its size on a screen as large as the Mac's own.
+  expect(controls.filter((c) => c.type === "switch_window")).toEqual([{ type: "switch_window", window_id: 7, font_delta: 0 }]);
+  await app.host.send("windows", [{ ...editor, is_on_virtual_display: true }]);
+  await app.wait(500);
+  expect(app.shows("整个桌面")).toBe(false);
+
+  await app.press("窗口");
+  await app.waitFor("编辑器");
+  expect(app.accessibility("label:编辑器")?.selected).toBe(true);
+  // The row keeps its words as the check moves to it.
+  expect(app.texts().includes("文稿")).toBe(true);
+  await app.press("整个桌面");
+  await app.wait(500);
+  expect(controls.some((c) => c.type === "restore_physical_display")).toBe(true);
+  expect(app.shows("整个桌面")).toBe(false);
+});
+
+test("a small remote-app window keeps every control and the status in reach", async () => {
+  const app = await open("../App.tsx", {
+    width: 320, height: 240,
+    host: { params: { formFactor: "desktop", initialScreen: "control", hostName: "Windows 工作站" } },
+  });
+  for (const label of ["断开", "窗口", "关掉对方声音", "快捷键发给对方"]) {
+    const button = app.layout(`role:button[${label}]`)!;
+    expect(button.x).toBeGreaterThanOrEqual(0);
+    expect(button.x + button.width).toBeLessThanOrEqual(320);
+  }
+  expect(app.shows("可以操作")).toBe(true);
 });
 
 test("devices, pairing wallet, and host panel show clean end-user Chinese copy", async () => {
@@ -720,7 +733,7 @@ test("devices, pairing wallet, and host panel show clean end-user Chinese copy",
     } },
   });
   await app.waitFor("连接服务器");
-  await app.press("更多");
+  await app.press("用旧版账户或 6 位配对码");
   expect(app.shows("我的 Mac 设备")).toBe(true);
 
   await app.press("配对新 Mac");
@@ -757,15 +770,13 @@ test("iPhone controls a single Mac window with the system keyboard", async () =>
   await app.press("键盘");
   await app.press("键盘");
   expect(keyboard).toEqual([true, true, false]);
-  await app.press("左键");
-  expect(controls.filter(c => c.type === "mouse_button").map(c => c.action)).toEqual(["down", "up"]);
   await app.host.send("remoteControl", { type: "window_list", windows: [
     { window_id: 42, pid: 100, app_name: "访达", title: "文稿", is_on_virtual_display: false },
     { window_id: 43, pid: 101, app_name: "终端", title: "shell", is_on_virtual_display: true },
   ] });
   await app.press("窗口");
   await app.waitFor("访达");
-  expect(app.shows("双窗")).toBe(false);
+  expect(app.shows("并排")).toBe(false);
   await app.press("访达");
   expect(controls.filter(c => c.type === "switch_window")).toEqual([
     { type: "switch_window", window_id: 42, font_delta: 2 },
@@ -822,16 +833,13 @@ test("iPad uses the native keyboard and opens two different windows in one sessi
   ];
   await app.host.send("remoteControl", { type: "window_list", windows });
   await app.press("窗口");
-  await app.waitFor("双窗");
-  await app.press("双窗 >> nth=0");
-  await app.waitFor("取消选择");
-  expect(pairs.length).toBe(0);
-  await app.press("并排打开");
-  await app.wait(30);
+  // One press: the chosen window opens next to the one on screen.
+  await app.press("label:并排打开 终端");
+  await app.wait(500);
   expect(keyboard).toEqual([true, false]);
   expect(pairs.length).toBe(1);
   expect(pairs[0].windows.map((w: any) => w.window_id)).toEqual([1, 2]);
-  expect(app.shows("切换窗口")).toBe(false);
+  expect(app.shows("打开应用")).toBe(false);
 });
 
 test("derives tablet formFactor for ipad_os, avoids fake 12ms latency, and passes font_delta 0", async () => {
@@ -861,10 +869,8 @@ test("derives tablet formFactor for ipad_os, avoids fake 12ms latency, and passe
   // A connected channel without measured telemetry must not invent metrics.
   expect(app.shows("直连 12 ms · 60 fps")).toBe(false);
   expect(app.shows("直连 0 ms · 0 fps")).toBe(false);
-  expect(app.shows("已连接 · 直连")).toBe(true);
-  expect(app.shows("拖拽")).toBe(true);
-  expect(app.shows("剪贴板")).toBe(true);
-  expect(app.shows("静音")).toBe(true);
+  expect(app.shows("可以操作")).toBe(true);
+  expect(app.shows("直连")).toBe(true);
 
   await app.host.send("remoteControl", {
     type: "window_list",
@@ -922,7 +928,7 @@ test("legacy iOS pairing refuses ambiguous hosts, reports errors and connects th
   });
 
   await app.waitFor("连接服务器");
-  await app.press("更多");
+  await app.press("用旧版账户或 6 位配对码");
   expect(app.shows("本机共享设置")).toBe(false);
   for (const width of [320, 375, 393]) {
     await app.setViewport(width, 852);
@@ -948,7 +954,7 @@ test("legacy iOS pairing refuses ambiguous hosts, reports errors and connects th
   await app.waitFor("家里 Mac");
   expect(paired).toEqual(["mac-home", "mac-home"]);
   await app.press("连接桌面");
-  await app.waitFor("触控板");
+  await app.waitFor("role:button[断开]");
 });
 
 test("auth screen shows explicit passkey domain mismatch notice and recovery-key / QR entry without silent fallback", async () => {
@@ -1279,10 +1285,10 @@ test("desktop workspace renders left grouped sidebar with computers and mobile d
   expect(renamedPayload).not.toBe(null);
 
   await app.press("连接桌面");
-  await app.waitFor("快捷键仅本地");
+  await app.waitFor("快捷键留在本机");
   expect(attachedHost).toBe("dev_mac_remote");
   await app.host.send("sessionStatus", { phase: "connected", path: "direct" });
-  await app.waitFor("快捷键直达");
+  await app.waitFor("快捷键发给对方");
 
   await app.press("断开");
   await app.waitFor("text:/我的电脑/");
@@ -1373,14 +1379,15 @@ test("iPhone connects to a shared account Mac on a virtual display and can disco
   expect(app.shows("家里 Mac")).toBe(true);
   expect(app.enabled("连接")).toBe(true);
   await app.press("连接");
-  await app.waitFor("触控板");
+  await app.waitFor("role:button[断开]");
   expect(verified).toEqual(["dev_mac_home"]);
   expect(attached.length).toBe(1);
   expect(attached[0].hostId).toBe("dev_mac_home");
   expect(attached[0].deviceId).toBe("dev_phone_cur");
   expect(attached[0].hostPubkeyB64).toBe("VERIFIED_MAC_KEY");
   expect(JSON.parse(attached[0].viewportJson)).toEqual({
-    width: 1179, height: 2556, scale: 3, orientation: "portrait", virtual_display: true,
+    // The room under the toolbar and inside the safe area, not the whole screen.
+    width: 1179, height: (852 - 59 - 34 - 48) * 3, scale: 3, orientation: "portrait", virtual_display: true,
   });
   await app.host.send("sessionStatus", { phase: "connected", path: "direct", rttMs: 20, fps: 60 });
   await app.press("断开");

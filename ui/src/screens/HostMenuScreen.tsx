@@ -3,7 +3,8 @@ import { Scroll, signal, Text, View } from "nsh";
 import { openuuBridge } from "../state/bridge";
 import { type HostStatus, screen, type TrustedDevice } from "../state/sessionStore";
 
-export function HostMenuScreen(props: { devicesOnly?: boolean }) {
+/** Sharing over the older account and six-digit server. */
+export function HostMenuScreen() {
   const busy = signal(false);
   const status = signal<HostStatus | null>(null);
   const daemonOffline = signal<boolean>(false);
@@ -16,20 +17,14 @@ export function HostMenuScreen(props: { devicesOnly?: boolean }) {
     busy.set(true);
     statusMessage.set("");
     try {
-      if (!props.devicesOnly) {
-        status.set(JSON.parse(await openuuBridge.hostStatus()) as HostStatus);
-        daemonOffline.set(false);
-      }
+      status.set(JSON.parse(await openuuBridge.hostStatus()) as HostStatus);
+      daemonOffline.set(false);
       const parsed = JSON.parse(await openuuBridge.listTrustedDevices());
       if (!Array.isArray(parsed)) throw new Error();
       devices.set(parsed as TrustedDevice[]);
     } catch {
-      if (props.devicesOnly) {
-        statusMessage.set("无法读取已授权设备，请确认本机已开启共享后重试");
-      } else {
-        status.set(null);
-        daemonOffline.set(true);
-      }
+      status.set(null);
+      daemonOffline.set(true);
     } finally {
       busy.set(false);
     }
@@ -102,15 +97,13 @@ export function HostMenuScreen(props: { devicesOnly?: boolean }) {
         }}
       >
         <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between" }}>
-          <Text style={{ fontSize: 22, fontWeight: "700" }}>{props.devicesOnly ? "管理已配对设备" : "本机共享设置"}</Text>
+          <Text style={{ fontSize: 22, fontWeight: "700" }}>本机共享设置</Text>
           <Button variant="outline" disabled={busy()} onPress={() => screen.set("devices")}>
             返回
           </Button>
         </View>
 
-        {props.devicesOnly ? (
-          <Button variant="outline" disabled={busy()} onPress={() => void refresh()}>刷新列表</Button>
-        ) : <Card>
+        <Card>
           <CardHeader>
             <CardTitle>系统权限与连接状态</CardTitle>
           </CardHeader>
@@ -164,7 +157,7 @@ export function HostMenuScreen(props: { devicesOnly?: boolean }) {
               }
             </View>
           </CardPanel>
-        </Card>}
+        </Card>
 
         {() => statusMessage() ? <Text class="text-destructive-foreground">{statusMessage()}</Text> : null}
         <Card>

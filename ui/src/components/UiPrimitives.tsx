@@ -1,5 +1,12 @@
 import { Text, View, type JSX } from "nsh";
-import { Input as BaseInput, type InputProps as BaseInputProps } from "nsh/base";
+import {
+  Button as BaseButton,
+  Input as BaseInput,
+  type InputProps as BaseInputProps,
+  Switch as BaseSwitch,
+} from "nsh/base";
+import { CircleAlert, type IconNode, Info } from "lucide";
+import { Icon } from "./Icon";
 
 export function Card(props: { children?: JSX.Element }) {
   return (
@@ -31,7 +38,7 @@ export function Field(props: { children?: JSX.Element }) {
 
 export function FieldLabel(props: { children?: JSX.Element }) {
   return (
-    <Text class="text-muted-foreground" style={{ fontSize: 12, fontWeight: "600" }}>
+    <Text class="text-muted-foreground" style={{ fontSize: 13, fontWeight: "600" }}>
       {props.children}
     </Text>
   );
@@ -55,43 +62,83 @@ export function Badge(props: {
         : "text-secondary-foreground";
   return (
     <View class={cls}>
-      <Text class={textCls} style={{ fontSize: 11, fontWeight: "600" }}>
+      <Text class={textCls} style={{ fontSize: 12, fontWeight: "600" }}>
         {props.children}
       </Text>
     </View>
   );
 }
 
+const FOCUS = "focus-visible:border-ring transition-colors duration-120 motion-reduce:transition-none";
+const BUTTONS = {
+  default: { box: `bg-primary border border-primary hover:opacity-90 active:opacity-80 ${FOCUS}`, text: "text-primary-foreground", icon: "tint-primary-foreground" },
+  outline: { box: `border border-border bg-secondary hover:bg-hover active:bg-track ${FOCUS}`, text: "text-foreground", icon: "tint-foreground" },
+  ghost: { box: `border border-transparent hover:bg-hover active:bg-track ${FOCUS}`, text: "text-info-foreground", icon: "tint-info-foreground" },
+} as const;
+
+/** `large` is the one main action of a surface. Every size keeps a 44 point touch target. */
 export function Button(props: {
-  variant?: "default" | "outline";
+  variant?: keyof typeof BUTTONS;
   disabled?: boolean;
   large?: boolean;
+  icon?: IconNode;
+  accessibilityLabel?: string;
   onPress?: () => void;
   children?: JSX.Element;
 }) {
-  const isOutline = props.variant === "outline";
+  const look = BUTTONS[props.variant ?? "default"];
+  const height = props.large ? 48 : 36;
   return (
-    <View
-      role="button"
+    <BaseButton
       disabled={props.disabled}
-      onPress={() => { if (!props.disabled) props.onPress?.(); }}
-      class={
-        isOutline
-          ? "rounded-(--radius-control) border border-border bg-secondary px-3.5 py-2"
-          : "rounded-(--radius-control) bg-primary px-3.5 py-2"
-      }
+      accessibilityLabel={props.accessibilityLabel}
+      onPress={() => props.onPress?.()}
+      hitSlop={props.large ? undefined : { top: 4, bottom: 4 }}
+      class={`rounded-(--radius-control) flex-row items-center justify-center gap-1.5 ${look.box}`}
       style={{
         alignSelf: props.large ? "stretch" : "flex-start",
-        minHeight: props.large ? 44 : undefined,
-        justifyContent: "center",
-        alignItems: "center",
+        minHeight: height,
+        paddingHorizontal: props.large ? 18 : 14,
+        paddingVertical: 6,
         opacity: props.disabled ? 0.5 : 1,
       }}
     >
-      <Text
-        class={isOutline ? "text-foreground" : "text-primary-foreground"}
-        style={{ fontSize: props.large ? 15 : 13, fontWeight: "600" }}
-      >
+      {props.icon ? <Icon icon={props.icon} size={16} class={look.icon} /> : null}
+      <Text class={look.text} style={{ fontSize: props.large ? 16 : 14, fontWeight: "600", numberOfLines: 1 }}>
+        {props.children}
+      </Text>
+    </BaseButton>
+  );
+}
+
+/** A button that is only an icon. The label is what assistive technologies say and what a tooltip would. */
+export function IconButton(props: { icon: IconNode; label: string; disabled?: boolean; onPress: () => void }) {
+  return (
+    <BaseButton accessibilityLabel={props.label} disabled={props.disabled} onPress={() => props.onPress()}
+      class={`size-11 items-center justify-center rounded-(--radius-control) ${BUTTONS.ghost.box}`}
+      style={{ opacity: props.disabled ? 0.5 : 1 }}>
+      <Icon icon={props.icon} size={20} class="tint-muted-foreground" />
+    </BaseButton>
+  );
+}
+
+export function Switch(props: { checked: boolean; label: string; disabled?: boolean; onChange: (checked: boolean) => void }) {
+  return (
+    <BaseSwitch checked={props.checked} disabled={props.disabled} accessibilityLabel={props.label}
+      onChange={({ checked }) => props.onChange(checked)} hitSlop={10}
+      trackClass="w-12 rounded-full bg-track p-0.5 transition-colors duration-180 motion-reduce:transition-none checked:bg-success disabled:opacity-50"
+      thumbClass="size-6 rounded-full bg-knob shadow-sm transition-transform duration-180 motion-reduce:transition-none checked:translate-x-5" />
+  );
+}
+
+/** Something to know (`info`) or to act on (`error`), said by an icon and words as well as the color. */
+export function Notice(props: { kind?: "error" | "info"; children?: JSX.Element }) {
+  const error = props.kind !== "info";
+  return (
+    <View role={error ? "alert" : undefined} accessibilityLiveRegion="polite"
+      class={`flex-row items-center gap-2.5 rounded-(--radius-control) px-3 py-2.5 ${error ? "bg-destructive-tint" : "bg-info-tint"}`}>
+      <Icon icon={error ? CircleAlert : Info} size={18} class={error ? "tint-destructive-foreground" : "tint-info-foreground"} />
+      <Text class={error ? "text-destructive-foreground" : "text-info-foreground"} style={{ flex: 1, minWidth: 0, fontSize: 14 }}>
         {props.children}
       </Text>
     </View>
@@ -102,8 +149,8 @@ export function ThemedInput(props: BaseInputProps) {
   return (
     <BaseInput
       {...props}
-      class="rounded-(--radius-control) border border-input bg-field px-3 py-2 text-foreground"
-      style={[{ minHeight: 36 }, props.style]}
+      class="rounded-(--radius-control) border border-input bg-field px-3 py-2 text-foreground focus:border-ring"
+      style={[{ minHeight: 44, fontSize: 16 }, props.style]}
     />
   );
 }

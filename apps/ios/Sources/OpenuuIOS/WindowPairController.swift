@@ -43,7 +43,7 @@ final class WindowPairController: UIViewController {
         super.viewDidLoad()
         view.backgroundColor = .systemGroupedBackground
         let close = UIButton(type: .system)
-        close.setTitle("退出双窗", for: .normal)
+        close.setTitle("退出并排", for: .normal)
         close.addTarget(self, action: #selector(closePair), for: .touchUpInside)
         status.font = .preferredFont(forTextStyle: .footnote)
         status.textColor = .secondaryLabel
@@ -51,7 +51,7 @@ final class WindowPairController: UIViewController {
         status.numberOfLines = 2
         status.text = "正在打开两个窗口…"
         status.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
-        split.setTitle("独立窗口", for: .normal)
+        split.setTitle("分成两个窗口", for: .normal)
         split.addTarget(self, action: #selector(separate), for: .touchUpInside)
         split.isHidden = !UIApplication.shared.supportsMultipleScenes
         split.isEnabled = false
@@ -107,7 +107,7 @@ final class WindowPairController: UIViewController {
         timeout = Task { [weak self] in
             do { try await Task.sleep(nanoseconds: 25_000_000_000) } catch { return }
             guard let self else { return }
-            self.abort("双窗请求超时，已断开连接。请确认 Mac 已更新。")
+            self.abort("并排打开没有回应，已经断开。确认那台 Mac 上的 OpenUU 是新版，再重新连接。")
         }
     }
 
@@ -123,7 +123,7 @@ final class WindowPairController: UIViewController {
         if type == "session_locked" {
             locked = json["locked"] as? Bool ?? true
             clearFocus()
-            status.text = locked ? "Mac 已锁屏" : "请重新轻点要操作的窗口"
+            status.text = locked ? "对方锁屏了，现在只能看" : "已解锁，轻点要操作的窗口"
             return
         }
         guard (json["request_id"] as? NSNumber)?.uint64Value == focus.requestID else { return }
@@ -134,7 +134,7 @@ final class WindowPairController: UIViewController {
         if type == "pair_input_rejected" {
             if (json["window_id"] as? NSNumber)?.uint32Value == focus.focused {
                 clearFocus()
-                status.text = "输入未送达，请重新轻点目标窗口"
+                status.text = "刚才的输入没有送到，请再点一次窗口"
             }
             return
         }
@@ -146,7 +146,7 @@ final class WindowPairController: UIViewController {
         }
         guard phase == .opening else { return }
         guard json["opened"] as? Bool == true, json["error"] as? String == nil else {
-            finish(error: json["error"] as? String ?? "未能打开双窗")
+            finish(error: json["error"] as? String ?? "没能并排打开，请再试一次")
             return
         }
         timeout?.cancel()
@@ -158,7 +158,7 @@ final class WindowPairController: UIViewController {
             return
         }
         split.isEnabled = true
-        status.text = "轻点远程输入位置，使用 iPad 键盘"
+        status.text = "轻点要操作的窗口，就能打字"
         completion?(nil)
         completion = nil
     }
@@ -178,10 +178,15 @@ final class WindowPairController: UIViewController {
     }
 
     fileprivate func send(_ pane: RemotePane, _ action: [String: Any]) {
-        guard phase == .ready, !locked, let payload = focus.input(for: pane.id, action: action) else { return }
+        guard phase == .ready, !locked else { return }
+        guard let payload = focus.input(for: pane.id, action: action) else {
+            // Only a scroll can start on a window nobody tapped, and the Mac only scrolls the one in front.
+            status.text = "先轻点这个窗口，再滚动"
+            return
+        }
         if !client.sendControl(payload) {
             clearFocus()
-            status.text = "输入未送达，控制连接不可用"
+            status.text = "刚才的输入没有送到，连接可能断了"
         }
     }
 
@@ -202,7 +207,7 @@ final class WindowPairController: UIViewController {
             // and close the same request instead of dropping the desktop peer.
             if phase == .opening {
                 cancelOpening = true
-                status.text = "正在取消双窗…"
+                status.text = "正在取消…"
             }
             return
         }
@@ -246,7 +251,7 @@ final class WindowPairController: UIViewController {
         let options = UIScene.ActivationRequestOptions()
         options.requestingScene = view.window?.windowScene
         UIApplication.shared.requestSceneSessionActivation(nil, userActivity: activity, options: options) { [weak self] _ in
-            self?.status.text = "无法打开独立窗口，仍可并排使用"
+            self?.status.text = "没能分成两个窗口，可以继续并排使用"
         }
     }
 
@@ -260,7 +265,7 @@ final class WindowPairController: UIViewController {
         second.removeFromParent()
         secondaryScene = scene
         scene.title = second.name
-        split.setTitle("合并窗口", for: .normal)
+        split.setTitle("合到一起", for: .normal)
         return second
     }
 
@@ -270,7 +275,7 @@ final class WindowPairController: UIViewController {
         if focus.focused == panes[1].id { clearFocus() }
         if phase == .ready { embed(panes[1]) }
         split.isEnabled = phase == .ready
-        split.setTitle("独立窗口", for: .normal)
+        split.setTitle("分成两个窗口", for: .normal)
     }
 
     private func hideSecondary() {
@@ -292,7 +297,7 @@ final class WindowPairController: UIViewController {
         }
         UIApplication.shared.requestSceneSessionDestruction(scene.session, options: nil) { [weak self] _ in
             self?.split.isEnabled = true
-            self?.status.text = "请在 iPad 上关闭第二个窗口以合并"
+            self?.status.text = "在 iPad 上关掉第二个窗口，就会合到一起"
         }
     }
 }
@@ -371,9 +376,12 @@ private final class RemotePane: UIViewController {
             video.bottomAnchor.constraint(equalTo: view.keyboardLayoutGuide.topAnchor),
         ])
         video.addGestureRecognizer(UITapGestureRecognizer(target: self, action: #selector(tap(_:))))
+        let otherButton = UITapGestureRecognizer(target: self, action: #selector(tap(_:)))
+        otherButton.buttonMaskRequired = .secondary
+        video.addGestureRecognizer(otherButton)
         video.addGestureRecognizer(UILongPressGestureRecognizer(target: self, action: #selector(contextTap(_:))))
         let scroll = UIPanGestureRecognizer(target: self, action: #selector(scroll(_:)))
-        scroll.minimumNumberOfTouches = 2
+        // One finger scrolls, as it does on a single window.
         scroll.allowedScrollTypesMask = .all
         video.addGestureRecognizer(scroll)
     }
@@ -390,7 +398,7 @@ private final class RemotePane: UIViewController {
         if keyboard.isFirstResponder { keyboard.cancelInput() } else { keyboard.beginInput() }
     }
 
-    @objc private func tap(_ gesture: UITapGestureRecognizer) { point(gesture, right: false) }
+    @objc private func tap(_ gesture: UITapGestureRecognizer) { point(gesture, right: gesture.buttonMaskRequired == .secondary) }
     @objc private func contextTap(_ gesture: UILongPressGestureRecognizer) {
         if gesture.state == .began { point(gesture, right: true) }
     }

@@ -8,6 +8,7 @@
   "capabilities": {
     "application": true,
     "windows": true,
+    "clipboard": true,
     "host": ["openuu.*"]
   },
   "resolve": {

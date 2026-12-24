@@ -274,6 +274,8 @@ export interface SessionBridge {
   switchWindow(windowId: number, fontDelta: number): void;
   restorePhysicalDisplay(): void;
   focusIme(focused: boolean): void;
+  /** Where the text being typed goes, in points of the app's view: an iPhone or iPad composes next to it. */
+  placeIme?(x: number, y: number): void;
   startEventLoop?(onEvent: (event: { event: string; data: unknown }) => void): void;
 }
 
@@ -531,7 +533,7 @@ export const openuuBridge = {
               if (!config) return; // Viewport update, not an initial connection.
               onEvent?.({ event: "state", data: JSON.stringify({
                 phase: "failed", path: "direct", rttMs: 0, fps: 0, bitrateKbps: 0,
-                reason: "连接失败，请确认远端 Mac 已开启共享",
+                reason: "没能连上。确认那台 Mac 打开了「共享这台 Mac」，再重新连接。",
               }) });
             });
         },
@@ -607,6 +609,9 @@ export const openuuBridge = {
         },
         focusIme(focused: boolean) {
           void host.call("openuu.focusIme", { focused }).catch(() => {});
+        },
+        placeIme(x: number, y: number) {
+          void host.post("openuu.placeIme", { x, y });
         },
       };
     }

@@ -45,6 +45,11 @@ public final class OpenuuVideoRegistry {
         }
     }
 
+    /// Frames still on their way when a session ended belong to nothing on screen.
+    func shows(_ view: OpenuuVideoView) -> Bool {
+        views.contains { id, box in box.view === view && activeTracks[id] != nil }
+    }
+
     public func detach(streamId: String) {
         if let track = activeTracks.removeValue(forKey: streamId),
            let view = views[streamId]?.view {
@@ -57,6 +62,22 @@ public final class OpenuuVideoRegistry {
 public final class OpenuuVideoView: UIView, NshComponent, RTCVideoRenderer {
     public var view: UIView { self }
     private var streamId: String = ""
+    /// A session's picture is on screen, or it has another size, in pixels.
+    var onPicture: ((_ streamId: String, _ size: CGSize) -> Void)?
+    /// A mouse wheel or a trackpad moved over the picture, in points. `leaving` is how fast it still moved, in points
+    /// a second, as the fingers left the trackpad.
+    var onScroll: ((_ delta: CGPoint, _ leaving: CGPoint?) -> Void)?
+    /// A mouse or a trackpad is over the picture, in points, and maybe one of its buttons went down or up.
+    var onMouse: ((_ at: CGPoint, _ button: (right: Bool, down: Bool)?) -> Void)?
+    private lazy var pointing: [UIGestureRecognizer] = [
+        UIHoverGestureRecognizer(target: self, action: #selector(hovered(_:))),
+        MouseButtonRecognizer(target: self, action: #selector(pressed(_:))),
+    ] + [UIScrollTypeMask.continuous, .discrete].map { type in
+        let scroll = UIPanGestureRecognizer(target: self, action: #selector(scrolled(_:)))
+        scroll.allowedScrollTypesMask = type
+        scroll.allowedTouchTypes = []
+        return scroll
+    }
 
     public override class var layerClass: AnyClass {
         AVSampleBufferDisplayLayer.self
@@ -84,15 +105,53 @@ public final class OpenuuVideoView: UIView, NshComponent, RTCVideoRenderer {
     private(set) var videoSize: CGSize = .zero
 
     public func setProp(_ name: String, _ value: Any?) {
-        if name == "streamId", let id = value as? String {
-            streamId = id
-            OpenuuVideoRegistry.shared.register(view: self, streamId: id)
+        guard name == "streamId", let id = value as? String, id != streamId else { return }
+        streamId = id
+        // The view outlives a session. The next picture is news even if it has the size of the last one.
+        videoSize = .zero
+        if #available(iOS 17.0, *) {
+            displayLayer.sampleBufferRenderer.flush(removingDisplayedImage: true, completionHandler: nil)
+        } else {
+            displayLayer.flushAndRemoveImage()
+        }
+        OpenuuVideoRegistry.shared.register(view: self, streamId: id)
+    }
+
+    /// Fingers land on a view that lies over this one. UIKit sends a mouse there too, so listen on what holds both.
+    public override func didMoveToWindow() {
+        super.didMoveToWindow()
+        guard onMouse != nil else { return }
+        for recognizer in pointing {
+            if window == nil { recognizer.view?.removeGestureRecognizer(recognizer) }
+            else { superview?.superview?.addGestureRecognizer(recognizer) }
         }
     }
 
-    nonisolated public func setSize(_ size: CGSize) {
-        Task { @MainActor [weak self] in self?.videoSize = size }
+    @objc private func hovered(_ gesture: UIHoverGestureRecognizer) {
+        if [.began, .changed].contains(gesture.state) { onMouse?(gesture.location(in: self), nil) }
     }
+
+    @objc private func pressed(_ gesture: MouseButtonRecognizer) {
+        let at = gesture.location(in: self)
+        switch gesture.state {
+        case .began: onMouse?(at, (gesture.right, true))
+        case .changed: onMouse?(at, nil)
+        case .ended, .cancelled: onMouse?(at, (gesture.right, false))
+        default: break
+        }
+    }
+
+    @objc private func scrolled(_ gesture: UIPanGestureRecognizer) {
+        guard [.began, .changed, .ended].contains(gesture.state) else { return }
+        let delta = gesture.translation(in: self)
+        gesture.setTranslation(.zero, in: self)
+        // A wheel stops where it stops. Only a trackpad is let go of.
+        let leaving = gesture.state == .ended && gesture.allowedScrollTypesMask == .continuous
+        onScroll?(delta, leaving ? gesture.velocity(in: self) : nil)
+    }
+
+    /// Each frame says its own size.
+    nonisolated public func setSize(_ size: CGSize) {}
 
     nonisolated public func renderFrame(_ frame: RTCVideoFrame?) {
         guard let frame,
@@ -132,8 +191,11 @@ public final class OpenuuVideoView: UIView, NshComponent, RTCVideoRenderer {
         let size = CMVideoFormatDescriptionGetPresentationDimensions(formatDesc, usePixelAspectRatio: true, useCleanAperture: true)
 
         DispatchQueue.main.async { [weak self] in
-            guard let self else { return }
-            if self.videoSize != size { self.videoSize = size }
+            guard let self, OpenuuVideoRegistry.shared.shows(self) else { return }
+            if self.videoSize != size {
+                self.videoSize = size
+                if !self.streamId.isEmpty { self.onPicture?(self.streamId, size) }
+            }
             if self.displayLayer.status == .failed {
                 self.displayLayer.flush()
             }
@@ -144,4 +206,24 @@ public final class OpenuuVideoView: UIView, NshComponent, RTCVideoRenderer {
             }
         }
     }
+}
+
+/// One button of a mouse or a trackpad, from down to up. Its touch does not say which button it is, the event does.
+private final class MouseButtonRecognizer: UIGestureRecognizer {
+    private(set) var right = false
+
+    override init(target: Any?, action: Selector?) {
+        super.init(target: target, action: action)
+        allowedTouchTypes = [UITouch.TouchType.indirectPointer.rawValue as NSNumber]
+    }
+
+    override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent) {
+        // Control and a click is the right button on a Mac.
+        right = event.buttonMask.contains(.secondary) || event.modifierFlags.contains(.control)
+        state = .began
+    }
+
+    override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent) { state = .changed }
+    override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent) { state = .ended }
+    override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent) { state = .cancelled }
 }
