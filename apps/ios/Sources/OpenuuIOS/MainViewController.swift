@@ -27,9 +27,6 @@ public final class MainViewController: UIViewController {
     private var directoryBackoffSecs: UInt64 = 2
     private var directoryNeedsAuthResume = false
     private let imeField = RemoteKeyboardField()
-    /// Where text goes on the picture. The field composes just below, as far as there is room.
-    private lazy var imeX = imeField.leadingAnchor.constraint(equalTo: view.leadingAnchor)
-    private lazy var imeY = imeField.topAnchor.constraint(equalTo: view.topAnchor)
     private var windowPair: WindowPairController?
     private var pendingQrReply: NshHostReply?
 
@@ -97,29 +94,15 @@ public final class MainViewController: UIViewController {
             NotificationCenter.default.addObserver(self, selector: #selector(keyboardsChanged), name: name, object: nil)
         }
         keyboardsChanged()
-        if UIDevice.current.userInterfaceIdiom == .pad {
-            NotificationCenter.default.addObserver(
-                self, selector: #selector(startWithDigits(_:)), name: UITextField.textDidBeginEditingNotification, object: nil
-            )
-        }
+        NotificationCenter.default.addObserver(
+            self, selector: #selector(startWithDigits(_:)), name: UITextField.textDidBeginEditingNotification, object: nil
+        )
 
         view.addSubview(app)
         imeField.isHidden = true
-        imeField.hidesWhenIdle = true
-        imeField.translatesAutoresizingMaskIntoConstraints = false
-        imeField.backgroundColor = .secondarySystemBackground
-        imeField.borderStyle = .roundedRect
-        imeField.setContentHuggingPriority(.required, for: .horizontal)
-        imeField.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         view.addSubview(imeField)
-        let safe = view.safeAreaLayoutGuide
-        for place in [imeX, imeY] { place.priority = .defaultHigh }
+        imeField.compose(on: view, in: view.safeAreaLayoutGuide, above: view.keyboardLayoutGuide)
         NSLayoutConstraint.activate([
-            imeX, imeY,
-            imeField.leadingAnchor.constraint(greaterThanOrEqualTo: safe.leadingAnchor, constant: 8),
-            imeField.trailingAnchor.constraint(lessThanOrEqualTo: safe.trailingAnchor, constant: -8),
-            imeField.bottomAnchor.constraint(lessThanOrEqualTo: view.keyboardLayoutGuide.topAnchor, constant: -4),
-            imeField.heightAnchor.constraint(equalToConstant: 34),
             app.topAnchor.constraint(equalTo: view.topAnchor),
             app.leadingAnchor.constraint(equalTo: view.leadingAnchor),
             app.trailingAnchor.constraint(equalTo: view.trailingAnchor),
@@ -135,11 +118,15 @@ public final class MainViewController: UIViewController {
         app.openURL(url)
     }
 
-    /// An iPad has no number pad, and for one it shows the letters. This type shows the page with the digits.
+    /// A new field has the focus before it has its keyboard type, and keeps the letters until it is asked again.
     @objc private func startWithDigits(_ notification: Notification) {
-        guard let field = notification.object as? UITextField, field.keyboardType == .numberPad else { return }
-        field.keyboardType = .asciiCapableNumberPad
-        field.reloadInputViews()
+        guard let field = notification.object as? UITextField else { return }
+        DispatchQueue.main.async {
+            guard field.isFirstResponder, field.keyboardType == .numberPad else { return }
+            // An iPad has no number pad and shows the letters for one. This type shows the page with the digits.
+            if UIDevice.current.userInterfaceIdiom == .pad { field.keyboardType = .asciiCapableNumberPad }
+            field.reloadInputViews()
+        }
     }
 
     @objc private func keyboardsChanged() {
@@ -1065,19 +1052,21 @@ public final class MainViewController: UIViewController {
             reply.resolve(["ok": true])
         }
 
-        app.handle("openuu.openWindowPair") { [weak self] data, reply in
+        app.handle("openuu.openWindowPair") { [weak self] data in
+            // The list these were chosen from is still on its way out, and only one thing can be presented.
+            for _ in 0..<40 where self?.presentedViewController != nil { try await Task.sleep(nanoseconds: 50_000_000) }
             guard let self, UIDevice.current.userInterfaceIdiom == .pad, self.windowPair == nil,
                   self.presentedViewController == nil,
                   let dict = data as? [String: Any], let stream = dict["streamId"] as? String,
                   !stream.isEmpty, self.webRtc.activeStreamId == stream,
                   let targets = dict["windows"] as? [[String: Any]],
                   let pair = WindowPairController(client: self.webRtc, targets: targets) else {
-                reply.reject("请选择同一次连接里的两个窗口")
-                return
+                throw NSError(domain: "openuu", code: 1, userInfo: [NSLocalizedDescriptionKey: "请选择同一次连接里的两个窗口"])
             }
             guard self.webRtc.supportsWindowPair else {
-                reply.reject("那台 Mac 上的 OpenUU 版本太旧，不能并排打开。更新后再试。")
-                return
+                throw NSError(domain: "openuu", code: 1, userInfo: [
+                    NSLocalizedDescriptionKey: "那台 Mac 上的 OpenUU 版本太旧，不能并排打开。更新后再试。",
+                ])
             }
             self.imeField.cancelInput()
             self.windowPair = pair
@@ -1085,9 +1074,9 @@ public final class MainViewController: UIViewController {
                 self?.windowPair = nil
                 self?.app.send("windowPairClosed")
             }
-            pair.open(from: self) { error in
-                if let error { reply.reject(error) } else { reply.resolve(["ok": true]) }
-            }
+            let error = await withCheckedContinuation { opened in pair.open(from: self) { opened.resume(returning: $0) } }
+            if let error { throw NSError(domain: "openuu", code: 1, userInfo: [NSLocalizedDescriptionKey: error]) }
+            return ["ok": true]
         }
 
         app.handle("openuu.sendControl") { [weak self] data, reply in
@@ -1130,8 +1119,7 @@ public final class MainViewController: UIViewController {
 
         app.handle("openuu.placeIme") { [weak self] data, _ in
             guard let self, let point = data as? [String: Any], let x = point["x"] as? Double, let y = point["y"] as? Double else { return }
-            self.imeX.constant = x
-            self.imeY.constant = y + 12
+            self.imeField.move(to: CGPoint(x: x, y: y))
         }
     }
 

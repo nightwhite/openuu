@@ -17,7 +17,7 @@ type App = Awaited<ReturnType<typeof open>>;
 type Finger = { type: "down" | "move" | "up" | "pause"; target?: string; position?: { x: number; y: number }; duration?: number };
 
 /** From the home screen into a session with the paired Mac, as a person does: one tap. */
-async function connect(platform: keyof typeof devices, options: { prefs?: unknown; clipboard?: string; ready?: boolean } = {}) {
+async function connect(platform: keyof typeof devices, options: { prefs?: unknown; clipboard?: string; ready?: boolean; pair?: () => unknown } = {}) {
   const { width, height, scale, safeArea } = devices[platform];
   const sent: any[] = [];
   const sessions: any[] = [];
@@ -35,7 +35,7 @@ async function connect(platform: keyof typeof devices, options: { prefs?: unknow
         "openuu.sendPointer": (data: any) => { sent.push(data); return { ok: true }; },
         "openuu.focusIme": (data: any) => { sent.push({ type: "keyboard", on: data.focused }); return { focused: data.focused }; },
         "openuu.placeIme": (data: any) => { sent.push({ type: "place", ...data }); },
-        "openuu.openWindowPair": { ok: true },
+        "openuu.openWindowPair": options.pair ?? { ok: true },
         "openuu.disconnectSession": { ok: true },
       },
     },
@@ -123,6 +123,8 @@ test("each way a session ends says what to do next, and only offers a retry that
     ["远端 Mac 已离线，请确认已开启共享", "text:/没有回应/", true],
     ["信令连接失败，请检查服务设置和网络", "text:/连不上服务器/", true],
     ["当前网络无法直连，服务器未配置中继", "text:/同一个 Wi-Fi/", true],
+    ["控制通道已关闭，请重新连接", "text:/连接断了/", true],
+    ["设备认证失败，请检查网络和设备授权", "text:/拒绝了连接.*重新添加/", true],
     ["设备授权已撤销，请重新授权", "text:/不再允许这台设备/", false],
     ["服务密钥无效，请重新配置", "text:/更改服务器/", false],
     ["目标电脑身份验证失败，请重新确认设备授权", "text:/为了安全没有连接/", false],
@@ -364,6 +366,27 @@ test("with a real keyboard attached typing just works, except where the text is 
   await app.setLifecycle("active");
   expect(keyboard().at(-1)).toBe(true);
   expect(sessions.length).toBe(1);
+});
+
+test("two windows that cannot open side by side leave the session as it was, and say why", async () => {
+  const tooOld = "那台 Mac 上的 OpenUU 版本太旧，不能并排打开。更新后再试。";
+  let asked = 0;
+  const { app, sent } = await connect("ipad_os", { pair: () => { asked += 1; throw new Error(tooOld); } });
+  const keyboard = () => sent.filter((m) => m.type === "keyboard").map((m) => m.on);
+  await app.host.send("hardwareKeyboard", { attached: true });
+  await app.host.send("windows", [{ ...editor, is_on_virtual_display: true }, { ...editor, window_id: 8, app_name: "终端" }]);
+  for (const times of [1, 2]) {
+    await app.press("role:button[窗口]");
+    await app.press("label:并排打开 终端");
+    await app.waitFor(tooOld);
+    await app.clock!.runFor(500);
+    expect(asked).toBe(times);
+    expect(app.shows("label:搜索应用")).toBe(false);
+    expect(app.shows("可以操作")).toBe(true);
+    expect(keyboard().at(-1)).toBe(true);
+  }
+  await app.clock!.runFor(8_000);
+  expect(app.shows(tooOld)).toBe(false);
 });
 
 test("without a real keyboard the one on screen waits for its button and leaves for the window list", async () => {

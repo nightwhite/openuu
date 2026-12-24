@@ -644,6 +644,10 @@ test("a phone keeps the mouse buttons and keys out of the way until they are ask
   await app.press("role:button[松开左键]");
   expect(controls.filter((c) => c.type === "mouse_button").map((c) => `${c.button} ${c.action}`))
     .toEqual(["right down", "right up", "left down", "left up"]);
+  // A click lets go of the button, so the bar must not go on saying it is held.
+  await app.press("role:button[按住左键]");
+  await app.press("role:button[左键]");
+  expect(app.shows("role:button[按住左键]")).toBe(true);
 
   await app.press("role:button[关闭窗口]");
   const keys = controls.filter((c) => c.type === "key_event");

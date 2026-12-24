@@ -51,6 +51,7 @@ final class WindowPairController: UIViewController {
         status.numberOfLines = 2
         status.text = "正在打开两个窗口…"
         status.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        status.setContentHuggingPriority(.init(1), for: .horizontal)
         split.setTitle("分成两个窗口", for: .normal)
         split.addTarget(self, action: #selector(separate), for: .touchUpInside)
         split.isHidden = !UIApplication.shared.supportsMultipleScenes
@@ -72,7 +73,7 @@ final class WindowPairController: UIViewController {
             stack.topAnchor.constraint(equalTo: bar.bottomAnchor),
             stack.leadingAnchor.constraint(equalTo: guide.leadingAnchor, constant: 8),
             stack.trailingAnchor.constraint(equalTo: guide.trailingAnchor, constant: -8),
-            stack.bottomAnchor.constraint(equalTo: view.keyboardLayoutGuide.topAnchor, constant: -4),
+            stack.bottomAnchor.constraint(equalTo: guide.bottomAnchor, constant: -4),
         ])
         for pane in panes { embed(pane) }
     }
@@ -311,6 +312,8 @@ private final class RemotePane: UIViewController {
     let keyboard = RemoteKeyboardField(frame: .zero)
     weak var pair: WindowPairController?
     private let label = UILabel()
+    /// The part of the picture that has to stay above the keyboard, from its top.
+    private lazy var seen = view.keyboardLayoutGuide.topAnchor.constraint(greaterThanOrEqualTo: video.topAnchor)
 
     init?(target: [String: Any]) {
         guard let id = target["window_id"] as? UInt32, id != 0,
@@ -353,31 +356,45 @@ private final class RemotePane: UIViewController {
             self.pair?.send(self, ["type": "key", "key_code": code, "modifiers": flags])
         }
         keyboard.isUserInteractionEnabled = false
-        keyboard.font = .preferredFont(forTextStyle: .body)
-        keyboard.textColor = .systemBlue
-        keyboard.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
-        let bar = UIStackView(arrangedSubviews: [label, keyboard, keyboardButton])
+        let bar = UIStackView(arrangedSubviews: [label, keyboardButton])
         bar.spacing = 6
-        bar.translatesAutoresizingMaskIntoConstraints = false
-        video.translatesAutoresizingMaskIntoConstraints = false
+        // The picture keeps its size. It moves up behind this when the keyboard would cover what is typed.
+        let stage = UIView()
+        stage.clipsToBounds = true
+        for part in [bar, stage, video] { part.translatesAutoresizingMaskIntoConstraints = false }
         view.addSubview(bar)
-        view.addSubview(video)
+        view.addSubview(stage)
+        stage.addSubview(video)
+        view.addSubview(keyboard)
         let safe = view.safeAreaLayoutGuide
+        keyboard.compose(on: video, in: safe, above: view.keyboardLayoutGuide)
+        // It moves no further than the keyboard reaches, and not at all when the keyboard is somewhere below this window.
+        let filled = video.bottomAnchor.constraint(greaterThanOrEqualTo: view.keyboardLayoutGuide.topAnchor)
+        let still = video.topAnchor.constraint(equalTo: stage.topAnchor)
+        filled.priority = .init(999)
+        seen.priority = .init(998)
+        still.priority = .defaultHigh
         NSLayoutConstraint.activate([
             bar.leadingAnchor.constraint(equalTo: safe.leadingAnchor, constant: 10),
             bar.trailingAnchor.constraint(equalTo: safe.trailingAnchor, constant: -6),
             bar.topAnchor.constraint(equalTo: safe.topAnchor),
             bar.heightAnchor.constraint(equalToConstant: 44),
             keyboardButton.widthAnchor.constraint(equalToConstant: 44),
-            keyboard.widthAnchor.constraint(equalTo: bar.widthAnchor, multiplier: 0.35),
-            video.topAnchor.constraint(equalTo: bar.bottomAnchor),
-            video.leadingAnchor.constraint(equalTo: safe.leadingAnchor),
-            video.trailingAnchor.constraint(equalTo: safe.trailingAnchor),
-            video.bottomAnchor.constraint(equalTo: view.keyboardLayoutGuide.topAnchor),
+            stage.topAnchor.constraint(equalTo: bar.bottomAnchor),
+            stage.leadingAnchor.constraint(equalTo: safe.leadingAnchor),
+            stage.trailingAnchor.constraint(equalTo: safe.trailingAnchor),
+            stage.bottomAnchor.constraint(equalTo: safe.bottomAnchor),
+            video.leadingAnchor.constraint(equalTo: stage.leadingAnchor),
+            video.trailingAnchor.constraint(equalTo: stage.trailingAnchor),
+            video.heightAnchor.constraint(equalTo: stage.heightAnchor),
+            video.topAnchor.constraint(lessThanOrEqualTo: stage.topAnchor),
+            filled, seen, still,
         ])
         video.addGestureRecognizer(UITapGestureRecognizer(target: self, action: #selector(tap(_:))))
         let otherButton = UITapGestureRecognizer(target: self, action: #selector(tap(_:)))
         otherButton.buttonMaskRequired = .secondary
+        // A finger has no buttons, and would count as any of them.
+        otherButton.allowedTouchTypes = [UITouch.TouchType.indirectPointer.rawValue as NSNumber]
         video.addGestureRecognizer(otherButton)
         video.addGestureRecognizer(UILongPressGestureRecognizer(target: self, action: #selector(contextTap(_:))))
         let scroll = UIPanGestureRecognizer(target: self, action: #selector(scroll(_:)))
@@ -404,7 +421,13 @@ private final class RemotePane: UIViewController {
     }
 
     private func point(_ gesture: UIGestureRecognizer, right: Bool) {
-        guard let pt = PairFocus.normalized(gesture.location(in: video), view: video.bounds.size, video: video.videoSize) else { return }
+        let at = gesture.location(in: video)
+        guard let pt = PairFocus.normalized(at, view: video.bounds.size, video: video.videoSize) else { return }
+        if !right {
+            keyboard.move(to: at)
+            // While the keyboard is open the picture does not come back down under the finger.
+            seen.constant = max(at.y + 56, keyboard.isFirstResponder ? seen.constant : 0)
+        }
         pair?.tap(self, point: pt, right: right)
     }
 

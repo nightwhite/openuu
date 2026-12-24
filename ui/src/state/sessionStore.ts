@@ -183,7 +183,7 @@ export const cursor = signal({ x: 0.5, y: 0.5 });
 export const typingAt = signal({ x: 0.5, y: 0.5 });
 /** An iPhone or iPad has a real keyboard attached. */
 export const hardwareKeyboard = signal(false);
-/** Two windows are open side by side, in a native view of their own. */
+/** Two windows are open side by side in a native view of their own, or about to be. */
 export const pairOpen = signal(false);
 /** The size of the remote picture in pixels, once this device has shown one. */
 export const videoSize = signal<{ width: number; height: number } | null>(null);
@@ -196,7 +196,7 @@ let noteTimer: ReturnType<typeof setTimeout> | undefined;
 export function say(text: string): void {
   clearTimeout(noteTimer);
   sessionNote.set(text);
-  if (text) noteTimer = setTimeout(() => sessionNote.set(""), 4_000);
+  if (text) noteTimer = setTimeout(() => sessionNote.set(""), Math.max(4_000, text.length * 200));
 }
 
 export function restorePhysicalDisplayMode(): void {
@@ -242,6 +242,8 @@ export function clickMouseButton(button: "left" | "right", down?: boolean): void
   const { x, y } = cursor();
   if (down) holding = button;
   else if (holding === button) holding = null;
+  // A click ends with the button up, also when 「按住左键」 had it down.
+  if (button === "left" && !down) dragLocked.set(false);
   if (button === "left" && down !== false) typingAt.set({ x, y });
   activeSession()?.sendMouseButton(x, y, button, down);
 }
@@ -254,7 +256,6 @@ export function toggleDragLock(): void {
 
 /** Leaves no button down on a Mac that is about to be out of reach. */
 function letGo(): void {
-  dragLocked.set(false);
   if (holding) clickMouseButton(holding, false);
 }
 
@@ -540,16 +541,22 @@ export function canOpenWindowPair(): boolean {
 
 export async function openWindowPair(first: WindowEntry, second: WindowEntry): Promise<void> {
   const session = activeSession();
-  if (!session || !canOpenWindowPair() || first.window_id === second.window_id) return;
+  if (!session || pairOpen() || !canOpenWindowPair() || first.window_id === second.window_id) return;
   cancelAppLaunchFlow(appLaunchFlow);
   cancelManualSwitchFlow();
   letGo();
   setImeOpen(false);
   ensureVirtualDisplay();
-  await host.call("openuu.openWindowPair", { streamId: session.streamId, windows: [first, second] });
-  if (session !== activeSession()) return;
   pairOpen.set(true);
+  // iOS presents one thing at a time, so the list has to leave first.
   drawerOpen.set(false);
+  try {
+    await host.call("openuu.openWindowPair", { streamId: session.streamId, windows: [first, second] });
+  } catch (e) {
+    if (session !== activeSession()) return;
+    pairOpen.set(false);
+    say(e instanceof Error && e.message ? e.message : "没能并排打开，请再试一次");
+  }
 }
 
 /** A phone enlarges the text of a window as it opens. One that is open already keeps its size: each step adds up. */

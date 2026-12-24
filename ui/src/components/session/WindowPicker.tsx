@@ -61,24 +61,13 @@ function Row(props: {
 }
 
 function Windows() {
-  const pairing = signal(false);
-  const error = signal("");
   const windowsHost = () => activeHostPlatform() === "windows";
   const isCurrent = (w: WindowEntry) => currentWindow()?.window_id === w.window_id;
 
   /** The window on screen and the chosen one, next to each other. One press is enough. */
-  async function openBeside(w: WindowEntry) {
+  function openBeside(w: WindowEntry) {
     const beside = currentWindow() ?? windowsList().find((other) => other.window_id !== w.window_id);
-    if (!beside || pairing()) return;
-    pairing.set(true);
-    error.set("");
-    try {
-      await openWindowPair(beside, w);
-    } catch (e) {
-      error.set(e instanceof Error && e.message ? e.message : "没能并排打开，请再试一次");
-    } finally {
-      pairing.set(false);
-    }
+    if (beside) void openWindowPair(beside, w);
   }
 
   const status = (w: WindowEntry) => {
@@ -89,7 +78,6 @@ function Windows() {
 
   return (
     <View style={{ gap: 8 }}>
-      <If when={error()}>{(text) => <Notice>{text()}</Notice>}</If>
       <If when={!windowsHost()}>
         <Row icon={Monitor} title="整个桌面" current={selectedDisplay() === "main"}
           onPress={() => { showWholeDesktop(); drawerOpen.set(false); }} />
@@ -109,7 +97,7 @@ function Windows() {
           </If>
           <If when={canOpenWindowPair() && !isCurrent(w()) && windowsList().length > 1}>
             <View>
-              <Button variant="outline" disabled={pairing()} accessibilityLabel={`并排打开 ${w().app_name}`} onPress={() => void openBeside(w())}>并排</Button>
+              <Button variant="outline" accessibilityLabel={`并排打开 ${w().app_name}`} onPress={() => openBeside(w())}>并排</Button>
             </View>
           </If>
         </Row>

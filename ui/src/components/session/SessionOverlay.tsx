@@ -1,4 +1,4 @@
-import { cleanup, type JSX, signal, Text, View } from "nsh";
+import { cleanup, type JSX, keyboardFrame, safeArea, signal, Text, View } from "nsh";
 import { Eye, LoaderCircle } from "lucide";
 import { prefs, savePrefs } from "../../state/prefs";
 import { activeHostName, canRetryControl, endControlSession, pointerMode, retryControlSession, sessionNote, sessionStats } from "../../state/sessionStore";
@@ -84,7 +84,9 @@ export function SessionOverlay(props: { touch?: boolean }) {
         </View>
       </If>
       <If when={sessionView() === "ready"}>
-        <View class="absolute inset-x-0 bottom-0 items-center gap-2 p-4" style={{ pointerEvents: "box-none" }}>
+        {/* Above the keyboard, or the bar an iPad shows instead while a real one is attached. */}
+        <View class="absolute inset-x-0 items-center gap-2 p-4"
+          style={{ pointerEvents: "box-none", bottom: Math.max(0, keyboardFrame().height - safeArea().bottom) }}>
           <If when={line()}>
             {(text) => (
               <View class="rounded-full bg-inverse px-4 py-2" accessibilityLiveRegion="polite" style={{ pointerEvents: "none" }}>

@@ -33,16 +33,16 @@ private enum MacKeys {
 }
 
 /// UIKit, not the remote Mac, owns selection and marked text. Only committed
-/// text crosses the connection. A field belongs to exactly one video surface.
+/// text crosses the connection. A field belongs to exactly one video surface,
+/// and shows on it only while an input method composes.
 @MainActor
 final class RemoteKeyboardField: UITextField, UITextFieldDelegate {
     var onText: ((String) -> Void)?
     var onKey: ((UInt16, UInt64) -> Void)?
     var onEnd: (() -> Void)?
-    /// Shows only while an input method composes, instead of waiting on screen as an empty box.
-    var hidesWhenIdle = false { didSet { showComposition() } }
     private var accepting = false
     private var repeating: Task<Void, Error>?
+    private var place: (x: NSLayoutConstraint, y: NSLayoutConstraint)?
     /// What a Mac needs and the keyboard on screen does not have. A real keyboard does.
     private lazy var keys: UIView = makeKeys()
 
@@ -56,6 +56,11 @@ final class RemoteKeyboardField: UITextField, UITextFieldDelegate {
         spellCheckingType = .no
         returnKeyType = .default
         accessibilityLabel = "远程输入，使用系统键盘"
+        backgroundColor = .secondarySystemBackground
+        borderStyle = .roundedRect
+        setContentHuggingPriority(.required, for: .horizontal)
+        setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        showComposition()
         // Undo and paste for this field, which has nothing to undo.
         inputAssistantItem.leadingBarButtonGroups = []
         inputAssistantItem.trailingBarButtonGroups = []
@@ -73,6 +78,28 @@ final class RemoteKeyboardField: UITextField, UITextFieldDelegate {
 
     @available(*, unavailable)
     required init?(coder: NSCoder) { fatalError() }
+
+    /// Composes on `picture`, just below where text goes, as far as `room` and the keyboard leave space.
+    func compose(on picture: UIView, in room: UILayoutGuide, above keyboard: UILayoutGuide) {
+        translatesAutoresizingMaskIntoConstraints = false
+        let x = leadingAnchor.constraint(equalTo: picture.leadingAnchor)
+        let y = topAnchor.constraint(equalTo: picture.topAnchor)
+        for wish in [x, y] { wish.priority = .defaultHigh }
+        place = (x, y)
+        NSLayoutConstraint.activate([
+            x, y,
+            leadingAnchor.constraint(greaterThanOrEqualTo: room.leadingAnchor, constant: 8),
+            trailingAnchor.constraint(lessThanOrEqualTo: room.trailingAnchor, constant: -8),
+            bottomAnchor.constraint(lessThanOrEqualTo: keyboard.topAnchor, constant: -4),
+            heightAnchor.constraint(equalToConstant: 34),
+        ])
+    }
+
+    /// Text goes to this point of the picture from now on.
+    func move(to point: CGPoint) {
+        place?.x.constant = point.x
+        place?.y.constant = point.y + 12
+    }
 
     func beginInput() {
         accepting = true
@@ -112,7 +139,7 @@ final class RemoteKeyboardField: UITextField, UITextFieldDelegate {
     override func canPerformAction(_ action: Selector, withSender sender: Any?) -> Bool { false }
 
     private func showComposition() {
-        alpha = hidesWhenIdle && markedTextRange == nil ? 0 : 1
+        alpha = markedTextRange == nil ? 0 : 1
         invalidateIntrinsicContentSize()
     }
 
@@ -175,7 +202,8 @@ final class RemoteKeyboardField: UITextField, UITextFieldDelegate {
         guard flags.isDisjoint(with: [.command, .control]) else { return }
         repeating = Task { [weak self] in
             try await Task.sleep(nanoseconds: 400_000_000)
-            while let self, self.accepting {
+            // Let go just as the wait ends, it is not cancelled any more.
+            while let self, self.accepting, !Task.isCancelled {
                 self.onKey?(code, UInt64(flags.rawValue))
                 try await Task.sleep(nanoseconds: 50_000_000)
             }
@@ -237,7 +265,9 @@ final class RemoteKeyboardField: UITextField, UITextFieldDelegate {
     }
 
     private func makeKey(_ name: String) -> UIButton {
-        var look = UIButton.Configuration.gray()
+        // The picture can be right behind these, and it can have any color.
+        var look = UIButton.Configuration.filled()
+        look.baseBackgroundColor = .secondarySystemBackground
         look.baseForegroundColor = .label
         look.contentInsets = NSDirectionalEdgeInsets(top: 0, leading: 8, bottom: 0, trailing: 8)
         let key = UIButton(configuration: look)
