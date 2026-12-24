@@ -3,9 +3,12 @@ use std::sync::{Arc, Mutex};
 
 use openuu_core::env::{env_var, env_var_os};
 use openuu_core::migration::migrate_legacy_data_dir;
+use openuu_core::service::private_host_id;
 use openuu_hostd::bridge_ipc::SubprocessSystemBridge;
+use openuu_hostd::network::{NetworkConfig, NetworkService, PROXY_PORT, system_addresses};
 use openuu_hostd::runtime::{
-    load_or_create_host_identity, open_daemon_ledger, serve_control_socket,
+    load_or_create_controller_identity, load_or_create_host_identity, open_daemon_ledger,
+    serve_control_socket,
 };
 use openuu_hostd::webrtc_peer::run_signaling_loop;
 use openuu_hostd::{HostDaemon, HostDaemonConfig};
@@ -104,7 +107,12 @@ async fn main() -> anyhow::Result<()> {
         eprintln!("openuu-hostd recovered {recovered} unsettled desktop step(s) on startup");
     }
 
-    let daemon = Arc::new(Mutex::new(HostDaemon::new(ledger, identity, bridge)));
+    let mut daemon = HostDaemon::new(ledger, identity, bridge);
+    match start_network(&daemon, &config) {
+        Ok(network) => daemon.network = Some(Arc::new(network)),
+        Err(err) => eprintln!("trusted-device network is unavailable: {err:#}"),
+    }
+    let daemon = Arc::new(Mutex::new(daemon));
     let sock_path = data_dir.join("hostd.sock");
 
     let daemon_sig = Arc::clone(&daemon);
@@ -154,4 +162,19 @@ async fn main() -> anyhow::Result<()> {
     settle_when_terminated(Arc::clone(&daemon))?;
     serve_control_socket(&sock_path, daemon, config).await?;
     Ok(())
+}
+
+fn start_network(daemon: &HostDaemon, config: &HostDaemonConfig) -> anyhow::Result<NetworkService> {
+    let host_id = private_host_id(&daemon.identity.public_key_bytes());
+    NetworkService::start(
+        NetworkConfig {
+            data_dir: config.data_dir.clone(),
+            name: config.private_name(&host_id),
+            proxy_port: PROXY_PORT,
+            addresses: system_addresses,
+        },
+        &daemon.identity,
+        load_or_create_controller_identity(&config.data_dir)?,
+        Arc::clone(&daemon.ledger),
+    )
 }

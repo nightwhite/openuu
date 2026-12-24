@@ -77,10 +77,24 @@ pub fn revoke_device(dir: &Path, device_id: &str) -> Result<bool, String> {
     }
 }
 
+/// Whether the trusted-device network is in use on this computer.
+fn network_in_use(dir: &Path) -> bool {
+    match ledger(dir) {
+        Ok(Some(ledger)) => core_service::network_in_use(dir, &ledger),
+        // Missing records mean nothing was ever allowed. Unreadable ones keep
+        // the service, as `host_needed` does.
+        Ok(None) => false,
+        Err(_) => true,
+    }
+}
+
 /// Whether the background service has anything to do. While sharing is off, only an account of the
-/// older kind can still need it. When in doubt, it stays.
+/// older kind or a trusted-device network in use can still need it. When in doubt, it stays.
 fn host_needed(dir: &Path) -> bool {
     if !matches!(ServiceSettings::load(dir), Ok(Some(profile)) if !profile.sharing) {
+        return true;
+    }
+    if network_in_use(dir) {
         return true;
     }
     match ledger(dir) {
@@ -370,7 +384,8 @@ pub(crate) fn update_host(dir: &Path) {
             return;
         }
         let sharing = matches!(ServiceSettings::load(&dir), Ok(Some(profile)) if profile.sharing);
-        if !crate::mac_ffi::launch_agent_outdated(sharing) {
+        // Without sharing the login item is only needed when the network is.
+        if !crate::mac_ffi::launch_agent_outdated(sharing || network_in_use(&dir)) {
             return;
         }
         // On a busy Mac an answer can take too long. Only a service that never answers is not in use.
@@ -433,16 +448,18 @@ pub async fn set_sharing(dir: &Path, enabled: bool) -> Result<String, String> {
         current.sharing = enabled;
         Ok(current)
     })?;
-    // This also ends a running session, so that the controlling device learns about it.
-    let reloaded = if enabled || host_ipc::is_hostd_listening_in_dir(dir) {
-        ipc(dir, "reload_service").map(drop)
-    } else {
-        Ok(())
-    };
-    if !enabled && uses_login_item(dir) && !host_needed(dir) {
-        stop_host()?;
-    } else {
-        reloaded?;
+    if !enabled && uses_login_item(dir) {
+        if host_needed(dir) {
+            // Only for the network. It must be running to use it, and reloading
+            // closes sharing while leaving connections to other devices open.
+            ensure_host(dir)?;
+            ipc(dir, "reload_service")?;
+        } else {
+            stop_host()?;
+        }
+    } else if enabled || host_ipc::is_hostd_listening_in_dir(dir) {
+        // This also ends a running session, so that the controlling device learns about it.
+        ipc(dir, "reload_service")?;
     }
     // Resuming sharing only reopens access for already trusted devices.
     summary(dir)
@@ -559,6 +576,52 @@ mod tests {
         assert!(host_needed(&folder.0));
         folder.share(false);
         assert!(!host_needed(&folder.0));
+        assert!(!network_in_use(&folder.0));
+
+        // The network in use keeps the service, sharing or not. A device that
+        // only follows the switch does not, once the switch is off.
+        let scope = ServiceSettings::load(&folder.0)
+            .unwrap()
+            .unwrap()
+            .trust_prefix();
+        let key = vec![1u8];
+        folder
+            .records()
+            .sync_network_devices(&scope, std::slice::from_ref(&key))
+            .unwrap();
+        let device = openuu_core::network::peer_id(&key);
+        folder
+            .records()
+            .set_network_access(
+                &scope,
+                &device,
+                openuu_core::ledger::NetworkAccess::Allowed,
+                None,
+            )
+            .unwrap();
+        assert!(host_needed(&folder.0));
+        assert!(network_in_use(&folder.0));
+        folder
+            .records()
+            .set_network_access(
+                &scope,
+                &device,
+                openuu_core::ledger::NetworkAccess::Revoked,
+                None,
+            )
+            .unwrap();
+        assert!(!host_needed(&folder.0));
+        folder
+            .records()
+            .set_network_allows_all(&scope, true)
+            .unwrap();
+        assert!(host_needed(&folder.0));
+        folder
+            .records()
+            .set_network_allows_all(&scope, false)
+            .unwrap();
+        assert!(!host_needed(&folder.0));
+
         folder
             .records()
             .bind_host_account_clearing_legacy(&HostAccountBinding {

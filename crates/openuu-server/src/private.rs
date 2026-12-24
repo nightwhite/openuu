@@ -12,6 +12,7 @@ use axum::{Json, Router};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use ed25519_dalek::VerifyingKey;
+use openuu_core::network::NETWORK_PATH;
 use openuu_core::protocol::SignalMessage;
 use openuu_core::service::{
     SERVICE_KEY_HEADER, private_host_id, service_key_matches, valid_service_key,
@@ -21,6 +22,7 @@ use serde::Deserialize;
 use tokio::sync::mpsc;
 
 use crate::account_api::{MaybeClientIp, is_trusted_proxy_peer, now_unix};
+use crate::network::{self, NetworkService};
 use crate::{AppState, HostEntry, HostPresence, PeerRole, WsOut, common_routes};
 
 struct Admission {
@@ -31,6 +33,7 @@ struct Admission {
 
 pub fn build_private_router(mut state: AppState, service_key: String) -> Router {
     assert!(valid_service_key(&service_key), "invalid service key");
+    let network = NetworkService::new(service_key.clone(), state.config.stun_urls.clone());
     let admission = Arc::new(Admission {
         key: service_key,
         loopback: state.config.bind_addr.ip().is_loopback(),
@@ -47,6 +50,10 @@ pub fn build_private_router(mut state: AppState, service_key: String) -> Router 
             .route(
                 "/v1/pair/resolve",
                 post(resolve).layer(DefaultBodyLimit::max(1024)),
+            )
+            .route(
+                NETWORK_PATH,
+                get(network::connect).with_state(Arc::new(network)),
             );
     }
     routes

@@ -1,4 +1,5 @@
 pub mod bridge_ipc;
+pub mod network;
 pub mod runtime;
 pub mod webrtc_peer;
 
@@ -21,6 +22,8 @@ use openuu_core::virtual_display::{DisplayModePlan, compute_mode_plan, width_to_
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use tokio::sync::watch;
+
+use crate::network::NetworkService;
 
 /// Monotonic generation-backed wakeup signal that never loses wakeups across
 /// `tokio::select!` iterations or awaited branch bodies.
@@ -207,6 +210,18 @@ pub struct HostDaemonConfig {
     pub helper_bin: PathBuf,
 }
 
+impl HostDaemonConfig {
+    /// The name this device shows on a private service. Unless the owner chose
+    /// one, it says nothing about them.
+    pub fn private_name(&self, private_host_id: &str) -> String {
+        if self.host_name == "My Mac" {
+            format!("Mac · {}", &private_host_id[4..10])
+        } else {
+            self.host_name.clone()
+        }
+    }
+}
+
 const WINDOW_INPUT_EXTENT: f64 = 65_536.0;
 
 fn current_unix_secs() -> i64 {
@@ -244,6 +259,8 @@ pub struct HostDaemon {
     pub session_abort_notify: Arc<EventSignal>,
     pub account_reload_notify: Arc<EventSignal>,
     pub audio_enabled: Arc<AtomicBool>,
+    /// Has its own lock. Do not hold the daemon while calling it.
+    pub network: Option<Arc<NetworkService>>,
 }
 
 impl HostDaemon {
@@ -268,6 +285,7 @@ impl HostDaemon {
             session_abort_notify: Arc::new(EventSignal::new()),
             account_reload_notify: Arc::new(EventSignal::new()),
             audio_enabled: Arc::new(AtomicBool::new(true)),
+            network: None,
         }
     }
 

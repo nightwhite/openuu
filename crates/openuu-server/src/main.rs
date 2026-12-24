@@ -1,5 +1,6 @@
 use std::net::SocketAddr;
 
+use axum::serve::ListenerExt as _;
 use openuu_core::env::{env_flag, env_var, env_var_os, split_csv_env_compat};
 use openuu_core::service::valid_service_key;
 use openuu_server::webauthn::WebAuthnConfig;
@@ -90,7 +91,13 @@ async fn main() -> anyhow::Result<()> {
         Some(key) => build_private_router(state, key),
         None => build_router(state),
     };
-    let listener = tokio::net::TcpListener::bind(bind_addr).await?;
+    // The relay carries keystrokes of remote shells. Waiting to fill a packet
+    // would delay each of them.
+    let listener = tokio::net::TcpListener::bind(bind_addr)
+        .await?
+        .tap_io(|stream| {
+            let _ = stream.set_nodelay(true);
+        });
     axum::serve(
         listener,
         router.into_make_service_with_connect_info::<SocketAddr>(),

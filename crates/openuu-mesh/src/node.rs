@@ -15,9 +15,10 @@
 //! where paths are chosen, so path switching never affects the upper layers'
 //! addressing.
 //!
-//! Path selection is manual. Received packets never change a peer's path or
-//! directory-provided endpoints. Decrypted IPv4 packets are accepted for TUN
-//! injection only when their source matches the authenticated peer's mesh IP.
+//! Path selection is manual at this level. Received packets never change a
+//! peer's path or directory-provided endpoints; `network` builds automatic
+//! selection on top. Decrypted IPv4 packets are accepted for TUN injection only
+//! when their source matches the authenticated peer's mesh IP.
 
 use crate::frame;
 use crate::model::{MeshIp, OwnerId, PeerEndpoint, X25519Pubkey};
@@ -25,8 +26,18 @@ use crate::mtu;
 use crate::path::{ActivePath, PathError};
 use crate::routing::{MeshTable, PeerSpec, RoutingError};
 use crate::session::{self, SessionOutput};
+use boringtun::noise::handshake::parse_handshake_anon;
+use boringtun::noise::rate_limiter::RateLimiter;
+use boringtun::noise::{Packet, TunnResult};
+use boringtun::x25519::{PublicKey, StaticSecret};
 use std::net::{Ipv4Addr, SocketAddr};
 use zeroize::Zeroize;
+
+/// Handshakes to look at per second, on direct paths and on the relay each.
+/// Enough for all peers to come back at once.
+const HANDSHAKES_PER_SECOND: u64 = 256;
+/// Size of a WireGuard cookie reply.
+const COOKIE_REPLY_LEN: usize = 64;
 
 /// A fully-resolved instruction for the host runtime. Owning the bytes keeps
 /// the state machine free of lifetime entanglement; the copy is at most
@@ -60,6 +71,9 @@ pub struct MeshNode {
     local_ip: MeshIp,
     owner: OwnerId,
     keepalive_secs: u16,
+    any_source: bool,
+    direct_handshakes: RateLimiter,
+    relayed_handshakes: RateLimiter,
 }
 
 impl Drop for MeshNode {
@@ -76,15 +90,58 @@ impl MeshNode {
         local_ip: MeshIp,
         keepalive_secs: u16,
     ) -> Self {
-        let secret = boringtun::x25519::StaticSecret::from(local_secret);
-        let local_pubkey = boringtun::x25519::PublicKey::from(&secret).to_bytes();
+        let public = PublicKey::from(&StaticSecret::from(local_secret));
         Self {
             table: MeshTable::new(),
             local_secret,
-            local_pubkey,
+            local_pubkey: public.to_bytes(),
             local_ip,
             owner,
             keepalive_secs,
+            any_source: false,
+            direct_handshakes: RateLimiter::new(&public, HANDSHAKES_PER_SECOND),
+            relayed_handshakes: RateLimiter::new(&public, HANDSHAKES_PER_SECOND),
+        }
+    }
+
+    /// Process authenticated datagrams from any address, not only from the
+    /// announced endpoints. Automatic path selection needs this, because hole
+    /// punching and roaming both begin with an address nobody announced. The
+    /// sender is still identified by its key, and hearing from an address
+    /// never selects it as a path.
+    pub fn accept_any_source(mut self) -> Self {
+        self.any_source = true;
+        self
+    }
+
+    /// Whether data can be sent to a peer without a new handshake.
+    pub(crate) fn is_established(&self, pubkey: &X25519Pubkey) -> bool {
+        self.table
+            .get(pubkey)
+            .is_some_and(|peer| peer.session.is_established())
+    }
+
+    /// Start a new handshake on the active path.
+    pub(crate) fn handshake(&mut self, pubkey: &X25519Pubkey) -> Option<MeshAction> {
+        let peer = self.table.get_mut(pubkey)?;
+        match peer.session.initiate_handshake(true) {
+            SessionOutput::Send(datagram) => Self::egress(peer, datagram),
+            _ => None,
+        }
+    }
+
+    /// Encrypt one inner packet and send it to `dest` instead of the active
+    /// path, to find out whether that endpoint works.
+    pub(crate) fn send_inner_to(
+        &mut self,
+        pubkey: &X25519Pubkey,
+        packet: &[u8],
+        dest: SocketAddr,
+    ) -> Option<MeshAction> {
+        let peer = self.table.get_mut(pubkey)?;
+        match peer.session.encrypt_inner(packet) {
+            SessionOutput::Send(datagram) => Self::send_toward(peer, datagram, dest),
+            _ => None,
         }
     }
 
@@ -241,56 +298,55 @@ impl MeshNode {
         }
         // The relay strips its frame before delivery; a node accepts only bare
         // WireGuard datagrams, whether they arrived directly or via a relay.
-        let bare = datagram;
-        // Fast path: receiver-index demux. Handshake initiations (hi24 None)
-        // need the trial scan below.
-        let hi24 = session::hi24_of_datagram(bare);
-        let mut matched = false;
-        if let Some(hi24) = hi24
-            && self.table.by_hi24(hi24).is_some()
-        {
-            matched = true;
-            self.decrypt_for(hi24, src, bare, &mut actions);
-        }
-        if !matched && session::is_handshake_initiation(bare) {
-            // Linear trial over peers, meshnet's validated fallback. Bounded
-            // by peer count and only for initiations.
-            let prefixes: Vec<u32> = self.table.iter().map(|p| p.hi24()).collect();
-            for prefix in prefixes {
-                let before = actions.len();
-                let accepted = self.decrypt_for(prefix, src, bare, &mut actions);
-                if accepted {
-                    break;
-                }
-                // Under load boringtun can emit a cookie before it has
-                // authenticated the peer. A cookie is tied to that peer's
-                // limiter, so do not emit one created by an unrelated trial.
-                let cookie_generated = actions.len() > before;
-                actions.truncate(before);
-                if cookie_generated {
-                    if let Some(real_prefix) = self.handshake_peer_prefix(bare) {
-                        self.decrypt_for(real_prefix, src, bare, &mut actions);
-                    }
-                    break;
-                }
-            }
+        let peer = session::hi24_of_datagram(datagram)
+            .or_else(|| self.initiator(src, datagram, &mut actions));
+        if let Some(hi24) = peer {
+            self.decrypt_for(hi24, src, datagram, &mut actions);
         }
         actions
     }
 
-    /// Identify the claimed public key in a rate-limited initiation after
-    /// boringtun has verified its MAC1. This is only a lookup hint; the peer
-    /// session still authenticates the complete handshake.
-    fn handshake_peer_prefix(&self, datagram: &[u8]) -> Option<u32> {
-        use boringtun::noise::{Packet, Tunn, handshake::parse_handshake_anon};
-        let Packet::HandshakeInit(init) = Tunn::parse_incoming_packet(datagram).ok()? else {
-            return None;
+    /// Find the peer behind a handshake initiation. It has no receiver index
+    /// yet, but it names the sender's key, which one decryption reveals. The
+    /// peer's session still authenticates the complete handshake.
+    ///
+    /// Anybody on the internet can send something that looks like one. Without
+    /// this node's public key they fail at the first MAC, which costs next to
+    /// nothing. Those who know the key are limited: beyond the limit they first
+    /// have to show that they can be reached at their address.
+    fn initiator(
+        &self,
+        src: SocketAddr,
+        datagram: &[u8],
+        actions: &mut Vec<MeshAction>,
+    ) -> Option<u32> {
+        let mut reply = [0; COOKIE_REPLY_LEN];
+        let relayed = self
+            .table
+            .iter()
+            .any(|peer| peer.path.relay_endpoint() == src);
+        // A cookie proves an address, but behind the relay all peers share one.
+        let (limiter, address) = if relayed {
+            (&self.relayed_handshakes, None)
+        } else {
+            (&self.direct_handshakes, Some(src.ip()))
         };
-        let secret = boringtun::x25519::StaticSecret::from(self.local_secret);
-        let public = boringtun::x25519::PublicKey::from(self.local_pubkey);
-        let half = parse_handshake_anon(&secret, &public, &init).ok()?;
+        let initiation = match limiter.verify_packet(address, datagram, &mut reply) {
+            Ok(Packet::HandshakeInit(initiation)) => initiation,
+            Err(TunnResult::WriteToNetwork(cookie)) => {
+                actions.push(MeshAction::UdpSend {
+                    to: src,
+                    bytes: cookie.to_vec(),
+                });
+                return None;
+            }
+            _ => return None,
+        };
+        let secret = StaticSecret::from(self.local_secret);
+        let public = PublicKey::from(self.local_pubkey);
+        let sender = parse_handshake_anon(&secret, &public, &initiation).ok()?;
         self.table
-            .get(&half.peer_static_public)
+            .get(&sender.peer_static_public)
             .map(|peer| peer.hi24())
     }
 
@@ -303,56 +359,50 @@ impl MeshNode {
         src: SocketAddr,
         datagram: &[u8],
         actions: &mut Vec<MeshAction>,
-    ) -> bool {
+    ) {
         let local_ip = self.local_ip.get();
         let Some(peer) = self.table.by_hi24_mut(hi24) else {
-            return false;
+            return;
         };
-        if src != peer.path.relay_endpoint() && Some(src) != peer.path.candidate() {
-            return false;
+        if !self.any_source
+            && src != peer.path.relay_endpoint()
+            && Some(src) != peer.path.candidate()
+        {
+            return;
         }
-        let result = peer.session.decrypt_datagram(src.ip(), datagram);
-        let mut authenticated = false;
         let mut response_datagrams = Vec::new();
-        match result {
+        let authenticated = match peer.session.decrypt_datagram(src.ip(), datagram) {
             SessionOutput::Send(d) => {
-                // A cookie reply may be generated before authentication.
-                // Do not treat it as a peer match in the initiation scan.
-                authenticated = !is_cookie_reply(&d);
                 response_datagrams.push(d);
-                if authenticated {
-                    response_datagrams.extend(peer.session.drain_queued());
-                }
+                true
             }
             SessionOutput::InnerPacket(ip) => {
-                authenticated = true;
-                response_datagrams.extend(peer.session.drain_queued());
                 // A valid WireGuard peer may only inject packets with its
                 // assigned source address, as with WireGuard AllowedIPs.
                 if src_v4_of(&ip) == Some(peer.vip.get()) && dst_v4_of(&ip) == Some(local_ip) {
                     actions.push(MeshAction::TunInject { bytes: ip });
                 }
+                true
             }
-            SessionOutput::Consumed => {
-                // Cookie replies are not proof of peer identity.
-                if !is_cookie_reply(datagram) {
-                    authenticated = true;
-                    response_datagrams.extend(peer.session.drain_queued());
-                }
-            }
-            SessionOutput::Rejected | SessionOutput::Idle => {}
+            // Cookie replies are not proof of peer identity.
+            SessionOutput::Consumed => !is_cookie_reply(datagram),
+            SessionOutput::Rejected | SessionOutput::Idle => false,
+        };
+        if authenticated {
+            response_datagrams.extend(peer.session.drain_queued());
         }
         for d in response_datagrams {
             if let Some(action) = Self::send_toward(peer, d, src) {
                 actions.push(action);
             }
         }
-        authenticated
     }
 
     /// Drive WireGuard retransmission, rekey and keepalive timers. The host
     /// should call this once per second; path selection remains manual.
     pub fn tick(&mut self) -> Vec<MeshAction> {
+        self.direct_handshakes.reset_count();
+        self.relayed_handshakes.reset_count();
         let mut actions = Vec::new();
         for peer in self.table.iter_mut() {
             if let SessionOutput::Send(datagram) = peer.session.update_timers()
@@ -420,7 +470,7 @@ fn src_v4_of(packet: &[u8]) -> Option<Ipv4Addr> {
 /// WireGuard cookie reply recognition: message type 3 (little-endian) and
 /// exactly 64 bytes. See `decrypt_for` for why these get no trust.
 fn is_cookie_reply(datagram: &[u8]) -> bool {
-    datagram.len() == 64 && datagram[..4] == [3, 0, 0, 0]
+    datagram.len() == COOKIE_REPLY_LEN && datagram[..4] == [3, 0, 0, 0]
 }
 
 #[cfg(test)]
@@ -428,69 +478,159 @@ mod tests {
     use super::*;
     use crate::model::{DeviceId, RouteKey};
     use crate::session::PeerSession;
+    use std::time::{Duration, Instant};
 
-    #[test]
-    fn cookie_challenge_uses_the_matching_peer_limiter() {
+    const RELAY: &str = "192.0.2.10:41820";
+
+    fn public_key(secret: [u8; 32]) -> X25519Pubkey {
+        boringtun::x25519::PublicKey::from(&boringtun::x25519::StaticSecret::from(secret))
+            .to_bytes()
+    }
+
+    /// A node with the secret `[1; 32]` and as many peers, whose secrets are
+    /// `[2; 32]`, `[3; 32]` and so on.
+    fn node_with_peers(count: u8) -> MeshNode {
         let owner = OwnerId("owner".into());
-        let relay: SocketAddr = "192.0.2.10:41820".parse().unwrap();
-        let local_ip = MeshIp::new("100.64.0.2".parse().unwrap()).unwrap();
-        let mut node = MeshNode::new([2; 32], owner.clone(), local_ip, 25);
-        let initiator_secret = [1; 32];
-        let key = |secret: [u8; 32]| {
-            boringtun::x25519::PublicKey::from(&boringtun::x25519::StaticSecret::from(secret))
-                .to_bytes()
-        };
-        for (id, public, ip) in [
-            ("other", key([3; 32]), "100.64.0.3"),
-            ("initiator", key(initiator_secret), "100.64.0.1"),
-        ] {
+        let mesh_ip = |id| MeshIp::new(Ipv4Addr::new(100, 64, 0, id)).unwrap();
+        let mut node = MeshNode::new([1; 32], owner.clone(), mesh_ip(1), 25).accept_any_source();
+        for id in 2..2 + count {
             node.add_peer(PeerSpec {
                 owner: owner.clone(),
-                device: DeviceId(id.into()),
-                vip: MeshIp::new(ip.parse().unwrap()).unwrap(),
-                pubkey: public,
+                device: DeviceId(id.to_string()),
+                vip: mesh_ip(id),
+                pubkey: public_key([id; 32]),
                 endpoint: PeerEndpoint {
                     direct_candidate: None,
-                    relay,
+                    relay: RELAY.parse().unwrap(),
                 },
             })
             .unwrap();
         }
-        let mut initiator =
-            PeerSession::new(&initiator_secret, &node.local_pubkey(), 1, 25).unwrap();
-        let mut cookie = None;
-        for _ in 0..20 {
-            let SessionOutput::Send(init) = initiator.initiate_handshake(true) else {
-                panic!("expected initiation")
-            };
-            let actions = node.ingest_udp(relay, &init);
-            for action in actions {
-                if let MeshAction::UdpSend { bytes, .. } = action
-                    && let Some((target, bare)) = frame::decode(&bytes)
-                    && is_cookie_reply(bare)
-                {
-                    assert_eq!(target, RouteKey::from_mesh_pubkey(&key(initiator_secret)));
-                    cookie = Some(bare.to_vec());
+        node
+    }
+
+    /// Somebody who knows the public key of the node.
+    fn caller(secret: [u8; 32]) -> PeerSession {
+        PeerSession::new(&secret, &public_key([1; 32]), 1, 25).unwrap()
+    }
+
+    fn initiation(caller: &mut PeerSession) -> Vec<u8> {
+        let SessionOutput::Send(initiation) = caller.initiate_handshake(true) else {
+            panic!("expected initiation")
+        };
+        initiation
+    }
+
+    /// The bare datagrams a node sends back, and to whom if by the relay.
+    fn answers(
+        node: &mut MeshNode,
+        src: &str,
+        datagram: &[u8],
+    ) -> Vec<(Option<RouteKey>, Vec<u8>)> {
+        let src = src.parse().unwrap();
+        let actions = node.ingest_udp(src, datagram).into_iter();
+        actions
+            .map(|action| match action {
+                MeshAction::UdpSend { to, bytes } => {
+                    assert_eq!(to, src);
+                    match frame::decode(&bytes) {
+                        Some((target, bare)) => (Some(target), bare.to_vec()),
+                        None => (None, bytes),
+                    }
                 }
-            }
-            if cookie.is_some() {
-                break;
+                MeshAction::TunInject { .. } => panic!("no packet was sent"),
+            })
+            .collect()
+    }
+
+    fn is_response(datagram: &[u8]) -> bool {
+        datagram.len() == 92 && datagram[..4] == [2, 0, 0, 0]
+    }
+
+    #[test]
+    fn handshakes_on_the_relay_are_limited_for_one_second_only() {
+        let mut node = node_with_peers(1);
+        let mut peer = caller([2; 32]);
+        let target = Some(RouteKey::from_mesh_pubkey(&public_key([2; 32])));
+        let answered = (0..=HANDSHAKES_PER_SECOND)
+            .flat_map(|_| {
+                let answers = answers(&mut node, RELAY, &initiation(&mut peer));
+                assert!(answers.iter().all(|(to, _)| *to == target));
+                answers
+            })
+            .filter(|(_, bytes)| is_response(bytes))
+            .count() as u64;
+        assert_eq!(answered, HANDSHAKES_PER_SECOND);
+        assert_eq!(answers(&mut node, RELAY, &initiation(&mut peer)), []);
+
+        std::thread::sleep(Duration::from_millis(1_100));
+        node.tick();
+        let later = answers(&mut node, RELAY, &initiation(&mut peer));
+        assert!(is_response(&later[0].1));
+    }
+
+    #[test]
+    fn a_stranger_costs_the_same_no_matter_how_many_peers_there_are() {
+        // It looks like the start of a handshake, but the sender does not even
+        // know the key of this node.
+        let mut garbage = [7; 148];
+        garbage[..4].copy_from_slice(&[1, 0, 0, 0]);
+        let mut nodes = [node_with_peers(1), node_with_peers(120)];
+        let mut fastest = [Duration::MAX; 2];
+        for _ in 0..5 {
+            for (node, fastest) in nodes.iter_mut().zip(&mut fastest) {
+                let start = Instant::now();
+                for _ in 0..200 {
+                    assert_eq!(answers(node, "198.51.100.7:9", &garbage), []);
+                }
+                *fastest = start.elapsed().min(*fastest);
             }
         }
-        let cookie = cookie.expect("rate-limited initiation should receive a cookie");
-        assert!(matches!(
-            initiator.decrypt_datagram(relay.ip(), &cookie),
-            SessionOutput::Consumed
-        ));
-        let SessionOutput::Send(init) = initiator.initiate_handshake(true) else {
-            panic!("expected cookie-bearing initiation")
-        };
-        assert!(node.ingest_udp(relay, &init).into_iter().any(|action| {
-            let MeshAction::UdpSend { bytes, .. } = action else {
-                return false;
-            };
-            frame::decode(&bytes)
-                .is_some_and(|(_, bare)| bare.len() == 92 && bare[..4] == [2, 0, 0, 0])
-        }));
+        assert!(fastest[1] < 10 * fastest[0], "{fastest:?}");
+    }
+
+    #[test]
+    fn a_flood_of_handshakes_does_not_keep_peers_out() {
+        let mut node = node_with_peers(3);
+        // A device that was revoked still knows the key of this one.
+        let mut stranger = caller([99; 32]);
+        for _ in 0..50 {
+            assert_eq!(
+                answers(&mut node, "198.51.100.7:9", &initiation(&mut stranger)),
+                []
+            );
+        }
+        let first = answers(
+            &mut node,
+            "198.51.100.2:9",
+            &initiation(&mut caller([2; 32])),
+        );
+        assert!(is_response(&first[0].1), "strangers count for no peer");
+
+        // Somebody repeats what a peer once sent, as if that peer was back.
+        let mut peer = caller([3; 32]);
+        let overheard = initiation(&mut peer);
+        for _ in 0..20 {
+            answers(&mut node, "198.51.100.7:9", &overheard);
+        }
+
+        // From some point on, everybody has to show first that they can be
+        // reached at their address. That takes no expensive computation.
+        let flood = initiation(&mut stranger);
+        let challenged = (0..1_000)
+            .filter(|_| {
+                let answers = answers(&mut node, "198.51.100.7:9", &flood);
+                answers.iter().any(|(_, bytes)| is_cookie_reply(bytes))
+            })
+            .count();
+        assert!((500..1_000).contains(&challenged), "{challenged}");
+        let cookie = answers(&mut node, "198.51.100.3:9", &initiation(&mut peer));
+        assert!(is_cookie_reply(&cookie[0].1));
+        peer.decrypt_datagram([198, 51, 100, 3].into(), &cookie[0].1);
+        let with_cookie = answers(&mut node, "198.51.100.3:9", &initiation(&mut peer));
+        assert!(is_response(&with_cookie[0].1));
+        // The relay is not affected.
+        let relayed = answers(&mut node, RELAY, &initiation(&mut caller([4; 32])));
+        assert!(is_response(&relayed[0].1));
     }
 }

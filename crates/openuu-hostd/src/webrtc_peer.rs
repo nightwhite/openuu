@@ -739,8 +739,8 @@ pub async fn run_signaling_loop(
     } else {
         let register = SignalMessage::RegisterHost {
             host_id: effective_host_id.clone(),
-            host_name: if service.is_some() && config.host_name == "My Mac" {
-                format!("Mac · {}", &effective_host_id[4..10])
+            host_name: if service.is_some() {
+                config.private_name(&effective_host_id)
             } else {
                 config.host_name.clone()
             },
