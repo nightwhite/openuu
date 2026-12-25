@@ -57,6 +57,7 @@ const IDLE_PLI_INTERVAL: Duration = Duration::from_secs(5);
 pub struct VideoReceiver {
     buffer: JitterBuffer,
     gate: KeyframeGate,
+    needs_parameters: bool,
     last_activity: Option<Instant>,
     annex_b_scratch: Vec<u8>,
 }
@@ -66,9 +67,17 @@ impl VideoReceiver {
         Self {
             buffer: JitterBuffer::new(config),
             gate: KeyframeGate::default(),
+            needs_parameters: false,
             last_activity: None,
             annex_b_scratch: Vec::new(),
         }
+    }
+
+    /// A new or reset renderer has no cached SPS/PPS. Treat a frame missed by
+    /// the view like transport loss, sharing its PLI timer even during silence.
+    pub fn decoder_lost(&mut self, now: Instant) -> bool {
+        self.needs_parameters = true;
+        self.gate.on_loss(now).request_keyframe
     }
 
     pub(crate) fn recycle_frame(&mut self, mut annex_b: Vec<u8>) {
@@ -138,11 +147,11 @@ impl VideoReceiver {
                 FrameVerdict::Complete(frame) => {
                     match ValidatedAccessUnit::parse(&frame.packets) {
                         Ok(access_unit)
-                            if !frame.head_anchored && !access_unit.self_contained_idr() =>
+                            if (!frame.head_anchored || self.needs_parameters)
+                                && !access_unit.self_contained_idr() =>
                         {
-                            // An unanchored frame may be a fragment whose head
-                            // never arrived: treating it as loss is the only
-                            // safe response, regardless of its NAL content.
+                            // Missing frame boundaries and fresh decoders both
+                            // require an independently decodable access unit.
                             Self::lose(&mut self.gate, &mut events, now);
                         }
                         Ok(access_unit) if !self.gate.is_synced() && !access_unit.is_idr() => {
@@ -159,6 +168,7 @@ impl VideoReceiver {
                                         events.push(VideoEvent::RequestKeyframe);
                                     }
                                     if decision.action == GateAction::Decode {
+                                        self.needs_parameters = false;
                                         events.push(VideoEvent::Frame {
                                             timestamp: frame.timestamp,
                                             annex_b,

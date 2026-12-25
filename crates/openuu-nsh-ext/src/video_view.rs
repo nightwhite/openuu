@@ -94,21 +94,32 @@ extern "C" fn on_native_text(text: *const c_char, len: usize, user_data: *mut c_
     );
 }
 
-pub fn push_annex_b_frame(stream_id: &str, annex_b: &[u8], pts_us: i64) {
-    if stream_id.is_empty() || annex_b.is_empty() {
-        return;
+pub(crate) fn bound_handle(stream_id: &str) -> Option<usize> {
+    VIDEO_HANDLES.get()?.lock().unwrap().get(stream_id).copied()
+}
+
+pub fn push_annex_b_frame(stream_id: &str, annex_b: &[u8], pts_us: i64) -> bool {
+    let Some(handles) = VIDEO_HANDLES.get() else {
+        return false;
+    };
+    let map = handles.lock().unwrap();
+    let Some(&addr) = map.get(stream_id) else {
+        return false;
+    };
+    if annex_b.is_empty() {
+        return false;
     }
-    let handle = handles_map().lock().unwrap().get(stream_id).copied();
-    if let Some(addr) = handle {
-        unsafe {
-            mac_ffi::openuu_mac_video_view_feed_annex_b(
-                addr as *mut c_void,
-                annex_b.as_ptr(),
-                annex_b.len(),
-                pts_us,
-            );
-        }
+    // Swift copies synchronously and enqueues asynchronously. Keep rebinding
+    // serialized with the enqueue, so no old frame can follow a reset.
+    unsafe {
+        mac_ffi::openuu_mac_video_view_feed_annex_b(
+            addr as *mut c_void,
+            annex_b.as_ptr(),
+            annex_b.len(),
+            pts_us,
+        );
     }
+    true
 }
 
 struct OpenuuVideoView {
@@ -157,11 +168,16 @@ impl NativeComponent for OpenuuVideoView {
                 .and_then(JsonValue::as_str)
                 .unwrap_or_default()
                 .to_owned();
+            if self.stream_id == next_id {
+                return;
+            }
             let mut map = handles_map().lock().unwrap();
-            if !self.stream_id.is_empty()
-                && map.get(&self.stream_id).copied() == Some(self.native_handle as usize)
-            {
-                map.remove(&self.stream_id);
+            if !self.stream_id.is_empty() {
+                if map.get(&self.stream_id).copied() == Some(self.native_handle as usize) {
+                    map.remove(&self.stream_id);
+                }
+                // NativeShell can reuse this view when retrying in place.
+                unsafe { mac_ffi::openuu_mac_video_view_reset(self.native_handle) };
             }
             self.stream_id = next_id.clone();
             if !self.stream_id.is_empty() {

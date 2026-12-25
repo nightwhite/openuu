@@ -36,6 +36,36 @@ import Testing
     #expect(gate.evaluate(statusRaw: nil, hasPixels: true, forceEncode: false) == .encode)
 }
 
+@Test func reconfiguringAStoppedStreamDoesNotBeginAnImplicitCapture() async {
+    let media = MediaBridge(
+        onVideoFrame: { _, _ in Issue.record("unexpected video") },
+        onAudioPcm: { _, _ in Issue.record("unexpected audio") },
+        onError: { _ in Issue.record("unexpected callback") }
+    )
+    await media.stop()
+    do {
+        try await media.reconfigure(displayID: .max, encodeWidth: 800, encodeHeight: 600)
+        Issue.record("a resize cannot start stopped capture")
+    } catch MediaBridgeError.captureStopped {
+        #expect(!media.isCapturing)
+    } catch {
+        Issue.record("unexpected resize error: \(error)")
+    }
+}
+
+@Test func thePictureLeavesOutAPointerTheControllerDraws() {
+    let media = MediaBridge(onVideoFrame: { _, _ in }, onAudioPcm: { _, _ in }, onError: { _ in })
+    #expect(media.makeStreamConfig(width: 640, height: 480, fps: 60).showsCursor)
+    media.showsPointer = false
+    #expect(!media.makeStreamConfig(width: 640, height: 480, fps: 60).showsCursor)
+}
+
+@Test @MainActor func largerDesktopsGetMoreBitrateWithinLimits() {
+    #expect(MediaSession.desktopBitrate(width: 1512, height: 982) == 4_000_000)
+    #expect(MediaSession.desktopBitrate(width: 2388, height: 1668) == 5_974_776)
+    #expect(MediaSession.desktopBitrate(width: 3024, height: 1964) == 8_000_000)
+}
+
 @Test func keyframeRefeedPolicyDefersOnlyWithinTwoFrameIntervals() {
     #expect(KeyframeRefeedPolicy.delayNs(elapsedNs: 0, targetFPS: 60) == 33_333_332)
     #expect(KeyframeRefeedPolicy.delayNs(elapsedNs: 33_333_331, targetFPS: 60) == 1)

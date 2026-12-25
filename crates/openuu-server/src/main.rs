@@ -1,11 +1,19 @@
 use std::net::SocketAddr;
 
+use axum::serve::ListenerExt as _;
 use openuu_core::env::{env_flag, env_var, env_var_os, split_csv_env_compat};
+use openuu_core::service::valid_service_key;
 use openuu_server::webauthn::WebAuthnConfig;
-use openuu_server::{AppState, SignalConfig, build_router};
+use openuu_server::{AppState, SignalConfig, build_private_router, build_router};
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
+    // A malformed or empty setting must never silently start a public router.
+    let service_key = match std::env::var("OPENUU_SERVICE_KEY") {
+        Ok(key) if valid_service_key(&key) => Some(key),
+        Err(std::env::VarError::NotPresent) => None,
+        _ => anyhow::bail!("invalid OPENUU_SERVICE_KEY"),
+    };
     let bind_addr: SocketAddr = env_var("OPENUU_SERVER_BIND")
         .unwrap_or_else(|| "0.0.0.0:8443".into())
         .parse()?;
@@ -47,7 +55,18 @@ async fn main() -> anyhow::Result<()> {
     // spellings associated in that case.
     let android_package_name = env_var("OPENUU_ANDROID_PACKAGE_NAME").unwrap_or_default();
     let android_cert_sha256 = split_csv_env_compat("OPENUU_ANDROID_CERT_SHA256");
-    let allow_legacy_mode = env_flag("OPENUU_ALLOW_LEGACY_MODE");
+    // Private deployments never need the unguarded legacy flag. In particular,
+    // losing the key must fail startup instead of enabling public registration.
+    let private_service = env_flag("OPENUU_PRIVATE_SERVICE");
+    if private_service && service_key.is_none() {
+        anyhow::bail!("OPENUU_PRIVATE_SERVICE requires OPENUU_SERVICE_KEY");
+    }
+    let allow_legacy_mode = private_service
+        || if service_key.is_some() {
+            std::env::var("OPENUU_ALLOW_LEGACY_MODE").as_deref() == Ok("1")
+        } else {
+            env_flag("OPENUU_ALLOW_LEGACY_MODE")
+        };
     let trust_proxy_headers = env_flag("OPENUU_TRUST_PROXY_HEADERS");
 
     let state = AppState::new(SignalConfig {
@@ -68,10 +87,20 @@ async fn main() -> anyhow::Result<()> {
         trust_proxy_headers,
     })
     .await?;
-    let listener = tokio::net::TcpListener::bind(bind_addr).await?;
+    let router = match service_key {
+        Some(key) => build_private_router(state, key),
+        None => build_router(state),
+    };
+    // The relay carries keystrokes of remote shells. Waiting to fill a packet
+    // would delay each of them.
+    let listener = tokio::net::TcpListener::bind(bind_addr)
+        .await?
+        .tap_io(|stream| {
+            let _ = stream.set_nodelay(true);
+        });
     axum::serve(
         listener,
-        build_router(state).into_make_service_with_connect_info::<SocketAddr>(),
+        router.into_make_service_with_connect_info::<SocketAddr>(),
     )
     .await?;
     Ok(())

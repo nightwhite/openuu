@@ -1,20 +1,22 @@
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-use anyhow::bail;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
-use futures_util::{SinkExt as _, StreamExt as _};
+use futures_util::{FutureExt as _, SinkExt as _, StreamExt as _, future::Shared};
 use openuu_core::auth::{MasterIdentity, PinnedHost, device_auth_transcript};
 use openuu_core::protocol::{ControlMessage, PointerMessage, SignalMessage, ViewportSpec};
+use openuu_core::service::ServiceSettings;
 use rand::RngCore as _;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use tokio::runtime::Runtime;
-use tokio::sync::{Notify, mpsc};
+use tokio::sync::{Notify, futures::Notified, mpsc, oneshot};
 use tokio::time::{interval, timeout};
-use tokio_tungstenite::tungstenite::Message;
+use tokio_tungstenite::tungstenite::{Error as WsError, Message};
+use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
 use webrtc::api::APIBuilder;
 use webrtc::api::interceptor_registry::register_default_interceptors;
 use webrtc::api::media_engine::MediaEngine;
@@ -23,7 +25,9 @@ use webrtc::ice_transport::ice_candidate::RTCIceCandidateInit;
 use webrtc::ice_transport::ice_connection_state::RTCIceConnectionState;
 use webrtc::ice_transport::ice_server::RTCIceServer;
 use webrtc::interceptor::registry::Registry;
+use webrtc::peer_connection::RTCPeerConnection;
 use webrtc::peer_connection::configuration::RTCConfiguration;
+use webrtc::peer_connection::peer_connection_state::RTCPeerConnectionState;
 use webrtc::peer_connection::policy::ice_transport_policy::RTCIceTransportPolicy;
 use webrtc::peer_connection::sdp::session_description::RTCSessionDescription;
 use webrtc::rtp::codecs::opus::OpusPacket;
@@ -153,9 +157,34 @@ pub async fn pair_host(
     device_pubkey_b64: &str,
     code_6digit: &str,
 ) -> Result<String, String> {
-    let (ws, _) = tokio_tungstenite::connect_async(signal_url)
-        .await
-        .map_err(|e| format!("failed to connect signaling server: {e}"))?;
+    let request =
+        crate::account_client::windows_capable_ws_request(signal_url).map_err(|e| e.to_string())?;
+    send_pair_request(
+        request,
+        host_id,
+        device_id,
+        device_name,
+        device_pubkey_b64,
+        code_6digit,
+    )
+    .await
+}
+
+pub(crate) async fn send_pair_request(
+    request: tokio_tungstenite::tungstenite::http::Request<()>,
+    host_id: &str,
+    device_id: &str,
+    device_name: &str,
+    device_pubkey_b64: &str,
+    code_6digit: &str,
+) -> Result<String, String> {
+    let (ws, _) = timeout(
+        Duration::from_secs(10),
+        tokio_tungstenite::connect_async(request),
+    )
+    .await
+    .map_err(|_| "连接服务超时")?
+    .map_err(|_| "无法连接配对服务，请检查地址和服务密钥")?;
     let (mut sink, mut stream) = ws.split();
 
     let req = SignalMessage::PairRequest {
@@ -183,12 +212,15 @@ pub async fn pair_host(
                     SignalMessage::PairApprove {
                         approved,
                         host_pubkey_b64,
-                        reason,
                         host_id: approved_hid,
+                        device_id: approved_device,
                         ..
                     } => {
+                        if approved_hid != host_id || approved_device != device_id {
+                            return Err("配对返回的设备不匹配".to_string());
+                        }
                         if !approved {
-                            return Err(reason.unwrap_or_else(|| "配对被拒绝".into()));
+                            return Err("配对被拒绝，请检查授权码和目标电脑状态".into());
                         }
                         let pk_bytes = STANDARD
                             .decode(&host_pubkey_b64)
@@ -204,8 +236,8 @@ pub async fn pair_host(
                         })
                         .to_string());
                     }
-                    SignalMessage::Error { message, .. } => {
-                        return Err(message);
+                    SignalMessage::Error { code, .. } => {
+                        return Err(signal_error(&code).into());
                     }
                     _ => {}
                 }
@@ -220,7 +252,7 @@ pub async fn pair_host(
 }
 
 #[derive(Debug, Deserialize)]
-struct IceConfigPayload {
+pub(crate) struct IceConfigPayload {
     stun: Vec<String>,
     turn: Vec<TurnServerPayload>,
 }
@@ -243,6 +275,7 @@ async fn fetch_ice_bundle(
     host_id: &str,
     device_id: &str,
     bearer_token: Option<&str>,
+    service: Option<&ServiceSettings>,
 ) -> anyhow::Result<IceBundle> {
     let query: Vec<(&str, &str)> = if bearer_token.is_some() {
         vec![("user", device_id)]
@@ -253,8 +286,15 @@ async fn fetch_ice_bundle(
         ws_to_http_url(signal_url, "/v1/ice-config", &query).map_err(|e| anyhow::anyhow!(e))?;
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(5))
+        .redirect(reqwest::redirect::Policy::none())
         .build()?;
     let mut req = client.get(url);
+    if let Some(profile) = service {
+        req = req.header(
+            openuu_core::service::SERVICE_KEY_HEADER,
+            crate::service::admission_header(profile)?,
+        );
+    }
     if let Some(tok) = bearer_token {
         req = req.bearer_auth(tok);
     }
@@ -290,6 +330,8 @@ pub struct ClientConnectConfig {
     pub device_id: String,
     pub data_dir: Option<String>,
     #[serde(default)]
+    pub target_platform: Option<openuu_core::protocol::DevicePlatform>,
+    #[serde(default)]
     pub device_cert_json: Option<String>,
     #[serde(default)]
     pub known_revocation_seq: Option<u64>,
@@ -301,9 +343,28 @@ pub enum OutboundPacket {
     Pointer(PointerMessage),
 }
 
+// Gate all producers before enqueueing. A click made during authentication
+// must never arrive on the desktop when the control channel opens later.
+#[derive(Clone)]
+pub struct ControllerSender {
+    tx: mpsc::UnboundedSender<OutboundPacket>,
+    ready: Arc<AtomicBool>,
+}
+
+impl ControllerSender {
+    pub fn send(&self, packet: OutboundPacket) -> Result<(), &'static str> {
+        if !self.ready.load(Ordering::Relaxed) {
+            return Err("session is not ready for input");
+        }
+        self.tx
+            .send(packet)
+            .map_err(|_| "session control channel closed")
+    }
+}
+
 pub struct LiveSessionHandle {
     pub stop_notify: Arc<Notify>,
-    pub outbound_tx: mpsc::UnboundedSender<OutboundPacket>,
+    pub outbound_tx: ControllerSender,
 }
 
 pub fn spawn_controller_session(
@@ -315,33 +376,27 @@ pub fn spawn_controller_session(
     state_slot: Arc<Mutex<String>>,
 ) -> LiveSessionHandle {
     let stop_notify = Arc::new(Notify::new());
-    let (outbound_tx, outbound_rx) = mpsc::unbounded_channel();
+    let (tx, outbound_rx) = mpsc::unbounded_channel();
+    let outbound_tx = ControllerSender {
+        tx,
+        ready: Arc::default(),
+    };
+    let ready = Arc::clone(&outbound_tx.ready);
     let stop_clone = Arc::clone(&stop_notify);
 
     runtime().spawn(async move {
-        if let Err(err) = run_controller_task(
-            host_id,
-            stream_id,
+        let mut session = ControllerSession::new(&stop_clone, event_tx, state_slot, ready);
+        if let Err(reason) = run_controller_task(
+            &host_id,
+            &stream_id,
             config,
             viewport,
             outbound_rx,
-            event_tx.clone(),
-            state_slot.clone(),
-            stop_clone,
+            &mut session,
         )
         .await
         {
-            let failed = json!({
-                "phase": "failed",
-                "path": "direct",
-                "rttMs": 0,
-                "fps": 0,
-                "bitrateKbps": 0,
-                "reason": err.to_string(),
-            })
-            .to_string();
-            *state_slot.lock().unwrap() = failed.clone();
-            let _ = event_tx.send(json!({ "event": "state", "data": failed }).to_string());
+            session.state("failed", Some(reason));
         }
     });
 
@@ -351,31 +406,215 @@ pub fn spawn_controller_session(
     }
 }
 
-fn emit_state(
-    state_slot: &Arc<Mutex<String>>,
-    event_tx: &mpsc::UnboundedSender<String>,
-    payload: serde_json::Value,
-) {
-    let raw = payload.to_string();
-    *state_slot.lock().unwrap() = raw.clone();
-    let _ = event_tx.send(json!({ "event": "state", "data": raw }).to_string());
-}
+const AUTH_TIMEOUT: Duration = Duration::from_secs(15);
+const DIRECT_TIMEOUT: Duration = Duration::from_secs(9);
+const RELAY_TIMEOUT: Duration = Duration::from_secs(15);
+const ICE_GRACE: Duration = Duration::from_secs(5);
+const NETWORK_LOST: &str = "连接已断开，请检查网络后重试";
+const RELAY_FAILED: &str = "中继连接失败，请检查网络和中继服务后重试";
+const AUTH_FAILED: &str = "设备认证失败，请检查设备授权";
+const HOST_IDENTITY_FAILED: &str = "目标电脑身份验证失败，请重新确认设备授权";
+const TAKEN_OVER: &str = "另一个已配对设备已接管控制权";
 
-#[allow(clippy::too_many_arguments)]
-async fn run_controller_task(
-    host_id: String,
-    stream_id: String,
-    config: ClientConnectConfig,
-    viewport: ViewportSpec,
-    mut outbound_rx: mpsc::UnboundedReceiver<OutboundPacket>,
+type SignalSocket = WebSocketStream<MaybeTlsStream<tokio::net::TcpStream>>;
+
+// Only the current attempt's event loop publishes state. A single shared wait
+// keeps notify_one latched across authentication, relay fallback and teardown.
+struct ControllerSession<'a> {
+    stop: Shared<Notified<'a>>,
     event_tx: mpsc::UnboundedSender<String>,
     state_slot: Arc<Mutex<String>>,
-    stop_notify: Arc<Notify>,
-) -> anyhow::Result<()> {
-    let pk_raw = STANDARD.decode(&config.host_pubkey_b64)?;
-    let pk_arr: [u8; 32] = pk_raw
-        .try_into()
-        .map_err(|_| anyhow::anyhow!("invalid pinned host_pubkey_b64"))?;
+    input_ready: Arc<AtomicBool>,
+    opened: bool,
+    locked: bool,
+    waiting_video_since: Option<Instant>,
+    relayed: bool,
+    rtt_ms: u32,
+    fps: u32,
+    bitrate_kbps: u32,
+}
+
+impl<'a> ControllerSession<'a> {
+    fn new(
+        stop: &'a Notify,
+        event_tx: mpsc::UnboundedSender<String>,
+        state_slot: Arc<Mutex<String>>,
+        input_ready: Arc<AtomicBool>,
+    ) -> Self {
+        Self {
+            stop: stop.notified().shared(),
+            event_tx,
+            state_slot,
+            input_ready,
+            opened: false,
+            locked: false,
+            waiting_video_since: None,
+            relayed: false,
+            rtt_ms: 0,
+            fps: 0,
+            bitrate_kbps: 0,
+        }
+    }
+
+    fn emit(&self, event: &str, data: impl Into<serde_json::Value>) {
+        let data = data.into();
+        // Serialize the last cancellation check with connect/disconnect's state write.
+        let mut slot = self.state_slot.lock().unwrap();
+        if self.stop.clone().now_or_never().is_some() {
+            return;
+        }
+        if let ("state", serde_json::Value::String(raw)) = (event, &data) {
+            slot.clone_from(raw);
+        }
+        let _ = self
+            .event_tx
+            .send(json!({ "event": event, "data": data }).to_string());
+    }
+
+    fn state(&self, phase: &str, reason: Option<&'static str>) {
+        self.input_ready
+            .store(self.opened && phase == "connected", Ordering::Relaxed);
+        let mut payload = json!({
+            "phase": phase,
+            "path": if self.relayed { "relay" } else { "direct" },
+            "rttMs": self.rtt_ms,
+            "fps": self.fps,
+            "bitrateKbps": self.bitrate_kbps,
+        });
+        if let Some(reason) = reason {
+            payload["reason"] = reason.into();
+        }
+        self.emit("state", payload.to_string());
+    }
+
+    fn report(&self) {
+        let phase = if self.locked {
+            "locked"
+        } else if self.waiting_video_since.is_some() {
+            "waiting_video"
+        } else {
+            "connected"
+        };
+        self.state(phase, None);
+    }
+
+    fn video_ready(&mut self, ready: bool, now: Instant) {
+        if ready {
+            self.waiting_video_since = None;
+        } else {
+            self.waiting_video_since.get_or_insert(now);
+        }
+        if self.opened {
+            self.report();
+        }
+    }
+
+    fn update_path(&mut self, relayed: bool, rtt_ms: u32) {
+        self.relayed = relayed;
+        self.rtt_ms = rtt_ms;
+        self.report();
+    }
+
+    fn control(&mut self, ctrl: ControlMessage) {
+        match ctrl {
+            ControlMessage::WindowList { windows, error } => {
+                // The list clears the UI error, so it must be delivered first.
+                if let Ok(data) = serde_json::to_string(&windows) {
+                    self.emit("windows", data);
+                }
+                if error.is_some() {
+                    self.emit("windows_error", "无法获取窗口列表");
+                }
+            }
+            mut
+            ctrl @ (ControlMessage::AppList { .. } | ControlMessage::AppLaunchResult { .. }) => {
+                match &mut ctrl {
+                    ControlMessage::AppList { error: Some(e), .. } => {
+                        *e = "无法获取应用列表".into()
+                    }
+                    ControlMessage::AppLaunchResult { error: Some(e), .. } => {
+                        *e = "无法启动应用".into()
+                    }
+                    _ => {}
+                }
+                if let Ok(data) = serde_json::to_string(&ctrl) {
+                    self.emit("app_control", data);
+                }
+            }
+            ControlMessage::SessionLocked { locked } => {
+                self.locked = locked;
+                self.emit("locked", locked);
+                self.report();
+            }
+            ControlMessage::PathReport {
+                relayed,
+                rtt_ms,
+                fps,
+                bitrate_kbps,
+            } => {
+                self.fps = fps.round() as u32;
+                self.bitrate_kbps = bitrate_kbps;
+                self.update_path(relayed, rtt_ms);
+            }
+            ControlMessage::ClipboardText { text } => self.emit("clipboard", text),
+            _ => {}
+        }
+    }
+}
+
+fn signal_error(code: &str) -> &'static str {
+    match code {
+        "connection_replaced" => TAKEN_OVER,
+        "host_offline" => "目标电脑已离线，请检查网络后重试",
+        "host_syncing" => "目标电脑正在同步授权，请稍后重试",
+        "host_locked" => "请先在远端 Mac 上解锁，再重新连接",
+        "host_permissions" => "请在远端 Mac 开启屏幕录制和辅助功能",
+        "sharing_disabled" => "目标电脑已暂停远程共享",
+        "device_revoked" => "设备授权已撤销，请重新授权",
+        "unauthorized"
+        | "auth_failed"
+        | "auth_required"
+        | "session_expired"
+        | "device_token_required"
+        | "account_cert_required"
+        | "invalid_device_cert" => AUTH_FAILED,
+        "ice_config_failed" => "无法获取连接配置，请检查网络和中继服务",
+        _ => "信令服务连接失败，请稍后重试",
+    }
+}
+
+fn controller_signal(
+    frame: Option<Result<Message, WsError>>,
+) -> Result<Option<SignalMessage>, &'static str> {
+    let text = match frame {
+        Some(Ok(Message::Text(text))) => text,
+        None | Some(Err(_) | Ok(Message::Close(_))) => return Err(NETWORK_LOST),
+        // Tungstenite queues Pong automatically and flushes it on the next read/write.
+        Some(Ok(Message::Ping(_) | Message::Pong(_))) => return Ok(None),
+        Some(Ok(_)) => return Ok(None),
+    };
+    match serde_json::from_str(&text).ok() {
+        Some(SignalMessage::TakeoverNotice { .. }) => Err(TAKEN_OVER),
+        Some(SignalMessage::Error { code, .. }) => Err(signal_error(&code)),
+        signal => Ok(signal),
+    }
+}
+
+async fn send_signal(ws: &mut SignalSocket, signal: SignalMessage) -> Result<(), &'static str> {
+    let text = serde_json::to_string(&signal).map_err(|_| "无法发送连接请求")?;
+    ws.send(Message::Text(text.into()))
+        .await
+        .map_err(|_| NETWORK_LOST)
+}
+
+async fn authenticate(
+    host_id: &str,
+    config: &ClientConnectConfig,
+) -> Result<(IceBundle, SignalSocket), &'static str> {
+    let pk_raw = STANDARD
+        .decode(&config.host_pubkey_b64)
+        .map_err(|_| HOST_IDENTITY_FAILED)?;
+    let pk_arr: [u8; 32] = pk_raw.try_into().map_err(|_| HOST_IDENTITY_FAILED)?;
     let pinned_host = PinnedHost::from_pubkey(pk_arr);
 
     let data_dir = config
@@ -384,30 +623,81 @@ async fn run_controller_task(
         .filter(|s| !s.is_empty())
         .map(std::path::PathBuf::from)
         .unwrap_or_else(crate::host_ipc::default_data_dir);
-    let identity = load_or_create_controller_identity(&data_dir).map_err(|e| anyhow::anyhow!(e))?;
+    let identity =
+        load_or_create_controller_identity(&data_dir).map_err(|_| "无法读取本机设备身份")?;
 
     let bearer_token = if config.device_cert_json.is_some() {
         let acct = crate::account_client::AccountClient::new(data_dir.clone());
         let tok = acct
             .device_session_token(&config.signal_url, &config.device_id)
             .await
-            .map_err(|e| anyhow::anyhow!(e))?;
+            .map_err(|e| {
+                if e == "device_revoked" {
+                    signal_error(&e)
+                } else {
+                    "设备认证失败，请检查网络和设备授权"
+                }
+            })?;
         Some(tok)
     } else {
         None
     };
 
+    let service = if bearer_token.is_none() {
+        ServiceSettings::load(&data_dir).map_err(|_| "无法读取服务授权配置")?
+    } else {
+        None
+    };
+    if let Some(profile) = &service
+        && (config.signal_url != profile.signal_url
+            || !profile.hosts.iter().any(|h| {
+                h.host_id == host_id
+                    && h.host_pubkey_b64 == config.host_pubkey_b64
+                    && h.device_id == config.device_id
+            }))
+    {
+        return Err("该设备未获当前服务授权，请重新输入授权码");
+    }
     let ice_bundle = fetch_ice_bundle(
         &config.signal_url,
-        &host_id,
+        host_id,
         &config.device_id,
         bearer_token.as_deref(),
+        service.as_ref(),
     )
-    .await?;
+    .await
+    .map_err(|err| {
+        match err
+            .downcast_ref::<reqwest::Error>()
+            .and_then(reqwest::Error::status)
+        {
+            Some(reqwest::StatusCode::FORBIDDEN) if service.is_some() => {
+                "远端 Mac 已离线，请确认已开启共享"
+            }
+            Some(reqwest::StatusCode::UNAUTHORIZED) if service.is_some() => {
+                "服务密钥无效，请返回设备页检查服务器设置"
+            }
+            Some(reqwest::StatusCode::UNAUTHORIZED | reqwest::StatusCode::FORBIDDEN) => AUTH_FAILED,
+            _ => signal_error("ice_config_failed"),
+        }
+    })?;
 
-    let request = crate::account_client::windows_capable_ws_request(&config.signal_url)?;
-    let (ws, _) = tokio_tungstenite::connect_async(request).await?;
-    let (mut ws_sink, mut ws_stream) = ws.split();
+    let mut request = crate::account_client::windows_capable_ws_request(&config.signal_url)
+        .map_err(|_| "服务地址无效")?;
+    if let Some(profile) = &service {
+        request.headers_mut().insert(
+            openuu_core::service::SERVICE_KEY_HEADER,
+            crate::service::admission_header(profile).map_err(|_| AUTH_FAILED)?,
+        );
+    }
+    let (mut ws, _) = tokio_tungstenite::connect_async(request)
+        .await
+        .map_err(|err| match err {
+            WsError::Http(response) if matches!(response.status().as_u16(), 401 | 403) => {
+                AUTH_FAILED
+            }
+            _ => "无法连接信令服务，请检查网络后重试",
+        })?;
 
     if let Some(ref tok) = bearer_token {
         let auth = SignalMessage::AuthSession {
@@ -416,126 +706,198 @@ async fn run_controller_task(
             actor: openuu_core::protocol::DeviceActor::Controller,
             last_revocation_seq: config.known_revocation_seq.unwrap_or(0),
         };
-        ws_sink
-            .send(Message::Text(serde_json::to_string(&auth)?.into()))
-            .await?;
+        send_signal(&mut ws, auth).await?;
     }
 
     let hello = SignalMessage::ConnectHello {
-        host_id: host_id.clone(),
+        host_id: host_id.to_owned(),
         device_id: config.device_id.clone(),
         device_cert_json: config.device_cert_json.clone(),
         known_revocation_seq: config.known_revocation_seq,
     };
-    ws_sink
-        .send(Message::Text(serde_json::to_string(&hello)?.into()))
-        .await?;
+    send_signal(&mut ws, hello).await?;
 
-    // Wait for ConnectChallenge and respond with signed device challenge.
     loop {
-        tokio::select! {
-            _ = stop_notify.notified() => return Ok(()),
-            msg = ws_stream.next() => {
-                let Some(Ok(Message::Text(txt))) = msg else {
-                    bail!("signaling closed during authentication");
-                };
-                if let Ok(sig) = serde_json::from_str::<SignalMessage>(&txt) {
-                    match sig {
-                        SignalMessage::ConnectChallenge { nonce_b64, host_pubkey_b64, host_sig_b64, .. } => {
-                            let nonce_raw = STANDARD.decode(&nonce_b64)?;
-                            let nonce: [u8; 32] = nonce_raw.try_into().map_err(|_| anyhow::anyhow!("invalid challenge nonce"))?;
-                            let presented_pk: [u8; 32] = STANDARD.decode(&host_pubkey_b64)?
-                                .try_into()
-                                .map_err(|_| anyhow::anyhow!("invalid presented host pubkey"))?;
-                            let host_sig = STANDARD.decode(&host_sig_b64)?;
-                            pinned_host.verify_host_handshake(&presented_pk, &nonce, &config.device_id, &host_sig)?;
-
-                            let transcript = device_auth_transcript(&config.device_id, &nonce);
-                            let dev_sig = identity.sign(&transcript);
-                            let resp = SignalMessage::ConnectResponse {
-                                host_id: host_id.clone(),
-                                device_id: config.device_id.clone(),
-                                nonce_b64,
-                                device_sig_b64: STANDARD.encode(dev_sig),
-                            };
-                            ws_sink.send(Message::Text(serde_json::to_string(&resp)?.into())).await?;
-                            break;
-                        }
-                        SignalMessage::Error { code, message, .. } => bail!("{code}: {message}"),
-                        _ => {}
-                    }
-                }
-            }
-        }
-    }
-
-    // Direct-first ICE attempt, escalating once to Relay if direct fails and TURN is configured.
-    let mut use_relay = false;
-    loop {
-        let servers = if use_relay {
-            ice_bundle.relay_servers.clone()
-        } else {
-            ice_bundle.all_servers.clone()
+        let Some(SignalMessage::ConnectChallenge {
+            nonce_b64,
+            host_pubkey_b64,
+            host_sig_b64,
+            ..
+        }) = controller_signal(ws.next().await)?
+        else {
+            continue;
         };
-        let policy = if use_relay {
-            RTCIceTransportPolicy::Relay
-        } else {
-            RTCIceTransportPolicy::All
+        let nonce: [u8; 32] = STANDARD
+            .decode(&nonce_b64)
+            .map_err(|_| HOST_IDENTITY_FAILED)?
+            .try_into()
+            .map_err(|_| HOST_IDENTITY_FAILED)?;
+        let presented_pk: [u8; 32] = STANDARD
+            .decode(&host_pubkey_b64)
+            .map_err(|_| HOST_IDENTITY_FAILED)?
+            .try_into()
+            .map_err(|_| HOST_IDENTITY_FAILED)?;
+        let host_sig = STANDARD
+            .decode(&host_sig_b64)
+            .map_err(|_| HOST_IDENTITY_FAILED)?;
+        pinned_host
+            .verify_host_handshake(&presented_pk, &nonce, &config.device_id, &host_sig)
+            .map_err(|_| HOST_IDENTITY_FAILED)?;
+
+        let transcript = device_auth_transcript(&config.device_id, &nonce);
+        let dev_sig = identity.sign(&transcript);
+        let resp = SignalMessage::ConnectResponse {
+            host_id: host_id.to_owned(),
+            device_id: config.device_id.clone(),
+            nonce_b64,
+            device_sig_b64: STANDARD.encode(dev_sig),
         };
-
-        emit_state(
-            &state_slot,
-            &event_tx,
-            json!({
-                "phase": if use_relay { "switching_relay" } else { "probing_direct" },
-                "path": if use_relay { "relay" } else { "direct" },
-                "rttMs": 0,
-                "fps": 0,
-                "bitrateKbps": 0,
-            }),
-        );
-
-        let result = run_peer_attempt(
-            &host_id,
-            &stream_id,
-            &config.device_id,
-            &viewport,
-            servers,
-            policy,
-            &mut ws_sink,
-            &mut ws_stream,
-            &mut outbound_rx,
-            &event_tx,
-            &state_slot,
-            &stop_notify,
-        )
-        .await?;
-
-        match result {
-            AttemptOutcome::Stopped => return Ok(()),
-            AttemptOutcome::DirectFailed => {
-                if !use_relay && !ice_bundle.relay_servers.is_empty() {
-                    use_relay = true;
-                    continue;
-                }
-                bail!("未配置中继服务器，且当前网络无法直连");
-            }
-        }
+        send_signal(&mut ws, resp).await?;
+        return Ok((ice_bundle, ws));
     }
 }
 
+async fn run_controller_task(
+    host_id: &str,
+    stream_id: &str,
+    config: ClientConnectConfig,
+    viewport: ViewportSpec,
+    mut outbound_rx: mpsc::UnboundedReceiver<OutboundPacket>,
+    session: &mut ControllerSession<'_>,
+) -> Result<(), &'static str> {
+    let (ice_bundle, mut ws) = tokio::select! {
+        biased;
+        _ = session.stop.clone() => return Ok(()),
+        result = timeout(AUTH_TIMEOUT, authenticate(host_id, &config)) =>
+            result.map_err(|_| "连接认证超时，请检查网络和目标电脑状态")??,
+    };
+
+    // Keep the authenticated socket for the single TURN retry.
+    for (policy, servers, open_timeout) in [
+        (
+            RTCIceTransportPolicy::All,
+            ice_bundle.all_servers,
+            DIRECT_TIMEOUT,
+        ),
+        (
+            RTCIceTransportPolicy::Relay,
+            ice_bundle.relay_servers,
+            RELAY_TIMEOUT,
+        ),
+    ] {
+        let relay = policy == RTCIceTransportPolicy::Relay;
+        if relay && servers.is_empty() {
+            return Err("未配置中继服务器，且当前网络无法直连");
+        }
+        session.relayed = relay;
+        session.state(
+            if relay {
+                "switching_relay"
+            } else {
+                "probing_direct"
+            },
+            None,
+        );
+
+        let mut peer = None;
+        let (ready_tx, ready_rx) = oneshot::channel();
+        let outcome = supervise_attempt(
+            session.stop.clone(),
+            open_timeout,
+            ready_rx,
+            run_peer_attempt(
+                host_id,
+                stream_id,
+                &config,
+                &viewport,
+                servers,
+                policy,
+                &mut ws,
+                &mut outbound_rx,
+                session,
+                &mut peer,
+                ready_tx,
+            ),
+        )
+        .await;
+        // Bound the wait without cancelling a slow WebRTC shutdown.
+        if let Some(pc) = peer {
+            let close = tokio::spawn(async move { pc.close().await });
+            let _ = timeout(Duration::from_secs(2), close).await;
+        }
+        match outcome {
+            AttemptOutcome::Stopped => return Ok(()),
+            AttemptOutcome::Failed(reason) => return Err(reason),
+            AttemptOutcome::NegotiationFailed if session.opened => return Err(NETWORK_LOST),
+            AttemptOutcome::NegotiationFailed => continue,
+        }
+    }
+    Err(RELAY_FAILED)
+}
+
+#[derive(Debug, PartialEq, Eq)]
 enum AttemptOutcome {
     Stopped,
-    DirectFailed,
+    NegotiationFailed,
+    Failed(&'static str),
+}
+
+async fn supervise_attempt(
+    stop: Shared<Notified<'_>>,
+    open_timeout: Duration,
+    ready: oneshot::Receiver<()>,
+    attempt: impl std::future::Future<Output = anyhow::Result<AttemptOutcome>>,
+) -> AttemptOutcome {
+    tokio::select! {
+        biased;
+        _ = stop => AttemptOutcome::Stopped,
+        // A successful handshake disables this arm for the rest of the attempt.
+        Err(_) = timeout(open_timeout, ready) => AttemptOutcome::NegotiationFailed,
+        result = attempt => result.unwrap_or(AttemptOutcome::NegotiationFailed),
+    }
 }
 
 #[cfg(target_os = "macos")]
-fn push_video_frame(stream_id: &str, annex_b: &[u8], pts_us: i64) {
-    crate::video_view::push_annex_b_frame(stream_id, annex_b, pts_us);
+use crate::video_view::push_annex_b_frame as push_video_frame;
+
+#[cfg(not(target_os = "macos"))]
+fn push_video_frame(_stream_id: &str, _annex_b: &[u8], _pts_us: i64) -> bool {
+    true
+}
+
+#[derive(PartialEq, Eq)]
+enum Playback {
+    Missing,
+    #[cfg(target_os = "macos")]
+    Decoding,
+    Ready,
+}
+
+#[cfg(target_os = "macos")]
+async fn playback(stream_id: &str) -> Playback {
+    let Some(handle) = crate::video_view::bound_handle(stream_id) else {
+        return Playback::Missing;
+    };
+    // Checking AppKit may wait for its main queue. Never hold the view map
+    // or occupy a WebRTC worker while doing so. Handles are never recycled.
+    let state = tokio::task::spawn_blocking(move || unsafe {
+        crate::mac_ffi::openuu_mac_video_view_state(handle as *mut _)
+    })
+    .await;
+    if crate::video_view::bound_handle(stream_id) != Some(handle) {
+        return Playback::Missing;
+    }
+    match state {
+        Ok(2) => Playback::Ready,
+        Ok(1) => Playback::Decoding,
+        _ => Playback::Missing,
+    }
 }
 
 #[cfg(not(target_os = "macos"))]
-fn push_video_frame(_stream_id: &str, _annex_b: &[u8], _pts_us: i64) {}
+async fn playback(_stream_id: &str) -> Playback {
+    Playback::Ready
+}
 
 async fn read_or_deadline<F: std::future::Future>(
     read: std::pin::Pin<&mut F>,
@@ -559,6 +921,7 @@ async fn run_video_pipeline(
     track: Arc<webrtc::track::track_remote::TrackRemote>,
     stream_id: String,
     pc: std::sync::Weak<webrtc::peer_connection::RTCPeerConnection>,
+    peer_tx: &mpsc::UnboundedSender<PeerEvent>,
 ) {
     use crate::jbuf::{JitterConfig, RtpIn};
     use crate::video_receiver::{RtpClock, VideoEvent, VideoReceiver, send_pli};
@@ -578,8 +941,20 @@ async fn run_video_pipeline(
     // future alive when a jitter or PLI deadline wins the race.
     let read = track.read_rtp();
     tokio::pin!(read);
+    let render = cfg!(target_os = "macos");
+    let mut visible = false;
+    let mut check_at = None;
+    let mut decoding_since = None;
+    if render && receiver.decoder_lost(Instant::now()) {
+        let Some(pc) = pc.upgrade() else { return };
+        let _ = send_pli(&pc, sender_ssrc, media_ssrc).await;
+    }
     loop {
-        let deadline = receiver.next_deadline(Instant::now());
+        let deadline = receiver
+            .next_deadline(Instant::now())
+            .into_iter()
+            .chain(check_at)
+            .min();
         let events = match read_or_deadline(read.as_mut(), deadline).await {
             Some(Ok((packet, _))) => {
                 read.set(track.read_rtp());
@@ -597,17 +972,54 @@ async fn run_video_pipeline(
             None => receiver.poll(Instant::now()),
         };
 
+        let now = Instant::now();
+        let mut request = false;
+        let mut missed = false;
         for event in events {
             match event {
                 VideoEvent::Frame { timestamp, annex_b } => {
-                    push_video_frame(&stream_id, &annex_b, clock.pts_us(timestamp));
+                    // The jitter buffer may release a batch. After a missed
+                    // delivery, none of its remaining frames are safe to feed.
+                    if render && !missed {
+                        missed = !push_video_frame(&stream_id, &annex_b, clock.pts_us(timestamp));
+                        check_at.get_or_insert(now + Duration::from_millis(80));
+                    }
                     receiver.recycle_frame(annex_b);
                 }
-                VideoEvent::RequestKeyframe => {
-                    let Some(pc) = pc.upgrade() else { return };
-                    let _ = send_pli(&pc, sender_ssrc, media_ssrc).await;
-                }
+                VideoEvent::RequestKeyframe => request = true,
             }
+        }
+        if !missed && check_at.is_some_and(|t| now >= t) {
+            let state = playback(&stream_id).await;
+            if state == Playback::Ready {
+                if !visible {
+                    let _ = peer_tx.send(PeerEvent::VideoReady(true));
+                }
+                visible = true;
+                decoding_since = None;
+                check_at = Some(now + Duration::from_secs(1));
+            } else {
+                // A submitted sample is not proof of decoder output. Allow
+                // asynchronous rendering to finish before requesting a retry.
+                let since = *decoding_since.get_or_insert(now);
+                missed = state == Playback::Missing
+                    || visible
+                    || now.duration_since(since) >= Duration::from_secs(1);
+                check_at = Some(now + Duration::from_millis(80));
+            }
+        }
+        if missed {
+            if visible {
+                let _ = peer_tx.send(PeerEvent::VideoReady(false));
+            }
+            visible = false;
+            decoding_since = None;
+            check_at = None;
+            request |= receiver.decoder_lost(now);
+        }
+        if request {
+            let Some(pc) = pc.upgrade() else { return };
+            let _ = send_pli(&pc, sender_ssrc, media_ssrc).await;
         }
     }
 }
@@ -667,25 +1079,53 @@ impl AudioPlayerGuard {
     fn feed_opus(&self, _raw_opus: &[u8]) {}
 }
 
+enum PeerEvent {
+    Ice(RTCIceConnectionState),
+    Open,
+    VideoReady(bool),
+    Closed,
+    Control(ControlMessage),
+}
+
+fn ice_changed(
+    state: RTCIceConnectionState,
+    opened: bool,
+    recover_by: &mut Option<Instant>,
+    now: Instant,
+) -> Option<AttemptOutcome> {
+    match state {
+        RTCIceConnectionState::Connected | RTCIceConnectionState::Completed => *recover_by = None,
+        RTCIceConnectionState::Disconnected if opened => {
+            recover_by.get_or_insert(now + ICE_GRACE);
+        }
+        RTCIceConnectionState::Disconnected
+        | RTCIceConnectionState::Failed
+        | RTCIceConnectionState::Closed => {
+            return Some(if opened {
+                AttemptOutcome::Failed(NETWORK_LOST)
+            } else {
+                AttemptOutcome::NegotiationFailed
+            });
+        }
+        _ => {}
+    }
+    None
+}
+
 #[allow(clippy::too_many_arguments)]
-async fn run_peer_attempt<S, R>(
+async fn run_peer_attempt(
     host_id: &str,
     stream_id: &str,
-    device_id: &str,
+    config: &ClientConnectConfig,
     viewport: &ViewportSpec,
     ice_servers: Vec<RTCIceServer>,
     ice_policy: RTCIceTransportPolicy,
-    ws_sink: &mut S,
-    ws_stream: &mut R,
+    ws: &mut SignalSocket,
     outbound_rx: &mut mpsc::UnboundedReceiver<OutboundPacket>,
-    event_tx: &mpsc::UnboundedSender<String>,
-    state_slot: &Arc<Mutex<String>>,
-    stop_notify: &Arc<Notify>,
-) -> anyhow::Result<AttemptOutcome>
-where
-    S: futures_util::Sink<Message, Error = tokio_tungstenite::tungstenite::Error> + Unpin,
-    R: futures_util::Stream<Item = Result<Message, tokio_tungstenite::tungstenite::Error>> + Unpin,
-{
+    session: &mut ControllerSession<'_>,
+    peer: &mut Option<Arc<RTCPeerConnection>>,
+    ready_tx: oneshot::Sender<()>,
+) -> anyhow::Result<AttemptOutcome> {
     let mut engine = MediaEngine::default();
     let h264_codec = RTCRtpCodecCapability {
         mime_type: "video/H264".into(),
@@ -741,6 +1181,7 @@ where
         })
         .await?,
     );
+    *peer = Some(Arc::clone(&pc));
 
     pc.add_transceiver_from_kind(
         RTPCodecType::Video,
@@ -773,6 +1214,7 @@ where
 
     let (sig_out_tx, mut sig_out_rx) = mpsc::unbounded_channel::<String>();
     let ice_host = host_id.to_string();
+    let device_id = config.device_id.as_str();
     let ice_dev = device_id.to_string();
     pc.on_ice_candidate(Box::new(move |cand| {
         let tx = sig_out_tx.clone();
@@ -794,31 +1236,35 @@ where
         })
     }));
 
-    let (ice_fail_tx, mut ice_fail_rx) = mpsc::unbounded_channel::<bool>();
-    let ice_fail_state = ice_fail_tx.clone();
+    // Each attempt owns its receiver. Late callbacks cannot publish into a retry.
+    let (peer_tx, mut peer_rx) = mpsc::unbounded_channel();
+    let tx = peer_tx.clone();
     pc.on_ice_connection_state_change(Box::new(move |state| {
-        let tx = ice_fail_state.clone();
-        Box::pin(async move {
-            match state {
-                RTCIceConnectionState::Connected | RTCIceConnectionState::Completed => {
-                    let _ = tx.send(true);
-                }
-                RTCIceConnectionState::Failed | RTCIceConnectionState::Disconnected => {
-                    let _ = tx.send(false);
-                }
-                _ => {}
-            }
-        })
+        let _ = tx.send(PeerEvent::Ice(state));
+        Box::pin(async {})
+    }));
+    let tx = peer_tx.clone();
+    pc.on_peer_connection_state_change(Box::new(move |state| {
+        if matches!(
+            state,
+            RTCPeerConnectionState::Closed | RTCPeerConnectionState::Failed
+        ) {
+            let _ = tx.send(PeerEvent::Closed);
+        }
+        Box::pin(async {})
     }));
 
     let stream_video = stream_id.to_string();
     let pc_for_tracks = Arc::downgrade(&pc);
+    let tx = peer_tx.clone();
     pc.on_track(Box::new(move |track, _, _| {
         let sid = stream_video.clone();
         let pc = pc_for_tracks.clone();
+        let tx = tx.clone();
         Box::pin(async move {
             if track.kind() == RTPCodecType::Video {
-                run_video_pipeline(track, sid, pc).await;
+                run_video_pipeline(track, sid, pc, &tx).await;
+                let _ = tx.send(PeerEvent::Closed);
             } else if track.kind() == RTPCodecType::Audio {
                 let mut opus = OpusPacket;
                 let player = AudioPlayerGuard::create();
@@ -831,132 +1277,89 @@ where
         })
     }));
 
-    let (dc_open_tx, mut dc_open_rx) = mpsc::unbounded_channel::<()>();
-    let ctrl_dc_for_open = Arc::clone(&ctrl_dc);
-    let dev_hs = device_id.to_string();
-    let vp_hs = viewport.clone();
+    let tx = peer_tx.clone();
     ctrl_dc.on_open(Box::new(move || {
-        let dc = Arc::clone(&ctrl_dc_for_open);
-        let d = dev_hs.clone();
-        let vp = vp_hs.clone();
-        let open_tx = dc_open_tx.clone();
-        Box::pin(async move {
-            let hs = ControlMessage::Handshake {
-                device_id: d,
-                platform: crate::account_client::current_platform(),
-                viewport: vp,
-            };
-            if let Ok(bytes) = serde_json::to_vec(&hs) {
-                let _ = dc.send(&bytes.into()).await;
-            }
-            let _ = open_tx.send(());
-        })
+        let _ = tx.send(PeerEvent::Open);
+        Box::pin(async {})
     }));
-
-    let ev_tx_msg = event_tx.clone();
-    let st_slot_msg = Arc::clone(state_slot);
+    let tx = peer_tx.clone();
+    ctrl_dc.on_close(Box::new(move || {
+        let _ = tx.send(PeerEvent::Closed);
+        Box::pin(async {})
+    }));
+    let tx = peer_tx.clone();
+    ctrl_dc.on_error(Box::new(move |_| {
+        let _ = tx.send(PeerEvent::Closed);
+        Box::pin(async {})
+    }));
     ctrl_dc.on_message(Box::new(move |msg| {
-        let ev_tx = ev_tx_msg.clone();
-        let st_slot = Arc::clone(&st_slot_msg);
-        Box::pin(async move {
-            if let Ok(ctrl) = ControlMessage::decode_checked(&msg.data) {
-                match ctrl {
-                    ControlMessage::WindowList { windows, error } => {
-                        // The "windows" payload stays a bare JSON array; a
-                        // failure rides on a separate event so the UI can show
-                        // the reason instead of an empty list that reads as
-                        // "no windows". The list event must come first: the UI
-                        // clears a previous failure whenever a list is
-                        // accepted, and this error then re-arms it.
-                        if let Ok(s) = serde_json::to_string(&windows) {
-                            let _ = ev_tx.send(json!({ "event": "windows", "data": s }).to_string());
-                        }
-                        if let Some(message) = error {
-                            let _ = ev_tx
-                                .send(json!({ "event": "windows_error", "data": message }).to_string());
-                        }
-                    }
-                    app_message @ (ControlMessage::AppList { .. } | ControlMessage::AppLaunchResult { .. }) => {
-                        if let Ok(data) = serde_json::to_string(&app_message) {
-                            let _ = ev_tx.send(json!({ "event": "app_control", "data": data }).to_string());
-                        }
-                    }
-                    ControlMessage::SessionLocked { locked } => {
-                        let phase = if locked { "locked" } else { "connected" };
-                        let _ = ev_tx.send(json!({ "event": "locked", "data": locked }).to_string());
-                        emit_state(&st_slot, &ev_tx, json!({
-                            "phase": phase,
-                            "path": if ice_policy == RTCIceTransportPolicy::Relay { "relay" } else { "direct" },
-                            "rttMs": 0,
-                            "fps": 0,
-                            "bitrateKbps": 0,
-                        }));
-                    }
-                    ControlMessage::PathReport { relayed, rtt_ms, fps, bitrate_kbps } => {
-                        emit_state(&st_slot, &ev_tx, json!({
-                            "phase": "connected",
-                            "path": if relayed { "relay" } else { "direct" },
-                            "rttMs": rtt_ms,
-                            "fps": fps.round() as u32,
-                            "bitrateKbps": bitrate_kbps,
-                        }));
-                    }
-                    ControlMessage::ClipboardText { text } => {
-                        let _ = ev_tx.send(json!({ "event": "clipboard", "data": text }).to_string());
-                    }
-                    _ => {}
-                }
-            }
-        })
+        if let Ok(ctrl) = ControlMessage::decode_checked(&msg.data) {
+            let _ = peer_tx.send(PeerEvent::Control(ctrl));
+        }
+        Box::pin(async {})
     }));
 
     let offer = pc.create_offer(None).await?;
     let offer_sdp = offer.sdp.clone();
     pc.set_local_description(offer).await?;
-    ws_sink
-        .send(Message::Text(
-            serde_json::to_string(&SignalMessage::Offer {
-                host_id: host_id.to_string(),
-                device_id: device_id.to_string(),
-                sdp: offer_sdp,
-            })?
-            .into(),
-        ))
-        .await?;
+    let offer = SignalMessage::Offer {
+        host_id: host_id.to_string(),
+        device_id: device_id.to_string(),
+        sdp: offer_sdp,
+    };
+    if let Err(reason) = send_signal(ws, offer).await {
+        return Ok(AttemptOutcome::Failed(reason));
+    }
 
-    let mut dc_open = false;
-    let mut connected_once = false;
-    let probe_deadline = tokio::time::sleep(Duration::from_secs(9));
-    tokio::pin!(probe_deadline);
+    let mut ready_tx = Some(ready_tx);
+    // Window-only hosts need an app selection before they can send video.
+    let wait_for_desktop = cfg!(target_os = "macos")
+        && config.target_platform == Some(openuu_core::protocol::DevicePlatform::MacOs);
+    let mut picture_ready = !wait_for_desktop;
+    let mut recover_by: Option<Instant> = None;
     let mut stats_tick = interval(Duration::from_secs(1));
-
     loop {
         tokio::select! {
-            _ = stop_notify.notified() => {
-                let _ = pc.close().await;
-                return Ok(AttemptOutcome::Stopped);
+            _ = async { tokio::time::sleep_until(recover_by.unwrap().into()).await }, if recover_by.is_some() => {
+                return Ok(AttemptOutcome::Failed(NETWORK_LOST));
             }
-            _ = &mut probe_deadline, if !connected_once && ice_policy == RTCIceTransportPolicy::All => {
-                let _ = pc.close().await;
-                return Ok(AttemptOutcome::DirectFailed);
-            }
-            Some(is_up) = ice_fail_rx.recv() => {
-                if is_up {
-                    connected_once = true;
-                } else if !connected_once && ice_policy == RTCIceTransportPolicy::All {
-                    let _ = pc.close().await;
-                    return Ok(AttemptOutcome::DirectFailed);
+            Some(event) = peer_rx.recv() => match event {
+                PeerEvent::Ice(state) => {
+                    if let Some(outcome) = ice_changed(state, session.opened, &mut recover_by, Instant::now()) {
+                        return Ok(outcome);
+                    }
                 }
-            }
-            Some(_) = dc_open_rx.recv() => {
-                dc_open = true;
-                connected_once = true;
-            }
-            Some(pkt) = outbound_rx.recv(), if dc_open => {
+                PeerEvent::Closed => return Ok(AttemptOutcome::NegotiationFailed),
+                PeerEvent::Open => {
+                    let Some(ready) = ready_tx.take() else { continue };
+                    let hs = ControlMessage::Handshake {
+                        device_id: device_id.to_string(),
+                        platform: crate::account_client::current_platform(),
+                        viewport: viewport.clone(),
+                    };
+                    ctrl_dc.send(&serde_json::to_vec(&hs)?.into()).await?;
+                    session.opened = true;
+                    // Transport negotiation succeeded. Display readiness has a
+                    // separate deadline and must never trigger a relay switch.
+                    let _ = ready.send(());
+                    session.video_ready(picture_ready, Instant::now());
+                }
+                PeerEvent::VideoReady(ready) => {
+                    if wait_for_desktop {
+                        picture_ready = ready;
+                        if session.opened { session.video_ready(ready, Instant::now()); }
+                    }
+                }
+                PeerEvent::Control(ctrl) if session.opened => session.control(ctrl),
+                PeerEvent::Control(_) => {}
+            },
+            Some(pkt) = outbound_rx.recv(), if session.opened => {
+                // A lock or decoder reset may have arrived while this was queued.
+                if session.locked || session.waiting_video_since.is_some() { continue; }
                 match pkt {
                     OutboundPacket::Control(c) => {
                         if let Ok(bytes) = serde_json::to_vec(&c) {
-                            let _ = ctrl_dc.send(&bytes.into()).await;
+                            ctrl_dc.send(&bytes.into()).await?;
                         }
                     }
                     OutboundPacket::Pointer(p) => {
@@ -967,9 +1370,18 @@ where
                 }
             }
             Some(out_sig) = sig_out_rx.recv() => {
-                ws_sink.send(Message::Text(out_sig.into())).await?;
+                if ws.send(Message::Text(out_sig.into())).await.is_err() {
+                    return Ok(AttemptOutcome::Failed(NETWORK_LOST));
+                }
             }
-            _ = stats_tick.tick(), if connected_once => {
+            _ = stats_tick.tick(), if session.opened => {
+                if let Some(since) = session.waiting_video_since.as_mut() {
+                    if session.locked {
+                        *since = Instant::now();
+                    } else if since.elapsed() >= Duration::from_secs(15) {
+                        return Ok(AttemptOutcome::Failed("未能显示远程画面，请重新连接"));
+                    }
+                }
                 let stats = pc.get_stats().await;
                 for report in stats.reports.values() {
                     if let StatsReportType::CandidatePair(cp) = report
@@ -985,53 +1397,33 @@ where
                         {
                             relayed = true;
                         }
-                        emit_state(
-                            state_slot,
-                            event_tx,
-                            json!({
-                                "phase": "connected",
-                                "path": if relayed { "relay" } else { "direct" },
-                                "rttMs": rtt_ms,
-                                "fps": 0,
-                                "bitrateKbps": 0,
-                            }),
-                        );
+                        if let Some(StatsReportType::RemoteCandidate(rc)) = stats.reports.get(&cp.remote_candidate_id)
+                            && format!("{:?}", rc.candidate_type).to_lowercase().contains("relay")
+                        {
+                            relayed = true;
+                        }
+                        session.update_path(relayed, rtt_ms);
                         break;
                     }
                 }
             }
-            inbound = ws_stream.next() => {
-                let Some(Ok(Message::Text(txt))) = inbound else { break };
-                if let Ok(sig) = serde_json::from_str::<SignalMessage>(&txt) {
-                    match sig {
-                        SignalMessage::Answer { sdp, .. } => {
-                            pc.set_remote_description(RTCSessionDescription::answer(sdp)?).await?;
-                        }
-                        SignalMessage::IceCandidate { candidate, sdp_mid, sdp_mline_index, .. } => {
-                            let _ = pc.add_ice_candidate(RTCIceCandidateInit {
-                                candidate,
-                                sdp_mid,
-                                sdp_mline_index,
-                                username_fragment: None,
-                            }).await;
-                        }
-                        SignalMessage::TakeoverNotice { .. } => {
-                            let _ = pc.close().await;
-                            bail!("另一个已配对设备已接管控制权");
-                        }
-                        SignalMessage::Error { code, message, .. } => {
-                            let _ = pc.close().await;
-                            bail!("{code}: {message}");
-                        }
-                        _ => {}
-                    }
+            inbound = ws.next() => match controller_signal(inbound) {
+                Err(reason) => return Ok(AttemptOutcome::Failed(reason)),
+                Ok(Some(SignalMessage::Answer { sdp, .. })) => {
+                    pc.set_remote_description(RTCSessionDescription::answer(sdp)?).await?;
                 }
+                Ok(Some(SignalMessage::IceCandidate { candidate, sdp_mid, sdp_mline_index, .. })) => {
+                    let _ = pc.add_ice_candidate(RTCIceCandidateInit {
+                        candidate,
+                        sdp_mid,
+                        sdp_mline_index,
+                        username_fragment: None,
+                    }).await;
+                }
+                _ => {}
             }
         }
     }
-
-    let _ = pc.close().await;
-    Ok(AttemptOutcome::Stopped)
 }
 
 pub fn block_on_future<F: std::future::Future>(fut: F) -> F::Output {
@@ -1041,6 +1433,202 @@ pub fn block_on_future<F: std::future::Future>(fut: F) -> F::Output {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn controller_ignores_heartbeats_but_fails_on_disconnect_or_takeover() {
+        for frame in [
+            Message::Ping(Default::default()),
+            Message::Pong(Default::default()),
+        ] {
+            assert_eq!(controller_signal(Some(Ok(frame))), Ok(None));
+        }
+        for frame in [
+            None,
+            Some(Ok(Message::Close(None))),
+            Some(Err(WsError::ConnectionClosed)),
+        ] {
+            assert_eq!(controller_signal(frame), Err(NETWORK_LOST));
+        }
+        let frame = r#"{"type":"takeover_notice","host_id":"h","new_device_id":"d"}"#;
+        assert_eq!(
+            controller_signal(Some(Ok(Message::Text(frame.into())))),
+            Err(TAKEN_OVER)
+        );
+    }
+
+    #[test]
+    fn controller_uses_only_local_signal_error_messages() {
+        for (code, expected) in [
+            ("host_locked", "请先在远端 Mac 上解锁，再重新连接"),
+            ("host_permissions", "请在远端 Mac 开启屏幕录制和辅助功能"),
+            ("unauthorized", AUTH_FAILED),
+            ("connection_replaced", TAKEN_OVER),
+            ("untrusted-code", "信令服务连接失败，请稍后重试"),
+        ] {
+            let text = json!({"type":"error", "code":code, "message":"untrusted-diagnostic"});
+            assert_eq!(
+                controller_signal(Some(Ok(Message::Text(text.to_string().into())))),
+                Err(expected)
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn controller_cancel_interrupts_setup_and_prevents_a_retry() {
+        let (stop, early) = (Notify::new(), Notify::new());
+        let cancelled = stop.notified().shared();
+        let (_tx, rx) = oneshot::channel();
+        let outcome = supervise_attempt(cancelled.clone(), DIRECT_TIMEOUT, rx, async {
+            stop.notify_one();
+            std::future::pending().await
+        })
+        .await;
+        assert_eq!(outcome, AttemptOutcome::Stopped);
+
+        early.notify_one();
+        for signal in [cancelled, early.notified().shared()] {
+            let (_tx, rx) = oneshot::channel();
+            let outcome = supervise_attempt(signal, RELAY_TIMEOUT, rx, async {
+                panic!("cancelled peer setup must not be polled")
+            })
+            .await;
+            assert_eq!(outcome, AttemptOutcome::Stopped);
+        }
+    }
+
+    #[tokio::test]
+    async fn controller_deadline_requires_a_control_handshake() {
+        let stop = Notify::new();
+        let (_tx, rx) = oneshot::channel();
+        let outcome = supervise_attempt(
+            stop.notified().shared(),
+            Duration::ZERO,
+            rx,
+            std::future::pending(),
+        )
+        .await;
+        assert_eq!(outcome, AttemptOutcome::NegotiationFailed);
+
+        let (tx, rx) = oneshot::channel();
+        tx.send(()).unwrap();
+        let outcome = supervise_attempt(stop.notified().shared(), Duration::ZERO, rx, async {
+            tokio::task::yield_now().await;
+            Ok(AttemptOutcome::Failed(TAKEN_OVER))
+        })
+        .await;
+        assert_eq!(outcome, AttemptOutcome::Failed(TAKEN_OVER));
+    }
+
+    #[test]
+    fn controller_ice_grace_is_bounded_and_recovery_cancels_it() {
+        use RTCIceConnectionState::{Connected, Disconnected, Failed};
+        let now = Instant::now();
+        let mut deadline = None;
+        assert_eq!(
+            ice_changed(Disconnected, false, &mut deadline, now),
+            Some(AttemptOutcome::NegotiationFailed)
+        );
+        for at in [now, now + Duration::from_secs(1)] {
+            assert_eq!(ice_changed(Disconnected, true, &mut deadline, at), None);
+            assert_eq!(deadline, Some(now + ICE_GRACE));
+        }
+        assert_eq!(ice_changed(Connected, true, &mut deadline, now), None);
+        assert_eq!(deadline, None);
+        assert_eq!(
+            ice_changed(Failed, true, &mut deadline, now),
+            Some(AttemptOutcome::Failed(NETWORK_LOST))
+        );
+    }
+
+    #[test]
+    fn controller_telemetry_preserves_lock_and_remote_media_rates() {
+        let stop = Notify::new();
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let slot = Arc::new(Mutex::new(String::new()));
+        let mut session = ControllerSession::new(&stop, tx, slot.clone(), Arc::default());
+        let snapshot = || serde_json::from_str::<serde_json::Value>(&slot.lock().unwrap()).unwrap();
+        session.opened = true;
+        session.control(ControlMessage::SessionLocked { locked: true });
+        session.control(ControlMessage::PathReport {
+            relayed: true,
+            rtt_ms: 40,
+            fps: 29.9,
+            bitrate_kbps: 4500,
+        });
+        assert_eq!(snapshot()["phase"], "locked");
+        session.update_path(true, 56);
+        assert_eq!(
+            snapshot(),
+            json!({"phase":"locked", "path":"relay", "rttMs":56, "fps":30, "bitrateKbps":4500})
+        );
+        session.control(ControlMessage::SessionLocked { locked: false });
+        assert_eq!(snapshot()["phase"], "connected");
+    }
+
+    #[test]
+    fn controller_does_not_queue_input_while_connecting_locked_or_failed() {
+        let stop = Notify::new();
+        let (events, _events_rx) = mpsc::unbounded_channel();
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let sender = ControllerSender {
+            tx,
+            ready: Arc::default(),
+        };
+        let mut session =
+            ControllerSession::new(&stop, events, Arc::default(), sender.ready.clone());
+        let pointer = || OutboundPacket::Pointer(PointerMessage::MouseMove { x: 0.5, y: 0.5 });
+        let text = || {
+            OutboundPacket::Control(ControlMessage::TextCommit {
+                text: "你好".into(),
+            })
+        };
+        assert!(sender.send(pointer()).is_err());
+        assert!(sender.send(text()).is_err());
+        session.opened = true;
+        let now = Instant::now();
+        session.video_ready(false, now);
+        session.update_path(false, 17);
+        assert!(session.state_slot.lock().unwrap().contains("waiting_video"));
+        assert!(sender.send(pointer()).is_err());
+        assert!(sender.send(text()).is_err());
+        session.control(ControlMessage::SessionLocked { locked: true });
+        session.video_ready(true, now);
+        assert!(sender.send(pointer()).is_err());
+        session.control(ControlMessage::SessionLocked { locked: false });
+        assert!(rx.try_recv().is_err());
+        sender.send(pointer()).unwrap();
+        session.control(ControlMessage::SessionLocked { locked: true });
+        assert!(sender.send(text()).is_err());
+        session.control(ControlMessage::SessionLocked { locked: false });
+        sender.send(text()).unwrap();
+        session.state("failed", Some(NETWORK_LOST));
+        assert!(sender.send(pointer()).is_err());
+        assert!(matches!(rx.try_recv(), Ok(OutboundPacket::Pointer(_))));
+        assert!(
+            matches!(rx.try_recv(), Ok(OutboundPacket::Control(ControlMessage::TextCommit { text })) if text == "你好")
+        );
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn controller_cancel_suppresses_late_events_and_failure_after_retry() {
+        let (old_stop, stop) = (Notify::new(), Notify::new());
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let slot = Arc::new(Mutex::new(String::new()));
+        let mut old = ControllerSession::new(&old_stop, tx.clone(), slot.clone(), Arc::default());
+        old_stop.notify_one();
+        let mut current = ControllerSession::new(&stop, tx, slot.clone(), Arc::default());
+        current.relayed = true;
+        current.state("failed", Some(RELAY_FAILED));
+        old.control(ControlMessage::SessionLocked { locked: true });
+        old.state("failed", Some(NETWORK_LOST));
+        let event: serde_json::Value = serde_json::from_str(&rx.try_recv().unwrap()).unwrap();
+        let state: serde_json::Value = serde_json::from_str(&slot.lock().unwrap()).unwrap();
+        assert_eq!(event, json!({"event":"state", "data":state.to_string()}));
+        assert_eq!(state["path"], "relay");
+        assert_eq!(state["reason"], RELAY_FAILED);
+        assert!(rx.try_recv().is_err());
+    }
 
     #[tokio::test]
     async fn deadlines_do_not_cancel_a_pending_video_read() {

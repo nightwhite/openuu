@@ -14,6 +14,7 @@ futures-util = "0.3"
 rand.workspace = true
 reqwest.workspace = true
 openuu-core = { path = "../openuu-core" }
+openuu-mesh = { path = "../openuu-mesh" }
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
@@ -36,6 +37,7 @@ windows-sys = { workspace = true, features = [
 ] }
 
 [dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }
 axum.workspace = true
 base64.workspace = true
 futures-util = "0.3"

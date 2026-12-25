@@ -6,20 +6,29 @@ use anyhow::bail;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use openuu_core::account::{DeviceCertificate, OwnerId, RevocationEvent};
-use openuu_core::auth::{HostIdentity, PairingToken};
+use openuu_core::auth::{HostIdentity, MasterIdentity, PairingToken};
 use openuu_core::ledger::{HostAccountBinding, LedgerStore, TrustedDeviceRecord};
+use openuu_core::migration::CONTROLLER_SEED_FILE;
+use openuu_core::service::{
+    ServiceSettings, private_host_id, revoke_trusted_device, trusted_devices,
+};
+use rand::Rng as _;
 use serde::{Deserialize, Serialize};
 #[cfg(unix)]
 use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
 #[cfg(unix)]
 use tokio::net::UnixListener;
 
-use crate::{HostDaemon, HostDaemonConfig};
+use crate::network::{NetworkError, NetworkService, NetworkStatus};
+use crate::{HostDaemon, HostDaemonConfig, read_permissions};
 
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum ControlSocketRequest {
     Status,
+    ReloadService,
+    ServiceStatus,
+    NewServiceCode,
     StartPairing,
     ListTrustedDevices,
     RevokeDevice {
@@ -45,6 +54,28 @@ pub enum ControlSocketRequest {
         events: Vec<RevocationEvent>,
     },
     UnbindAccount,
+    NetworkStatus,
+    NetworkSetAuto {
+        enabled: bool,
+    },
+    NetworkAllow {
+        peer_id: String,
+        /// All ports if missing.
+        #[serde(default)]
+        ports: Option<Vec<u16>>,
+    },
+    NetworkRevoke {
+        peer_id: String,
+    },
+    NetworkAddForward {
+        peer_id: String,
+        remote_port: u16,
+        #[serde(default)]
+        local_port: Option<u16>,
+    },
+    NetworkRemoveForward {
+        local_port: u16,
+    },
 }
 
 fn default_true() -> bool {
@@ -77,10 +108,37 @@ pub struct HostStatusPayload {
 #[serde(untagged)]
 pub enum ControlSocketResponse {
     Status(HostStatusPayload),
+    Service {
+        online: bool,
+        code: Option<String>,
+        expires_at: Option<i64>,
+        screen_recording: bool,
+        accessibility: bool,
+        screen_locked: bool,
+        publishing: bool,
+        controlling: bool,
+    },
     Pairing(PairingToken),
     Devices(Vec<TrustedDeviceRecord>),
-    Ack { ok: bool },
-    Error { error: String },
+    Network {
+        network: NetworkStatus,
+    },
+    NetworkForward {
+        local_port: u16,
+    },
+    Ack {
+        ok: bool,
+    },
+    Error {
+        error: String,
+    },
+}
+
+/// The identity with which this device controls others. The app creates it in
+/// the same place and format if it needs it first.
+pub fn load_or_create_controller_identity(data_dir: &Path) -> anyhow::Result<MasterIdentity> {
+    let seed = load_or_create_seed(&data_dir.join(CONTROLLER_SEED_FILE))?;
+    Ok(MasterIdentity::from_seed(seed))
 }
 
 pub fn load_or_create_host_identity(data_dir: &Path) -> anyhow::Result<HostIdentity> {
@@ -91,17 +149,17 @@ pub fn load_or_create_host_identity(data_dir: &Path) -> anyhow::Result<HostIdent
         let _ = std::fs::set_permissions(data_dir, std::fs::Permissions::from_mode(0o700));
     }
     let seed_path = data_dir.join("host_ed25519.seed");
-    let seed = load_or_create_host_seed(&seed_path)?;
+    let seed = load_or_create_seed(&seed_path)?;
     Ok(HostIdentity::from_seed(seed))
 }
 
-/// Read the host seed, creating it when the file does not exist yet.
+/// Read an identity seed, creating it when the file does not exist yet.
 ///
 /// The store keeps the file under a cross-process lock and writes it
 /// atomically, so two processes starting at the same time end up with the
-/// same host identity instead of two different ones.
+/// same identity instead of two different ones.
 #[cfg(not(target_os = "windows"))]
-fn load_or_create_host_seed(seed_path: &Path) -> anyhow::Result<[u8; 32]> {
+fn load_or_create_seed(seed_path: &Path) -> anyhow::Result<[u8; 32]> {
     use openuu_core::secure_seed_file::{Protection, SeedFile};
 
     let store = SeedFile::new(seed_path);
@@ -115,12 +173,12 @@ fn load_or_create_host_seed(seed_path: &Path) -> anyhow::Result<[u8; 32]> {
     Ok(seed)
 }
 
-/// Read the host seed, creating it when the file does not exist yet.
+/// Read an identity seed, creating it when the file does not exist yet.
 ///
 /// On Windows the seed is stored as a DPAPI-protected blob; a legacy raw seed
 /// is migrated in place the first time it is read.
 #[cfg(target_os = "windows")]
-fn load_or_create_host_seed(seed_path: &Path) -> anyhow::Result<[u8; 32]> {
+fn load_or_create_seed(seed_path: &Path) -> anyhow::Result<[u8; 32]> {
     use openuu_core::secure_seed_file::{Protection, SeedFile};
 
     let store = SeedFile::new(seed_path);
@@ -260,7 +318,12 @@ async fn serve_unix_control_socket(
             let (reader, mut writer) = stream.into_split();
             let mut lines = BufReader::new(reader).lines();
             while let Ok(Some(line)) = lines.next_line().await {
-                let resp = dispatch_control_line(&line, &daemon, &cfg);
+                // A request can wait a second for macOS. Keep that off the threads of a session.
+                let (daemon, cfg) = (Arc::clone(&daemon), cfg.clone());
+                let request = move || dispatch_control_line(&line, &daemon, &cfg);
+                let Ok(resp) = tokio::task::spawn_blocking(request).await else {
+                    break;
+                };
                 if let Ok(mut out) = serde_json::to_string(&resp) {
                     out.push('\n');
                     if writer.write_all(out.as_bytes()).await.is_err() {
@@ -272,13 +335,77 @@ async fn serve_unix_control_socket(
     }
 }
 
+fn network(daemon: &Mutex<HostDaemon>) -> Option<Arc<NetworkService>> {
+    daemon.lock().unwrap().network.clone()
+}
+
+/// Take over what a command has changed. When this returns, nothing that is no
+/// longer permitted is possible.
+fn refresh_network(daemon: &Mutex<HostDaemon>) {
+    if let Some(network) = network(daemon) {
+        network.refresh();
+    }
+}
+
+fn dispatch_network(
+    daemon: &Mutex<HostDaemon>,
+    act: impl FnOnce(&NetworkService) -> Result<ControlSocketResponse, NetworkError>,
+) -> ControlSocketResponse {
+    let error = match network(daemon) {
+        Some(network) => match act(&network) {
+            Ok(response) => return response,
+            Err(error) => error.to_string(),
+        },
+        None => "network_unavailable".into(),
+    };
+    ControlSocketResponse::Error { error }
+}
+
 fn dispatch_control_line(
     line: &str,
     daemon: &Arc<Mutex<HostDaemon>>,
     cfg: &HostDaemonConfig,
 ) -> ControlSocketResponse {
     match serde_json::from_str::<ControlSocketRequest>(line) {
+        Ok(ControlSocketRequest::NetworkStatus) => dispatch_network(daemon, |network| {
+            Ok(ControlSocketResponse::Network {
+                network: network.status(),
+            })
+        }),
+        Ok(ControlSocketRequest::NetworkSetAuto { enabled }) => {
+            dispatch_network(daemon, |network| {
+                network.set_auto(enabled)?;
+                Ok(ControlSocketResponse::Ack { ok: true })
+            })
+        }
+        Ok(ControlSocketRequest::NetworkAllow { peer_id, ports }) => {
+            dispatch_network(daemon, |network| {
+                network.allow(&peer_id, ports)?;
+                Ok(ControlSocketResponse::Ack { ok: true })
+            })
+        }
+        Ok(ControlSocketRequest::NetworkRevoke { peer_id }) => {
+            dispatch_network(daemon, |network| {
+                network.revoke(&peer_id)?;
+                Ok(ControlSocketResponse::Ack { ok: true })
+            })
+        }
+        Ok(ControlSocketRequest::NetworkAddForward {
+            peer_id,
+            remote_port,
+            local_port,
+        }) => dispatch_network(daemon, |network| {
+            let local_port = network.add_forward(&peer_id, remote_port, local_port)?;
+            Ok(ControlSocketResponse::NetworkForward { local_port })
+        }),
+        Ok(ControlSocketRequest::NetworkRemoveForward { local_port }) => {
+            dispatch_network(daemon, |network| {
+                let ok = network.remove_forward(local_port)?;
+                Ok(ControlSocketResponse::Ack { ok })
+            })
+        }
         Ok(ControlSocketRequest::Status) => {
+            let permissions = read_permissions(daemon);
             let d = daemon.lock().unwrap();
             let (binding, legacy_count) = {
                 let ledger = d.ledger.lock().unwrap();
@@ -286,7 +413,7 @@ fn dispatch_control_line(
                 let c = ledger.list_trusted_devices().map(|v| v.len()).unwrap_or(0);
                 (b, c)
             };
-            match d.bridge.check_permissions() {
+            match permissions {
                 Ok(perms) => {
                     let pinned = d.identity.pinned();
                     let (account_bound, owner_id, sharing_enabled, device_id, host_name) =
@@ -298,13 +425,16 @@ fn dispatch_control_line(
                                 b.device_id,
                                 b.display_name,
                             ),
-                            None => (
-                                false,
-                                None,
-                                true,
-                                cfg.host_id.clone(),
-                                cfg.host_name.clone(),
-                            ),
+                            None => {
+                                let (enabled, id) = match ServiceSettings::load(&cfg.data_dir) {
+                                    Ok(Some(service)) => {
+                                        (service.sharing, private_host_id(&pinned.pubkey))
+                                    }
+                                    Ok(None) => (true, cfg.host_id.clone()),
+                                    Err(_) => (false, cfg.host_id.clone()),
+                                };
+                                (false, None, enabled, id, cfg.host_name.clone())
+                            }
                         };
                     ControlSocketResponse::Status(HostStatusPayload {
                         host_id: device_id.clone(),
@@ -327,7 +457,95 @@ fn dispatch_control_line(
                 },
             }
         }
+        Ok(ControlSocketRequest::ReloadService) => {
+            let mut d = daemon.lock().unwrap();
+            if !matches!(
+                d.ledger.lock().unwrap().get_host_account_binding(),
+                Ok(None)
+            ) {
+                return ControlSocketResponse::Error {
+                    error: "account_mode_active".into(),
+                };
+            }
+            d.current_pairing = None;
+            d.pairing_published = false;
+            d.service_online = false;
+            d.account_reload_notify.notify_waiters();
+            drop(d);
+            refresh_network(daemon);
+            ControlSocketResponse::Ack { ok: true }
+        }
+        Ok(ControlSocketRequest::ServiceStatus) => {
+            let Ok(perms) = read_permissions(daemon) else {
+                return ControlSocketResponse::Error {
+                    error: "无法检查系统权限".into(),
+                };
+            };
+            let mut d = daemon.lock().unwrap();
+            if d.current_pairing
+                .as_ref()
+                .is_some_and(|t| t.expires_at_unix <= unix_now())
+            {
+                d.current_pairing = None;
+                d.pairing_published = false;
+            }
+            let token = d
+                .current_pairing
+                .as_ref()
+                .filter(|_| d.service_online && d.pairing_published);
+            ControlSocketResponse::Service {
+                online: d.service_online,
+                code: token.map(|t| t.code_6digit.clone()),
+                expires_at: token.map(|t| t.expires_at_unix),
+                screen_recording: perms.screen_recording,
+                accessibility: perms.accessibility,
+                screen_locked: perms.screen_locked,
+                publishing: d.current_pairing.is_some() && !d.pairing_published,
+                controlling: d.active_controller_id.is_some() && d.session.can_inject_input(),
+            }
+        }
+        Ok(ControlSocketRequest::NewServiceCode) => {
+            let permissions = read_permissions(daemon);
+            let mut d = daemon.lock().unwrap();
+            let Ok(Some(service)) = ServiceSettings::load(&cfg.data_dir) else {
+                return ControlSocketResponse::Error {
+                    error: "请先设置服务器".into(),
+                };
+            };
+            if !service.sharing
+                || !matches!(
+                    d.ledger.lock().unwrap().get_host_account_binding(),
+                    Ok(None)
+                )
+            {
+                return ControlSocketResponse::Error {
+                    error: "请先开启本机共享".into(),
+                };
+            }
+            if permissions.and_then(|p| p.require_control()).is_err() {
+                return ControlSocketResponse::Error {
+                    error: "请解锁本机并允许屏幕录制和辅助功能".into(),
+                };
+            }
+            let pk = d.identity.public_key_bytes();
+            d.current_pairing = Some(PairingToken {
+                host_id: private_host_id(&pk),
+                host_name: cfg.host_name.clone(),
+                signal_url: service.signal_url,
+                host_pubkey: pk,
+                code_6digit: format!("{:08}", rand::rngs::OsRng.gen_range(0..100_000_000u32)),
+                // Leave room for a small clock difference with the relay's 300s cap.
+                expires_at_unix: unix_now() + 295,
+            });
+            d.pairing_published = false;
+            ControlSocketResponse::Ack { ok: true }
+        }
         Ok(ControlSocketRequest::StartPairing) => {
+            if !matches!(ServiceSettings::load(&cfg.data_dir), Ok(None)) {
+                return ControlSocketResponse::Error {
+                    error: "请从私有服务首页生成授权码".into(),
+                };
+            }
             let mut d = daemon.lock().unwrap();
             let is_bound = d
                 .ledger
@@ -357,27 +575,25 @@ fn dispatch_control_line(
         Ok(ControlSocketRequest::ListTrustedDevices) => {
             let d = daemon.lock().unwrap();
             let ledger = d.ledger.lock().unwrap();
-            match ledger.list_trusted_devices() {
+            match trusted_devices(&cfg.data_dir, &ledger) {
                 Ok(list) => ControlSocketResponse::Devices(list),
-                Err(e) => ControlSocketResponse::Error {
-                    error: e.to_string(),
-                },
+                Err(error) => ControlSocketResponse::Error { error },
             }
         }
         Ok(ControlSocketRequest::RevokeDevice { device_id }) => {
             let outcome = {
                 let d = daemon.lock().unwrap();
-                let res = d.ledger.lock().unwrap().revoke_device(&device_id);
+                let res =
+                    revoke_trusted_device(&cfg.data_dir, &mut d.ledger.lock().unwrap(), &device_id);
                 if matches!(res, Ok(true)) {
                     d.session_abort_notify.notify_waiters();
                 }
                 res
             };
+            refresh_network(daemon);
             match outcome {
                 Ok(ok) => ControlSocketResponse::Ack { ok },
-                Err(e) => ControlSocketResponse::Error {
-                    error: e.to_string(),
-                },
+                Err(error) => ControlSocketResponse::Error { error },
             }
         }
         Ok(ControlSocketRequest::BindAccount {
@@ -390,7 +606,7 @@ fn dispatch_control_line(
             sharing_enabled,
         }) => {
             let mut d = daemon.lock().unwrap();
-            match (|| -> anyhow::Result<()> {
+            let bound = (|| -> anyhow::Result<()> {
                 let owner_pk_vec = STANDARD.decode(&owner_pubkey_b64)?;
                 let owner_pk: [u8; 32] = owner_pk_vec
                     .try_into()
@@ -440,7 +656,10 @@ fn dispatch_control_line(
                 d.session_abort_notify.notify_waiters();
                 d.account_reload_notify.notify_waiters();
                 Ok(())
-            })() {
+            })();
+            drop(d);
+            refresh_network(daemon);
+            match bound {
                 Ok(()) => ControlSocketResponse::Ack { ok: true },
                 Err(e) => ControlSocketResponse::Error {
                     error: e.to_string(),
@@ -519,6 +738,8 @@ fn dispatch_control_line(
                 Ok(()) => {
                     d.session_abort_notify.notify_waiters();
                     d.account_reload_notify.notify_waiters();
+                    drop(d);
+                    refresh_network(daemon);
                     ControlSocketResponse::Ack { ok: true }
                 }
                 Err(e) => ControlSocketResponse::Error {
@@ -529,6 +750,27 @@ fn dispatch_control_line(
         Err(e) => ControlSocketResponse::Error {
             error: e.to_string(),
         },
+    }
+}
+
+/// Ends a running session and puts windows and displays back, because this process may never start
+/// again. The signaling loop closes the connection first, so the controlling device learns about it
+/// at once instead of after a network timeout.
+pub async fn settle_before_exit(daemon: &Mutex<HostDaemon>) {
+    if let Ok(d) = daemon.lock() {
+        d.account_reload_notify.notify_waiters();
+    }
+    for _ in 0..50 {
+        if !daemon
+            .lock()
+            .is_ok_and(|d| d.active_controller_id.is_some())
+        {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    if let Ok(mut d) = daemon.lock() {
+        let _ = d.end_session_and_restore();
     }
 }
 

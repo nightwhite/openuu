@@ -179,6 +179,112 @@ public final class AXWindowManager {
         return okPos && okSize && okState
     }
 
+    // Pair mode requires a positive AX response. The desktop listing's best-effort
+    // defaults cannot distinguish a minimized window from an inaccessible one.
+    private func pairWindow(_ spec: PairWindowSpec) throws -> AXUIElement {
+        guard let window = findAXWindow(pid: spec.pid, targetWindowID: spec.windowID),
+              boolAttr(window, attribute: kAXMinimizedAttribute as String) == false,
+              boolAttr(window, attribute: "AXFullScreen") != true
+        else { throw WindowPairError.windowUnavailable(spec.windowID) }
+        return window
+    }
+
+    func pairBounds(_ spec: PairWindowSpec, in workspace: CGRect? = nil) throws -> CGRect {
+        guard let info = CGWindowListCopyWindowInfo(.optionIncludingWindow, spec.windowID) as? [[String: Any]],
+              let entry = info.first,
+              spec.matches(pid: entry[kCGWindowOwnerPID as String] as? Int32,
+                           windowID: entry[kCGWindowNumber as String] as? UInt32),
+              entry[kCGWindowLayer as String] as? Int == 0,
+              entry[kCGWindowIsOnscreen as String] as? Bool == true,
+              let dict = entry[kCGWindowBounds as String] as? NSDictionary,
+              let bounds = CGRect(dictionaryRepresentation: dict), !bounds.isEmpty, !bounds.isInfinite
+        else { throw WindowPairError.windowUnavailable(spec.windowID) }
+        if let workspace, !workspace.contains(bounds) {
+            throw WindowPairError.windowOutsideWorkspace(spec.windowID)
+        }
+        return bounds
+    }
+
+    func positionPair(_ pair: WindowPair, in workspace: CGRect) throws {
+        // Resolve both identities before mutating either window. Rust owns restoration.
+        let elements = try pair.windows.map { spec in
+            _ = try pairBounds(spec)
+            return try pairWindow(spec)
+        }
+        for (spec, element) in zip(pair.windows, elements) {
+            let frame = spec.placement(in: workspace)
+            _ = setPosition(element, origin: frame.origin)
+            let resized = setSize(element, size: frame.size)
+            _ = setPosition(element, origin: frame.origin)
+            let actual = try pairBounds(spec, in: workspace)
+            guard resized || actual.size == frame.size else { throw WindowPairError.windowUnavailable(spec.windowID) }
+        }
+    }
+
+    func validatePairWindow(_ spec: PairWindowSpec, in workspace: CGRect) throws -> CGRect {
+        _ = try pairWindow(spec)
+        return try pairBounds(spec, in: workspace)
+    }
+
+    func raiseForTap(_ spec: PairWindowSpec) async throws {
+        let window = try pairWindow(spec)
+        guard let app = NSRunningApplication(processIdentifier: spec.pid), app.isActive || app.activate(options: [])
+        else { throw WindowPairError.focusMismatch(spec.windowID) }
+        AXUIElementSetAttributeValue(window, kAXMainAttribute as CFString, kCFBooleanTrue)
+        guard AXUIElementPerformAction(window, kAXRaiseAction as CFString) == .success
+        else { throw WindowPairError.focusMismatch(spec.windowID) }
+        // Activation is asynchronous. Only a tap may wait for or change focus.
+        for _ in 0..<12 {
+            if hasPairFocus(spec) { return }
+            try await Task.sleep(for: .milliseconds(15))
+        }
+        throw WindowPairError.focusMismatch(spec.windowID)
+    }
+
+    private func elementAttr(_ element: AXUIElement, _ attribute: String) -> AXUIElement? {
+        var value: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(element, attribute as CFString, &value) == .success,
+              let value, CFGetTypeID(value) == AXUIElementGetTypeID() else { return nil }
+        return (value as! AXUIElement)
+    }
+
+    private func hasPairFocus(_ spec: PairWindowSpec) -> Bool {
+        var pid: pid_t = 0
+        guard let app = elementAttr(AXUIElementCreateSystemWide(), kAXFocusedApplicationAttribute as String),
+              AXUIElementGetPid(app, &pid) == .success, pid == spec.pid,
+              let window = elementAttr(app, kAXFocusedWindowAttribute as String),
+              boolAttr(window, attribute: kAXMinimizedAttribute as String) == false
+        else { return false }
+        return spec.matches(pid: pid, windowID: cgWindowID(for: window))
+    }
+
+    private func belongsTo(_ spec: PairWindowSpec, element: AXUIElement) -> Bool {
+        var pid: pid_t = 0
+        guard AXUIElementGetPid(element, &pid) == .success, pid == spec.pid else { return false }
+        // A modal sheet may report the selected parent as AXWindow even though
+        // its own contents are excluded from desktopIndependentWindow capture.
+        if let top = elementAttr(element, kAXTopLevelUIElementAttribute as String),
+           cgWindowID(for: top) != spec.windowID { return false }
+        let window = elementAttr(element, kAXWindowAttribute as String) ?? element
+        return spec.matches(pid: pid, windowID: cgWindowID(for: window))
+    }
+
+    func requirePairFocus(_ spec: PairWindowSpec, hitAt point: CGPoint? = nil) throws {
+        let system = AXUIElementCreateSystemWide()
+        if let point {
+            var hit: AXUIElement?
+            guard AXUIElementCopyElementAtPosition(system, Float(point.x), Float(point.y), &hit) == .success,
+                  let hit, belongsTo(spec, element: hit)
+            else { throw WindowPairError.hitMismatch(spec.windowID) }
+        } else {
+            // A sheet or another window of this PID may own the actual keyboard responder.
+            guard let focused = elementAttr(system, kAXFocusedUIElementAttribute as String),
+                  belongsTo(spec, element: focused)
+            else { throw WindowPairError.focusMismatch(spec.windowID) }
+        }
+        guard hasPairFocus(spec) else { throw WindowPairError.focusMismatch(spec.windowID) }
+    }
+
     private func findAXWindow(pid: Int32, targetWindowID: UInt32, diagnostics: Bool = false) -> AXUIElement? {
         let appElem = AXUIElementCreateApplication(pid)
         var windowsRef: CFTypeRef?
@@ -200,23 +306,27 @@ public final class AXWindowManager {
         return nil
     }
 
-    private func boolAttr(_ element: AXUIElement, attribute: String) -> Bool {
+    private func boolAttr(_ element: AXUIElement, attribute: String) -> Bool? {
         var val: CFTypeRef?
         guard AXUIElementCopyAttributeValue(element, attribute as CFString, &val) == .success,
               let num = val as? NSNumber else {
-            return false
+            return nil
         }
         return num.boolValue
     }
 
-    private func cgWindowID(for element: AXUIElement) -> CGWindowID? {
-        typealias Fn = @convention(c) (AXUIElement, UnsafeMutablePointer<CGWindowID>) -> AXError
+    private typealias WindowIDLookup = @convention(c) (AXUIElement, UnsafeMutablePointer<CGWindowID>) -> AXError
+    private static let windowIDLookup: WindowIDLookup? = {
         guard let handle = dlopen("/System/Library/Frameworks/ApplicationServices.framework/ApplicationServices", RTLD_LAZY),
               let sym = dlsym(handle, "_AXUIElementGetWindow")
         else { return nil }
-        let fn = unsafeBitCast(sym, to: Fn.self)
+        return unsafeBitCast(sym, to: WindowIDLookup.self)
+    }()
+
+    private func cgWindowID(for element: AXUIElement) -> CGWindowID? {
+        guard let lookup = Self.windowIDLookup else { return nil }
         var wid: CGWindowID = 0
-        return fn(element, &wid) == .success ? wid : nil
+        return lookup(element, &wid) == .success ? wid : nil
     }
 
     private func setPosition(_ element: AXUIElement, origin: CGPoint) -> Bool {

@@ -6,6 +6,7 @@ pub mod jbuf;
 pub mod mac_ffi;
 /// Platform-independent owner-verification policy (fail-closed rules).
 pub mod owner_consent;
+pub mod service;
 pub mod video_receiver;
 #[cfg(target_os = "macos")]
 mod video_view;
@@ -28,12 +29,11 @@ use openuu_core::virtual_display::compute_mode_plan;
 use serde_json::json;
 use tokio::sync::mpsc;
 
-use crate::client::{ClientConnectConfig, LiveSessionHandle, OutboundPacket};
+use crate::client::{ClientConnectConfig, ControllerSender, LiveSessionHandle, OutboundPacket};
 
-static SHORTCUT_OUTBOUND: OnceLock<Mutex<Option<mpsc::UnboundedSender<OutboundPacket>>>> =
-    OnceLock::new();
+static SHORTCUT_OUTBOUND: OnceLock<Mutex<Option<ControllerSender>>> = OnceLock::new();
 
-fn shortcut_slot() -> &'static Mutex<Option<mpsc::UnboundedSender<OutboundPacket>>> {
+fn shortcut_slot() -> &'static Mutex<Option<ControllerSender>> {
     SHORTCUT_OUTBOUND.get_or_init(|| Mutex::new(None))
 }
 
@@ -42,7 +42,7 @@ fn shortcut_slot() -> &'static Mutex<Option<mpsc::UnboundedSender<OutboundPacket
 ///
 /// The remote-application window captures its own pointer and keyboard
 /// activity; without this sink the events would stop at the native view.
-fn register_view_input_sink(stream_id: &str, outbound: mpsc::UnboundedSender<OutboundPacket>) {
+fn register_view_input_sink(stream_id: &str, outbound: ControllerSender) {
     crate::view_input::set_input_sink(
         stream_id,
         Arc::new(move |event| {
@@ -112,6 +112,103 @@ pub struct OpenuuAuth;
 
 #[module]
 impl OpenuuAuth {
+    /// Read public service and device state without returning the server key.
+    pub async fn service_settings() -> Result<String, String> {
+        service::run(async { service::summary(&host_ipc::default_data_dir()) }).await
+    }
+
+    /// Check a saved Mac's signaling status without disclosing ICE credentials.
+    pub async fn paired_host_status(host_id: String) -> Result<String, String> {
+        service::run(async move {
+            service::paired_host_status(&host_ipc::default_data_dir(), &host_id).await
+        })
+        .await
+    }
+
+    /// Validate a private service before changing the saved settings.
+    pub async fn configure_service(
+        server_url: String,
+        service_key: String,
+    ) -> Result<String, String> {
+        service::run(async move {
+            service::configure(&host_ipc::default_data_dir(), &server_url, &service_key).await
+        })
+        .await
+    }
+
+    /// Request the chosen permission and open its settings. Success only means the pane opened.
+    pub fn open_privacy_pane(screen_capture: bool) -> bool {
+        #[cfg(target_os = "macos")]
+        {
+            // SAFETY: the native action takes only a boolean and uses fixed system URLs.
+            unsafe { mac_ffi::openuu_mac_open_privacy_pane(screen_capture) }
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = screen_capture;
+            false
+        }
+    }
+
+    /// Select this running Mac app in Finder for manual addition in Privacy & Security.
+    pub fn reveal_host_app() -> bool {
+        #[cfg(target_os = "macos")]
+        {
+            // SAFETY: no input paths or pointers cross the bridge.
+            unsafe { mac_ffi::openuu_mac_reveal_host_app() }
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            false
+        }
+    }
+
+    /// Ask the owner to authenticate before showing the key in a native dialog.
+    pub async fn show_service_key() -> Result<bool, String> {
+        #[cfg(target_os = "macos")]
+        {
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            std::thread::spawn(move || {
+                let shown =
+                    openuu_core::service::ServiceSettings::load(&host_ipc::default_data_dir())
+                        .ok()
+                        .flatten()
+                        .and_then(|profile| std::ffi::CString::new(profile.service_key).ok())
+                        .is_some_and(|key| {
+                            // SAFETY: the native dialog copies the live NUL-terminated string.
+                            unsafe { mac_ffi::openuu_mac_show_service_key(key.as_ptr()) }
+                        });
+                let _ = tx.send(shown);
+            });
+            rx.await.map_err(|_| "无法显示服务密钥".to_string())
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            Ok(false)
+        }
+    }
+
+    /// Resolve a single-use code and remember the authorized host and controller.
+    pub async fn pair_by_code(code: String) -> Result<String, String> {
+        service::run(
+            async move { service::pair_by_code(&host_ipc::default_data_dir(), &code).await },
+        )
+        .await
+    }
+
+    /// Change this Mac's availability on a private service.
+    pub async fn set_service_sharing(enabled: bool) -> Result<String, String> {
+        service::run(
+            async move { service::set_sharing(&host_ipc::default_data_dir(), enabled).await },
+        )
+        .await
+    }
+
+    /// Replace the current authorization code.
+    pub async fn new_pairing_code() -> Result<String, String> {
+        service::run(async { service::new_code(&host_ipc::default_data_dir()) }).await
+    }
+
     /// Generates a new high-entropy recovery secret suitable for saving in a password wallet.
     pub fn create_wallet_secret() -> String {
         MasterIdentity::generate().to_wallet_secret()
@@ -270,14 +367,12 @@ impl HostControl {
 
     /// Lists paired devices authorized to control this Mac.
     pub async fn list_trusted_devices() -> Result<String, String> {
-        host_ipc::call_hostd(json!({ "op": "list_trusted_devices" }))
+        service::trusted_devices(&host_ipc::default_data_dir())
     }
 
     /// Revokes access for a previously paired device by ID.
     pub async fn revoke_device(device_id: String) -> Result<bool, String> {
-        let raw = host_ipc::call_hostd(json!({ "op": "revoke_device", "device_id": device_id }))?;
-        let val: serde_json::Value = serde_json::from_str(&raw).map_err(|e| e.to_string())?;
-        Ok(val.get("ok").and_then(|b| b.as_bool()).unwrap_or(false))
+        service::revoke_device(&host_ipc::default_data_dir(), &device_id)
     }
 
     /// Installs and starts the detached macOS host daemon LaunchAgent.
@@ -425,10 +520,19 @@ impl OpenuuSession {
 
     /// Begins P2P-first WebRTC connection with the specified client viewport JSON.
     pub fn connect(&mut self, viewport_json: String) {
-        if let Some(prev) = self.live.take() {
-            prev.stop_notify.notify_waiters();
-        }
         let vp = serde_json::from_str::<ViewportSpec>(&viewport_json).ok();
+        if self.live.is_some() {
+            // Changing the display is an ordered viewport update on the authenticated
+            // control channel, not another connection competing for the same device.
+            if let (Some(config), Some(viewport)) = (&self.config, vp) {
+                self.enqueue_control(&ControlMessage::Handshake {
+                    device_id: config.device_id.clone(),
+                    platform: account_client::current_platform(),
+                    viewport,
+                });
+            }
+            return;
+        }
         if let (Some(cfg), Some(viewport)) = (self.config.clone(), vp.clone()) {
             let handle = client::spawn_controller_session(
                 self.host_id.clone(),
@@ -440,14 +544,6 @@ impl OpenuuSession {
             );
             *shortcut_slot().lock().unwrap() = Some(handle.outbound_tx.clone());
             register_view_input_sink(&self.stream_id, handle.outbound_tx.clone());
-            #[cfg(target_os = "macos")]
-            unsafe {
-                mac_ffi::openuu_mac_shortcut_configure(
-                    true,
-                    Some(on_mac_shortcut_forwarded),
-                    std::ptr::null_mut(),
-                );
-            }
             self.live = Some(handle);
         } else if let Some(viewport) = vp {
             self.enqueue_control(&ControlMessage::Handshake {
@@ -465,8 +561,10 @@ impl OpenuuSession {
     /// Disconnects the remote session cleanly and triggers virtual display restoration.
     pub fn disconnect(&mut self) {
         if let Some(live) = self.live.take() {
-            live.stop_notify.notify_waiters();
+            live.stop_notify.notify_one();
         }
+        // The UI can be waiting on nextEvent even before certificate verification finishes.
+        let _ = self.event_tx.send(r#"{"event":"closed"}"#.into());
         *shortcut_slot().lock().unwrap() = None;
         crate::view_input::clear_input_sink(&self.stream_id);
         #[cfg(target_os = "macos")]
@@ -595,7 +693,7 @@ impl OpenuuSession {
             .ok_or("session is not connected")?
             .outbound_tx
             .send(OutboundPacket::Control(message))
-            .map_err(|_| "session control channel closed".to_string())
+            .map_err(str::to_owned)
     }
 
     /// Moves and fills the chosen macOS window on the virtual display.
@@ -625,8 +723,11 @@ pub struct OpenuuAccount;
 impl OpenuuAccount {
     /// Loads cached local account metadata, device ID, server URL, and cached grouped device snapshot JSON.
     pub fn load_local_state() -> Result<String, String> {
-        let acct = account_client::AccountClient::new(host_ipc::default_data_dir());
-        acct.load_local_state()
+        let dir = host_ipc::default_data_dir();
+        // The window reads this at every start, with or without an account.
+        #[cfg(target_os = "macos")]
+        service::update_host(&dir);
+        account_client::AccountClient::new(dir).load_local_state()
     }
 
     /// Probes the signaling server's `/v2/server-info` endpoint for protocol version and Passkey configuration.

@@ -33,6 +33,8 @@ for s in \
 done
 /bin/bash -n "$ROOT_DIR/scripts/start-test-postgres-macos.sh" || fail "start-test-postgres-macos.sh syntax invalid under /bin/bash"
 
+python3 -I "$ROOT_DIR/scripts/tests/macos_signing_test.py"
+
 # Verify ci-ensure-android-sdk.sh reuses any preinstalled NDK 27.* without calling sdkmanager.
 FAKE_SDK="$TMP_DIR/fake-android-sdk"
 FAKE_ENV="$TMP_DIR/fake-github-env"

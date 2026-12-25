@@ -34,12 +34,16 @@ export const lastCreatedRecoverySecret = signal<string>("");
 
 let stopDirectoryStream: (() => void) | null = null;
 let accountInitStarted = false;
+export const accountLoading = signal(false);
 
 export function ensureAccountInitialized(): void {
   if (accountInitStarted) return;
   accountInitStarted = true;
   if (accountState() !== null) return;
-  void initAccountState();
+  accountLoading.set(true);
+  void initAccountState()
+    .catch(() => authError.set("无法读取本机账户信息"))
+    .finally(() => accountLoading.set(false));
 }
 
 function sortDevices(list: AccountDevice[]): AccountDevice[] {

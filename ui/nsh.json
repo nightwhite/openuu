@@ -5,9 +5,13 @@
   "appearance": "system",
   "theme": "./theme.json",
   "rust": "../crates/openuu-nsh-ext",
+  "application": {
+    "quitMode": "lastWindowClosed"
+  },
   "capabilities": {
     "application": true,
     "windows": true,
+    "clipboard": true,
     "host": ["openuu.*"]
   },
   "resolve": {

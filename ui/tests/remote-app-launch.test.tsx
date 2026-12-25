@@ -53,7 +53,7 @@ test("a remote-app bundle waits for a verified directory snapshot before connect
   await app.wait(30);
   expect(attached.length).toBe(0);
   await app.host.send("accountEvent", { type: "snapshot", devices: [device], maxRevocationSeq: 4 });
-  await app.waitFor("窗口与应用");
+  await app.waitFor("窗口");
   await app.wait(30);
   expect(attached.length).toBe(1);
   expect(attached[0].hostId).toBe("windows-1");
@@ -92,8 +92,8 @@ test("a Windows app can open as a separate Mac application", async () => {
       },
     },
   });
-  await app.press("窗口与应用");
-  await app.waitFor("启动应用");
+  await app.press("窗口");
+  await app.waitFor("打开应用");
   await app.wait(30);
   const request = controls.find((message) => message?.type === "request_apps");
   await app.host.send("remoteControl", {
@@ -125,8 +125,8 @@ test("independent application errors remain visible in the catalog", async () =>
       },
     },
   });
-  await app.press("窗口与应用");
-  await app.waitFor("启动应用");
+  await app.press("窗口");
+  await app.waitFor("打开应用");
   await app.wait(30);
   const request = controls.find((message) => message?.type === "request_apps");
   await app.host.send("remoteControl", {

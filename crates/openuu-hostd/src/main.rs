@@ -3,12 +3,28 @@ use std::sync::{Arc, Mutex};
 
 use openuu_core::env::{env_var, env_var_os};
 use openuu_core::migration::migrate_legacy_data_dir;
+use openuu_core::service::private_host_id;
 use openuu_hostd::bridge_ipc::SubprocessSystemBridge;
+use openuu_hostd::network::{NetworkConfig, NetworkService, PROXY_PORT, system_addresses};
 use openuu_hostd::runtime::{
-    load_or_create_host_identity, open_daemon_ledger, serve_control_socket,
+    load_or_create_controller_identity, load_or_create_host_identity, open_daemon_ledger,
+    serve_control_socket,
 };
 use openuu_hostd::webrtc_peer::run_signaling_loop;
 use openuu_hostd::{HostDaemon, HostDaemonConfig};
+
+/// launchd ends this process when sharing is turned off, the app is replaced, or the person logs out.
+#[cfg(unix)]
+fn settle_when_terminated(daemon: Arc<Mutex<HostDaemon>>) -> std::io::Result<()> {
+    use tokio::signal::unix::{SignalKind, signal};
+    let mut terminate = signal(SignalKind::terminate())?;
+    tokio::spawn(async move {
+        terminate.recv().await;
+        openuu_hostd::runtime::settle_before_exit(&daemon).await;
+        std::process::exit(0);
+    });
+    Ok(())
+}
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
@@ -91,7 +107,12 @@ async fn main() -> anyhow::Result<()> {
         eprintln!("openuu-hostd recovered {recovered} unsettled desktop step(s) on startup");
     }
 
-    let daemon = Arc::new(Mutex::new(HostDaemon::new(ledger, identity, bridge)));
+    let mut daemon = HostDaemon::new(ledger, identity, bridge);
+    match start_network(&daemon, &config) {
+        Ok(network) => daemon.network = Some(Arc::new(network)),
+        Err(err) => eprintln!("trusted-device network is unavailable: {err:#}"),
+    }
+    let daemon = Arc::new(Mutex::new(daemon));
     let sock_path = data_dir.join("hostd.sock");
 
     let daemon_sig = Arc::clone(&daemon);
@@ -108,7 +129,13 @@ async fn main() -> anyhow::Result<()> {
             };
             if currently_bound {
                 was_account_bound = true;
-            } else if was_account_bound && !force_legacy_env {
+            } else if was_account_bound
+                && !force_legacy_env
+                && !config_sig
+                    .data_dir
+                    .join(openuu_core::service::SERVICE_FILE)
+                    .exists()
+            {
                 // Account was unbound or self-revoked: pause signaling until user re-binds.
                 if reload_rx.changed().await.is_err() {
                     break;
@@ -124,10 +151,30 @@ async fn main() -> anyhow::Result<()> {
             {
                 eprintln!("signaling reconnect: {err}");
             }
-            tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+            tokio::select! {
+                _ = tokio::time::sleep(std::time::Duration::from_secs(3)) => (),
+                _ = reload_rx.changed() => (),
+            }
         }
     });
 
+    #[cfg(unix)]
+    settle_when_terminated(Arc::clone(&daemon))?;
     serve_control_socket(&sock_path, daemon, config).await?;
     Ok(())
+}
+
+fn start_network(daemon: &HostDaemon, config: &HostDaemonConfig) -> anyhow::Result<NetworkService> {
+    let host_id = private_host_id(&daemon.identity.public_key_bytes());
+    NetworkService::start(
+        NetworkConfig {
+            data_dir: config.data_dir.clone(),
+            name: config.private_name(&host_id),
+            proxy_port: PROXY_PORT,
+            addresses: system_addresses,
+        },
+        &daemon.identity,
+        load_or_create_controller_identity(&config.data_dir)?,
+        Arc::clone(&daemon.ledger),
+    )
 }

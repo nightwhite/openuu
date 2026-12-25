@@ -1,27 +1,13 @@
-import { host, nativeModule } from "nsh";
+import { appInfo, host, nativeModule } from "nsh";
 // The native module shape is generated from the Rust sources; never hand-copy it.
-import type { RemoteApplicationModule } from "openuu/native";
+import type { OpenuuAuthModule, RemoteApplicationModule } from "openuu/native";
 
 const mobileStreamPrefix = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`;
 let mobileStreamSequence = 0;
 
 export type FormFactor = "phone" | "tablet" | "desktop";
 
-export interface NativeOpenuuAuth {
-  createWalletSecret(): string;
-  importWalletSecret(secret: string): string;
-  parsePairingQr(uri: string): string;
-  ensureControllerPubkey(dataDir: string): string;
-  listOnlineHosts(signalUrl: string): Promise<string>;
-  pairHost(
-    signalUrl: string,
-    hostId: string,
-    deviceId: string,
-    deviceName: string,
-    devicePubkeyB64: string,
-    code6digit: string,
-  ): Promise<string>;
-}
+export type NativeOpenuuAuth = OpenuuAuthModule;
 
 export interface NativeHostControl {
   status(): Promise<string>;
@@ -199,11 +185,72 @@ export interface PairedHostResult {
   hostPubkeyB64: string;
   fingerprint: string;
   signalUrl: string;
+  deviceId?: string;
+}
+
+export interface PairedHost extends PairedHostResult {
+  deviceId: string;
+}
+
+export type PairedHostStatus = "online" | "offline" | "unknown";
+
+export interface ServiceSettings {
+  serverUrl: string;
+  configured: boolean;
+  hosts: PairedHost[];
+  sharing: boolean;
+  online: boolean;
+  code?: string;
+  expiresAt?: number;
+  screenRecording?: boolean;
+  accessibility?: boolean;
+  screenLocked?: boolean;
+  publishing?: boolean;
+  controlling?: boolean;
+  hostReloadFailed?: boolean;
+}
+
+// Check the original path before URL parsing can remove dot segments.
+export function serviceOrigin(address: string): string | null {
+  const text = address.trim();
+  const url = text.includes("://") ? text : `https://${text}`;
+  if (!/^(?:https?|wss?):\/\/[^\s@\\/?#%]+(?:\/ws|\/)?$/i.test(url)) return null;
+  try {
+    const parsed = new URL(url);
+    if (!parsed.hostname || parsed.port === "0") return null;
+    if (parsed.protocol === "https:" || parsed.protocol === "wss:") return `https://${parsed.host}`;
+    if (appInfo().development && /^(?:http|ws):\/\/(?:localhost|127\.0\.0\.1|\[::1\])(?=[:/]|$)/i.test(url)) {
+      return `http://${parsed.host}`;
+    }
+  } catch {
+    // An invalid address must not be echoed in the error message.
+  }
+  return null;
+}
+
+function readServiceSettings(value: ServiceSettings): ServiceSettings {
+  if (typeof value.configured !== "boolean" || typeof value.sharing !== "boolean"
+    || typeof value.online !== "boolean" || !Array.isArray(value.hosts)
+    || value.hosts.some(item => typeof item?.hostName !== "string" || typeof item.fingerprint !== "string")) {
+    throw new Error("服务配置无效");
+  }
+  const serverUrl = value.configured ? serviceOrigin(value.serverUrl) : "";
+  if (serverUrl === null) throw new Error("服务地址无效");
+  const sharing = value.configured && value.sharing;
+  const online = sharing && value.online;
+  return {
+    serverUrl, configured: value.configured, hosts: value.configured ? value.hosts : [], sharing, online,
+    screenRecording: value.screenRecording, accessibility: value.accessibility,
+    screenLocked: value.screenLocked === true, publishing: value.publishing === true, controlling: value.controlling === true,
+    hostReloadFailed: value.hostReloadFailed === true,
+    code: online ? value.code : undefined, expiresAt: online ? value.expiresAt : undefined,
+  };
 }
 
 export interface SessionConnectionConfig {
   signalUrl: string;
   hostId: string;
+  targetPlatform?: string;
   hostPubkeyB64: string;
   deviceId: string;
   streamId: string;
@@ -220,13 +267,15 @@ export interface SessionBridge {
   sendMouseButton(x: number, y: number, button: "left" | "right", down?: boolean): void;
   sendKey(keyCode: number, modifiers: number): void;
   sendTextCommit(text: string): void;
-  sendClipboard(text: string): void;
+  sendClipboard(text: string): Promise<boolean>;
   setAudioEnabled(enabled: boolean): void;
   setShortcutPassthrough(enabled: boolean): void;
   sendAppControl(payload: Record<string, unknown>): Promise<boolean>;
   switchWindow(windowId: number, fontDelta: number): void;
   restorePhysicalDisplay(): void;
   focusIme(focused: boolean): void;
+  /** Where the text being typed goes, in points of the app's view: an iPhone or iPad composes next to it. */
+  placeIme?(x: number, y: number): void;
   startEventLoop?(onEvent: (event: { event: string; data: unknown }) => void): void;
 }
 
@@ -295,6 +344,58 @@ export const openuuBridge = {
     return { hostId: value.hostId, appId: value.appId, appName: value.appName };
   },
 
+  async serviceSettings(): Promise<ServiceSettings> {
+    const settings = isEmbeddedMobileHost()
+      ? await host.call<ServiceSettings>("openuu.serviceSettings", {})
+      : JSON.parse(await getNative().OpenuuAuth.serviceSettings());
+    return readServiceSettings(settings);
+  },
+
+  async configureService(serverUrl: string, serviceKey: string): Promise<ServiceSettings> {
+    const settings = isEmbeddedMobileHost()
+      ? await host.call<ServiceSettings>("openuu.configureService", { serverUrl, serviceKey })
+      : JSON.parse(await getNative().OpenuuAuth.configureService(serverUrl, serviceKey));
+    const result = readServiceSettings(settings);
+    if (!result.configured || result.serverUrl !== serverUrl) throw new Error("服务器验证失败");
+    return result;
+  },
+
+  async pairedHostStatus(hostId: string): Promise<PairedHostStatus> {
+    try {
+      const status = isEmbeddedMobileHost()
+        ? await host.call<string>("openuu.pairedHostStatus", { hostId })
+        : await getNative().OpenuuAuth.pairedHostStatus(hostId);
+      return status === "online" || status === "offline" ? status : "unknown";
+    } catch {
+      return "unknown";
+    }
+  },
+
+  async pairByCode(code: string): Promise<PairedHost> {
+    if (isEmbeddedMobileHost()) return host.call<PairedHost>("openuu.pairByCode", { code });
+    return JSON.parse(await getNative().OpenuuAuth.pairByCode(code));
+  },
+
+  async setServiceSharing(enabled: boolean): Promise<ServiceSettings> {
+    return readServiceSettings(JSON.parse(await getNative().OpenuuAuth.setServiceSharing(enabled)));
+  },
+
+  async showServiceKey(): Promise<boolean> {
+    return getNative().OpenuuAuth.showServiceKey();
+  },
+
+  openPrivacyPane(screenCapture: boolean): boolean {
+    return getNative().OpenuuAuth.openPrivacyPane(screenCapture);
+  },
+
+  revealHostApp(): boolean {
+    return getNative().OpenuuAuth.revealHostApp();
+  },
+
+  async newPairingCode(): Promise<ServiceSettings> {
+    return readServiceSettings(JSON.parse(await getNative().OpenuuAuth.newPairingCode()));
+  },
+
   async createWalletSecret(): Promise<string> {
     if (isEmbeddedMobileHost()) {
       const res = await host.call<{ secret: string }>("openuu.createWalletSecret", {});
@@ -344,38 +445,38 @@ export const openuuBridge = {
     code: string;
     deviceName: string;
   }): Promise<PairedHostResult> {
+    const origin = serviceOrigin(opts.signalUrl);
+    if (!origin) throw new Error("请检查服务器地址");
+    const signalUrl = `${origin.replace(/^http/, "ws")}/ws`;
+    let { hostId, hostName, hostPubkeyB64 } = opts;
+    if (!hostId.trim()) {
+      const online = await this.listOnlineHosts(signalUrl);
+      if (online.length === 0) throw new Error("未在服务器上找到在线的 Mac");
+      if (online.length !== 1) throw new Error("有多台 Mac 在线，请扫描目标 Mac 的配对码");
+      const [target] = online;
+      if (!target?.host_id?.trim() || !target.host_pubkey_b64?.trim()) throw new Error("无法确认目标 Mac 的身份");
+      hostId = target.host_id;
+      hostName = target.host_name;
+      hostPubkeyB64 = target.host_pubkey_b64;
+    }
+    let result: PairedHostResult;
     if (isEmbeddedMobileHost()) {
-      return host.call<PairedHostResult>("openuu.pair", opts);
+      result = await host.call<PairedHostResult>("openuu.pair", { ...opts, signalUrl, hostId, hostName, hostPubkeyB64 });
+    } else {
+      const nat = getNative().OpenuuAuth;
+      const pubkeyB64 = nat.ensureControllerPubkey("");
+      const deviceId = `mac-${pubkeyB64.slice(0, 12).replace(/[^a-zA-Z0-9]/g, "")}`;
+      const raw = await nat.pairHost(signalUrl, hostId, deviceId, opts.deviceName, pubkeyB64, opts.code);
+      const parsed = JSON.parse(raw);
+      result = {
+        hostId: parsed.host_id, hostName: hostName || hostId, hostPubkeyB64: parsed.host_pubkey_b64,
+        fingerprint: parsed.fingerprint, signalUrl, deviceId,
+      };
     }
-    const nat = getNative().OpenuuAuth;
-    const pubkeyB64 = nat.ensureControllerPubkey("");
-    let targetHostId = opts.hostId;
-    let targetHostName = opts.hostName ?? opts.hostId;
-    if (!targetHostId) {
-      const online = await this.listOnlineHosts(opts.signalUrl);
-      if (online.length === 0) {
-        throw new Error("未在牵线服务器上找到在线的 Mac");
-      }
-      targetHostId = online[0].host_id;
-      targetHostName = online[0].host_name;
+    if (result.hostId !== hostId || !result.hostPubkeyB64 || (hostPubkeyB64 && result.hostPubkeyB64 !== hostPubkeyB64)) {
+      throw new Error("配对回复与目标 Mac 的身份不符");
     }
-    const deviceId = `mac-${pubkeyB64.slice(0, 12).replace(/[^a-zA-Z0-9]/g, "")}`;
-    const raw = await nat.pairHost(
-      opts.signalUrl,
-      targetHostId,
-      deviceId,
-      opts.deviceName,
-      pubkeyB64,
-      opts.code,
-    );
-    const parsed = JSON.parse(raw) as { host_id: string; host_pubkey_b64: string; fingerprint: string };
-    return {
-      hostId: parsed.host_id,
-      hostName: targetHostName,
-      hostPubkeyB64: parsed.host_pubkey_b64,
-      fingerprint: parsed.fingerprint,
-      signalUrl: opts.signalUrl,
-    };
+    return result;
   },
 
   async hostStatus(): Promise<string> {
@@ -409,8 +510,12 @@ export const openuuBridge = {
     if (host.available()) {
       const streamId = `stream-${mobileStreamPrefix}-${++mobileStreamSequence}`;
       let currentViewport = "{}";
+      let onEvent: ((event: { event: string; data: unknown }) => void) | undefined;
       return {
         streamId,
+        startEventLoop(listener) {
+          onEvent = listener;
+        },
         connect(viewportJson: string, config?: SessionConnectionConfig) {
           currentViewport = viewportJson;
           void host
@@ -424,9 +529,16 @@ export const openuuBridge = {
               deviceCertJson: config?.deviceCertJson,
               knownRevocationSeq: config?.knownRevocationSeq,
             })
-            .catch(() => {});
+            .catch(() => {
+              if (!config) return; // Viewport update, not an initial connection.
+              onEvent?.({ event: "state", data: JSON.stringify({
+                phase: "failed", path: "direct", rttMs: 0, fps: 0, bitrateKbps: 0,
+                reason: "没能连上。确认那台 Mac 打开了「共享这台 Mac」，再重新连接。",
+              }) });
+            });
         },
         disconnect() {
+          onEvent = undefined;
           void host.call("openuu.disconnectSession", {}).catch(() => {});
         },
         sendPointerMove(x: number, y: number) {
@@ -466,8 +578,13 @@ export const openuuBridge = {
         sendTextCommit(text: string) {
           void host.call("openuu.sendControl", { type: "text_commit", text }).catch(() => {});
         },
-        sendClipboard(text: string) {
-          void host.call("openuu.sendControl", { type: "clipboard_text", text }).catch(() => {});
+        async sendClipboard(text: string) {
+          try {
+            await host.call("openuu.sendControl", { type: "clipboard_text", text });
+            return true;
+          } catch {
+            return false;
+          }
         },
         setAudioEnabled(enabled: boolean) {
           void host.call("openuu.sendControl", { type: "audio_control", enabled }).catch(() => {});
@@ -498,6 +615,9 @@ export const openuuBridge = {
         focusIme(focused: boolean) {
           void host.call("openuu.focusIme", { focused }).catch(() => {});
         },
+        placeIme(x: number, y: number) {
+          void host.post("openuu.placeIme", { x, y });
+        },
       };
     }
 
@@ -510,6 +630,7 @@ export const openuuBridge = {
           nativeSess.configure(
             JSON.stringify({
               signal_url: config.signalUrl,
+              target_platform: config.targetPlatform ?? "mac_os",
               host_pubkey_b64: config.hostPubkeyB64,
               device_id: config.deviceId,
               device_cert_json: config.deviceCertJson ?? null,
@@ -544,8 +665,13 @@ export const openuuBridge = {
       sendTextCommit(text: string) {
         nativeSess.sendTextCommit(text);
       },
-      sendClipboard(text: string) {
-        nativeSess.sendClipboard(text);
+      async sendClipboard(text: string) {
+        try {
+          nativeSess.sendClipboard(text);
+          return true;
+        } catch {
+          return false;
+        }
       },
       setAudioEnabled(enabled: boolean) {
         nativeSess.setAudioEnabled(enabled);
@@ -573,9 +699,14 @@ export const openuuBridge = {
           while (!stopped) {
             try {
               const raw = await nativeSess.nextEvent();
+              if (stopped) break;
               const parsed = JSON.parse(raw) as { event: string; data: unknown };
               onEvent(parsed);
             } catch {
+              if (!stopped) onEvent({ event: "state", data: JSON.stringify({
+                phase: "failed", path: "direct", rttMs: 0, fps: 0, bitrateKbps: 0,
+                reason: "连接已中断，请重新连接",
+              }) });
               break;
             }
           }

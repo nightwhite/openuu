@@ -59,7 +59,9 @@ fn main() {
 
     for fw in [
         "AppKit",
+        "ApplicationServices",
         "AuthenticationServices",
+        "CoreGraphics",
         "AVFoundation",
         "CoreMedia",
         "CoreVideo",

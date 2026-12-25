@@ -55,11 +55,13 @@ public enum LaunchAgentPlistBuilder {
     public static func render(
         label: String,
         hostdExecutablePath: String,
-        dataDirPath: String
+        dataDirPath: String,
+        installedFile: String
     ) -> String {
         """
         <?xml version="1.0" encoding="UTF-8"?>
         <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+        <!-- openuu-hostd \(installedFile) -->
         <plist version="1.0">
         <dict>
           <key>Label</key><string>\(label)</string>
@@ -72,6 +74,8 @@ public enum LaunchAgentPlistBuilder {
             <key>OPENUU_DATA_DIR</key><string>\(dataDirPath)</string>
           </dict>
           <key>RunAtLoad</key><true/>
+          <key>ProcessType</key><string>Interactive</string>
+          <key>ExitTimeOut</key><integer>20</integer>
           <key>KeepAlive</key><true/>
         </dict>
         </plist>

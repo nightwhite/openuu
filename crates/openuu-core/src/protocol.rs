@@ -126,6 +126,13 @@ pub enum SignalMessage {
         host_name: String,
         host_pubkey_b64: String,
     },
+    /// A private host publishes one short-lived code on its own WebSocket.
+    /// The server echoes this message only to that socket after registration.
+    PublishPairing {
+        host_id: String,
+        code: String,
+        expires_at_unix: i64,
+    },
     PairRequest {
         host_id: String,
         device_id: String,
@@ -195,6 +202,37 @@ pub enum SignalMessage {
     },
 }
 
+/// One display-independent surface, in iPad logical points. Array order is track order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PairWindow {
+    pub pid: i32,
+    pub window_id: u32,
+    pub width: u32,
+    pub height: u32,
+}
+
+/// Atomic inputs on the ordered channel. No key/button may remain down across a focus change.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum PairAction {
+    Tap {
+        x: f64,
+        y: f64,
+        button: MouseButtonKind,
+    },
+    Key {
+        key_code: u16,
+        modifiers: u64,
+    },
+    Scroll {
+        dx: f64,
+        dy: f64,
+    },
+    Text {
+        text: String,
+    },
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ControlMessage {
@@ -234,6 +272,30 @@ pub enum ControlMessage {
     SwitchWindow {
         window_id: u32,
         font_delta: i8,
+    },
+    OpenWindowPair {
+        request_id: u64,
+        windows: [PairWindow; 2],
+    },
+    CloseWindowPair {
+        request_id: u64,
+    },
+    WindowPairResult {
+        request_id: u64,
+        opened: bool,
+        error: Option<String>,
+    },
+    PairInput {
+        request_id: u64,
+        window_id: u32,
+        action: PairAction,
+    },
+    PairInputRejected {
+        request_id: u64,
+        window_id: u32,
+    },
+    PairCaptureStopped {
+        request_id: u64,
     },
     RestorePhysicalDisplay {
         display_id: Option<u32>,
@@ -292,6 +354,8 @@ pub enum ProtocolError {
     InvalidKeyCode,
     #[error("application identifier is empty, too long, or contains control characters")]
     InvalidAppId,
+    #[error("expected two distinct, valid window targets")]
+    InvalidWindowPair,
 }
 
 fn is_valid_unit_coord(v: f64) -> bool {
@@ -313,18 +377,59 @@ impl ControlMessage {
         let msg: Self =
             serde_json::from_slice(bytes).map_err(|e| ProtocolError::InvalidJson(e.to_string()))?;
         match &msg {
-            Self::TextCommit { text } if text.len() > MAX_TEXT_COMMIT_BYTES => {
+            Self::OpenWindowPair { windows, .. }
+                if windows[0].window_id == windows[1].window_id
+                    || windows.iter().any(|w| {
+                        w.pid <= 0
+                            || w.window_id == 0
+                            || !(1..=4096).contains(&w.width)
+                            || !(1..=4096).contains(&w.height)
+                    }) =>
+            {
+                return Err(ProtocolError::InvalidWindowPair);
+            }
+            Self::PairInput {
+                action:
+                    PairAction::Tap {
+                        button: MouseButtonKind::Middle,
+                        ..
+                    },
+                ..
+            } => {
+                return Err(ProtocolError::InvalidWindowPair);
+            }
+            Self::PairInput {
+                action: PairAction::Scroll { dx, dy },
+                ..
+            } if !dx.is_finite()
+                || !dy.is_finite()
+                || dx.abs() > MAX_WHEEL_DELTA
+                || dy.abs() > MAX_WHEEL_DELTA =>
+            {
+                return Err(ProtocolError::InvalidWheelDelta);
+            }
+            Self::TextCommit { text }
+            | Self::PairInput {
+                action: PairAction::Text { text },
+                ..
+            } if text.len() > MAX_TEXT_COMMIT_BYTES => {
                 return Err(ProtocolError::TextCommitTooLarge {
                     len: text.len(),
                     max: MAX_TEXT_COMMIT_BYTES,
                 });
             }
             Self::MouseButton { x, y, .. }
-                if !is_valid_unit_coord(*x) || !is_valid_unit_coord(*y) =>
-            {
+            | Self::PairInput {
+                action: PairAction::Tap { x, y, .. },
+                ..
+            } if !is_valid_unit_coord(*x) || !is_valid_unit_coord(*y) => {
                 return Err(ProtocolError::InvalidCoordinate);
             }
-            Self::KeyEvent { key_code, .. } if *key_code > MAX_MAC_KEY_CODE => {
+            Self::KeyEvent { key_code, .. }
+            | Self::PairInput {
+                action: PairAction::Key { key_code, .. },
+                ..
+            } if *key_code > MAX_MAC_KEY_CODE => {
                 return Err(ProtocolError::InvalidKeyCode);
             }
             Self::LaunchApp { app_id, .. } if !is_valid_app_id(app_id) => {
@@ -367,6 +472,42 @@ impl PointerMessage {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pair_controls_validate_both_surfaces_and_scoped_input() {
+        let decode = |action: serde_json::Value| {
+            ControlMessage::decode_checked(
+            serde_json::json!({"type":"pair_input", "request_id":4, "window_id":2, "action":action}).to_string().as_bytes())
+        };
+        assert!(decode(serde_json::json!({"type":"text","text":"你好"})).is_ok());
+        assert!(decode(serde_json::json!({"type":"text","text":"你".repeat(171)})).is_err());
+        assert!(decode(serde_json::json!({"type":"tap","x":1.1,"y":0.5,"button":"left"})).is_err());
+        assert!(decode(serde_json::json!({"type":"key","key_code":256,"modifiers":0})).is_err());
+        assert!(decode(serde_json::json!({"type":"scroll","dx":0,"dy":10001})).is_err());
+        let w = PairWindow {
+            pid: 10,
+            window_id: 2,
+            width: 600,
+            height: 800,
+        };
+        let open = |other| {
+            serde_json::to_vec(&ControlMessage::OpenWindowPair {
+                request_id: 4,
+                windows: [w, other],
+            })
+            .unwrap()
+        };
+        assert!(ControlMessage::decode_checked(&open(w)).is_err());
+        assert!(ControlMessage::decode_checked(&open(PairWindow { window_id: 3, ..w })).is_ok());
+        assert!(
+            ControlMessage::decode_checked(&open(PairWindow {
+                window_id: 3,
+                width: 0,
+                ..w
+            }))
+            .is_err()
+        );
+    }
 
     #[test]
     fn application_catalog_messages_roundtrip_and_reject_invalid_ids() {

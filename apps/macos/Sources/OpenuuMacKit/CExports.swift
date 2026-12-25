@@ -8,11 +8,33 @@ import OpenuuMacCore
 @MainActor
 private final class NativeVideoHostBox {
     let view: NativeH264DisplayView
-    let assembler: H264SampleBufferAssembler
+    private var assembler = H264SampleBufferAssembler()
+    private var submitted = false
 
     init() {
         self.view = NativeH264DisplayView(frame: .zero)
-        self.assembler = H264SampleBufferAssembler()
+    }
+
+    func reset() {
+        submitted = false
+        assembler = H264SampleBufferAssembler()
+        view.resetVideo()
+    }
+
+    func feed(_ data: Data, ptsSeconds: Double) {
+        if view.decoderFailed { reset() }
+        if assembler.ingestAnnexBFrame(data, ptsSeconds: ptsSeconds, into: view) {
+            submitted = true
+        } else if submitted {
+            reset()
+        }
+    }
+
+    // Only export readiness. Pixel buffers stay in AppKit.
+    var playbackState: UInt32 {
+        if view.decoderFailed { reset() }
+        guard submitted else { return 0 }
+        return view.pictureReady ? 2 : 1
     }
 }
 
@@ -212,11 +234,22 @@ public func openuu_mac_video_view_feed_annex_b(
     guard let bytes, len > 0, let box = NativeBoxRegistry.shared.getVideo(ptr) else { return }
     let data = Data(bytes: bytes, count: len)
     let ptsSeconds = Double(ptsUs) / 1_000_000.0
-    DispatchQueue.main.async {
-        MainActor.assumeIsolated {
-            box.assembler.ingestAnnexBFrame(data, ptsSeconds: ptsSeconds, into: box.view)
-        }
+    DispatchQueue.main.async { [weak box] in
+        box?.feed(data, ptsSeconds: ptsSeconds)
     }
+}
+
+@_cdecl("openuu_mac_video_view_reset")
+public func openuu_mac_video_view_reset(_ ptr: UnsafeMutableRawPointer?) {
+    guard let box = NativeBoxRegistry.shared.getVideo(ptr) else { return }
+    // Serialized with feed calls in stream binding order, including queued frames.
+    DispatchQueue.main.async { [weak box] in box?.reset() }
+}
+
+@_cdecl("openuu_mac_video_view_state")
+public func openuu_mac_video_view_state(_ ptr: UnsafeMutableRawPointer?) -> UInt32 {
+    guard let box = NativeBoxRegistry.shared.getVideo(ptr) else { return 0 }
+    return runOnMainSync { box.playbackState }
 }
 
 @_cdecl("openuu_mac_video_view_destroy")
@@ -238,15 +271,8 @@ public typealias OpenuuVideoTextCallback = @convention(c) (
     UnsafePointer<CChar>?, Int, UnsafeMutableRawPointer?
 ) -> Void
 
-/// True when this process runs as a resident remote-application bundle.
-///
-/// Only such a window owns the remote application, so only there does the
-/// user's pointer and keyboard activity belong to the remote side. The main
-/// openuu window keeps its existing on-screen pointer controls.
-private var isRemoteApplicationBundle: Bool {
-    Bundle.main.object(forInfoDictionaryKey: "OpenuuRemoteApp") != nil
-}
-
+/// Both the desktop viewer and an independent app render this component.
+/// Rust binds it to a specific stream and gates input on session readiness.
 @_cdecl("openuu_mac_video_view_set_input_handler")
 public func openuu_mac_video_view_set_input_handler(
     _ ptr: UnsafeMutableRawPointer?,
@@ -259,7 +285,8 @@ public func openuu_mac_video_view_set_input_handler(
     let userPointer = UnsafeMutableRawPointer(bitPattern: ud)
     DispatchQueue.main.async {
         MainActor.assumeIsolated {
-            guard let input, let text, isRemoteApplicationBundle else {
+            guard let input, let text else {
+                box.view.disableInputCapture()
                 box.view.onInput = nil
                 box.view.onText = nil
                 return
@@ -339,12 +366,150 @@ public func openuu_mac_biometrics_authorize(_ reasonPtr: UnsafePointer<CChar>?) 
     return box.value
 }
 
+// The installed LaunchAgent and its bridge are attributed to the enclosing app.
+// Request only on a local button press. The bridge remains the authority on access.
+@MainActor
+enum HostPrivacy {
+    private static var request: Process?
+    private static var next: (@MainActor () -> Void)?
+
+    /// The bridge first lists OpenUU in System Settings, which takes a few seconds and must not
+    /// freeze the window. Success means this is under way, not that the pane is open yet.
+    static func open(screenCapture: Bool, bridge: URL, openSettings: @escaping @MainActor (URL) -> Void) -> Bool {
+        let pane = screenCapture ? "Privacy_ScreenCapture" : "Privacy_Accessibility"
+        guard let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?\(pane)") else { return false }
+        let arguments = ["--request-permission", screenCapture ? "screen" : "accessibility"]
+        if let request {
+            // Both permissions get listed. The button pressed last decides which pane opens.
+            next = nil
+            if request.arguments != arguments {
+                next = {
+                    let started = open(screenCapture: screenCapture, bridge: bridge, openSettings: openSettings)
+                    if !started { openSettings(url) }
+                }
+            }
+            return true
+        }
+        let process = Process()
+        process.executableURL = bridge
+        process.arguments = arguments
+        process.standardOutput = FileHandle.nullDevice
+        process.standardError = FileHandle.nullDevice
+        process.terminationHandler = { _ in
+            Task { @MainActor in
+                request = nil
+                if let queued = next {
+                    next = nil
+                    queued()
+                } else {
+                    openSettings(url)
+                }
+            }
+        }
+        guard (try? process.run()) != nil else { return false }
+        request = process
+        Task {
+            // Settings must open even if the request gets stuck.
+            try? await Task.sleep(for: .seconds(20))
+            if request === process { process.terminate() }
+        }
+        return true
+    }
+}
+
+@_cdecl("openuu_mac_open_privacy_pane")
+public func openuu_mac_open_privacy_pane(_ screenCapture: Bool) -> Bool {
+    runOnMainSync {
+        guard Bundle.main.bundleIdentifier == "dev.openuu.app",
+              let bridge = Bundle.main.url(forAuxiliaryExecutable: "openuu-bridge-host") else { return false }
+        // Permissions only help the copy that runs the service.
+        guard AppInstaller.ready() else { return true }
+        return HostPrivacy.open(screenCapture: screenCapture, bridge: bridge) { url in
+            if NSWorkspace.shared.open(url) { PermissionGuide.present(screenCapture: screenCapture) }
+        }
+    }
+}
+
+@_cdecl("openuu_mac_reveal_host_app")
+public func openuu_mac_reveal_host_app() -> Bool {
+    runOnMainSync {
+        let app = Bundle.main
+        guard app.bundleIdentifier == "dev.openuu.app", app.bundleURL.pathExtension == "app",
+              app.url(forAuxiliaryExecutable: "openuu-hostd") != nil else { return false }
+        NSWorkspace.shared.activateFileViewerSelecting([app.bundleURL])
+        return true
+    }
+}
+
+// Keep the admission key inside the native process, including when the owner
+// chooses to show it on this Mac. Only the explicit copy action uses the clipboard.
+@_cdecl("openuu_mac_show_service_key")
+public func openuu_mac_show_service_key(_ value: UnsafePointer<CChar>?) -> Bool {
+    guard let value else { return false }
+    let key = String(cString: value)
+    guard openuu_mac_biometrics_authorize("查看用于连接其他设备的服务密钥") else { return false }
+    return runOnMainSync {
+        let alert = NSAlert()
+        alert.messageText = "服务密钥"
+        alert.informativeText = "在自己的其他设备上填写此密钥。复制后，剪贴板中的密钥将在 60 秒后清除。"
+        let field = NSTextField(labelWithString: key)
+        field.isSelectable = true
+        field.font = .monospacedSystemFont(ofSize: 13, weight: .medium)
+        field.sizeToFit()
+        alert.accessoryView = field
+        alert.addButton(withTitle: "关闭")
+        alert.addButton(withTitle: "复制密钥")
+        if alert.runModal() == .alertSecondButtonReturn {
+            let board = NSPasteboard.general
+            board.clearContents()
+            let item = NSPasteboardItem()
+            item.setData(Data(), forType: .init("org.nspasteboard.ConcealedType"))
+            item.setString(key, forType: .string)
+            guard board.writeObjects([item]) else { return false }
+            let count = board.changeCount
+            DispatchQueue.main.asyncAfter(deadline: .now() + 60) {
+                if NSPasteboard.general.changeCount == count { NSPasteboard.general.clearContents() }
+            }
+        }
+        return true
+    }
+}
+
+@_cdecl("openuu_mac_launch_agent_outdated")
+public func openuu_mac_launch_agent_outdated(_ sharing: Bool) -> Bool {
+    Bundle.main.bundleIdentifier == "dev.openuu.app" && LaunchAgentManager().isOutdated(sharing: sharing)
+}
+
+@_cdecl("openuu_mac_launch_agent_can_restart")
+public func openuu_mac_launch_agent_can_restart() -> Bool {
+    runOnMainSync {
+        guard Bundle.main.object(forInfoDictionaryKey: "OpenuuRemoteApp") == nil else { return false }
+        return Bundle.main.bundleIdentifier != "dev.openuu.app"
+            || (AppInstaller.installedInstead(of: Bundle.main.bundleURL) == nil
+                && AppInstaller.isInstalled(Bundle.main.bundleURL))
+    }
+}
+
+/// Ends a service that an earlier version left running although sharing is off. That version may
+/// still be installed, so a download offers to replace it now.
+@_cdecl("openuu_mac_launch_agent_retire")
+public func openuu_mac_launch_agent_retire() {
+    guard Bundle.main.bundleIdentifier == "dev.openuu.app", LaunchAgentManager().isInstalled else { return }
+    try? LaunchAgentManager().stopAndUninstall()
+    _ = runOnMainSync(AppInstaller.ready)
+}
+
 @_cdecl("openuu_mac_launch_agent_install")
 public func openuu_mac_launch_agent_install(
     _ errBuf: UnsafeMutablePointer<CChar>?,
     _ errCap: Int
 ) -> Bool {
     do {
+        // The window of a single remote app has an identity of its own, which would need its own permissions.
+        if Bundle.main.object(forInfoDictionaryKey: "OpenuuRemoteApp") != nil { throw AppInstallerError.remoteApp }
+        if Bundle.main.bundleIdentifier == "dev.openuu.app", !runOnMainSync(AppInstaller.ready) {
+            throw AppInstallerError.notInstalled
+        }
         try LaunchAgentManager().installAndStart(bundle: .main)
         return true
     } catch {
@@ -379,7 +544,8 @@ public func openuu_mac_shortcut_configure(
             let state = ShortcutHostState.shared
             state.interceptor.passthroughEnabled = enabled
             if let callback {
-                if let win = NSApplication.shared.keyWindow ?? NSApplication.shared.windows.first {
+                let app = NSApplication.shared
+                if let win = app.mainWindow ?? app.windows.first(where: { $0.canBecomeMain && $0.isVisible }) {
                     state.interceptor.start(viewerWindow: win) { keyCode, mods, down in
                         callback(keyCode, mods, down, UnsafeMutableRawPointer(bitPattern: ud))
                     }

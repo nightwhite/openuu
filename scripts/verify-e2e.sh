@@ -453,6 +453,11 @@ step_signal_docker_smoke() {
 
 step_package_macos() {
   bash "$ROOT_DIR/apps/macos/scripts/package-macos.sh"
+  if [[ "$PROFILE" == "local-mac" ]]; then
+    # NSRunningApplication requires a logged-in graphical session.
+    swift "$ROOT_DIR/scripts/tests/bridge_launch.swift" \
+      "${OPENUU_MACOS_OUT:-$ROOT_DIR/build/macos}/openuu.app/Contents/MacOS/openuu-bridge-host"
+  fi
 }
 
 step_ios_build() {
