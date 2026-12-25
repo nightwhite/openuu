@@ -432,6 +432,37 @@ fn stop_host() -> Result<(), String> {
     Ok(())
 }
 
+#[cfg(target_os = "macos")]
+fn can_restart_host() -> bool {
+    crate::mac_ffi::can_restart_launch_agent()
+}
+
+#[cfg(not(target_os = "macos"))]
+fn can_restart_host() -> bool {
+    false
+}
+
+fn reload_host(dir: &Path) -> Result<(), String> {
+    let raw = match host_ipc::call_hostd_in_dir(dir, json!({"op":"reload_service"})) {
+        Ok(raw) => raw,
+        Err(_) => {
+            if !uses_login_item(dir) || !can_restart_host() {
+                return Err("共享服务交接失败，请重试".into());
+            }
+            stop_host()?;
+            if host_needed(dir) {
+                ensure_host(dir)?;
+            }
+            return Ok(());
+        }
+    };
+    let reply: Value = serde_json::from_str(&raw).map_err(|_| "共享服务响应无效")?;
+    if reply.get("error").is_some() || reply["ok"] == false {
+        return Err("共享服务不可用，请解锁本机并确认使用同一版本".into());
+    }
+    Ok(())
+}
+
 pub async fn set_sharing(dir: &Path, enabled: bool) -> Result<String, String> {
     let profile = required(dir)?;
     if enabled {
@@ -453,13 +484,13 @@ pub async fn set_sharing(dir: &Path, enabled: bool) -> Result<String, String> {
             // Only for the network. It must be running to use it, and reloading
             // closes sharing while leaving connections to other devices open.
             ensure_host(dir)?;
-            ipc(dir, "reload_service")?;
+            reload_host(dir)?;
         } else {
             stop_host()?;
         }
     } else if enabled || host_ipc::is_hostd_listening_in_dir(dir) {
         // This also ends a running session, so that the controlling device learns about it.
-        ipc(dir, "reload_service")?;
+        reload_host(dir)?;
     }
     // Resuming sharing only reopens access for already trusted devices.
     summary(dir)

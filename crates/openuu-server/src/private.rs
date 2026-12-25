@@ -166,9 +166,21 @@ struct Host {
     controllers: HashMap<String, Controller>,
 }
 
+const PENDING_CONTROLLER_TTL: Duration = Duration::from_secs(300);
+
 struct Controller {
     tx: Tx,
     phase: Phase,
+    pending_until: Instant,
+}
+
+impl Host {
+    fn prune_expired_pending(&mut self, now: Instant) {
+        self.controllers.retain(|_, controller| {
+            !matches!(&controller.phase, Phase::Pairing | Phase::Hello)
+                || controller.pending_until > now
+        });
+    }
 }
 
 enum Phase {
@@ -369,6 +381,8 @@ impl Registry {
                     Phase::Hello
                 };
                 let host = self.hosts.get_mut(host_id).ok_or("host_offline")?;
+                let now = Instant::now();
+                host.prune_expired_pending(now);
                 if host.controllers.contains_key(device_id) {
                     return Err("controller_conflict");
                 }
@@ -381,6 +395,7 @@ impl Registry {
                     Controller {
                         tx: tx.clone(),
                         phase,
+                        pending_until: now + PENDING_CONTROLLER_TTL,
                     },
                 );
                 if let PairRequest { code_6digit, .. } = signal
@@ -520,9 +535,10 @@ impl Registry {
                 self.retire(id, now_unix());
             }
             PeerRole::LegacyController { host_id, device_id } => {
-                // PairApprove and ConnectChallenge have no request ID. Keep that
-                // slot until the host replies or disconnects, so a late reply
-                // cannot be delivered to a different socket with the same IDs.
+                // PairApprove and ConnectChallenge have no request ID. Keep a
+                // disconnected pending slot briefly so a late reply cannot be
+                // delivered to a replacement socket with the same IDs; the
+                // bounded reservation is pruned when a new request arrives.
                 if let Some(host) = self.hosts.get_mut(host_id)
                     && let Some(ctrl) = host.controllers.get(device_id)
                     && ctrl.tx.same_channel(tx)
@@ -533,5 +549,37 @@ impl Registry {
             }
             _ => {}
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn expired_pending_controller_reservation_is_pruned() {
+        let (tx, _rx) = mpsc::channel(1);
+        let mut host = Host {
+            entry: HostEntry {
+                presence: crate::HostPresence {
+                    host_id: "host".into(),
+                    host_name: "Mac".into(),
+                    host_pubkey_b64: "key".into(),
+                },
+                tx: tx.clone(),
+            },
+            controllers: HashMap::from([(
+                "device".into(),
+                Controller {
+                    tx,
+                    phase: Phase::Pairing,
+                    pending_until: Instant::now() - Duration::from_secs(1),
+                },
+            )]),
+        };
+
+        host.prune_expired_pending(Instant::now());
+
+        assert!(host.controllers.is_empty());
     }
 }

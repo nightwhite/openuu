@@ -480,6 +480,16 @@ public func openuu_mac_launch_agent_outdated(_ sharing: Bool) -> Bool {
     Bundle.main.bundleIdentifier == "dev.openuu.app" && LaunchAgentManager().isOutdated(sharing: sharing)
 }
 
+@_cdecl("openuu_mac_launch_agent_can_restart")
+public func openuu_mac_launch_agent_can_restart() -> Bool {
+    runOnMainSync {
+        guard Bundle.main.object(forInfoDictionaryKey: "OpenuuRemoteApp") == nil else { return false }
+        return Bundle.main.bundleIdentifier != "dev.openuu.app"
+            || (AppInstaller.installedInstead(of: Bundle.main.bundleURL) == nil
+                && AppInstaller.isInstalled(Bundle.main.bundleURL))
+    }
+}
+
 /// Ends a service that an earlier version left running although sharing is off. That version may
 /// still be installed, so a download offers to replace it now.
 @_cdecl("openuu_mac_launch_agent_retire")

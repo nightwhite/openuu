@@ -1,4 +1,4 @@
-import { type JSX, Scroll, signal, Text, View } from "nsh";
+import { effect, type JSX, Scroll, signal, Text, View } from "nsh";
 import { Button as Pressable, Sheet } from "nsh/base";
 import { AArrowDown, AArrowUp, AppWindow, Check, type IconNode, Monitor, RefreshCw, X } from "lucide";
 import { openuuBridge } from "../../state/bridge";
@@ -172,12 +172,16 @@ function Apps() {
 }
 
 function Picker() {
-  // Both lists can be old by now. Deferred so the host call never happens in the middle of a render pass.
-  setTimeout(() => {
+  effect(() => {
     if (!drawerOpen()) return;
-    refreshWindows();
-    requestInstalledApps();
-  }, 0);
+    // Both lists can be old by now. Keep the host calls outside the render pass.
+    const timer = setTimeout(() => {
+      if (!drawerOpen()) return;
+      refreshWindows();
+      requestInstalledApps();
+    }, 0);
+    return () => clearTimeout(timer);
+  });
   return (
     <View style={{ flex: 1 }}>
       <View class="flex-row items-center pl-4 pr-1" style={{ minHeight: 52 }}>
