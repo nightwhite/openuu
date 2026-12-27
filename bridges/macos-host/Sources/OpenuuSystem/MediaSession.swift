@@ -79,6 +79,7 @@ public final class MediaSession {
     private var pair: WindowPair?
     public var pairDisplayID: UInt32? { pair?.displayID }
     public var desktopCaptureActive: Bool { pair == nil && streams.first?.isCapturing == true }
+    public var desktopCaptureEndedBySystem: Bool { pair == nil && streams.first?.endedBySystem == true }
     public private(set) var metrics = MediaPipelineMetrics()
     /// Off when the controller draws the pointer itself.
     public var showsPointer = true

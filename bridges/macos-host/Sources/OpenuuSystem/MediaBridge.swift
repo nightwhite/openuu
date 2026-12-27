@@ -670,6 +670,7 @@ public final class MediaBridge: NSObject, SCStreamOutput, SCStreamDelegate, @unc
         var encoder: VideoToolboxH264Encoder?
         var windowOnly = false
         var sound: OpusEncoder?
+        var endedBySystem = false
     }
 
     public let metrics = MediaPipelineMetrics()
@@ -938,6 +939,8 @@ public final class MediaBridge: NSObject, SCStreamOutput, SCStreamDelegate, @unc
     }
 
     var isCapturing: Bool { state.withLock { $0.stream != nil } }
+    /// The last capture was ended by trouble in the system: nobody stopped it.
+    var endedBySystem: Bool { state.withLock { $0.stream == nil && $0.endedBySystem } }
 
     // Both explicit stops and macOS ending sharing must retire the encoder
     // and cached frame. A late callback must leave a newer stream alone.
@@ -992,7 +995,19 @@ public final class MediaBridge: NSObject, SCStreamOutput, SCStreamDelegate, @unc
 
     public func stream(_ stream: SCStream, didStopWithError error: Error) {
         guard detachStream(matching: stream) != nil else { return }
+        let system = Self.endedBySystem(error)
+        state.withLock { if $0.stream == nil { $0.endedBySystem = system } }
         onError(error)
+    }
+
+    /// Only the codes of trouble in the system. Any other, the person's own stop among them,
+    /// counts as meant.
+    static func endedBySystem(_ error: Error) -> Bool {
+        let error = error as NSError
+        guard error.domain == SCStreamErrorDomain else { return false }
+        // Connection to the capture service invalid or interrupted, internal error, no display
+        // list, capture source gone, stream stopped by the system (SCError.h, -3821 is macOS 15's).
+        return [-3804, -3805, -3811, -3814, -3815, -3821].contains(error.code)
     }
 
     public func stream(_ stream: SCStream, didOutputSampleBuffer sample: CMSampleBuffer, of type: SCStreamOutputType) {

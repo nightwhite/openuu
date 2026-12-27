@@ -82,7 +82,8 @@ pub struct SubprocessSystemBridge {
     next_id: AtomicU64,
     /// What the bridge was last told, to say again to one that replaces it.
     keep_awake: AtomicBool,
-    /// The bridge was replaced, and its successor has not captured the desktop yet.
+    /// The desktop capture ended without anyone stopping it: the bridge was replaced, or the
+    /// system ended the capture. Cleared once it captures again.
     capture_lost: AtomicBool,
     pub media_tx: broadcast::Sender<MediaEvent>,
 }
@@ -344,6 +345,9 @@ impl SystemBridge for SubprocessSystemBridge {
             .call(json!({"op": "check_permissions"}))?
             .ok_or_else(|| DaemonError::Bridge("missing check_permissions data".into()))?;
         let active = val["desktopCaptureActive"].as_bool();
+        if val["captureEndedBySystem"].as_bool() == Some(true) {
+            self.capture_lost.store(true, Ordering::Relaxed);
+        }
         let permissions: BridgePermissions =
             serde_json::from_value(val).map_err(|e| DaemonError::Bridge(e.to_string()))?;
         let mut process = self.process.lock().unwrap();
@@ -950,6 +954,19 @@ mod tests {
         bridge.renew_keep_awake().unwrap();
         bridge.set_bitrate(750_000).unwrap();
         assert_eq!(sent(5)[3..], ["keep_awake false", "set_bitrate null"]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_capture_the_system_ended_was_not_stopped_by_anyone() {
+        let fixture = FakeBridgeFixture::start(|_| {
+            "#!/bin/sh\nwhile IFS= read -r line; do\n  id=$(printf '%s' \"$line\" | sed -n 's/.*\"id\":\\([0-9]*\\).*/\\1/p')\n  printf '{\"id\":%s,\"ok\":true,\"data\":{\"screenRecording\":true,\"accessibility\":true,\"screenLocked\":false,\"desktopCaptureActive\":false,\"captureEndedBySystem\":true},\"error\":null}\\n' \"$id\"\ndone\n"
+                .into()
+        });
+        let bridge = fixture.bridge.as_ref().unwrap();
+        assert!(!bridge.capture_lost());
+        assert_eq!(bridge.check_session_status().unwrap().1, Some(false));
+        assert!(bridge.capture_lost());
     }
 
     #[cfg(unix)]

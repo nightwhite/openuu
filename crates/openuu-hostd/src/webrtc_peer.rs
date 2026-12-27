@@ -2251,7 +2251,7 @@ async fn check_offer_readiness(daemon: Arc<Mutex<HostDaemon>>) -> Result<(), Dae
             "session changed while checking permissions".into(),
         ));
     }
-    d.check_desktop_capture(desktop)
+    d.check_desktop_capture(d.last_viewport.is_some(), desktop)
 }
 
 fn controller_is_blocked(

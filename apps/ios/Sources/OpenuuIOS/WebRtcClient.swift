@@ -814,11 +814,22 @@ extension WebRtcClient: RTCDataChannelDelegate {
                 self.report("connected", relayed: self.iceController?.current.policy == .relay)
             } else if dataChannel.readyState == .closed {
                 if self.statsTimer != nil {
-                    self.failConnection("控制通道已关闭，请重新连接")
+                    self.failClosedUnlessExplained(dataChannel)
                 } else {
                     self.escalateToRelayIfNeeded()
                 }
             }
+        }
+    }
+
+    /// A Mac that ends a session on purpose says so before it closes the channel, an older one over
+    /// signaling just after. With neither, it was restarted or lost, which the page may try again.
+    private func failClosedUnlessExplained(_ channel: RTCDataChannel) {
+        let attempt = sessionGen
+        Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 4_000_000_000)
+            guard let self, self.sessionGen == attempt, self.controlChannel === channel else { return }
+            self.failConnection("控制通道已关闭，请重新连接", network: true)
         }
     }
 

@@ -2,6 +2,7 @@
 //! stalls the session loop. Of the mouse moves only the newest one waits, and wheel turns add up
 //! while the link is full.
 
+use std::collections::VecDeque;
 use std::future::Future;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -32,8 +33,9 @@ const TRICKLE_INTERVAL: Duration = Duration::from_secs(1);
 /// byte because SCTP sends nothing, on either channel, past data that does not fit its window, and
 /// an empty message would read as the channel closing.
 const PROBE: &[u8] = b"0";
-/// Wheel turns that waited this long are given up: sent late, they would scroll on their own.
-const WHEEL_KEPT: Duration = Duration::from_secs(1);
+/// A wheel turn that waited this long is given up: sent late, it would scroll on its own. A slow
+/// link that is up makes turns wait a round trip, which this has to stay well above.
+const WHEEL_KEPT: Duration = Duration::from_secs(3);
 
 /// A data channel, or a recorder in tests.
 pub(crate) trait Channel: Send + Sync + 'static {
@@ -86,48 +88,53 @@ impl Backlog {
 struct Waiting {
     /// The move the wheel was turned after.
     aimed: Option<PointerMessage>,
-    /// The wheel turns since, added up, after when the first of them was made.
-    wheel: Option<(Instant, PointerMessage)>,
+    /// The wheel turns since, each with when it was made. They go as one, added up.
+    turns: VecDeque<(Instant, f64, f64)>,
+    /// Whether the turns count pixels, which do not add up with lines.
+    precise: bool,
     newest: Option<PointerMessage>,
 }
 
 impl Waiting {
     fn is_empty(&self) -> bool {
-        self.wheel.is_none() && self.newest.is_none()
+        self.turns.is_empty() && self.newest.is_none()
     }
 
     /// Drops turns that have waited too long, but not where the pointer is.
     fn give_up_old_turns(&mut self) {
-        if matches!(self.wheel, Some((since, _)) if since.elapsed() >= WHEEL_KEPT) {
-            self.wheel = None;
+        let old = |turn: &(Instant, f64, f64)| turn.0.elapsed() >= WHEEL_KEPT;
+        if !self.turns.front().is_some_and(old) {
+            return;
+        }
+        while self.turns.front().is_some_and(old) {
+            self.turns.pop_front();
+        }
+        if self.turns.is_empty() {
             self.newest = self.newest.take().or(self.aimed.take());
         }
     }
 
-    async fn turn(&mut self, mut dx: f64, mut dy: f64, precise: bool, pointer: &impl Channel) {
+    async fn turn(&mut self, dx: f64, dy: f64, precise: bool, pointer: &impl Channel) {
         self.give_up_old_turns();
-        let add = |a: f64, b: f64| (a + b).clamp(-MAX_WHEEL_DELTA, MAX_WHEEL_DELTA);
-        let mut first = Instant::now();
-        match self.wheel {
-            Some((
-                since,
-                PointerMessage::Wheel {
-                    dx: x,
-                    dy: y,
-                    precise: unit,
-                },
-            )) if unit == precise => (first, dx, dy) = (since, add(x, dx), add(y, dy)),
-            // Pixels and lines do not add up.
-            Some(_) => self.send(pointer).await,
-            None => {}
+        if !self.turns.is_empty() && self.precise != precise {
+            self.send(pointer).await;
         }
+        self.precise = precise;
         self.aimed = self.newest.take().or(self.aimed.take());
-        self.wheel = Some((first, PointerMessage::Wheel { dx, dy, precise }));
+        self.turns.push_back((Instant::now(), dx, dy));
     }
 
     async fn send(&mut self, pointer: &impl Channel) {
         self.give_up_old_turns();
-        let wheel = self.wheel.take().map(|(_, turns)| turns);
+        let add = |a: f64, b: f64| (a + b).clamp(-MAX_WHEEL_DELTA, MAX_WHEEL_DELTA);
+        let precise = self.precise;
+        let wheel = (!self.turns.is_empty()).then(|| {
+            let (dx, dy) = self
+                .turns
+                .drain(..)
+                .fold((0.0, 0.0), |(x, y), (_, dx, dy)| (add(x, dx), add(y, dy)));
+            PointerMessage::Wheel { dx, dy, precise }
+        });
         let waiting = [self.aimed.take(), wheel, self.newest.take()];
         for message in waiting.into_iter().flatten() {
             send(pointer, &message).await;
@@ -527,6 +534,18 @@ mod tests {
         pointer.buffered.store(0, Ordering::Relaxed);
         settle().await;
         assert_eq!(went(&sent), ["pointer wheel 0 4"]);
+
+        // Each turn waits on its own: scrolling on a slow link loses only what is old.
+        pointer.buffered.store(1 << 20, Ordering::Relaxed);
+        input.pointer(wheel(0.0, 30.0, true));
+        tokio::time::sleep(WHEEL_KEPT * 3 / 5).await;
+        input.pointer(wheel(0.0, 4.0, true));
+        tokio::time::sleep(WHEEL_KEPT * 3 / 5).await;
+        input.pointer(wheel(0.0, 2.0, true));
+        settle().await;
+        pointer.buffered.store(0, Ordering::Relaxed);
+        settle().await;
+        assert_eq!(went(&sent), ["pointer wheel 0 6"]);
     }
 
     #[test]

@@ -280,7 +280,7 @@ let decoder = JSONDecoder()
     switch req.op {
     case "check_permissions":
         // macOS can take a second to answer. Input that arrives meanwhile must not wait behind it.
-        let id = req.id, capturing = media.desktopCaptureActive
+        let id = req.id, capturing = media.desktopCaptureActive, ended = media.desktopCaptureEndedBySystem
         DispatchQueue.global().async {
             let status = SecurityAndPermissions.checkStatus()
             let snapshot = [
@@ -288,6 +288,7 @@ let decoder = JSONDecoder()
                 "accessibility": status.accessibility,
                 "screenLocked": status.screenLocked,
                 "desktopCaptureActive": capturing,
+                "captureEndedBySystem": ended,
             ]
             writeJsonLine(BridgeResponse(id: id, ok: true, data: snapshot, error: nil))
         }
