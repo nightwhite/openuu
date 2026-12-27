@@ -2016,6 +2016,35 @@ async fn a_controller_hears_that_capture_stopped_before_its_channel_closes() {
 }
 
 #[tokio::test]
+async fn capture_stopped_while_a_reconnect_is_on_its_way_is_remembered() {
+    let rig = setup_rig(true).await;
+    let host = run_host(&rig);
+    wait_host_online(&rig).await;
+    let mut phone = Phone::sign_in(&rig, &rig.owner, "dev_active_phone").await;
+    let first = phone.connect().await;
+    first.handshake().await;
+    wait_for_calls(&rig, "create_virtual_display:", 1).await;
+    // A reconnect gets as far as its offer. The capture of the first connection still runs.
+    phone.prove(true).await;
+    let second = phone.connect().await;
+
+    rig.bridge.capture_stopped.store(true, Ordering::SeqCst);
+    assert!(
+        wait_condition(Duration::from_secs(5), || session_ended(&rig)).await,
+        "the stop went unnoticed: {:?}",
+        rig.bridge.calls.lock().unwrap()
+    );
+    rig.bridge.capture_stopped.store(false, Ordering::SeqCst);
+    assert_eq!(phone.refusal().await, "sharing_stopped");
+
+    for pc in [first.pc, second.pc] {
+        pc.close().await.unwrap();
+    }
+    host.abort();
+    rig.signal_task.abort();
+}
+
+#[tokio::test]
 async fn capture_stopped_while_the_controller_is_away_is_remembered_too() {
     let rig = setup_rig(true).await;
     let host = run_host(&rig);

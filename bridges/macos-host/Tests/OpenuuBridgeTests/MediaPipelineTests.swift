@@ -2,6 +2,7 @@ import CoreMedia
 import CoreVideo
 import Foundation
 import os
+import ScreenCaptureKit
 import Testing
 @testable import OpenuuSystem
 
@@ -51,6 +52,18 @@ import Testing
     } catch {
         Issue.record("unexpected resize error: \(error)")
     }
+}
+
+@Test func onlySystemTroubleEndsACaptureWithoutSomeoneMeaningTo() {
+    let error = { (code: Int) in NSError(domain: SCStreamErrorDomain, code: code) }
+    for code in [-3804, -3805, -3811, -3814, -3815, -3821] {
+        #expect(MediaBridge.endedBySystem(error(code)), "\(code)")
+    }
+    // The person's own stop, a declined permission and a code unknown here count as meant.
+    for code in [-3817, -3801, -3899] {
+        #expect(!MediaBridge.endedBySystem(error(code)), "\(code)")
+    }
+    #expect(!MediaBridge.endedBySystem(NSError(domain: NSCocoaErrorDomain, code: -3805)))
 }
 
 @Test func thePictureLeavesOutAPointerTheControllerDraws() {

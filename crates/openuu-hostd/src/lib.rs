@@ -193,7 +193,8 @@ pub trait SystemBridge: Send + Sync {
         height: u32,
     ) -> Result<(), DaemonError>;
     fn stop_media(&self) -> Result<(), DaemonError>;
-    /// The capture ended with the program doing it, which was replaced: nobody stopped it.
+    /// The capture ended without anyone stopping it: the program doing it was replaced, or the
+    /// system ended it.
     fn capture_lost(&self) -> bool {
         false
     }
@@ -274,6 +275,9 @@ pub struct HostDaemon {
     pub active_virtual_display: Option<u32>,
     pub active_rect: Option<DisplayRect>,
     virtual_display_plan: Option<DisplayModePlan>,
+    /// The bridge was told to capture a desktop and not to stop: a new peer clears its
+    /// handshake, while what the one before it started keeps running.
+    capturing_desktop: bool,
     active_window: Option<(i32, u32)>,
     window_pair: Option<WindowPair>,
     last_viewport: Option<(DevicePlatform, ViewportSpec)>,
@@ -307,6 +311,7 @@ impl HostDaemon {
             active_virtual_display: None,
             active_rect: None,
             virtual_display_plan: None,
+            capturing_desktop: false,
             active_window: None,
             window_pair: None,
             last_viewport: None,
@@ -404,11 +409,16 @@ impl HostDaemon {
         Ok(executed)
     }
 
-    fn check_desktop_capture(&self, active: Option<bool>) -> Result<(), DaemonError> {
+    /// `expected`: a desktop capture is there to be running.
+    fn check_desktop_capture(
+        &self,
+        expected: bool,
+        active: Option<bool>,
+    ) -> Result<(), DaemonError> {
         // A resize can temporarily clear input bounds. The last successful
         // desktop handshake remains valid until switching to a window pair.
         if active == Some(false)
-            && self.last_viewport.is_some()
+            && expected
             && self.window_pair.is_none()
             && !self.bridge.captures_windows()
         {
@@ -420,7 +430,7 @@ impl HostDaemon {
     fn require_permissions(&self) -> Result<(), DaemonError> {
         let (permissions, desktop) = self.bridge.check_session_status()?;
         permissions.require_control()?;
-        self.check_desktop_capture(desktop)
+        self.check_desktop_capture(self.last_viewport.is_some(), desktop)
     }
 
     fn apply_pairing_status(&mut self, status: &SessionStatus) {
@@ -535,6 +545,7 @@ impl HostDaemon {
                 self.virtual_display_plan = Some(plan);
                 let bounds = self.bridge.display_bounds(did)?;
                 self.bridge.reconfigure_media(did, ew, eh)?;
+                self.capturing_desktop = true;
                 self.active_rect = Some(bounds);
                 did
             } else {
@@ -547,6 +558,7 @@ impl HostDaemon {
                 self.virtual_display_plan = Some(plan);
                 let bounds = self.bridge.display_bounds(did)?;
                 self.bridge.start_media(did, ew, eh)?;
+                self.capturing_desktop = true;
                 self.active_rect = Some(bounds);
                 did
             };
@@ -1124,7 +1136,9 @@ impl HostDaemon {
     ) -> Result<Option<ControlMessage>, DaemonError> {
         self.apply_pairing_status(&status);
         let (perms, desktop) = status?;
-        self.check_desktop_capture(desktop)?;
+        // Between a new peer's offer and its handshake too: a stop made then counts.
+        let expected = self.capturing_desktop || self.last_viewport.is_some();
+        self.check_desktop_capture(expected, desktop)?;
         let changed = self.session.on_host_lock_changed(perms.screen_locked);
         if matches!(
             changed,
@@ -1205,6 +1219,7 @@ impl HostDaemon {
             let _ = self.inject_current_action(&act);
         }
         self.active_rect = None;
+        self.capturing_desktop = false;
         if let Some(pair) = &mut self.window_pair {
             pair.focused = None;
             // Never resume global input while a pair may still be streaming.
@@ -1256,6 +1271,7 @@ impl HostDaemon {
         let width = (bounds.width.round() as u32).max(2) * 2;
         let height = (bounds.height.round() as u32).max(2) * 2;
         self.bridge.start_media(0, width, height)?;
+        self.capturing_desktop = true;
         self.active_rect = Some(bounds);
         Ok(())
     }
