@@ -30,27 +30,6 @@ public enum WebRtcConfigurationBuilder {
     }
 }
 
-public enum ShortcutPassthroughFilter {
-    private static let interceptedKeyCodes: Set<UInt16> = [
-        0x30, // Tab (⌘Tab)
-        0x0D, // W (⌘W)
-        0x0C, // Q (⌘Q)
-        0x31, // Space (⌘Space)
-        0x04, // H (⌘H)
-        0x2E, // M (⌘M)
-    ]
-
-    public static func shouldForwardSystemShortcut(
-        keyCode: UInt16,
-        commandHeld: Bool,
-        viewerIsKeyWindow: Bool,
-        passthroughEnabled: Bool
-    ) -> Bool {
-        guard passthroughEnabled, viewerIsKeyWindow, commandHeld else { return false }
-        return interceptedKeyCodes.contains(keyCode)
-    }
-}
-
 public enum LaunchAgentPlistBuilder {
     public static func render(
         label: String,

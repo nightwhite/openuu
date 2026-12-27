@@ -687,14 +687,8 @@ mod tests {
     impl FakeBridgeFixture {
         /// Runs a shell script as the bridge. The script may keep files in the folder it is given.
         fn start(script: impl FnOnce(&Path) -> String) -> Self {
-            let dir = std::env::temp_dir().join(format!(
-                "openuu-bridge-ipc-test-{}-{}",
-                std::process::id(),
-                std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .unwrap_or_default()
-                    .as_nanos()
-            ));
+            let name = format!("openuu-bridge-ipc-test-{:x}", rand::random::<u64>());
+            let dir = std::env::temp_dir().join(name);
             std::fs::create_dir_all(&dir).unwrap();
             let mut fixture = Self { dir, bridge: None };
             let path = fixture.dir.join("fake-bridge.sh");

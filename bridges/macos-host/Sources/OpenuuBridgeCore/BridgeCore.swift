@@ -150,6 +150,11 @@ public enum PointerMath {
         return dist <= 8.0 ? (previousCount + 1) : 1
     }
 
+    /// A mouse reports a slow wheel notch as a tenth of a line. It still has to scroll one.
+    public static func wheelLines(_ value: Double) -> Int32 {
+        value != 0 && abs(value) < 1 ? (value < 0 ? -1 : 1) : clampedWheelDelta(value)
+    }
+
     public static func clampedWheelDelta(_ value: Double) -> Int32 {
         guard value.isFinite else { return 0 }
         let clamped = min(10_000.0, max(-10_000.0, value))

@@ -188,6 +188,15 @@ for s in \
   assert_contains "$ERR_LUCIDE" "npm ci --prefix ui" "$s missing lucide remediation"
 done
 
+set +e
+ERR_ARCH="$(OPENUU_MACOS_ARCH=ppc bash "$TMP_DIR/apps/macos/scripts/package-macos.sh" 2>&1)"
+RC_ARCH=$?
+ERR_INTEL="$(OPENUU_MACOS_ARCH=x86_64 bash "$TMP_DIR/apps/macos/scripts/package-macos.sh" 2>&1)"
+set -e
+[[ "$RC_ARCH" -ne 0 ]] || fail "package-macos.sh accepted an unknown OPENUU_MACOS_ARCH"
+assert_contains "$ERR_ARCH" "arm64 or x86_64" "package-macos.sh unknown architecture"
+assert_contains "$ERR_INTEL" "npm ci --prefix ui" "package-macos.sh must accept x86_64"
+
 if ! grep -q "OPENUU_PASSKEY_DOMAIN" "$ROOT_DIR/apps/macos/scripts/package-macos.sh"; then
   fail "package-macos.sh missing OPENUU_PASSKEY_DOMAIN associated-domains packaging support"
 fi

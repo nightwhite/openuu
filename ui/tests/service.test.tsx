@@ -482,7 +482,7 @@ test("the code input is closed while another action runs so a code typed there c
 });
 
 test("sharing from the wrong copy of the app says so instead of blaming permissions", async () => {
-  const reasons = ["OpenUU 需要安装到「应用程序」才能共享这台 Mac", "请打开 OpenUU 来共享这台 Mac"];
+  const reasons = ["OpenUU 需要安装到「应用程序」才能共享这台 Mac", "请打开 OpenUU 来共享这台 Mac", "这是 Intel 版 OpenUU，这台 Mac 请用苹果芯片版"];
   let reason = "";
   const app = await open("../App.tsx", {
     platform: "macos", width: 900, height: 680, clock: { time: 1_900_000_000_000 },

@@ -16,6 +16,13 @@ fn main() {
         "debug"
     };
 
+    // Swift builds for this Mac unless told otherwise, but the app may target the other architecture.
+    let target_arch = std::env::var("CARGO_CFG_TARGET_ARCH").unwrap();
+    let swift_arch = match target_arch.as_str() {
+        "aarch64" => "arm64",
+        other => other,
+    };
+
     println!(
         "cargo:rerun-if-changed={}",
         macos_pkg.join("Package.swift").display()
@@ -31,6 +38,8 @@ fn main() {
         .arg(&macos_pkg)
         .arg("-c")
         .arg(swift_cfg)
+        .arg("--arch")
+        .arg(swift_arch)
         .arg("--product")
         .arg("OpenuuMacBridge")
         .status()
@@ -46,6 +55,8 @@ fn main() {
         .arg(&macos_pkg)
         .arg("-c")
         .arg(swift_cfg)
+        .arg("--arch")
+        .arg(swift_arch)
         .arg("--show-bin-path")
         .output()
         .expect("failed to query swift bin path");

@@ -15,7 +15,7 @@ pub mod view_input;
 pub mod windows_ffi;
 
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
@@ -30,12 +30,6 @@ use serde_json::json;
 use tokio::sync::mpsc;
 
 use crate::client::{ClientConnectConfig, ControllerSender, LiveSessionHandle, OutboundPacket};
-
-static SHORTCUT_OUTBOUND: OnceLock<Mutex<Option<ControllerSender>>> = OnceLock::new();
-
-fn shortcut_slot() -> &'static Mutex<Option<ControllerSender>> {
-    SHORTCUT_OUTBOUND.get_or_init(|| Mutex::new(None))
-}
 
 /// Routes the input events of a native video view to the session's outbound
 /// channel.
@@ -88,22 +82,6 @@ fn register_view_input_sink(stream_id: &str, outbound: ControllerSender) {
             let _ = outbound.send(packet);
         }),
     );
-}
-
-#[cfg(target_os = "macos")]
-extern "C" fn on_mac_shortcut_forwarded(
-    key_code: u16,
-    modifiers: u64,
-    down: bool,
-    _user_data: *mut std::ffi::c_void,
-) {
-    if let Some(tx) = shortcut_slot().lock().unwrap().as_ref() {
-        let _ = tx.send(OutboundPacket::Control(ControlMessage::KeyEvent {
-            key_code,
-            modifiers,
-            action: if down { KeyAction::Down } else { KeyAction::Up },
-        }));
-    }
 }
 
 /// Authentication and password-wallet identity helpers for openuu.
@@ -542,7 +520,6 @@ impl OpenuuSession {
                 self.event_tx.clone(),
                 Arc::clone(&self.state_json),
             );
-            *shortcut_slot().lock().unwrap() = Some(handle.outbound_tx.clone());
             register_view_input_sink(&self.stream_id, handle.outbound_tx.clone());
             self.live = Some(handle);
         } else if let Some(viewport) = vp {
@@ -565,11 +542,10 @@ impl OpenuuSession {
         }
         // The UI can be waiting on nextEvent even before certificate verification finishes.
         let _ = self.event_tx.send(r#"{"event":"closed"}"#.into());
-        *shortcut_slot().lock().unwrap() = None;
         crate::view_input::clear_input_sink(&self.stream_id);
         #[cfg(target_os = "macos")]
         unsafe {
-            mac_ffi::openuu_mac_shortcut_configure(false, None, std::ptr::null_mut());
+            mac_ffi::openuu_mac_shortcut_configure(false);
         }
         self.outbound_queue.lock().unwrap().clear();
         self.emit_state(
@@ -662,15 +638,7 @@ impl OpenuuSession {
     pub fn set_shortcut_passthrough(&self, enabled: bool) {
         #[cfg(target_os = "macos")]
         unsafe {
-            mac_ffi::openuu_mac_shortcut_configure(
-                enabled,
-                if enabled {
-                    Some(on_mac_shortcut_forwarded)
-                } else {
-                    None
-                },
-                std::ptr::null_mut(),
-            );
+            mac_ffi::openuu_mac_shortcut_configure(enabled);
         }
         #[cfg(not(target_os = "macos"))]
         let _ = enabled;

@@ -32,7 +32,7 @@ public final class MediaPipelineMetrics: @unchecked Sendable {
         public var encodeLatencyAvgUs: Double = 0
         public var encodeLatencyMaxUs: Double = 0
         public var encodeLatencyP95Us: Double = 0
-        // capture-callback entry → VT submission, same ring basis
+        // capture-callback entry → handed to the encoder, same ring basis
         public var captureToSubmitAvgUs: Double = 0
         // frames pending inside VideoToolbox right now (submitted - completed)
         public var encoderQueueDepth: Int = 0

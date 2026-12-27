@@ -863,8 +863,7 @@ function handleSessionEvent(ev: { event: string; data: unknown }): void {
     try {
       const parsed = JSON.parse(ev.data) as SessionStats;
       if (parsed && typeof parsed.phase === "string") {
-        sessionStats.set(parsed);
-        noteConnection();
+        reportConnection(parsed);
         if (parsed.phase === "failed" || parsed.phase === "ended") {
           abortActiveControlWork();
         }
@@ -928,6 +927,14 @@ function noteConnection(): void {
   rememberMac(hostId, { at: Date.now(), path });
 }
 
+function reportConnection(next: SessionStats): void {
+  const arrived = next.phase === "connected" && sessionStats().phase !== "connected";
+  sessionStats.set(next);
+  // The other Mac keeps the choice an earlier session made.
+  if (arrived) activeSession()?.setAudioEnabled(audioEnabled());
+  noteConnection();
+}
+
 export function canRetryControl(): boolean {
   return retryTarget !== null;
 }
@@ -935,8 +942,11 @@ export function canRetryControl(): boolean {
 export function retryControlSession(): void {
   const target = retryTarget;
   if (!target || !["failed", "ended"].includes(sessionStats().phase)) return;
+  const sound = audioEnabled();
   // A new stream ID resets the decoder even when the viewer stays mounted.
   startControlSession(target, true);
+  // Trying again is the same visit: a muted Mac stays muted.
+  audioEnabled.set(sound);
 }
 
 export function startControlSession(hostItem: HostItem, retryable = false): void {
@@ -1092,7 +1102,7 @@ function receiveHostStatus(next: SessionStats): void {
   if (activeSession() && next && typeof next.phase === "string") {
     const current = sessionStats().phase;
     if ((current === "failed" || current === "ended") && next.phase !== "failed" && next.phase !== "ended") return;
-    sessionStats.set({
+    reportConnection({
       phase: current === "locked" && (next.phase === "connected" || next.phase === "waiting_video") ? "locked" : next.phase,
       path: next.path === "relay" ? "relay" : "direct",
       rttMs: Number(next.rttMs ?? 0),
@@ -1100,7 +1110,6 @@ function receiveHostStatus(next: SessionStats): void {
       bitrateKbps: Number(next.bitrateKbps ?? 0),
       reason: next.reason,
     });
-    noteConnection();
     if (next.phase === "failed" || next.phase === "ended") {
       abortActiveControlWork();
     }
@@ -1124,11 +1133,11 @@ host.on<Record<string, unknown>>("remoteControl", (msg) => {
   } else if (msg.type === "session_locked") {
     const prev = sessionStats();
     if (typeof msg.locked !== "boolean" || prev.phase === "ended" || prev.phase === "failed") return;
-    sessionStats.set({ ...prev, phase: msg.locked ? "locked" : "connected" });
+    reportConnection({ ...prev, phase: msg.locked ? "locked" : "connected" });
   } else if (msg.type === "path_report") {
     const prev = sessionStats();
     if (prev.phase === "failed" || prev.phase === "ended") return;
-    sessionStats.set({
+    reportConnection({
       ...prev,
       phase: prev.phase === "locked" || prev.phase === "waiting_video" ? prev.phase : "connected",
       path: msg.relayed ? "relay" : "direct",
@@ -1136,7 +1145,6 @@ host.on<Record<string, unknown>>("remoteControl", (msg) => {
       fps: Math.round(Number(msg.fps ?? prev.fps)),
       bitrateKbps: Number(msg.bitrate_kbps ?? prev.bitrateKbps),
     });
-    noteConnection();
   } else if (msg.type === "clipboard_text" && typeof msg.text === "string") {
     remoteClipboard.set(msg.text);
   }

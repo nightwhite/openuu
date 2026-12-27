@@ -106,16 +106,17 @@ private func writeErrorString(_ msg: String, into buf: UnsafeMutablePointer<CCha
     buf[utf8.count] = 0
 }
 
-private final class OpusAudioPlayer: @unchecked Sendable {
-    private let engine = AVAudioEngine()
-    private let player = AVAudioPlayerNode()
+final class OpusAudioPlayer: @unchecked Sendable {
+    private var engine: AVAudioEngine
+    private var player = AVAudioPlayerNode()
     private let pcmFormat: AVAudioFormat
     private let opusFormat: AVAudioFormat
     private let converter: AVAudioConverter?
-    private let queue = DispatchQueue(label: "dev.openuu.mac.opus-player")
-    private var started = false
+    let queue = DispatchQueue(label: "dev.openuu.mac.opus-player")
+    private var retryAt: DispatchTime?
+    private var waiting = OSAllocatedUnfairLock(initialState: 0)
 
-    init?() {
+    init?(engine: AVAudioEngine = AVAudioEngine()) {
         guard let pcm = AVAudioFormat(standardFormatWithSampleRate: 48_000, channels: 2) else {
             return nil
         }
@@ -133,21 +134,46 @@ private final class OpusAudioPlayer: @unchecked Sendable {
         guard let opus = AVAudioFormat(streamDescription: &asbd) else {
             return nil
         }
+        self.engine = engine
         self.pcmFormat = pcm
         self.opusFormat = opus
         self.converter = AVAudioConverter(from: opus, to: pcm)
+        connect()
+    }
+
+    private func connect() {
         engine.attach(player)
-        engine.connect(player, to: engine.mainMixerNode, format: pcm)
+        engine.connect(player, to: engine.mainMixerNode, format: pcmFormat)
+    }
+
+    /// The engine stops when the sound output changes, and cannot start while there is none.
+    private func isPlaying() -> Bool {
+        if engine.isRunning { return true }
+        if let retryAt {
+            guard .now() >= retryAt else { return false }
+            // An engine made while there was no output never plays, even once there is one.
+            (engine, player) = (AVAudioEngine(), AVAudioPlayerNode())
+            connect()
+        }
+        player.stop()
+        do { try engine.start() } catch {
+            retryAt = .now() + 1
+            return false
+        }
+        retryAt = nil
+        waiting = OSAllocatedUnfairLock(initialState: 0)
+        // play() waits for the output to begin and raises after 5 s, which ends the app. This does not wait.
+        player.play(at: AVAudioTime(sampleTime: 0, atRate: 48_000))
+        return true
     }
 
     func feed(packet: Data) {
         queue.async { [weak self] in
-            guard let self, let converter = self.converter, !packet.isEmpty else { return }
-            if !self.started {
-                try? self.engine.start()
-                self.player.play()
-                self.started = true
-            }
+            guard let self, let converter = self.converter, !packet.isEmpty, self.isPlaying() else { return }
+            // What piles up during a stall, or while the output starts, arrives at once. Playing all of
+            // it would leave sound behind the picture for good, so at most 100 ms may wait.
+            let waiting = self.waiting
+            guard waiting.withLock({ $0 }) < 5 else { return }
             let compressed = AVAudioCompressedBuffer(
                 format: self.opusFormat,
                 packetCapacity: 1,
@@ -186,7 +212,8 @@ private final class OpusAudioPlayer: @unchecked Sendable {
                 return compressed
             }
             if status == .haveData || (status == .inputRanDry && outBuf.frameLength > 0) {
-                self.player.scheduleBuffer(outBuf, completionHandler: nil)
+                waiting.withLock { $0 += 1 }
+                self.player.scheduleBuffer(outBuf) { waiting.withLock { $0 -= 1 } }
             }
         }
     }
@@ -196,12 +223,9 @@ private final class OpusAudioPlayer: @unchecked Sendable {
             guard let self else { return }
             self.player.stop()
             self.engine.stop()
-            self.started = false
         }
     }
 }
-
-public typealias OpenuuShortcutCallback = @convention(c) (UInt16, UInt64, Bool, UnsafeMutableRawPointer?) -> Void
 
 @MainActor
 private final class ShortcutHostState {
@@ -486,7 +510,8 @@ public func openuu_mac_launch_agent_can_restart() -> Bool {
         guard Bundle.main.object(forInfoDictionaryKey: "OpenuuRemoteApp") == nil else { return false }
         return Bundle.main.bundleIdentifier != "dev.openuu.app"
             || (AppInstaller.installedInstead(of: Bundle.main.bundleURL) == nil
-                && AppInstaller.isInstalled(Bundle.main.bundleURL))
+                && AppInstaller.isInstalled(Bundle.main.bundleURL)
+                && !AppInstaller.isForeign(Bundle.main.bundleURL))
     }
 }
 
@@ -508,7 +533,8 @@ public func openuu_mac_launch_agent_install(
         // The window of a single remote app has an identity of its own, which would need its own permissions.
         if Bundle.main.object(forInfoDictionaryKey: "OpenuuRemoteApp") != nil { throw AppInstallerError.remoteApp }
         if Bundle.main.bundleIdentifier == "dev.openuu.app", !runOnMainSync(AppInstaller.ready) {
-            throw AppInstallerError.notInstalled
+            throw runOnMainSync { AppInstaller.isForeign(Bundle.main.bundleURL) }
+                ? AppInstallerError.intelApp : AppInstallerError.notInstalled
         }
         try LaunchAgentManager().installAndStart(bundle: .main)
         return true
@@ -533,27 +559,9 @@ public func openuu_mac_launch_agent_stop(
 }
 
 @_cdecl("openuu_mac_shortcut_configure")
-public func openuu_mac_shortcut_configure(
-    _ enabled: Bool,
-    _ callback: OpenuuShortcutCallback?,
-    _ userData: UnsafeMutableRawPointer?
-) {
-    let ud = userData.map { Int(bitPattern: $0) } ?? 0
+public func openuu_mac_shortcut_configure(_ enabled: Bool) {
     DispatchQueue.main.async {
-        MainActor.assumeIsolated {
-            let state = ShortcutHostState.shared
-            state.interceptor.passthroughEnabled = enabled
-            if let callback {
-                let app = NSApplication.shared
-                if let win = app.mainWindow ?? app.windows.first(where: { $0.canBecomeMain && $0.isVisible }) {
-                    state.interceptor.start(viewerWindow: win) { keyCode, mods, down in
-                        callback(keyCode, mods, down, UnsafeMutableRawPointer(bitPattern: ud))
-                    }
-                }
-            } else {
-                state.interceptor.stop()
-            }
-        }
+        MainActor.assumeIsolated { ShortcutHostState.shared.interceptor.forwarding = enabled }
     }
 }
 

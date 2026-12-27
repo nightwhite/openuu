@@ -270,7 +270,7 @@ step_swift_macos_unit() {
     echo "NOT IN PROFILE (ci-macos): VideoToolbox hardware integration (run by local-mac)"
     python3 "$ROOT_DIR/scripts/lib/run_with_timeout.py" "${OPENUU_SWIFT_TEST_TIMEOUT:-300}" \
       swift test --package-path "$ROOT_DIR/bridges/macos-host" -j "${OPENUU_SWIFT_JOBS:-8}" --disable-xctest \
-      --skip 'encoderEmitsValidAnnexBWithSPSOnFirstFrame|encoderUsesLowLatencyRateControlWhenAvailable|keyframeRequestSurvivesBusyDrop|requestKeyframeImmediatelyRefeedsRetainedFrameWhenStatic'
+      --skip HardwareEncoderTests
   else
     python3 "$ROOT_DIR/scripts/lib/run_with_timeout.py" "${OPENUU_SWIFT_TEST_TIMEOUT:-300}" \
       swift test --package-path "$ROOT_DIR/bridges/macos-host" -j "${OPENUU_SWIFT_JOBS:-8}" --disable-xctest
@@ -452,11 +452,13 @@ step_signal_docker_smoke() {
 }
 
 step_package_macos() {
-  bash "$ROOT_DIR/apps/macos/scripts/package-macos.sh"
+  local arch="${OPENUU_MACOS_ARCH:-arm64}" out="$ROOT_DIR/build/macos"
+  [[ "$arch" == "arm64" ]] || out="$out-$arch"
+  out="${OPENUU_MACOS_OUT:-$out}"
+  OPENUU_MACOS_OUT="$out" bash "$ROOT_DIR/apps/macos/scripts/package-macos.sh"
   if [[ "$PROFILE" == "local-mac" ]]; then
     # NSRunningApplication requires a logged-in graphical session.
-    swift "$ROOT_DIR/scripts/tests/bridge_launch.swift" \
-      "${OPENUU_MACOS_OUT:-$ROOT_DIR/build/macos}/openuu.app/Contents/MacOS/openuu-bridge-host"
+    swift "$ROOT_DIR/scripts/tests/bridge_launch.swift" "$out/openuu.app/Contents/MacOS/openuu-bridge-host"
   fi
 }
 

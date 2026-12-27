@@ -14,7 +14,8 @@ export function TouchStage(props: { children?: JSX.Element }) {
     enabled: () => sessionView() === "ready",
     mode: pointerMode,
     picture,
-    // The Mac sends two pixels for each of its points.
+    // The Mac sends two pixels for each of its points. A screen too large for that gets fewer, and the Mac
+    // makes up for it when it scrolls.
     zoom: () => {
       const video = videoSize();
       return video && picture().width ? video.width / 2 / picture().width : 1;

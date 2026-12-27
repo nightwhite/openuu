@@ -464,26 +464,7 @@ class WebRtcClient(
             override fun onIceConnectionChange(state: PeerConnection.IceConnectionState) {
                 mainHandler.post {
                     if (gen != sessionGen) return@post
-                    when (state) {
-                        PeerConnection.IceConnectionState.CONNECTED,
-                        PeerConnection.IceConnectionState.COMPLETED -> {
-                            probeTimeoutRunnable?.let { mainHandler.removeCallbacks(it) }
-                            probeTimeoutRunnable = null
-                            startStatsPolling(gen)
-                            val path = if (iceController?.current?.policy == AndroidIcePolicy.RELAY) "relay" else "direct"
-                            onStatusJson(
-                                mapOf(
-                                    "phase" to "connected",
-                                    "path" to path,
-                                    "rttMs" to 0,
-                                    "fps" to 0,
-                                    "bitrateKbps" to 0,
-                                )
-                            )
-                        }
-                        PeerConnection.IceConnectionState.FAILED -> escalateToRelayIfNeeded(gen)
-                        else -> {}
-                    }
+                    if (state == PeerConnection.IceConnectionState.FAILED) escalateToRelayIfNeeded(gen)
                 }
             }
             override fun onIceConnectionReceivingChange(receiving: Boolean) {}
@@ -590,6 +571,8 @@ class WebRtcClient(
             )
             return
         }
+        statsRunnable?.let { mainHandler.removeCallbacks(it) }
+        statsRunnable = null
         peerConnection?.close()
         startPeerConnection(gen, next)
         onStatusJson(
@@ -653,7 +636,7 @@ class WebRtcClient(
                     prevStatsTimestampUs = tsUs
 
                     mainHandler.post {
-                        if (gen != sessionGen) return@post
+                        if (gen != sessionGen || peerConnection !== pc) return@post
                         onStatusJson(
                             mapOf(
                                 "phase" to "connected",
@@ -678,7 +661,10 @@ class WebRtcClient(
             override fun onStateChange() {
                 if (channel.label() == "control" && channel.state() == DataChannel.State.OPEN) {
                     mainHandler.post {
-                        if (gen == sessionGen && controlChannel === channel) sendHandshakeOverControlChannel()
+                        if (gen == sessionGen && controlChannel === channel) {
+                            sendHandshakeOverControlChannel()
+                            reportConnected(gen)
+                        }
                     }
                 }
             }
@@ -693,6 +679,15 @@ class WebRtcClient(
                 }
             }
         })
+    }
+
+    /** "connected" means the control channel is open: the UI sends its choices right then. */
+    private fun reportConnected(gen: Long) {
+        probeTimeoutRunnable?.let { mainHandler.removeCallbacks(it) }
+        probeTimeoutRunnable = null
+        startStatsPolling(gen)
+        val path = if (iceController?.current?.policy == AndroidIcePolicy.RELAY) "relay" else "direct"
+        onStatusJson(mapOf("phase" to "connected", "path" to path, "rttMs" to 0, "fps" to 0, "bitrateKbps" to 0))
     }
 
     private fun sendHandshakeOverControlChannel() {

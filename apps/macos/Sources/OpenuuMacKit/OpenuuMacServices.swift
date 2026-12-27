@@ -251,11 +251,17 @@ public final class NativeH264DisplayView: NSView {
     }
 
     public override func keyDown(with event: NSEvent) {
-        report(.key(keyCode: event.keyCode, modifiers: UInt64(event.modifierFlags.rawValue), down: true))
+        // ⌘ combinations go over only through ShortcutInterceptor. Otherwise they stay on this Mac.
+        guard !event.modifierFlags.contains(.command) else { return super.keyDown(with: event) }
+        forwardKey(event, down: true)
     }
 
     public override func keyUp(with event: NSEvent) {
-        report(.key(keyCode: event.keyCode, modifiers: UInt64(event.modifierFlags.rawValue), down: false))
+        forwardKey(event, down: false)
+    }
+
+    func forwardKey(_ event: NSEvent, down: Bool) {
+        report(.key(keyCode: event.keyCode, modifiers: UInt64(event.modifierFlags.rawValue), down: down))
     }
 
     public override func flagsChanged(with event: NSEvent) {
@@ -283,41 +289,34 @@ public enum RemoteViewButton: UInt32 {
     case right = 1
 }
 
+/// While `forwarding`, ⌘ combinations go to the other Mac instead of this app's menu. The view tracks
+/// them like any other key, so whatever releases its keys releases these too.
 @MainActor
 public final class ShortcutInterceptor {
     private var monitor: Any?
-    public var passthroughEnabled = true
 
-    public init() {}
-
-    public func start(
-        viewerWindow: NSWindow,
-        onForwardedKey: @escaping @MainActor (UInt16, UInt64, Bool) -> Void
-    ) {
-        stop()
-        monitor = NSEvent.addLocalMonitorForEvents(matching: [.keyDown, .keyUp]) { [weak self, weak viewerWindow] event in
-            guard let self, let viewerWindow else { return event }
-            let cmdHeld = event.modifierFlags.contains(.command)
-            let isKey = (viewerWindow.firstResponder as? NativeH264DisplayView)?.hasInputFocus == true
-            if ShortcutPassthroughFilter.shouldForwardSystemShortcut(
-                keyCode: event.keyCode,
-                commandHeld: cmdHeld,
-                viewerIsKeyWindow: isKey,
-                passthroughEnabled: self.passthroughEnabled
-            ) {
-                let down = event.type == .keyDown
-                onForwardedKey(event.keyCode, UInt64(event.modifierFlags.rawValue), down)
-                return nil
+    public var forwarding = false {
+        didSet {
+            // Once installed it stays: see `handle`.
+            guard forwarding, monitor == nil else { return }
+            monitor = NSEvent.addLocalMonitorForEvents(matching: [.keyDown, .keyUp]) { [weak self] event in
+                guard let self else { return event }
+                return self.handle(event)
             }
-            return event
         }
     }
 
-    public func stop() {
-        if let monitor {
-            NSEvent.removeMonitor(monitor)
-            self.monitor = nil
-        }
+    public init() {}
+
+    /// AppKit keeps the release of a key from the view while ⌘ is down. Those pass here also when
+    /// forwarding is off, so nothing stays held on the other Mac.
+    func handle(_ event: NSEvent) -> NSEvent? {
+        let down = event.type == .keyDown
+        guard event.modifierFlags.contains(.command), forwarding || !down,
+              let view = event.window?.firstResponder as? NativeH264DisplayView, view.hasInputFocus
+        else { return event }
+        view.forwardKey(event, down: down)
+        return nil
     }
 }
 

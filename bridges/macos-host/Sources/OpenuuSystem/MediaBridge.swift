@@ -16,24 +16,6 @@ private func checkOSStatus(_ status: OSStatus, _ label: String) throws {
     guard status == noErr else { throw MediaBridgeError.osStatus(label, status) }
 }
 
-private final class OnceGate: @unchecked Sendable {
-    private let state = OSAllocatedUnfairLock(initialState: false)
-    private let sem: DispatchSemaphore
-
-    init(_ sem: DispatchSemaphore) {
-        self.sem = sem
-    }
-
-    func release() {
-        let shouldSignal = state.withLock { released -> Bool in
-            if released { return false }
-            released = true
-            return true
-        }
-        if shouldSignal { sem.signal() }
-    }
-}
-
 /// AVCC → Annex-B conversion with exactly ONE copy of the frame payload.
 ///
 /// Copy accounting (zero-copy audit, see PR):
@@ -235,11 +217,26 @@ func convertSampleToAnnexB(
 ///    scopes it to background offline transcode; interactive sessions are
 ///    latency-first. Static-frame skipping is the power lever instead.
 public final class VideoToolboxH264Encoder: @unchecked Sendable {
+    private struct Picture: @unchecked Sendable {
+        let image: CVPixelBuffer
+        var pts: CMTime
+        var number = 0
+    }
+
+    private struct Line {
+        var newest = 0
+        var waiting: Picture?
+        var encoding: Int?
+    }
+
     private let session: VTCompressionSession
     private let fps: Int32
     private let onFrame: @Sendable (Data, Int64) -> Void
     private let onError: @Sendable (Error) -> Void
-    private let slot = DispatchSemaphore(value: 1)
+    private let line = OSAllocatedUnfairLock(initialState: Line())
+    /// VideoToolbox returns only once a picture is encoded when both its sides are multiples of 16.
+    /// On a large screen that is 20 ms, and capture must not wait for it.
+    private let submitQueue = DispatchQueue(label: "dev.openuu.encoder", qos: .userInteractive)
     private let lowLatencyRateControl: Bool
     /// Pipeline counters for this encoder. Shared with MediaBridge in
     /// production; standalone in benchmarks. Read-only snapshot access.
@@ -263,6 +260,20 @@ public final class VideoToolboxH264Encoder: @unchecked Sendable {
         let mbPerFrame = max(1, ((width + 15) / 16) * ((height + 15) / 16))
         let levelLimit = max(1, maxMBPS / mbPerFrame)
         return min(fps, Int32(levelLimit))
+    }
+
+    /// The largest size up to the requested one, in the same shape, that hardware encodes as H.264.
+    /// Past 4096 pixels or level 5.2's 36,864 macroblocks, Apple silicon takes every frame and returns
+    /// none. Intel's driver refuses the session, also above a height of 4080 (read from the driver, not
+    /// measured on an Intel Mac).
+    static func encodableSize(width: Int, height: Int) -> (width: Int, height: Int) {
+        var size = (width: width / 2 * 2, height: height / 2 * 2)
+        while size.width > 4096 || size.height > 4080
+            || ((size.width + 15) / 16) * ((size.height + 15) / 16) > 36_864 {
+            size.width = (size.width - 1) / 16 * 16
+            size.height = Int((Double(size.width * height) / Double(width * 2)).rounded()) * 2
+        }
+        return (max(2, size.width), max(2, size.height))
     }
 
     public init(
@@ -405,7 +416,9 @@ public final class VideoToolboxH264Encoder: @unchecked Sendable {
     }
 
     deinit {
-        VTCompressionSessionInvalidate(session)
+        // The output callback can hold the last reference, and invalidating inside it never returns.
+        nonisolated(unsafe) let session = session
+        submitQueue.async { VTCompressionSessionInvalidate(session) }
     }
 
     public var usesLowLatencyRateControl: Bool { lowLatencyRateControl }
@@ -421,23 +434,57 @@ public final class VideoToolboxH264Encoder: @unchecked Sendable {
         keyframeState.withLock { $0 }
     }
 
-    /// Submit one frame. Latency-first policy: at most one frame in flight —
-    /// if the encoder is still busy the frame is dropped here, at the cheapest
-    /// point, instead of queueing behind it and arriving stale (a queued frame
-    /// costs a full frame interval of extra glass-to-glass latency; a dropped
-    /// frame costs nothing when the next capture is already fresher).
-    /// Returns true when the frame was actually submitted.
-    @discardableResult
-    public func encode(pixelBuffer: CVPixelBuffer, pts: CMTime, forceKeyframe: Bool) -> Bool {
-        guard slot.wait(timeout: .now()) == .success else {
-            metrics.recordDropBusy()
-            return false
+    /// Hand in the newest picture. Latency-first policy: at most one frame in
+    /// flight. While the encoder is busy only the newest picture waits, so
+    /// nothing queues up and arrives stale. The last one always goes out,
+    /// because the screen may not change again after it.
+    public func encode(pixelBuffer: CVPixelBuffer, pts: CMTime, forceKeyframe: Bool) {
+        if forceKeyframe { requestKeyframe() }
+        handIn(Picture(image: pixelBuffer, pts: pts))
+    }
+
+    private func handIn(_ picture: Picture, retry: Bool = false) {
+        let replaced = line.withLock { line -> Bool in
+            if retry, picture.number != line.newest { return false }
+            let replaced = line.waiting != nil
+            line.newest += 1
+            line.waiting = picture
+            line.waiting?.number = line.newest
+            return replaced
         }
-        let gate = OnceGate(slot)
+        if replaced { metrics.recordDropBusy() }
+        submitQueue.async { [weak self] in self?.submitNext() }
+    }
+
+    private func finish(_ picture: Picture) {
+        line.withLock { if $0.encoding == picture.number { $0.encoding = nil } }
+        submitQueue.async { [weak self] in self?.submitNext() }
+    }
+
+    /// Low-latency rate control skips pictures to make up for a large keyframe. It counts pictures,
+    /// not time, so on a still screen only handing in the same one again gets it out.
+    private func retry(_ picture: Picture) {
+        metrics.recordDropVideoToolbox()
+        let delayNs = Int(KeyframeRefeedPolicy.delayNs(elapsedNs: 0, targetFPS: fps))
+        var again = picture
+        again.pts = picture.pts + CMTime(value: CMTimeValue(delayNs), timescale: 1_000_000_000)
+        submitQueue.asyncAfter(deadline: .now() + .nanoseconds(delayNs)) { [weak self, again] in
+            self?.handIn(again, retry: true)
+        }
+    }
+
+    private func submitNext() {
+        let next = line.withLock { line -> Picture? in
+            guard line.encoding == nil, let next = line.waiting else { return nil }
+            line.waiting = nil
+            line.encoding = next.number
+            return next
+        }
+        guard let picture = next else { return }
 
         // Consume the keyframe request only now that the frame will really be
-        // submitted — a busy-drop above must not lose it.
-        let wantKeyframe = forceKeyframe || keyframeState.withLock { requested -> Bool in
+        // submitted — a replaced picture must not lose it.
+        let wantKeyframe = keyframeState.withLock { requested -> Bool in
             let was = requested
             if was { requested = false }
             return was
@@ -449,8 +496,8 @@ public final class VideoToolboxH264Encoder: @unchecked Sendable {
         let submitTimeUs = MediaPipelineMetrics.nowUs()
         let status = VTCompressionSessionEncodeFrame(
             session,
-            imageBuffer: pixelBuffer,
-            presentationTimeStamp: pts,
+            imageBuffer: picture.image,
+            presentationTimeStamp: picture.pts,
             // Duration invalid: static-frame gating makes the input cadence
             // variable, and VT accepts kCMTimeInvalid (Sunshine passes it too,
             // vt_encoder.mm:159).
@@ -458,23 +505,15 @@ public final class VideoToolboxH264Encoder: @unchecked Sendable {
             frameProperties: frameProps,
             infoFlagsOut: &infoFlags
         ) { [self] cbStatus, flags, sample in
-            defer { gate.release() }
+            defer { finish(picture) }
             let doneUs = MediaPipelineMetrics.nowUs()
             pendingCount.withLock { $0 -= 1 }
             metrics.recordQueueDepth(pendingCount.withLock { $0 })
-            // If this frame carried the keyframe request and no encoded output
-            // will be produced for it, restore the request — exactly one frame
-            // is ever in flight, so the drop is unambiguously this one.
-            let restoreKeyframeIfNeeded = {
-                if wantKeyframe { self.keyframeState.withLock { $0 = true } }
-            }
-            guard cbStatus == noErr, let sample else {
-                restoreKeyframeIfNeeded()
-                return
-            }
-            if flags.contains(.frameDropped) {
-                metrics.recordDropVideoToolbox()
-                restoreKeyframeIfNeeded()
+            guard cbStatus == noErr, let sample, !flags.contains(.frameDropped) else {
+                // No output will carry the keyframe request, so restore it.
+                if wantKeyframe { keyframeState.withLock { $0 = true } }
+                // A skipped picture goes in again. A failed one would only fail again.
+                if cbStatus == noErr { retry(picture) }
                 return
             }
             do {
@@ -513,28 +552,28 @@ public final class VideoToolboxH264Encoder: @unchecked Sendable {
         }
         if status != noErr {
             pendingCount.withLock { $0 -= 1 }
-            gate.release()
             // Submission failed: the keyframe request must not be lost.
             if wantKeyframe { keyframeState.withLock { $0 = true } }
             onError(MediaBridgeError.osStatus("VTCompressionSessionEncodeFrame", status))
-            return false
-        }
-        if infoFlags.contains(.frameDropped) {
+            finish(picture)
+        } else if infoFlags.contains(.frameDropped) {
             // Dropped synchronously: no output callback will arrive.
             pendingCount.withLock { $0 -= 1 }
-            metrics.recordDropVideoToolbox()
             if wantKeyframe { keyframeState.withLock { $0 = true } }
-            gate.release()
-            return false
+            retry(picture)
+            finish(picture)
         }
-        return true
     }
 
     public func flush() throws {
-        try checkOSStatus(
-            VTCompressionSessionCompleteFrames(session, untilPresentationTimeStamp: .invalid),
-            "VTCompressionSessionCompleteFrames"
-        )
+        // The picture being encoded, then the one that waits.
+        for _ in 0..<2 {
+            submitQueue.sync {}
+            try checkOSStatus(
+                VTCompressionSessionCompleteFrames(session, untilPresentationTimeStamp: .invalid),
+                "VTCompressionSessionCompleteFrames"
+            )
+        }
     }
 
     public static func runHardwareSelfTest() throws -> Int {
@@ -597,9 +636,7 @@ public final class MediaBridge: NSObject, SCStreamOutput, SCStreamDelegate, @unc
         var stream: SCStream?
         var encoder: VideoToolboxH264Encoder?
         var windowOnly = false
-        var opusConverter: AVAudioConverter?
-        var opusInFormat: AVAudioFormat?
-        var opusOutFormat: AVAudioFormat?
+        var sound: OpusEncoder?
     }
 
     public let metrics = MediaPipelineMetrics()
@@ -705,9 +742,7 @@ public final class MediaBridge: NSObject, SCStreamOutput, SCStreamDelegate, @unc
         let now = DispatchTime.now().uptimeNanoseconds
         let ptsUs = KeyframeRefeedPolicy.refeedPtsUs(nowUs: Int64(now / 1_000), lastSubmittedPtsUs: lastSubmittedPtsUs)
         let pts = CMTime(value: ptsUs, timescale: 1_000_000)
-        guard encoder.encode(pixelBuffer: frame.image, pts: pts, forceKeyframe: false) else {
-            return
-        }
+        encoder.encode(pixelBuffer: frame.image, pts: pts, forceKeyframe: false)
         lastEncodeUptimeNs = now
         lastSubmittedPtsUs = ptsUs
         if recordAsIdle {
@@ -765,18 +800,7 @@ public final class MediaBridge: NSObject, SCStreamOutput, SCStreamDelegate, @unc
         try stream.addStreamOutput(self, type: .screen, sampleHandlerQueue: videoQueue)
         var next = MutableState(stream: stream, encoder: encoder, windowOnly: filter.style == .window)
         if config.capturesAudio {
-            let inFmt = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: 48_000, channels: 2, interleaved: false)
-            let outFmt = AVAudioFormat(settings: [
-                AVFormatIDKey: kAudioFormatOpus,
-                AVSampleRateKey: 48_000,
-                AVNumberOfChannelsKey: 2,
-                AVEncoderBitRateKey: 64_000,
-            ])
-            if let inFmt, let outFmt {
-                next.opusConverter = AVAudioConverter(from: inFmt, to: outFmt)
-                next.opusInFormat = inFmt
-                next.opusOutFormat = outFmt
-            }
+            next.sound = OpusEncoder()
             try stream.addStreamOutput(self, type: .audio, sampleHandlerQueue: audioQueue)
         }
         // A static window can deliver its only complete frame before startCapture returns.
@@ -793,9 +817,8 @@ public final class MediaBridge: NSObject, SCStreamOutput, SCStreamDelegate, @unc
 
     /// Arm the 1 Hz idle re-feed on the capture queue. Fires only when no
     /// frame has been encoded for a full interval — i.e. exactly when the
-    /// screen is static and the pipeline would otherwise go silent — or when a
-    /// pending keyframe request could not be submitted immediately (for example
-    /// if the encoder slot was momentarily busy when PLI arrived).
+    /// screen is static and the pipeline would otherwise go silent — or while a
+    /// keyframe request is still pending.
     private func startIdleRefeedTimer() {
         videoQueue.async {
             self.idleTimer?.cancel()
@@ -832,8 +855,8 @@ public final class MediaBridge: NSObject, SCStreamOutput, SCStreamDelegate, @unc
         let filter = SCContentFilter(display: display, excludingWindows: [])
         let config = makeStreamConfig(width: encodeWidth, height: encodeHeight, fps: fps)
         let nextEncoder = try VideoToolboxH264Encoder(
-            width: Int32(encodeWidth),
-            height: Int32(encodeHeight),
+            width: Int32(config.width),
+            height: Int32(config.height),
             fps: fps,
             bitrateBps: bitrateBps,
             metrics: metrics,
@@ -881,8 +904,9 @@ public final class MediaBridge: NSObject, SCStreamOutput, SCStreamDelegate, @unc
 
     func makeStreamConfig(width: Int, height: Int, fps: Int32) -> SCStreamConfiguration {
         let config = SCStreamConfiguration()
-        config.width = max(2, (width / 2) * 2)
-        config.height = max(2, (height / 2) * 2)
+        let size = VideoToolboxH264Encoder.encodableSize(width: width, height: height)
+        config.width = size.width
+        config.height = size.height
         config.scalesToFit = true
         // NV12 video-range: what VideoToolbox encodes natively — capture hands
         // the buffer straight to the encoder with no format conversion.
@@ -953,70 +977,21 @@ public final class MediaBridge: NSObject, SCStreamOutput, SCStreamDelegate, @unc
                 timescale: 1_000_000,
                 method: .default
             ).value
-            let submitted = activeEncoder.encode(
+            activeEncoder.encode(
                 pixelBuffer: image,
                 pts: sample.presentationTimeStamp,
                 forceKeyframe: false
             )
-            if submitted {
-                metrics.recordSubmit(captureToSubmitUs: MediaPipelineMetrics.nowUs() &- captureEntryUs)
-            }
-            // A static window may not produce another complete image after a busy drop.
-            if submitted || windowOnly {
-                // Retain for idle/PLI re-feed (pointer-only, no copy) tagged
-                // with its encoder and stamp liveness for the timer. All live
-                // on videoQueue — no lock.
-                lastFrame = (image, activeEncoder)
-                lastEncodeUptimeNs = DispatchTime.now().uptimeNanoseconds
-                lastSubmittedPtsUs = max(lastSubmittedPtsUs, rawPtsUs)
-            }
+            metrics.recordSubmit(captureToSubmitUs: MediaPipelineMetrics.nowUs() &- captureEntryUs)
+            // Retain for idle/PLI re-feed (pointer-only, no copy) tagged
+            // with its encoder and stamp liveness for the timer. All live
+            // on videoQueue — no lock.
+            lastFrame = (image, activeEncoder)
+            lastEncodeUptimeNs = DispatchTime.now().uptimeNanoseconds
+            lastSubmittedPtsUs = max(lastSubmittedPtsUs, rawPtsUs)
         case .audio:
-            guard let block = sample.dataBuffer else { return }
-            let len = CMBlockBufferGetDataLength(block)
-            guard len > 0 else { return }
-            let micros = CMTimeConvertScale(sample.presentationTimeStamp, timescale: 1_000_000, method: .default).value
-            let audio = state.withLock { $0.stream === stream ? $0 : nil }
-            if let conv = audio?.opusConverter, let inFmt = audio?.opusInFormat, let outFmt = audio?.opusOutFormat {
-                let frameCount = AVAudioFrameCount(len / (MemoryLayout<Float>.size * 2))
-                if frameCount > 0, let pcmBuf = AVAudioPCMBuffer(pcmFormat: inFmt, frameCapacity: frameCount) {
-                    pcmBuf.frameLength = frameCount
-                    if let abList = UnsafeMutableAudioBufferListPointer(pcmBuf.mutableAudioBufferList) as UnsafeMutableAudioBufferListPointer?,
-                       abList.count == 2,
-                       let ch0 = abList[0].mData?.assumingMemoryBound(to: Float.self),
-                       let ch1 = abList[1].mData?.assumingMemoryBound(to: Float.self) {
-                        var rawBytes = [Float](repeating: 0, count: Int(frameCount) * 2)
-                        let copied = rawBytes.withUnsafeMutableBytes { dst in
-                            CMBlockBufferCopyDataBytes(block, atOffset: 0, dataLength: len, destination: dst.baseAddress!)
-                        }
-                        if copied == noErr {
-                            for i in 0..<Int(frameCount) {
-                                ch0[i] = rawBytes[i * 2]
-                                ch1[i] = rawBytes[i * 2 + 1]
-                            }
-                            let outBuf = AVAudioCompressedBuffer(format: outFmt, packetCapacity: 8, maximumPacketSize: 4000)
-                            let fedLock = OSAllocatedUnfairLock(initialState: false)
-                            var err: NSError?
-                            let st = conv.convert(to: outBuf, error: &err) { _, status in
-                                let alreadyFed = fedLock.withLock { fed in
-                                    let prev = fed
-                                    fed = true
-                                    return prev
-                                }
-                                if alreadyFed {
-                                    status.pointee = .noDataNow
-                                    return nil
-                                }
-                                status.pointee = .haveData
-                                return pcmBuf
-                            }
-                            if (st == .haveData || st == .inputRanDry) && outBuf.byteLength > 0 {
-                                let opusData = Data(bytes: outBuf.data, count: Int(outBuf.byteLength))
-                                onAudioPcm(opusData, micros)
-                            }
-                        }
-                    }
-                }
-            }
+            guard let sound = state.withLock({ $0.stream === stream ? $0.sound : nil }) else { return }
+            for packet in sound.encode(sample) { onAudioPcm(packet.data, packet.ptsUs) }
         default:
             break
         }

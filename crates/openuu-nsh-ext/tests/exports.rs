@@ -6,6 +6,7 @@ use openuu_core::auth::HostIdentity;
 use openuu_core::input::DisplayRect;
 use openuu_core::ledger::{LedgerStore, PlacedWindowRecord, SavedDisplayModeRecord};
 use openuu_core::virtual_display::DisplayModePlan;
+use openuu_hostd::bridge_ipc::MediaEvent;
 use openuu_hostd::{
     BridgePermissions, DaemonError, HostDaemon, HostDaemonConfig, SystemBridge, WindowSnapshot,
 };
@@ -162,6 +163,7 @@ struct LoopbackBridge {
     actions: Mutex<Vec<openuu_core::input::InjectedAction>>,
     /// How many milliseconds macOS takes to answer a permission check.
     check_delay: std::sync::atomic::AtomicU64,
+    keyframes: std::sync::atomic::AtomicU64,
 }
 impl SystemBridge for LoopbackBridge {
     fn check_session_status(&self) -> Result<(BridgePermissions, Option<bool>), DaemonError> {
@@ -268,6 +270,8 @@ impl SystemBridge for LoopbackBridge {
         Ok(())
     }
     fn request_keyframe(&self) -> Result<(), DaemonError> {
+        self.keyframes
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         Ok(())
     }
     fn set_clipboard(&self, _t: &str) -> Result<(), DaemonError> {
@@ -324,7 +328,9 @@ async fn mac_controller_pairs_authenticates_and_connects_over_webrtc() {
     let pair_code = token.code_6digit.clone();
     daemon.lock().unwrap().current_pairing = Some(token);
 
-    let (media_tx, _) = broadcast::channel(16);
+    // A host that falls behind asks for a keyframe itself, which would hide a stuck controller.
+    let (media_tx, _) = broadcast::channel(1024);
+    let media = media_tx.clone();
     let host_cfg = HostDaemonConfig {
         data_dir: dir.clone(),
         signal_url: ws_url.clone(),
@@ -405,6 +411,27 @@ async fn mac_controller_pairs_authenticates_and_connects_over_webrtc() {
     let launch = wait_for_app_event(&session, "app_launch_result").await;
     assert_eq!(launch["request_id"], 42);
     assert_eq!(launch["pid"], 900);
+
+    // Sound that arrives first must not keep the picture from being received. The controller asks
+    // for a keyframe as soon as it reads a picture it cannot decode.
+    let asked = || bridge.keyframes.load(std::sync::atomic::Ordering::Relaxed);
+    assert_eq!(asked(), 0);
+    for tick in 0..250 {
+        let pts_us = tick * 20_000;
+        let opus = vec![0xfc, 0xff, 0xfe];
+        media.send(MediaEvent::AudioOpus { pts_us, opus }).unwrap();
+        if tick >= 25 {
+            let annex_b = vec![0, 0, 0, 1, 0x61, 1, 2, 3];
+            media
+                .send(MediaEvent::VideoH264 { pts_us, annex_b })
+                .unwrap();
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        if asked() > 0 {
+            break;
+        }
+    }
+    assert!(asked() > 0, "sound kept the picture from being received");
 
     // Use the native viewer's stream sink and both real data channels. The
     // loopback host records actions in memory, never in the operating system.

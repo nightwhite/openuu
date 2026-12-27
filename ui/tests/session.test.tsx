@@ -353,6 +353,33 @@ test("the clipboard goes to the Mac only when asked, and says so", async () => {
   expect(empty.sent.some((m) => m.text !== undefined)).toBe(false);
 });
 
+test("the other Mac hears the sound choice each time the session connects", async () => {
+  const { app, sent, phase, show } = await connect("ipad_os", { ready: false });
+  const told = () => sent.filter((m) => m.type === "audio_control").map((m) => m.enabled);
+  await phase("connected");
+  await phase("connected", { rttMs: 9 });
+  expect(told()).toEqual([true]);
+  await show(1600, 1000);
+  await app.waitFor("可以操作");
+  await app.press("role:button[更多]");
+  await app.press("label:播放对方的声音");
+  expect(told()).toEqual([true, false]);
+  await phase("failed", { reason: "连接已中断，请重新连接" });
+  await app.press("重新连接");
+  await phase("connected");
+  expect(told()).toEqual([true, false, false]);
+});
+
+test("a Mac that locks just as the session starts hears the sound choice once it is unlocked", async () => {
+  const { app, sent, phase } = await connect("ipad_os", { ready: false });
+  const locked = (locked: boolean) => app.host.send("remoteControl", { type: "session_locked", locked });
+  await locked(true);
+  await phase("connected");
+  expect(sent.filter((m) => m.type === "audio_control")).toEqual([]);
+  await locked(false);
+  expect(sent.filter((m) => m.type === "audio_control")).toEqual([{ type: "audio_control", enabled: true }]);
+});
+
 test("with a real keyboard attached typing just works, except where the text is not for the Mac", async () => {
   const { app, sent, phase, sessions, show } = await connect("ipad_os", { ready: false });
   const keyboard = () => sent.filter((m) => m.type === "keyboard").map((m) => m.on);

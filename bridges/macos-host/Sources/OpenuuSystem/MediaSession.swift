@@ -81,6 +81,15 @@ public final class MediaSession {
     public private(set) var metrics = MediaPipelineMetrics()
     /// Off when the controller draws the pointer itself.
     public var showsPointer = true
+    /// What the wheel distances of a touch controller are multiplied by on this Mac.
+    public private(set) var scrollScale = 1.0
+
+    /// A touch controller takes two picture pixels for one point of this Mac. A shrunk picture has fewer.
+    static func scrollScale(width: Int, height: Int, showsPointer: Bool) -> Double {
+        // A Mac controller sends its own trackpad's distances.
+        guard showsPointer else { return 1 }
+        return Double(width) / Double(VideoToolboxH264Encoder.encodableSize(width: width, height: height).width)
+    }
 
     public init(displays: VirtualDisplayManager, windows: AXWindowManager, injector: InputInjector,
                 onVideoFrame: @escaping @Sendable (String, Data, Int64) -> Void,
@@ -119,6 +128,7 @@ public final class MediaSession {
 
     public func startDesktop(reconfigure: Bool, displayID: UInt32, encodeWidth: Int,
                              encodeHeight: Int, bitrateBps: Int) async throws {
+        scrollScale = Self.scrollScale(width: encodeWidth, height: encodeHeight, showsPointer: showsPointer)
         if reconfigure, pair == nil, let desktop = streams.first {
             desktop.showsPointer = showsPointer
             try await desktop.reconfigure(displayID: displayID, encodeWidth: encodeWidth,

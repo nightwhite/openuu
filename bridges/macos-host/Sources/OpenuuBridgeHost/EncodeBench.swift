@@ -17,7 +17,7 @@ import OpenuuSystem
 ///    input. Pre-rendering keeps frame production out of the measured path —
 ///    a 3 MB noise fill per frame would otherwise dominate the budget.
 ///  * Submission is paced at the target fps through the encoder's normal
-///    drop-if-busy path, exactly like capture. Per-frame latency is
+///    newest-picture-wins path, exactly like capture. Per-frame latency is
 ///    submit→output-callback wall time, matched exactly via the presentation
 ///    timestamp. Dropped frames are counted, not measured.
 ///  * One configuration per process run: the harness runs either legacy or
@@ -32,7 +32,7 @@ struct EncodeBench {
         var lowLatencyRateControl = false
         var submitted = 0
         var encoded = 0
-        var droppedBusy = 0
+        var droppedBusy: UInt64 = 0
         var totalBytes = 0
         var latenciesUs: [UInt64] = []
         var firstKeyframeBytes = 0
@@ -234,17 +234,12 @@ struct EncodeBench {
                 }
                 let ptsMicros = Int64(frame) * microsPerFrame + 1
                 submitTimes.withLock { $0[ptsMicros] = MediaPipelineMetrics.nowUs() }
-                let submitted = encoder.encode(
+                encoder.encode(
                     pixelBuffer: buf,
                     pts: CMTime(value: ptsMicros, timescale: 1_000_000),
                     forceKeyframe: frame == 0
                 )
-                if submitted {
-                    result.submitted += 1
-                } else {
-                    result.droppedBusy += 1
-                    submitTimes.withLock { _ = $0.removeValue(forKey: ptsMicros) }
-                }
+                result.submitted += 1
                 let elapsed = DispatchTime.now().uptimeNanoseconds - frameStart
                 if elapsed < intervalNs {
                     usleep(UInt32((intervalNs - elapsed) / 1000))
@@ -259,7 +254,9 @@ struct EncodeBench {
             result.encoded = b.count
             result.totalBytes = b.total
             result.firstKeyframeBytes = b.keyBytes
-            result.droppedByVideoToolbox = encoder.metrics.snapshot().droppedByVideoToolbox
+            let metrics = encoder.metrics.snapshot()
+            result.droppedBusy = metrics.droppedEncoderBusy
+            result.droppedByVideoToolbox = metrics.droppedByVideoToolbox
         } catch {
             return "config=\(result.config) FAILED to create encoder: \(error)"
         }

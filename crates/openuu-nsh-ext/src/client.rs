@@ -1261,7 +1261,9 @@ async fn run_peer_attempt(
         let sid = stream_video.clone();
         let pc = pc_for_tracks.clone();
         let tx = tx.clone();
-        Box::pin(async move {
+        // WebRTC announces the next track only after this callback finishes, so reading here would
+        // let sound and picture block each other.
+        tokio::spawn(async move {
             if track.kind() == RTPCodecType::Video {
                 run_video_pipeline(track, sid, pc, &tx).await;
                 let _ = tx.send(PeerEvent::Closed);
@@ -1274,7 +1276,8 @@ async fn run_peer_attempt(
                     }
                 }
             }
-        })
+        });
+        Box::pin(async {})
     }));
 
     let tx = peer_tx.clone();

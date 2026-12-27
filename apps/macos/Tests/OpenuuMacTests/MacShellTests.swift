@@ -16,34 +16,6 @@ import Testing
     #expect(relayCfg.iceServers == turn)
 }
 
-@Test func shortcutInterceptorForwardsMacSystemKeysOnlyWhenArmed() {
-    // kVK_Tab=0x30, kVK_ANSI_W=0x0D, kVK_ANSI_Q=0x0C, kVK_Space=0x31
-    #expect(
-        ShortcutPassthroughFilter.shouldForwardSystemShortcut(
-            keyCode: 0x30,
-            commandHeld: true,
-            viewerIsKeyWindow: true,
-            passthroughEnabled: true
-        ) == true
-    )
-    #expect(
-        ShortcutPassthroughFilter.shouldForwardSystemShortcut(
-            keyCode: 0x0D,
-            commandHeld: true,
-            viewerIsKeyWindow: true,
-            passthroughEnabled: false
-        ) == false
-    )
-    #expect(
-        ShortcutPassthroughFilter.shouldForwardSystemShortcut(
-            keyCode: 0x0C,
-            commandHeld: true,
-            viewerIsKeyWindow: false,
-            passthroughEnabled: true
-        ) == false
-    )
-}
-
 @Test func launchAgentPlistIncludesHostdLabelAndKeepAlive() {
     let plist = LaunchAgentPlistBuilder.render(
         label: "dev.openuu.hostd",
@@ -112,9 +84,13 @@ import Testing
     let files = FileManager.default
     let base = files.temporaryDirectory.appendingPathComponent("openuu-install-\(UUID().uuidString)")
     defer { try? files.removeItem(at: base) }
-    func app(_ folder: String, id: String, version: String, build: String = "1") throws -> URL {
+    func app(_ folder: String, id: String, version: String, build: String = "1", cpu: Int? = nil) throws -> URL {
         let app = base.appendingPathComponent("\(folder)/OpenUU.app"), contents = app.appendingPathComponent("Contents")
-        try files.createDirectory(at: contents, withIntermediateDirectories: true)
+        try files.createDirectory(at: contents.appendingPathComponent("MacOS"), withIntermediateDirectories: true)
+        if let cpu {
+            let header = [UInt32(0xfeed_facf), UInt32(cpu)].withUnsafeBytes { Data($0) }
+            try (header + Data(count: 4096)).write(to: contents.appendingPathComponent("MacOS/OpenUU"))
+        }
         try (["CFBundleIdentifier": id, "CFBundleVersion": build] as NSDictionary).write(to: contents.appendingPathComponent("Info.plist"))
         try version.write(to: contents.appendingPathComponent("version"), atomically: true, encoding: .utf8)
         return app
@@ -147,6 +123,18 @@ import Testing
     }
     #expect(!AppInstaller.isInstalled(try app("Other", id: "com.example.openuu", version: "other", build: "20270101.0000"), sameOrNewerThan: download))
     #expect(!AppInstaller.isInstalled(base.appendingPathComponent("Missing/OpenUU.app"), sameOrNewerThan: download))
+    // The packages for both kinds of Mac share one identifier. The one made for this Mac wins, whatever the builds.
+    let arm = NSBundleExecutableArchitectureARM64, intel = NSBundleExecutableArchitectureX86_64
+    for (first, second) in [("1", "2"), ("2", "1")] {
+        let forArm = try app("Arm \(first)", id: "dev.openuu.app", version: "arm", build: first, cpu: arm)
+        let forIntel = try app("Intel \(second)", id: "dev.openuu.app", version: "intel", build: second, cpu: intel)
+        for (cpu, native, foreign) in [(arm, forArm, forIntel), (intel, forIntel, forArm)] {
+            #expect(AppInstaller.isForeign(foreign, on: cpu) && !AppInstaller.isForeign(native, on: cpu))
+            #expect(!AppInstaller.isInstalled(foreign, sameOrNewerThan: native, on: cpu))
+            #expect(AppInstaller.isInstalled(native, sameOrNewerThan: foreign, on: cpu))
+        }
+    }
+    #expect(!AppInstaller.isForeign(download))
     // An older copy next to the installed one, or one downloaded again, leads to the installed one.
     for (i, a) in builds.enumerated() { #expect(AppInstaller.installedInstead(of: a, shared: builds[2]) == (i < 2 ? builds[2] : nil)) }
     // Unpacked right in Applications: the same build has to be installed over itself, once.

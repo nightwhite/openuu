@@ -6,6 +6,47 @@ import Testing
 @MainActor private final class TestViewerWindow: NSWindow {
     var keyForTest = true
     override var isKeyWindow: Bool { keyForTest }
+    // A key nothing handles would sound the alert.
+    override func keyDown(with event: NSEvent) {}
+}
+
+@MainActor
+@Test func commandShortcutsGoToTheOtherMacAndNothingStaysHeld() throws {
+    _ = NSApplication.shared
+    let window = TestViewerWindow(contentRect: NSRect(x: 0, y: 0, width: 640, height: 400),
+                                  styleMask: [.titled], backing: .buffered, defer: false)
+    window.isReleasedWhenClosed = false
+    defer { window.close() }
+    let view = NativeH264DisplayView(frame: NSRect(x: 0, y: 0, width: 640, height: 400))
+    window.contentView?.addSubview(view)
+    var keys: [String] = []
+    view.onInput = { if case .key(let code, _, let down) = $0 { keys.append("\(code) \(down ? "down" : "up")") } }
+    view.enableInputCapture()
+    #expect(window.firstResponder === view)
+    let shortcuts = ShortcutInterceptor()
+    shortcuts.forwarding = true
+    func key(_ type: NSEvent.EventType, _ code: UInt16, command: Bool) throws -> NSEvent {
+        try #require(NSEvent.keyEvent(with: type, location: .zero, modifierFlags: command ? .command : [],
+                                      timestamp: 1, windowNumber: window.windowNumber, context: nil,
+                                      characters: "", charactersIgnoringModifiers: "", isARepeat: false, keyCode: code))
+    }
+    // ⌘S goes over, past this app's menu, and is released although ⌘ was let go first.
+    #expect(shortcuts.handle(try key(.keyDown, 1, command: true)) == nil)
+    view.keyUp(with: try key(.keyUp, 1, command: false))
+    // Space pressed alone and lifted with ⌘ held: AppKit keeps such a release from the view.
+    view.keyDown(with: try key(.keyDown, 49, command: false))
+    #expect(shortcuts.handle(try key(.keyUp, 49, command: true)) == nil)
+    // Held when another window takes over.
+    _ = shortcuts.handle(try key(.keyDown, 8, command: true))
+    NotificationCenter.default.post(name: NSWindow.didResignKeyNotification, object: window)
+    // Held when the forwarding is turned off: the release still goes over, nothing new does.
+    _ = shortcuts.handle(try key(.keyDown, 13, command: true))
+    shortcuts.forwarding = false
+    let stays = try key(.keyDown, 1, command: true)
+    #expect(shortcuts.handle(stays) === stays)
+    view.keyDown(with: stays)
+    _ = shortcuts.handle(try key(.keyUp, 13, command: true))
+    #expect(keys == ["1 down", "1 up", "49 down", "49 up", "8 down", "8 up", "13 down", "13 up"])
 }
 
 @MainActor
