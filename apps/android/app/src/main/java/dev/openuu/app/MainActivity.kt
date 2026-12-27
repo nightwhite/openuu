@@ -146,7 +146,12 @@ class MainActivity : FragmentActivity() {
                 "scale" to dm.density.toDouble(),
             )
         )
-        nsh.registerComponent("openuu.video") { ctx -> OpenuuVideoComponent(ctx) }
+        nsh.registerComponent("openuu.video") { ctx ->
+            // Clicks and scrolls are placed by the size of the picture.
+            OpenuuVideoComponent(ctx) { streamId, width, height ->
+                nsh.send("videoSize", mapOf("streamId" to streamId, "width" to width, "height" to height))
+            }
+        }
         registerHostHandlers()
 
         val root = FrameLayout(this)

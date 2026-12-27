@@ -71,7 +71,7 @@ class WebRtcClient(
     private var controlChannel: DataChannel? = null
     private var pointerChannel: DataChannel? = null
     private var webSocket: WebSocket? = null
-    private var iceController: AndroidIcePolicyController? = null
+    internal var iceController: AndroidIcePolicyController? = null
     private var fetchedIce: FetchedIceConfig? = null
     private var authRef: KeystoreBiometricAuth? = null
     private var sessionTarget: AndroidSessionTarget? = null
@@ -459,11 +459,13 @@ class WebRtcClient(
             }
         }
 
+        var attempt: PeerConnection? = null
         val pc = factory.createPeerConnection(rtcConfig, object : PeerConnection.Observer {
             override fun onSignalingChange(state: PeerConnection.SignalingState) {}
             override fun onIceConnectionChange(state: PeerConnection.IceConnectionState) {
                 mainHandler.post {
-                    if (gen != sessionGen) return@post
+                    // A failure of the direct attempt may still be on its way after the relay has taken over.
+                    if (gen != sessionGen || peerConnection !== attempt) return@post
                     if (state == PeerConnection.IceConnectionState.FAILED) escalateToRelayIfNeeded(gen)
                 }
             }
@@ -503,8 +505,9 @@ class WebRtcClient(
                 registerInboundChannel(gen, channel)
             }
             override fun onRenegotiationNeeded() {}
-        }) ?: return
+        }) ?: return failConnection("无法建立远程连接，请重试")
 
+        attempt = pc
         peerConnection = pc
 
         val recvInit = RtpTransceiver.RtpTransceiverInit(RtpTransceiver.RtpTransceiverDirection.RECV_ONLY)
@@ -521,11 +524,7 @@ class WebRtcClient(
             registerInboundChannel(gen, it)
         }
 
-        if (config.policy == AndroidIcePolicy.ALL) {
-            val timeout = Runnable { escalateToRelayIfNeeded(gen) }
-            probeTimeoutRunnable = timeout
-            mainHandler.postDelayed(timeout, 9_000L)
-        }
+        armProbeTimeout(gen, config.policy)
 
         val offerConstraints = MediaConstraints().apply {
             mandatory.add(MediaConstraints.KeyValuePair("OfferToReceiveVideo", "true"))
@@ -554,27 +553,32 @@ class WebRtcClient(
         }, offerConstraints)
     }
 
-    private fun escalateToRelayIfNeeded(gen: Long) {
+    /** The direct attempt has 9 s before the relay is tried, the relay 15 s before the session is given up. */
+    internal fun armProbeTimeout(gen: Long, policy: AndroidIcePolicy) {
+        // What is left of the direct attempt's time must not cut the relay short.
+        probeTimeoutRunnable?.let { mainHandler.removeCallbacks(it) }
+        val timeout = Runnable { escalateToRelayIfNeeded(gen) }
+        probeTimeoutRunnable = timeout
+        mainHandler.postDelayed(timeout, if (policy == AndroidIcePolicy.ALL) 9_000L else 15_000L)
+    }
+
+    internal fun escalateToRelayIfNeeded(gen: Long) {
         if (gen != sessionGen) return
         val controller = iceController ?: return
-        if (controller.current.policy != AndroidIcePolicy.ALL) return
+        if (controller.current.policy != AndroidIcePolicy.ALL) {
+            // There is nothing left to try. Statistics are polled once a session has connected.
+            failConnection(if (statsRunnable != null) "连接已中断，请重新连接" else "中继连接失败，请检查网络后重试")
+            return
+        }
         val next = runCatching { controller.escalateToRelayAfterDirectFailure() }.getOrElse {
-            onStatusJson(
-                mapOf(
-                    "phase" to "failed",
-                    "path" to "direct",
-                    "rttMs" to 0,
-                    "fps" to 0,
-                    "bitrateKbps" to 0,
-                    "reason" to "未配置中继服务器，且当前网络无法直连",
-                )
-            )
+            failConnection("未配置中继服务器，且当前网络无法直连")
             return
         }
         statsRunnable?.let { mainHandler.removeCallbacks(it) }
         statsRunnable = null
         peerConnection?.close()
         startPeerConnection(gen, next)
+        if (gen != sessionGen) return
         onStatusJson(
             mapOf(
                 "phase" to "switching_relay",
@@ -584,6 +588,11 @@ class WebRtcClient(
                 "bitrateKbps" to 0,
             )
         )
+    }
+
+    private fun failConnection(reason: String) {
+        disconnect()
+        onStatusJson(mapOf("phase" to "failed", "path" to "direct", "rttMs" to 0, "fps" to 0, "bitrateKbps" to 0, "reason" to reason))
     }
 
     private fun startStatsPolling(gen: Long) {
@@ -669,10 +678,7 @@ class WebRtcClient(
                 }
             }
             override fun onMessage(buffer: DataChannel.Buffer) {
-                if (buffer.binary) return
-                val data = ByteArray(buffer.data.remaining())
-                buffer.data.get(data)
-                val obj = runCatching { JSONObject(String(data, StandardCharsets.UTF_8)) }.getOrNull() ?: return
+                val obj = controlMessageOf(buffer) ?: return
                 val map = jsonObjectToMap(obj)
                 mainHandler.post {
                     if (gen == sessionGen && controlChannel === channel) onControlJson(map)
@@ -682,7 +688,7 @@ class WebRtcClient(
     }
 
     /** "connected" means the control channel is open: the UI sends its choices right then. */
-    private fun reportConnected(gen: Long) {
+    internal fun reportConnected(gen: Long) {
         probeTimeoutRunnable?.let { mainHandler.removeCallbacks(it) }
         probeTimeoutRunnable = null
         startStatsPolling(gen)
