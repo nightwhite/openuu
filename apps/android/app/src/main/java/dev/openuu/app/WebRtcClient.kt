@@ -32,6 +32,8 @@ import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 import kotlin.math.roundToInt
 
+private const val TAKEN_OVER = "另一台已配对设备接管了会话"
+
 data class FetchedTurnEntry(
     val urls: List<String>,
     val username: String,
@@ -592,6 +594,11 @@ class WebRtcClient(
         onStatusJson(mapOf("phase" to "failed", "path" to "direct", "rttMs" to 0, "fps" to 0, "bitrateKbps" to 0, "reason" to reason))
     }
 
+    private fun endSession(reason: String) {
+        disconnect()
+        onStatusJson(mapOf("phase" to "ended", "path" to "direct", "rttMs" to 0, "fps" to 0, "bitrateKbps" to 0, "reason" to reason))
+    }
+
     private fun startStatsPolling(gen: Long) {
         statsRunnable?.let { mainHandler.removeCallbacks(it) }
         val task = object : Runnable {
@@ -714,6 +721,13 @@ class WebRtcClient(
             hostRelayed = message["relayed"] as? Boolean
             return
         }
+        // The Mac says why before it ends a session on purpose.
+        if (type == "session_ended") {
+            when (message["reason"]) {
+                "taken_over" -> return endSession(TAKEN_OVER)
+                "capture_stopped" -> return endSession("对方停止了屏幕共享")
+            }
+        }
         if (type == "window_list") handshakeAccepted = true
         // A refused handshake: hostd says nothing when that Mac is unlocked, so end here with the reason.
         if (type == "session_locked" && message["locked"] == true && !handshakeAccepted) {
@@ -799,19 +813,7 @@ class WebRtcClient(
                     peerConnection?.addIceCandidate(IceCandidate(mid, idx, candidate))
                 }
             }
-            "takeover_notice" -> {
-                disconnect()
-                onStatusJson(
-                    mapOf(
-                        "phase" to "ended",
-                        "path" to "direct",
-                        "rttMs" to 0,
-                        "fps" to 0,
-                        "bitrateKbps" to 0,
-                        "reason" to "另一台已配对设备接管了会话",
-                    )
-                )
-            }
+            "takeover_notice" -> endSession(TAKEN_OVER)
             "error" -> {
                 val reason = json.optString("message").ifEmpty { "连接被拒绝" }
                 // A revocation ends a session in any state. Anything else said to a connected one is about its

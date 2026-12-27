@@ -285,6 +285,21 @@ class ConnectionWiringTest {
     }
 
     @Test
+    fun theMacsReasonForEndingASessionIsShownAtOnce() {
+        for ((reason, shown) in listOf("taken_over" to "另一台已配对设备接管了会话", "capture_stopped" to "对方停止了屏幕共享")) {
+            statuses.clear()
+            client().startDirect()
+            open()
+            receive("""{"type":"session_ended","reason":"$reason"}""")
+            control().closedByHost()
+            advance(13)
+            assertEquals(listOf("connected", "ended"), phases().distinct())
+            assertEquals(shown, statuses.last()["reason"])
+        }
+        assertEquals(emptyList<Any>(), messages)
+    }
+
+    @Test
     fun theHostsBinaryMessagesReachTheApp() {
         client().startDirect()
         open()
