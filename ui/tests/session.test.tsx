@@ -125,6 +125,14 @@ test("an Android phone waits for its first picture too", async () => {
   await app.waitFor("可以操作");
 });
 
+test("an ended session on an Android phone can be tried again", async () => {
+  const { app, sessions, phase } = await connect("android");
+  await phase("failed", { reason: "对方停止了屏幕共享" });
+  await app.press("重新连接");
+  await app.waitFor("role:button[取消]");
+  expect(sessions.map((session) => session.resume)).toEqual([false, false]);
+});
+
 test("a lost network is waited for, and the session goes on when it is back", async () => {
   const { app, sent, phase, touch } = await connect("ios");
   await phase("reconnecting");

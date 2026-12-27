@@ -1061,7 +1061,8 @@ export function startControlSession(hostItem: HostItem, retryable = false, resum
   letGo();
   if (imeOpen()) activeSession()?.focusIme(false);
   activeSession()?.disconnect();
-  retryTarget = retryable ? hostItem : null;
+  // Android's screens never ask for this, and what an ended session says there is to press it.
+  retryTarget = retryable || params.platform === "android" ? hostItem : null;
   drawerOpen.set(false);
   remoteClipboard.set("");
   imeOpen.set(false);
