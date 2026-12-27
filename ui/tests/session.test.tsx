@@ -12,6 +12,7 @@ const own = { window_id: 5, pid: 50, app_name: "OpenUU", title: "", is_on_virtua
 const devices = {
   ios: { width: 393, height: 852, scale: 3, safeArea: { top: 59, bottom: 34 } },
   ipad_os: { width: 1024, height: 768, scale: 2, safeArea: { top: 24, bottom: 20 } },
+  android: { width: 412, height: 915, scale: 3, safeArea: { top: 24, bottom: 16 } },
 };
 type App = Awaited<ReturnType<typeof open>>;
 type Finger = { type: "down" | "move" | "up" | "pause"; target?: string; position?: { x: number; y: number }; duration?: number };
@@ -40,8 +41,10 @@ async function connect(platform: keyof typeof devices, options: { prefs?: unknow
       },
     },
   });
+  // Android has no service settings: its paired Macs come as an event.
+  if (platform === "android") await app.host.send("hosts", [{ ...mac, online: true, lastLatencyMs: null }]);
   await app.waitFor(mac.hostName);
-  await app.press(mac.hostName);
+  await app.press(platform === "android" ? "连接桌面" : mac.hostName);
   await app.waitFor(leave);
   /** The native view shows its first picture of this size. */
   const show = (width: number, height: number) => app.host.send("videoSize", { streamId: sessions.at(-1).streamId, width, height });
@@ -94,6 +97,15 @@ test("a session shows what it waits for and takes no input before the first pict
   expect(app.shows("role:button[取消]")).toBe(false);
   await touch(tap(100, 100));
   expect(buttons(sent)).toEqual(["left down", "left up"]);
+});
+
+test("an Android phone waits for its first picture too", async () => {
+  const { app, show, phase } = await connect("android", { ready: false });
+  await phase("connected");
+  await app.waitFor("正在等画面…");
+  expect(app.shows("可以操作")).toBe(false);
+  await show(1236, 2000);
+  await app.waitFor("可以操作");
 });
 
 test("a locked Mac can only be watched, and works again once it is unlocked", async () => {

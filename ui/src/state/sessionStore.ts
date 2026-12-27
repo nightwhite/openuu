@@ -897,8 +897,8 @@ function handleSessionEvent(ev: { event: string; data: unknown }): void {
 let activeSessionGen = 0;
 let retryTarget: HostItem | null = null;
 
-/** Only the native views of iPhone and iPad report their first picture. The Mac client reports it as a phase. */
-const reportsPicture = params.platform === "ios" || params.platform === "ipad_os";
+/** The native views of phones and tablets report their first picture. The Mac client reports it as a phase. */
+const reportsPicture = params.platform === "ios" || params.platform === "ipad_os" || params.platform === "android";
 
 // A phone or tablet starts on an empty virtual display, so the first window
 // list of a session also picks what to show on it.
