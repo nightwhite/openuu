@@ -661,6 +661,11 @@ public final class WebRtcClient: NSObject {
             }
         }
         if type == "connect_challenge" {
+            // A host that does not know `resume` would reopen a session the person at it had ended.
+            if hello["resume"] as? Bool == true && json["resume"] as? Bool != true {
+                failConnection("被控端版本较旧，请手动重新连接")
+                return
+            }
             guard let nonceB64 = json["nonce_b64"] as? String,
                   let hostPkB64 = json["host_pubkey_b64"] as? String,
                   let hostSigB64 = json["host_sig_b64"] as? String,

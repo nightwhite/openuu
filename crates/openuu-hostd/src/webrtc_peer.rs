@@ -1808,6 +1808,7 @@ pub async fn run_signaling_loop(
                                                         nonce_b64: STANDARD.encode(nonce),
                                                         host_pubkey_b64: host_pubkey_b64.clone(),
                                                         host_sig_b64: STANDARD.encode(host_sig),
+                                                        resume: false,
                                                     }
                                                 }
                                                 _ => SignalMessage::Error {
@@ -1842,6 +1843,7 @@ pub async fn run_signaling_loop(
                                         nonce_b64: STANDARD.encode(nonce),
                                         host_pubkey_b64: host_pubkey_b64.clone(),
                                         host_sig_b64: STANDARD.encode(host_sig),
+                                        resume: false,
                                     }
                                 }
                                 Some(_) => SignalMessage::Error {
@@ -1859,7 +1861,8 @@ pub async fn run_signaling_loop(
                             }
                         };
                         // Only a controller that could connect learns what became of its session.
-                        if let SignalMessage::ConnectChallenge { host_id, device_id, .. } = &msg {
+                        let mut refusal = None;
+                        if let SignalMessage::ConnectChallenge { host_id, device_id, resume: accepted, .. } = &mut msg {
                             let mut d = daemon.lock().unwrap();
                             let peer_open = active_peer_alive
                                 .as_ref()
@@ -1867,8 +1870,13 @@ pub async fn run_signaling_loop(
                             if !resume {
                                 d.forget_ended_session(device_id);
                             } else if let Some(reason) = d.resume_refusal(device_id, peer_open) {
-                                msg = resume_refused(host_id.clone(), device_id.clone(), reason);
+                                refusal = Some(resume_refused(host_id.clone(), device_id.clone(), reason));
+                            } else {
+                                *accepted = true;
                             }
+                        }
+                        if let Some(refusal) = refusal {
+                            msg = refusal;
                         }
                         let _ = out_tx.send(serde_json::to_string(&msg)?).await;
                     }

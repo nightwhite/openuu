@@ -456,6 +456,8 @@ const SERVICE_UNREACHABLE: &str = "无法连接信令服务，请检查网络后
 const HOST_ABSENT: &str = "远端 Mac 已离线，请确认已开启共享";
 const NO_RELAY: &str = "未配置中继服务器，且当前网络无法直连";
 const CAPTURE_STOPPED: &str = "对方停止了屏幕共享";
+/// An older host takes a reconnect for a new connection, whatever ended the session.
+const HOST_TOO_OLD: &str = "被控端版本较旧，请手动重新连接";
 
 type SignalSocket = WebSocketStream<MaybeTlsStream<tokio::net::TcpStream>>;
 
@@ -995,11 +997,15 @@ async fn authenticate(
             nonce_b64,
             host_pubkey_b64,
             host_sig_b64,
+            resume: accepted,
             ..
         }) = controller_signal(ws.next().await)?
         else {
             continue;
         };
+        if config.resume && !accepted {
+            return Err(HOST_TOO_OLD);
+        }
         let nonce: [u8; 32] = STANDARD
             .decode(&nonce_b64)
             .map_err(|_| HOST_IDENTITY_FAILED)?

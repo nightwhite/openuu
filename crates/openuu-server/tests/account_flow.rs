@@ -2006,6 +2006,7 @@ async fn dual_controller_sockets_sharing_default_qr_isolation_session_bounds_and
                 nonce_b64: STANDARD.encode([7u8; 32]),
                 host_pubkey_b64: STANDARD.encode(host_id_key.public_key_bytes()),
                 host_sig_b64: STANDARD.encode([9u8; 64]),
+                resume: false,
             })
             .unwrap()
             .into(),

@@ -550,6 +550,7 @@ async fn fresh_control_socket_must_complete_the_same_host_and_device_challenge()
             nonce_b64: STANDARD.encode(nonce),
             host_pubkey_b64: presence.host_pubkey_b64.clone(),
             host_sig_b64: STANDARD.encode(identity.sign_handshake_nonce(&nonce, &device_id)),
+            resume: false,
         },
     )
     .await;
@@ -679,6 +680,7 @@ async fn a_reconnecting_controller_takes_over_its_dead_socket_and_never_a_live_o
         nonce_b64: "nonce".into(),
         host_pubkey_b64: presence.host_pubkey_b64,
         host_sig_b64: "signature".into(),
+        resume: false,
     };
     relayed(&mut host, &mut old, challenge).await;
     let response = Signal::ConnectResponse {

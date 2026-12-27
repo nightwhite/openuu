@@ -1214,16 +1214,22 @@ async fn a_refused_automatic_reconnect_says_why_and_is_not_tried_again() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("ws://{}/ws", listener.local_addr().unwrap());
     let (heard_tx, mut heard) = tokio::sync::mpsc::unbounded_channel();
-    // The host ID in the hello names the code to refuse it with.
+    // The host ID in the hello names the code to refuse it with. An older host knows no `resume`
+    // and challenges it like any other.
     let refuse = move |mut socket: WebSocket| async move {
         let Some(Ok(Message::Text(text))) = socket.recv().await else {
             return;
         };
         let hello: serde_json::Value = serde_json::from_str(&text).unwrap();
-        let refusal = serde_json::json!({"type":"error", "code":hello["host_id"], "message":"",
-            "host_id":hello["host_id"], "device_id":hello["device_id"]});
+        let answer = if hello["host_id"] == "old_host" {
+            serde_json::json!({"type":"connect_challenge", "host_id":hello["host_id"],
+                "device_id":hello["device_id"], "nonce_b64":"", "host_pubkey_b64":"", "host_sig_b64":""})
+        } else {
+            serde_json::json!({"type":"error", "code":hello["host_id"], "message":"",
+                "host_id":hello["host_id"], "device_id":hello["device_id"]})
+        };
         heard_tx.send(hello).unwrap();
-        let _ = socket.send(Message::Text(refusal.to_string().into())).await;
+        let _ = socket.send(Message::Text(answer.to_string().into())).await;
         while socket.recv().await.is_some() {}
     };
     let app = axum::Router::new()
@@ -1240,6 +1246,7 @@ async fn a_refused_automatic_reconnect_says_why_and_is_not_tried_again() {
     for (code, reason) in [
         ("session_taken_over", "另一个已配对设备已接管控制权"),
         ("sharing_stopped", "对方停止了屏幕共享"),
+        ("old_host", "被控端版本较旧，请手动重新连接"),
     ] {
         let mut session = OpenuuSession::new(code.into());
         session

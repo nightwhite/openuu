@@ -1535,9 +1535,16 @@ impl Phone {
     /// Says hello and proves who it is, as before every new connection.
     async fn prove(&mut self, resume: bool) {
         let reply = self.hello(resume).await;
-        let SignalMessage::ConnectChallenge { nonce_b64, .. } = reply else {
+        let SignalMessage::ConnectChallenge {
+            nonce_b64,
+            resume: honoured,
+            ..
+        } = reply
+        else {
             panic!("expected ConnectChallenge, got {reply:?}");
         };
+        // An automatic reconnect goes on only when the host says that it knows about them.
+        assert_eq!(honoured, resume);
         let nonce: [u8; 32] = STANDARD.decode(&nonce_b64).unwrap().try_into().unwrap();
         let proof = self
             .key
