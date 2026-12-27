@@ -11,6 +11,9 @@ use webrtc::rtp::extension::abs_send_time_extension::unix2ntp;
 const START_BPS: u32 = 800_000;
 /// Until the link is first found short its size is anyone's guess, and worth finding quickly.
 const FIRST_CLIMB: f64 = 1.25;
+/// The target stays within this much of what went out: a link is only known to carry what it was
+/// given. An encoder at low rates delivers some 80% of its target and must still find room to climb.
+const BEYOND_SENT: f64 = 1.3;
 const FLOOR_BPS: u32 = 200_000;
 /// What the bridge sends at most: one large screen, or two windows.
 const CEILING_BPS: u32 = 8_000_000;
@@ -168,9 +171,9 @@ impl RateControl {
         let (queue, draining) = self.queue();
         let mut next = f64::from(self.bps);
         // A nearly still screen says nothing about the link: of two packets, one lost is half. A
-        // quarter of the target is enough to back off from. Climbing takes two thirds of what one
-        // picture may use. At half, a screen that is only typed on raises the target to twice what
-        // the link has carried, and the first scroll fills the queue with seconds of pictures.
+        // quarter of the target is enough to back off from. Climbing is bounded by what went out, or
+        // a screen that is only typed on raises the target far past what the link has carried, and
+        // the first scroll fills the queue with seconds of pictures.
         if peak * 4.0 >= next {
             if loss > 0.1 || (queue > QUEUE_LIMIT && !draining) {
                 // The link choked on what went out, which may be far below the target.
@@ -181,8 +184,9 @@ impl RateControl {
                 };
                 next = next.min(peak.max(next / 2.0)) * (1.0 - loss / 2.0).min(keep);
                 self.found_short = true;
-            } else if peak * 1.5 * sharing >= next && loss < 0.02 && queue < QUEUE_CLEAR {
-                next *= if self.found_short { 1.08 } else { FIRST_CLIMB };
+            } else if loss < 0.02 && queue < QUEUE_CLEAR {
+                let step = if self.found_short { 1.08 } else { FIRST_CLIMB };
+                next = next.max((next * step).min(peak * BEYOND_SENT * sharing));
             }
         }
         let next = (next as u32).clamp(FLOOR_BPS, CEILING_BPS);
@@ -315,12 +319,12 @@ mod tests {
         let mut run = Run::new();
         assert_eq!(run.second(0, 50, 10_000), 800_000);
         assert_eq!(run.second(0, 50, 10_000), 800_000);
-        // Under two thirds of the target, the link has hardly been tried.
-        assert_eq!(run.second(0, 50, 530_000), 800_000);
-        assert_eq!(run.second(0, 50, 540_000), 1_000_000);
-        assert_eq!(run.full(0, 50), 1_250_000);
-        assert_eq!(run.full(20, 50), 1_062_500);
-        assert_eq!(run.full(0, 50), 1_147_500);
+        // The link is tried only a little past what went out.
+        assert_eq!(run.second(0, 50, 600_000), 800_000);
+        assert_eq!(run.second(0, 50, 700_000), 910_000);
+        assert_eq!(run.full(0, 50), 1_137_500);
+        assert_eq!(run.full(20, 50), 966_871);
+        assert_eq!(run.full(0, 50), 1_044_220);
     }
 
     /// Each window of a pair may use half of the target, and the still one hardly any.
@@ -330,7 +334,7 @@ mod tests {
         for expected in [1_000_000, 1_250_000, 1_562_500] {
             run.now += Duration::from_secs(1);
             run.send(SECOND_STREAM, 8_000);
-            run.send(STREAM, run.control.bitrate() * 9 / 20);
+            run.send(STREAM, run.control.bitrate() / 2);
             assert_eq!(run.report(STREAM, 0, 50), expected);
         }
     }
@@ -477,6 +481,16 @@ mod tests {
         assert!(mean < 250, "{mean} ms: {seconds:?}");
     }
 
+    /// The real encoder delivers less than its target at low rates: a fast link must still be found.
+    #[test]
+    fn a_fast_link_is_found_although_the_encoder_falls_short() {
+        let mut run = Run::new();
+        for _ in 0..30 {
+            run.second(0, 50, run.control.bitrate() * 17 / 20);
+        }
+        assert_eq!(run.control.bitrate(), CEILING_BPS);
+    }
+
     /// Typing, then scrolling: what typing sends must not let the target run so far ahead that the
     /// scroll fills the queue for seconds.
     #[test]
@@ -488,11 +502,12 @@ mod tests {
                 target * 0.9
             }
         });
+        assert!(seconds[29].0 <= 1_040_000, "{seconds:?}");
         let scroll = &seconds[30..];
         let worst = scroll.iter().map(|(_, trip)| *trip).max().unwrap();
         assert!(worst < 1_000, "{worst} ms: {seconds:?}");
         let lowest = scroll.iter().map(|(rate, _)| *rate).min().unwrap();
-        assert!(lowest >= 400_000, "{lowest}: {seconds:?}");
+        assert!(lowest >= 350_000, "{lowest}: {seconds:?}");
     }
 
     #[test]

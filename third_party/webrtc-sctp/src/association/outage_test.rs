@@ -3,10 +3,12 @@
 
 use std::io;
 use std::net::SocketAddr;
+use std::sync::atomic::AtomicUsize;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use tokio::time::{sleep, timeout};
+use tokio::sync::mpsc;
+use tokio::time::{Instant, sleep, sleep_until, timeout};
 use util::conn::conn_pipe::pipe;
 
 use super::*;
@@ -21,10 +23,26 @@ const SILENT: u8 = 2;
 const DTLS_CLOSED: u8 = 3;
 /// The ICE agent under DTLS has been closed.
 const ICE_CLOSED: u8 = 4;
+/// The network loses the next packet, and only that one.
+const DROP_ONE: u8 = 5;
 
 struct Link {
     conn: Arc<dyn Conn + Send + Sync>,
     state: Arc<AtomicU8>,
+    /// Set when packets take a while to arrive, which they do in order.
+    late: Option<mpsc::UnboundedSender<(Instant, Vec<u8>)>>,
+    /// FORWARD-TSN chunks sent.
+    skips: Arc<AtomicUsize>,
+}
+
+/// How many FORWARD-TSN chunks `packet` carries.
+fn forward_tsns(packet: &[u8]) -> usize {
+    let (mut at, mut count) = (12, 0);
+    while let Some(&[kind, _, high, low]) = packet.get(at..at + 4) {
+        count += usize::from(kind == 192);
+        at += usize::from(u16::from_be_bytes([high, low])).next_multiple_of(4).max(4);
+    }
+    count
 }
 
 #[async_trait]
@@ -45,8 +63,23 @@ impl Conn for Link {
     }
 
     async fn send(&self, buf: &[u8]) -> std::result::Result<usize, util::Error> {
+        self.skips.fetch_add(forward_tsns(buf), Ordering::SeqCst);
+        let lost = self
+            .state
+            .compare_exchange(DROP_ONE, UP, Ordering::SeqCst, Ordering::SeqCst)
+            .is_ok();
+        if lost {
+            return Ok(buf.len());
+        }
         match self.state.load(Ordering::SeqCst) {
-            UP => self.conn.send(buf).await,
+            UP => match &self.late {
+                Some(late) => {
+                    let delay = Instant::now() + ONE_WAY;
+                    let _ = late.send((delay, buf.to_vec()));
+                    Ok(buf.len())
+                }
+                None => self.conn.send(buf).await,
+            },
             SILENT => Ok(buf.len()),
             FAILING => Err(io::Error::from(io::ErrorKind::NetworkUnreachable).into()),
             // Both wrapped as DTLSConn::send wraps them.
@@ -89,15 +122,39 @@ struct Ends {
     up: Arc<Stream>,
     down: Arc<Stream>,
     link: Arc<AtomicU8>,
+    skips: Arc<AtomicUsize>,
 }
 
+/// How long a packet takes when the link is a long one.
+const ONE_WAY: Duration = Duration::from_millis(50);
+
 async fn establish() -> Ends {
+    establish_over(false).await
+}
+
+async fn establish_over(long: bool) -> Ends {
     let (a, b) = pipe();
     let link = Arc::new(AtomicU8::new(UP));
+    let skips = Arc::new(AtomicUsize::new(0));
+    let late = |conn: &Arc<dyn Conn + Send + Sync>| {
+        long.then(|| {
+            let (queue, mut queued) = mpsc::unbounded_channel::<(Instant, Vec<u8>)>();
+            let conn = Arc::clone(conn);
+            tokio::spawn(async move {
+                while let Some((at, packet)) = queued.recv().await {
+                    sleep_until(at).await;
+                    let _ = conn.send(&packet).await;
+                }
+            });
+            queue
+        })
+    };
     let config = |conn: Arc<dyn Conn + Send + Sync>| Config {
         net_conn: Arc::new(Link {
+            late: late(&conn),
             conn,
             state: Arc::clone(&link),
+            skips: Arc::clone(&skips),
         }),
         max_receive_buffer_size: 0,
         max_message_size: 0,
@@ -125,6 +182,7 @@ async fn establish() -> Ends {
         up,
         down,
         link,
+        skips,
     }
 }
 
@@ -164,13 +222,7 @@ async fn failing_sends_lose_packets_and_not_the_association() {
 #[tokio::test]
 async fn data_flows_again_within_three_seconds_of_a_long_blackout() {
     let ends = establish().await;
-    // As the pointer does: unordered and never sent again.
-    let moves = ends
-        .client
-        .open_stream(2, PayloadProtocolIdentifier::Binary)
-        .await
-        .unwrap();
-    moves.set_reliability_params(true, ReliabilityType::Rexmit, 0);
+    let moves = pointer_stream(&ends).await;
 
     ends.link.store(SILENT, Ordering::SeqCst);
     // More than the one packet the window shrinks to, so what follows has to wait for the peer
@@ -198,6 +250,62 @@ async fn every_lone_message_is_acknowledged_without_being_sent_again() {
         let unacknowledged = ends.client.inflight_queue_length.load(Ordering::SeqCst);
         assert_eq!(unacknowledged, 0, "{message:?}");
     }
+}
+
+/// As the pointer does: unordered and never sent again.
+async fn pointer_stream(ends: &Ends) -> Arc<Stream> {
+    let moves = ends
+        .client
+        .open_stream(2, PayloadProtocolIdentifier::Binary)
+        .await
+        .unwrap();
+    moves.set_reliability_params(true, ReliabilityType::Rexmit, 0);
+    moves
+}
+
+#[tokio::test]
+async fn unreliable_messages_that_arrive_are_not_skipped() {
+    let ends = establish_over(true).await;
+    let moves = pointer_stream(&ends).await;
+    for _ in 0..30 {
+        write(&moves, &[0; 60]).await;
+        sleep(Duration::from_millis(10)).await;
+    }
+    sleep(Duration::from_millis(600)).await;
+    assert_eq!(ends.client.inflight_queue_length.load(Ordering::SeqCst), 0);
+    assert_eq!(ends.skips.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn a_lost_unreliable_message_is_skipped_once_the_gap_shows() {
+    let ends = establish().await;
+    let moves = pointer_stream(&ends).await;
+    ends.link.store(DROP_ONE, Ordering::SeqCst);
+    for _ in 0..3 {
+        write(&moves, &[0; 60]).await;
+        sleep(Duration::from_millis(20)).await;
+    }
+    // Well before the retransmission timer, which is at least a second.
+    sleep(Duration::from_millis(400)).await;
+    assert_eq!(ends.client.inflight_queue_length.load(Ordering::SeqCst), 0);
+    assert!(ends.skips.load(Ordering::SeqCst) > 0);
+}
+
+#[tokio::test]
+async fn what_only_timeouts_resent_is_fast_retransmitted() {
+    let ends = establish().await;
+    ends.link.store(SILENT, Ordering::SeqCst);
+    write(&ends.up, b"queued").await;
+    // The timer fires after about 1 and 3 s, and next after 6 s.
+    sleep(Duration::from_millis(3500)).await;
+    ends.link.store(UP, Ordering::SeqCst);
+    // Three later messages, each acknowledged with the gap before it.
+    for later in [b"a", b"b", b"c"] {
+        write(&ends.up, later).await;
+        sleep(Duration::from_millis(50)).await;
+    }
+    let delivered = timeout(Duration::from_secs(1), read(&ends.down)).await;
+    assert_eq!(delivered.expect("without waiting for the timer"), b"queued");
 }
 
 #[tokio::test]

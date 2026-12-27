@@ -13,6 +13,13 @@ and through `ui/.cargo/config.toml` for the workspace nsh writes to build the ap
 - `src/association/association_internal.rs`: the delayed-acknowledgement timer is stopped when it
   fires. Upstream left it "running", so later delayed acknowledgements were never sent and recovery
   took two retransmission periods.
+- `src/association/association_internal.rs`: a SACK brings a FORWARD-TSN only when it reports a
+  gap (a timeout still brings one). Upstream counts an unreliable message as abandoned from its
+  first send, so every SACK with data still on its way brought a FORWARD-TSN, and each of those
+  another SACK: about 250 kbit/s each way while the pointer moved.
+- `src/association/association_internal.rs`: a chunk that only timeouts have resent may still be
+  fast retransmitted, once. Upstream left it to the next timeout, so keys typed during an outage
+  waited seconds after the network was back.
 - `src/association/outage_test.rs` (new), with `dtls` as a dev-dependency.
 
 Test with `cargo test --manifest-path third_party/webrtc-sctp/Cargo.toml --lib`. The two

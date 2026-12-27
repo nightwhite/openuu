@@ -459,7 +459,10 @@ impl AssociationInternal {
             loop {
                 let tsn = self.cumulative_tsn_ack_point + i + 1;
                 if let Some(c) = self.inflight_queue.get_mut(tsn) {
-                    if c.acked || c.abandoned() || c.nsent > 1 || c.miss_indicator < 3 {
+                    // Once for each chunk, which the miss indicator past 3 marks. A chunk that
+                    // timeouts resent may still be fast retransmitted: after an outage that
+                    // is what gets it there before the next timeout.
+                    if c.acked || c.abandoned() || c.miss_indicator != 3 {
                         i += 1;
                         continue;
                     }
@@ -482,6 +485,7 @@ impl AssociationInternal {
                     fast_retrans_size += data_chunk_size;
                     self.stats.inc_fast_retrans();
                     c.nsent += 1;
+                    c.miss_indicator = 4;
                 } else {
                     break; // end of pending data
                 }
@@ -1490,11 +1494,15 @@ impl AssociationInternal {
                 i += 1;
             }
 
-            // RFC 3758 Sec 3.5 C3
-            if sna32gt(
-                self.advanced_peer_tsn_ack_point,
-                self.cumulative_tsn_ack_point,
-            ) {
+            // RFC 3758 Sec 3.5 C3, once loss shows. An unreliable message counts as abandoned from
+            // its first send, so without a gap the point runs ahead over data still on its way.
+            // A FORWARD-TSN for each such SACK brings another SACK, and so on without end.
+            if !d.gap_ack_blocks.is_empty()
+                && sna32gt(
+                    self.advanced_peer_tsn_ack_point,
+                    self.cumulative_tsn_ack_point,
+                )
+            {
                 self.will_send_forward_tsn = true;
                 log::debug!(
                     "[{}] handleSack {}: sna32GT({}, {})",
