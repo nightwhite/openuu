@@ -6,13 +6,11 @@ ARCH="${OPENUU_MACOS_ARCH:-arm64}"
 case "$ARCH" in
   arm64)
     OUT_DIR="$ROOT_DIR/build/macos"
-    HOSTD_TARGET=()
-    HOSTD_DIR="$ROOT_DIR/target"
+    HOSTD_TARGET=aarch64-apple-darwin
     ;;
   x86_64)
     OUT_DIR="$ROOT_DIR/build/macos-x86_64"
-    HOSTD_TARGET=(--target x86_64-apple-darwin)
-    HOSTD_DIR="$ROOT_DIR/target/x86_64-apple-darwin"
+    HOSTD_TARGET=x86_64-apple-darwin
     ;;
   *)
     echo "OPENUU_MACOS_ARCH must be arm64 or x86_64, not '$ARCH'" >&2
@@ -39,11 +37,11 @@ fi
 
 echo "[1/4] Building Rust host daemon (openuu-hostd) [$PROFILE, $ARCH]..."
 if [[ "$PROFILE" == "release" ]]; then
-  cargo build --manifest-path "$ROOT_DIR/Cargo.toml" --locked -p openuu-hostd --release ${HOSTD_TARGET[@]+"${HOSTD_TARGET[@]}"}
-  HOSTD_BIN="$HOSTD_DIR/release/openuu-hostd"
+  cargo build --manifest-path "$ROOT_DIR/Cargo.toml" --locked -p openuu-hostd --target "$HOSTD_TARGET" --release
+  HOSTD_BIN="$ROOT_DIR/target/$HOSTD_TARGET/release/openuu-hostd"
 else
-  cargo build --manifest-path "$ROOT_DIR/Cargo.toml" --locked -p openuu-hostd ${HOSTD_TARGET[@]+"${HOSTD_TARGET[@]}"}
-  HOSTD_BIN="$HOSTD_DIR/debug/openuu-hostd"
+  cargo build --manifest-path "$ROOT_DIR/Cargo.toml" --locked -p openuu-hostd --target "$HOSTD_TARGET"
+  HOSTD_BIN="$ROOT_DIR/target/$HOSTD_TARGET/debug/openuu-hostd"
 fi
 
 echo "[2/4] Building macOS Swift bridge binaries (openuu-bridge-host, openuu-helper)..."
