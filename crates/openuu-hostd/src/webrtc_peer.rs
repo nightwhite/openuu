@@ -4237,6 +4237,7 @@ mod tests {
             key_code: 55,
             modifiers: 0x10_0000,
             action,
+            text: None,
         };
         let press = br#"{"type":"mouse_button","x":0.5,"y":0.5,"button":"left","action":"down"}"#;
         peers.send(ControlMessage::decode_checked(press)?).await?;

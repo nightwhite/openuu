@@ -146,6 +146,7 @@ impl InputStateTracker {
                 key_code,
                 modifiers,
                 action,
+                ..
             } => {
                 let down = *action == KeyAction::Down;
                 if down {
@@ -260,6 +261,7 @@ mod tests {
                     key_code: 0x37,
                     modifiers: 0x10_0000,
                     action: KeyAction::Down,
+                    text: None,
                 },
                 &target,
             )

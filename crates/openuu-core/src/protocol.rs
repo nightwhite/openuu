@@ -2,6 +2,8 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 pub const MAX_TEXT_COMMIT_BYTES: usize = 512;
+/// What one keystroke types.
+pub const MAX_KEY_TEXT_BYTES: usize = 32;
 pub const MAX_CONTROL_FRAME_BYTES: usize = 65_536;
 pub const MAX_POINTER_FRAME_BYTES: usize = 256;
 pub const MAX_WHEEL_DELTA: f64 = 10_000.0;
@@ -233,6 +235,14 @@ pub enum PairAction {
     },
 }
 
+/// Why the controlled Mac ended a session on purpose. A controller does not try such a session again by itself.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EndReason {
+    TakenOver,
+    CaptureStopped,
+}
+
 /// How the pictures give way when the link is short, as the person watching chose.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -324,6 +334,9 @@ pub enum ControlMessage {
         key_code: u16,
         modifiers: u64,
         action: KeyAction,
+        /// What the controller's keyboard layout types for this key, when it is typing.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        text: Option<String>,
     },
     TextCommit {
         text: String,
@@ -339,6 +352,9 @@ pub enum ControlMessage {
     },
     SessionLocked {
         locked: bool,
+    },
+    SessionEnded {
+        reason: EndReason,
     },
     PathReport {
         relayed: bool,
@@ -460,6 +476,14 @@ impl ControlMessage {
                 ..
             } if *key_code > MAX_MAC_KEY_CODE => {
                 return Err(ProtocolError::InvalidKeyCode);
+            }
+            Self::KeyEvent {
+                text: Some(text), ..
+            } if text.len() > MAX_KEY_TEXT_BYTES => {
+                return Err(ProtocolError::TextCommitTooLarge {
+                    len: text.len(),
+                    max: MAX_KEY_TEXT_BYTES,
+                });
             }
             Self::LaunchApp { app_id, .. } if !is_valid_app_id(app_id) => {
                 return Err(ProtocolError::InvalidAppId);
@@ -796,10 +820,20 @@ mod tests {
             Err(ProtocolError::InvalidWheelDelta)
         );
 
+        let long_key_text = serde_json::to_vec(&ControlMessage::KeyEvent {
+            key_code: 0,
+            modifiers: 0,
+            action: KeyAction::Down,
+            text: Some("a".repeat(MAX_KEY_TEXT_BYTES + 1)),
+        })
+        .unwrap();
+        assert!(ControlMessage::decode_checked(&long_key_text).is_err());
+
         let bad_key = serde_json::to_vec(&ControlMessage::KeyEvent {
             key_code: 0x1FFF,
             modifiers: 0,
             action: KeyAction::Down,
+            text: None,
         })
         .unwrap();
         assert_eq!(

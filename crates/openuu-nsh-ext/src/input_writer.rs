@@ -184,6 +184,7 @@ mod tests {
             key_code: 0,
             modifiers: 0,
             action: KeyAction::Down,
+            text: None,
         }
     }
 

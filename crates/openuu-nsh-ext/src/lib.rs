@@ -79,6 +79,7 @@ fn register_view_input_sink(stream_id: &str, outbound: ControllerSender) {
                     key_code,
                     modifiers,
                     action: if down { KeyAction::Down } else { KeyAction::Up },
+                    text: None,
                 }),
                 crate::view_input::ViewInputEvent::Text { text } => {
                     for piece in text_commit_chunks(&text) {
@@ -620,6 +621,7 @@ impl OpenuuSession {
             key_code: key_code as u16,
             modifiers: modifiers as u64,
             action: if down { KeyAction::Down } else { KeyAction::Up },
+            text: None,
         });
     }
 

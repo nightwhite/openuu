@@ -1727,6 +1727,7 @@ mod tests {
                 key_code: 0,
                 modifiers: 0,
                 action,
+                text: None,
             })
         };
         let down = openuu_core::protocol::KeyAction::Down;
@@ -2066,6 +2067,7 @@ mod tests {
                 key_code: 0,
                 modifiers: 0,
                 action,
+                text: None,
             })
         };
         let button = |action| {
