@@ -1209,6 +1209,9 @@ pub async fn run_signaling_loop(
                 }
             }
             _ = tick.tick() => {
+                // Taken before the status query: a grace that runs out while the query is out is
+                // ended by the next tick, after a fresh look at what the person did meanwhile.
+                let ticked = now_millis();
                 let lock_state = crate::poll_lock_state(&daemon).await;
                 // A grace period starts with its peer already ended, so a live one was begun since.
                 // Its handshake takes the session back: hold the session for it, though not for ever.
@@ -1220,7 +1223,7 @@ pub async fn run_signaling_loop(
                     // Read before the grace can end the session, which stops the capture itself.
                     let capture_ran = d.capturing_desktop;
                     let held = if reconnecting { RECONNECT_GRACE_MS } else { 0 };
-                    let ge = d.tick_grace(now_millis().saturating_sub(held)).unwrap_or(false);
+                    let ge = d.tick_grace(ticked.saturating_sub(held)).unwrap_or(false);
                     let publication = service.as_ref().and_then(|_| {
                         d.current_pairing.as_ref()
                             .filter(|t| d.service_online && t.expires_at_unix > now_unix_secs()

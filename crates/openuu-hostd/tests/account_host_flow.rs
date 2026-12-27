@@ -2,7 +2,7 @@ mod common;
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -50,6 +50,8 @@ struct MockBridge {
     capture_stopped: AtomicBool,
     capture_lost: AtomicBool,
     fail_start: AtomicBool,
+    status_queries: AtomicUsize,
+    status_delay_ms: AtomicU64,
     windows: Vec<WindowSnapshot>,
     modes: Vec<SavedDisplayModeRecord>,
 }
@@ -61,6 +63,8 @@ impl MockBridge {
             capture_stopped: AtomicBool::new(false),
             capture_lost: AtomicBool::new(false),
             fail_start: AtomicBool::new(false),
+            status_queries: AtomicUsize::new(0),
+            status_delay_ms: AtomicU64::new(0),
             windows: vec![WindowSnapshot {
                 window_id: 101,
                 pid: 500,
@@ -98,6 +102,11 @@ impl SystemBridge for MockBridge {
 
     fn check_session_status(&self) -> Result<(BridgePermissions, Option<bool>), DaemonError> {
         let stopped = self.capture_stopped.load(Ordering::SeqCst);
+        self.status_queries.fetch_add(1, Ordering::SeqCst);
+        // The answer can be on its way for a while after the bridge has looked.
+        std::thread::sleep(Duration::from_millis(
+            self.status_delay_ms.load(Ordering::SeqCst),
+        ));
         Ok((self.check_permissions()?, stopped.then_some(false)))
     }
 
@@ -2122,13 +2131,63 @@ async fn capture_stopped_as_the_grace_runs_out_is_remembered() {
     {
         let mut daemon = rig.daemon.lock().unwrap();
         rig.bridge.capture_stopped.store(true, Ordering::SeqCst);
-        end_grace_of(&mut daemon, Duration::from_secs(1));
+        end_grace_of(&mut daemon, Duration::ZERO);
     }
     assert!(
         wait_condition(Duration::from_secs(5), || session_ended(&rig)).await,
         "the session went on: {:?}",
         rig.bridge.calls.lock().unwrap()
     );
+    rig.bridge.capture_stopped.store(false, Ordering::SeqCst);
+    assert_eq!(phone.refusal().await, "sharing_stopped");
+
+    host.abort();
+    rig.signal_task.abort();
+}
+
+#[tokio::test]
+async fn capture_stopped_while_the_last_status_query_of_the_grace_is_out_is_remembered() {
+    let rig = setup_rig(true).await;
+    let host = run_host(&rig);
+    wait_host_online(&rig).await;
+    let mut phone = Phone::sign_in(&rig, &rig.owner, "dev_active_phone").await;
+    let connection = phone.connect().await;
+    connection.handshake().await;
+    wait_for_calls(&rig, "create_virtual_display:", 1).await;
+    connection.pc.close().await.unwrap();
+    assert!(
+        wait_condition(Duration::from_secs(5), || {
+            matches!(
+                rig.daemon.lock().unwrap().session.state(),
+                SessionState::GracePeriod { .. }
+            )
+        })
+        .await,
+        "the host did not see the controller leave"
+    );
+
+    rig.bridge.status_delay_ms.store(500, Ordering::SeqCst);
+    let asked = rig.bridge.status_queries.load(Ordering::SeqCst);
+    assert!(
+        wait_condition(Duration::from_secs(5), || {
+            rig.bridge.status_queries.load(Ordering::SeqCst) > asked
+        })
+        .await,
+        "the host did not ask for the status"
+    );
+    // That query has looked already. Now the person stops sharing, and the grace runs out before
+    // the answer arrives.
+    {
+        let mut daemon = rig.daemon.lock().unwrap();
+        rig.bridge.capture_stopped.store(true, Ordering::SeqCst);
+        grace_ends_at(&mut daemon, unix_millis() + 100);
+    }
+    assert!(
+        wait_condition(Duration::from_secs(5), || session_ended(&rig)).await,
+        "the session went on: {:?}",
+        rig.bridge.calls.lock().unwrap()
+    );
+    rig.bridge.status_delay_ms.store(0, Ordering::SeqCst);
     rig.bridge.capture_stopped.store(false, Ordering::SeqCst);
     assert_eq!(phone.refusal().await, "sharing_stopped");
 
@@ -2280,14 +2339,21 @@ fn end_grace(rig: &TestRig, ago: Duration) {
 }
 
 fn end_grace_of(daemon: &mut HostDaemon, ago: Duration) {
-    let now = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_millis() as u64;
-    daemon.session.begin_connect("dev_active_phone".into(), now);
+    grace_ends_at(daemon, unix_millis() - ago.as_millis() as u64);
+}
+
+fn grace_ends_at(daemon: &mut HostDaemon, end_ms: u64) {
     daemon
         .session
-        .on_disconnect(now - RECONNECT_GRACE_MS - ago.as_millis() as u64);
+        .begin_connect("dev_active_phone".into(), end_ms);
+    daemon.session.on_disconnect(end_ms - RECONNECT_GRACE_MS);
+}
+
+fn unix_millis() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64
 }
 
 #[tokio::test]

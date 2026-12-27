@@ -23,6 +23,8 @@ and through `ui/.cargo/config.toml` for the workspace nsh writes to build the ap
 - `src/association/outage_test.rs` (new), with `dtls` as a dev-dependency.
 
 Test with `cargo test --manifest-path third_party/webrtc-sctp/Cargo.toml --lib`. The two
-`fuzz_artifact_test` cases fail: the release does not ship their input files.
+`fuzz_artifact_test` cases fail: the release does not ship their input files. On a busy machine
+`test_assoc_unreliable_rexmit_unordered_fragment` now and then panics in the fake network it drives:
+the release does the same (2 of 60 full runs on 24 cores, 4 of 60 with these changes).
 
 When `webrtc` is upgraded, a Cargo warning that the patch was not used means these changes are gone.
