@@ -553,7 +553,7 @@ public final class VideoToolboxH264Encoder: @unchecked Sendable {
                     encodeLatencyUs: doneUs &- submitTimeUs,
                     keyframe: sync
                 )
-                onFrame(annexB, micros)
+                if !line.withLock({ $0.retired }) { onFrame(annexB, micros) }
             } catch {
                 metrics.recordAnnexBError()
                 onError(error)
