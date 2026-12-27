@@ -527,6 +527,85 @@ async fn mac_controller_pairs_authenticates_and_connects_over_webrtc() {
         "a click waited {slowest:?} for a permission check"
     );
 
+    // A second session with the same Mac, this one waiting for a picture that never comes: its
+    // viewer is aimed at a Mac, and no native view draws here. The release of a key must still go
+    // over then, or a key held when such a wait starts is typed on over there. Nothing else may,
+    // not even the release of a click made now, which would move the Mac's pointer.
+    #[cfg(target_os = "macos")]
+    {
+        session.disconnect();
+        session = OpenuuSession::new("mac-local".into());
+        session
+            .configure(
+                serde_json::json!({
+                    "signal_url": ws_url,
+                    "host_pubkey_b64": host_pub_b64,
+                    "device_id": "mac-ctrl-1",
+                    "data_dir": dir.to_string_lossy(),
+                    "target_platform": "mac_os",
+                })
+                .to_string(),
+            )
+            .unwrap();
+        session.connect(
+            serde_json::json!({
+                "width": 1920,
+                "height": 1080,
+                "scale": 2.0,
+                "orientation": "landscape",
+                "virtual_display": false,
+            })
+            .to_string(),
+        );
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while !session.state_json().contains("waiting_video") {
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("the second session never began to wait for its picture");
+        let before = bridge.actions.lock().unwrap().len();
+        let stream = session.stream_id();
+        // The control channel is ordered: a release of the click would arrive first.
+        for down in [true, false] {
+            publish(
+                &stream,
+                ViewInputEvent::Button {
+                    x: 0.25,
+                    y: 0.5,
+                    button: "left".into(),
+                    down,
+                },
+            );
+        }
+        for down in [true, false] {
+            publish(
+                &stream,
+                ViewInputEvent::Key {
+                    key_code: 7,
+                    modifiers: 0,
+                    down,
+                },
+            );
+        }
+        tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            while bridge.actions.lock().unwrap().len() == before {
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("a release was lost while the controller waited for the picture");
+        assert!(session.state_json().contains("waiting_video"));
+        assert!(matches!(
+            bridge.actions.lock().unwrap()[before..],
+            [InjectedAction::Key {
+                key_code: 7,
+                down: false,
+                ..
+            }]
+        ));
+    }
+
     // Simulate macOS ending screen sharing while the data channel is healthy.
     // The host must end control, not restart capture on a repeating timer.
     bridge.stop_media().unwrap();

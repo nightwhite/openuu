@@ -14,8 +14,8 @@ import {
 } from "../state/sessionStore";
 import { sessionView } from "../state/sessionView";
 
-const OpenuuVideo = nativeComponent<{ streamId: string }>("openuu.video", {
-  props: ["streamId"],
+const OpenuuVideo = nativeComponent<{ streamId: string; keyboard: boolean }>("openuu.video", {
+  props: ["streamId", "keyboard"],
 });
 
 /** A session on a Mac. The mouse and keyboard over the picture are the remote ones, handled natively. */
@@ -39,7 +39,7 @@ export function DesktopViewer() {
           on={ready() && shortcutPassthrough()} disabled={!ready()} onPress={() => shortcutPassthrough.set(!shortcutPassthrough())} />
       </SessionBar>
       <View style={{ flex: 1 }} class="bg-media">
-        {() => <OpenuuVideo streamId={activeSession()?.streamId ?? "stream-local"} style={{ flex: 1 }} />}
+        {() => <OpenuuVideo streamId={activeSession()?.streamId ?? "stream-local"} keyboard={!drawerOpen()} style={{ flex: 1 }} />}
         <SessionOverlay />
       </View>
       <WindowPicker />

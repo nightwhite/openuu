@@ -716,6 +716,55 @@ test("retry uses the paired identity, ignores stale telemetry and keeps local sh
   expect(app.shows(code)).toBe(false);
 });
 
+test("trying again keeps where the shortcuts go, and a new visit starts by sending them over", async () => {
+  const local = { ...configured, sharing: true, online: true, screenRecording: true, accessibility: true, hosts: [mac] };
+  const app = await open("../App.tsx", {
+    platform: "macos", width: 760, height: 520,
+    modules: { "openuu/native": {
+      "RemoteApplication.currentTarget": null,
+      "OpenuuAuth.serviceSettings": JSON.stringify(local),
+      "OpenuuAuth.pairedHostStatus": "online",
+    } },
+    host: { params: { platform: "mac_os" }, handlers: {
+      "openuu.account.loadLocalState": signedOut,
+      "openuu.attachSession": { ok: true }, "openuu.disconnectSession": { ok: true },
+      "openuu.sendControl": { ok: true }, "openuu.focusIme": { ok: true },
+    } },
+  });
+  const over = "role:button[快捷键发给对方]";
+  const here = "role:button[快捷键留在本机]";
+  const connected = async () => {
+    await app.host.send("sessionStatus", { phase: "connected", path: "direct" });
+    await app.waitFor("可以操作");
+  };
+  const again = async () => {
+    await app.host.send("sessionStatus", { phase: "failed", reason: "连接已中断，请重新连接" });
+    await app.waitFor("已断开");
+    // Nothing goes over while there is no session, whatever was chosen.
+    expect(app.shows(here)).toBe(true);
+    expect(app.enabled(here)).toBe(false);
+    await app.press("重新连接");
+    await connected();
+  };
+  await app.waitFor("在线");
+  await app.press(mac.hostName);
+  await connected();
+  expect(app.shows(over)).toBe(true);
+  await app.press(over);
+  await again();
+  expect(app.shows(here)).toBe(true);
+  await app.press(here);
+  await again();
+  expect(app.shows(over)).toBe(true);
+
+  await app.press(over);
+  await app.press(leave);
+  await app.waitFor("可以控制的 Mac");
+  await app.press(mac.hostName);
+  await connected();
+  expect(app.shows(over)).toBe(true);
+});
+
 test("saved Macs refresh separately from local sharing and remain clickable when status is unavailable", async () => {
   const other = { ...mac, hostId: "mac-work", hostName: "工作 Mac", hostPubkeyB64: "WORK_KEY" };
   const requests: string[] = [];
