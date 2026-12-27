@@ -58,3 +58,8 @@ axum = { version = "0.8", features = ["ws"] }
 nsh-core = { version = "0.8.0", path = "../../reference/nsh/crates/nsh-core", features = ["declarations"] }
 openuu-hostd = { path = "../openuu-hostd" }
 openuu-server = { path = "../openuu-server" }
+
+# webrtc-sctp with OpenUU's outage changes (third_party/webrtc-sctp/OPENUU.md). nsh builds the app
+# from a workspace of its own in ui/.nsh/rust, which takes the same patch from ui/.cargo/config.toml.
+[patch.crates-io]
+webrtc-sctp = { path = "../../third_party/webrtc-sctp" }

@@ -502,7 +502,7 @@ jobs:
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         run: |
           set -euo pipefail
-          platform_paths='^(\.github/workflows/|apps/macos/|bridges/macos-host/|apps/ios/|bridges/windows-host/|crates/openuu-nsh-ext/|reference/nsh|ui/nsh\.json|scripts/verify-e2e\.sh|scripts/lib/|scripts/start-test-postgres-macos\.sh)'
+          platform_paths='^(\.github/workflows/|apps/macos/|bridges/macos-host/|apps/ios/|bridges/windows-host/|crates/openuu-nsh-ext/|reference/nsh|ui/nsh\.json|ui/\.cargo/|third_party/|scripts/verify-e2e\.sh|scripts/lib/|scripts/start-test-postgres-macos\.sh)'
           if [[ "${{ contains(github.event.pull_request.labels.*.name, 'ci-platform') }}" == "true" ]]; then
             echo "The pull request carries ci-platform: the platform matrix validated it."
             exit 0

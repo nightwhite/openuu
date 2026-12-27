@@ -6,6 +6,14 @@ members = [
     "crates/openuu-hostd",
     "crates/openuu-mesh",
 ]
+# A patched copy of an upstream crate, not a member so it is not linted.
+exclude = ["third_party/webrtc-sctp"]
+
+# webrtc-sctp 0.13.0 changed to ride out network outages
+# (third_party/webrtc-sctp/OPENUU.md). Also patched in
+# crates/openuu-nsh-ext/Cargo.toml and ui/.cargo/config.toml.
+[patch.crates-io]
+webrtc-sctp = { path = "third_party/webrtc-sctp" }
 
 [workspace.package]
 version = "0.1.0"
