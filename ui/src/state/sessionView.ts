@@ -16,6 +16,7 @@ export const sessionView = computed<SessionView>(() => {
 export const connectingText = computed(() => {
   switch (sessionStats().phase) {
     case "switching_relay": return "正在改走中转…";
+    case "reconnecting": return "网络中断，正在重连…";
     case "waiting_video": case "connected": return "正在等画面…";
     default: return "正在连接…";
   }

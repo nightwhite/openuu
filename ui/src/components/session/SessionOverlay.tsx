@@ -27,6 +27,7 @@ function Connecting() {
     if (slow()) return "等得有点久。确认那台 Mac 没有睡眠，也可以取消，过一会儿再试。";
     switch (sessionStats().phase) {
       case "switching_relay": return "两边不能直连，改走中转，可能要多等几秒。";
+      case "reconnecting": return "等网络恢复。一直恢复不了会提示重新连接。";
       case "waiting_video": case "connected": return "已经连上，画面马上就到。";
       default: return `正在找「${activeHostName()}」。`;
     }

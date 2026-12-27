@@ -80,17 +80,24 @@ struct Harness {
     receiver: VideoReceiver,
     decoded: Vec<(u32, Vec<u8>)>,
     plis: usize,
+    /// Sequence numbers asked for again, in order.
+    nacks: Vec<u16>,
 }
 
 impl Harness {
     fn new() -> Self {
+        Self::with(JitterConfig {
+            frame_timeout: Duration::from_millis(50),
+            ..JitterConfig::default()
+        })
+    }
+
+    fn with(config: JitterConfig) -> Self {
         Self {
-            receiver: VideoReceiver::new(JitterConfig {
-                frame_timeout: Duration::from_millis(50),
-                ..JitterConfig::default()
-            }),
+            receiver: VideoReceiver::new(config),
             decoded: Vec::new(),
             plis: 0,
+            nacks: Vec::new(),
         }
     }
 
@@ -99,6 +106,7 @@ impl Harness {
             match event {
                 VideoEvent::Frame { timestamp, annex_b } => self.decoded.push((timestamp, annex_b)),
                 VideoEvent::RequestKeyframe => self.plis += 1,
+                VideoEvent::Nack(asked) => self.nacks.extend(asked),
             }
         }
     }
@@ -511,4 +519,274 @@ fn seeded_reordering_without_loss_preserves_every_frame() {
             "seed {seed}"
         );
     }
+}
+
+#[test]
+fn a_keyframe_still_arriving_is_not_requested_again() {
+    let now = Instant::now();
+    let mut encoder = Encoder::new(100);
+    let mut receiver = Harness::with(JitterConfig::default());
+    receiver.feed(encoder.encode(&frame(0, false, 10)), now);
+    receiver.poll(time(now, 150));
+    assert_eq!(receiver.plis, 1);
+
+    // A large IDR on a slow link: one packet every 100 ms, the timers running in between.
+    let mut key = keyframe_with_parameters(1);
+    key.extend_from_slice(&frame(1, true, 40_000));
+    let packets = encoder.encode(&key);
+    assert!(packets.len() > 30);
+    let mut at = 600;
+    for packet in packets {
+        receiver.push(packet, time(now, at));
+        receiver.poll(time(now, at + 90));
+        at += 100;
+    }
+    assert_eq!(receiver.plis, 1, "asked again while the keyframe arrived");
+    assert_eq!(receiver.decoded.len(), 1);
+    assert_eq!(receiver.decoded[0].1, key);
+}
+
+#[test]
+fn a_keyframe_that_stops_arriving_is_requested_again() {
+    let now = Instant::now();
+    let mut encoder = Encoder::new(100);
+    let mut receiver = Harness::with(JitterConfig::default());
+    receiver.feed(encoder.encode(&frame(0, false, 10)), now);
+    receiver.poll(time(now, 150));
+
+    let mut packets = encoder.encode(&keyframe_with_parameters(1));
+    packets.pop();
+    receiver.feed(packets, time(now, 800));
+    receiver.poll(time(now, 949));
+    assert_eq!(receiver.plis, 1);
+    receiver.poll(time(now, 950));
+    assert_eq!(receiver.plis, 2);
+}
+
+#[test]
+fn keyframe_requests_wait_two_round_trips() {
+    let now = Instant::now();
+    let mut encoder = Encoder::new(100);
+    let mut receiver = timed_path(now, &mut encoder, 400);
+    let mut packets = encoder.encode(&frame(4, false, 3000));
+    packets.remove(1);
+    receiver.feed(packets, time(now, 1000));
+    // Dropped at the end of the widened window, 1.5 round trips and 50 ms.
+    receiver.poll(time(now, 1649));
+    assert_eq!(receiver.plis, 0);
+    receiver.poll(time(now, 1650));
+    assert_eq!(receiver.plis, 1);
+    receiver.poll(time(now, 2449));
+    assert_eq!(receiver.plis, 1);
+    receiver.poll(time(now, 2450));
+    assert_eq!(receiver.plis, 2);
+}
+
+/// A receiver with the production window that has timed its path at `round_trip` ms: a packet
+/// was lost and came only that long after it was asked for. A second keyframe resyncs, well
+/// before the tests' own packets at 1000 ms.
+fn timed_path(now: Instant, encoder: &mut Encoder, round_trip: u64) -> Harness {
+    let mut receiver = Harness::with(JitterConfig::default());
+    receiver.feed(encoder.encode(&keyframe_with_parameters(1)), now);
+    receiver.poll(time(now, 150));
+    let mut damaged = encoder.encode(&frame(2, false, 3000));
+    let lost = damaged.remove(1);
+    receiver.feed(damaged, time(now, 200));
+    assert_eq!(receiver.nacks, [lost.sequence_number], "asked at once");
+    receiver.poll(time(now, 360));
+    receiver.push(lost, time(now, 200 + round_trip));
+    receiver.feed(
+        encoder.encode(&keyframe_with_parameters(3)),
+        time(now, 210 + round_trip),
+    );
+    assert_eq!(receiver.decoded.len(), 2);
+    receiver.decoded.clear();
+    receiver.nacks.clear();
+    receiver.plis = 0;
+    receiver
+}
+
+#[test]
+fn a_retransmission_on_a_long_path_repairs_the_frame() {
+    let now = Instant::now();
+    let mut encoder = Encoder::new(100);
+    let mut receiver = timed_path(now, &mut encoder, 300);
+
+    let inter = frame(4, false, 3000);
+    let mut packets = encoder.encode(&inter);
+    let lost = packets.remove(1);
+    receiver.feed(packets, time(now, 1000));
+    for at in [1150, 1250] {
+        receiver.poll(time(now, at));
+    }
+    assert_eq!(
+        receiver.nacks,
+        [lost.sequence_number],
+        "asked once per round trip"
+    );
+    receiver.push(lost, time(now, 1300));
+    assert_eq!(receiver.plis, 0);
+    assert_eq!(receiver.decoded[0].1, inter);
+}
+
+#[test]
+fn packets_that_are_merely_out_of_order_do_not_time_the_path() {
+    let now = Instant::now();
+    let mut encoder = Encoder::new(100);
+    let mut receiver = timed_path(now, &mut encoder, 300);
+    for at in 0..20 {
+        let mut packets = encoder.encode(&frame(4, false, 3000));
+        packets.swap(1, 2);
+        receiver.feed(packets, time(now, 600 + at * 16));
+    }
+    let inter = frame(5, false, 3000);
+    let mut packets = encoder.encode(&inter);
+    let lost = packets.remove(1);
+    receiver.feed(packets, time(now, 1000));
+    receiver.push(lost, time(now, 1300));
+    assert_eq!(receiver.plis, 0);
+    assert_eq!(receiver.decoded.last().unwrap().1, inter);
+}
+
+#[test]
+fn a_dropped_frame_is_no_longer_asked_for() {
+    let now = Instant::now();
+    let mut encoder = Encoder::new(100);
+    let mut receiver = timed_path(now, &mut encoder, 200);
+
+    let mut packets = encoder.encode(&frame(4, false, 4000));
+    assert_eq!(packets.len(), 4);
+    let lost = packets.remove(1).sequence_number;
+    receiver.feed(packets, time(now, 1000));
+    receiver.poll(time(now, 1249));
+    assert_eq!(receiver.nacks, [lost]);
+    // Asked again after a round trip, then given up together with its frame at 1350.
+    receiver.poll(time(now, 1250));
+    assert_eq!(receiver.nacks, [lost, lost]);
+    receiver.poll(time(now, 1350));
+    assert_eq!(receiver.plis, 1);
+    receiver.feed(encoder.encode(&frame(5, false, 100)), time(now, 1400));
+    receiver.poll(time(now, 1600));
+    receiver.poll(time(now, 1900));
+    assert_eq!(receiver.nacks, [lost, lost]);
+}
+
+#[test]
+fn a_dropped_frame_is_given_up_although_the_next_one_waits() {
+    let now = Instant::now();
+    let mut encoder = Encoder::new(100);
+    let mut receiver = timed_path(now, &mut encoder, 200);
+
+    let head = encoder.encode(&frame(4, false, 4000));
+    receiver.feed(head[..2].to_vec(), time(now, 1000));
+    let next = encoder.encode(&frame(5, false, 2000));
+    receiver.feed(next, time(now, 1280));
+    let tail = [head[2].sequence_number, head[3].sequence_number];
+    assert_eq!(receiver.nacks, tail);
+    receiver.poll(time(now, 1350));
+    receiver.poll(time(now, 1530));
+    assert_eq!(receiver.nacks, tail, "asked for a frame that was dropped");
+}
+
+#[test]
+fn the_late_tail_of_a_dropped_frame_is_not_asked_for() {
+    let now = Instant::now();
+    let mut encoder = Encoder::new(100);
+    let mut receiver = timed_path(now, &mut encoder, 200);
+
+    let slow = encoder.encode(&frame(4, false, 4000));
+    receiver.feed(slow[..2].to_vec(), time(now, 1000));
+    receiver.poll(time(now, 1350));
+    assert_eq!(receiver.plis, 1);
+    receiver.push(slow[3].clone(), time(now, 1400));
+    receiver.feed(encoder.encode(&frame(5, false, 100)), time(now, 1410));
+    assert!(receiver.nacks.is_empty(), "{:?}", receiver.nacks);
+}
+
+#[test]
+fn while_the_decoder_waits_only_a_keyframe_is_repaired() {
+    let now = Instant::now();
+    let mut encoder = Encoder::new(100);
+    let mut receiver = timed_path(now, &mut encoder, 200);
+    let mut packets = encoder.encode(&frame(4, false, 3000));
+    packets.remove(1);
+    receiver.feed(packets, time(now, 1000));
+    receiver.poll(time(now, 1350));
+    assert_eq!(receiver.plis, 1);
+    receiver.nacks.clear();
+
+    // Its successors are of no use, so neither are their lost packets.
+    let mut next = encoder.encode(&frame(5, false, 3000));
+    next.remove(1);
+    receiver.feed(next, time(now, 1360));
+    receiver.poll(time(now, 1700));
+    assert!(receiver.nacks.is_empty(), "{:?}", receiver.nacks);
+
+    let key = keyframe_with_parameters(6);
+    let mut packets = encoder.encode(&key);
+    let lost = packets.remove(1);
+    receiver.feed(packets, time(now, 1800));
+    assert_eq!(receiver.nacks, [lost.sequence_number]);
+    receiver.push(lost, time(now, 2000));
+    assert_eq!(receiver.decoded.len(), 1);
+    assert_eq!(receiver.decoded[0].1, key);
+}
+
+#[test]
+fn one_slow_repair_does_not_stretch_the_window() {
+    let now = Instant::now();
+    let mut encoder = Encoder::new(100);
+    let mut receiver = timed_path(now, &mut encoder, 300);
+    // As when a first request is lost: the repair comes much later than the path needs.
+    let mut packets = encoder.encode(&frame(4, false, 3000));
+    let late = packets.remove(1);
+    receiver.feed(packets, time(now, 1000));
+    receiver.push(late, time(now, 1900));
+    receiver.feed(
+        encoder.encode(&keyframe_with_parameters(5)),
+        time(now, 1910),
+    );
+    receiver.plis = 0;
+
+    let mut packets = encoder.encode(&frame(6, false, 3000));
+    packets.remove(1);
+    receiver.feed(packets, time(now, 2100));
+    receiver.poll(time(now, 2600));
+    assert_eq!(receiver.plis, 1, "the window grew with one slow repair");
+}
+
+#[test]
+fn an_outage_is_left_to_a_keyframe() {
+    let now = Instant::now();
+    let mut encoder = Encoder::new(100);
+    let mut receiver = timed_path(now, &mut encoder, 200);
+
+    encoder.seq += 1000;
+    let mut packets = encoder.encode(&frame(4, false, 3000));
+    let lost = packets.remove(1);
+    receiver.feed(packets, time(now, 1000));
+    assert_eq!(receiver.nacks, [lost.sequence_number], "replayed an outage");
+    receiver.poll(time(now, 1350));
+    assert_eq!(receiver.plis, 1);
+}
+
+#[test]
+fn a_new_viewer_waits_for_the_first_keyframe_without_asking() {
+    let now = Instant::now();
+    let mut encoder = Encoder::new(100);
+    let mut receiver = Harness::with(JitterConfig::default());
+    receiver.receiver.await_parameters();
+    let key = keyframe_with_parameters(1);
+    receiver.feed(encoder.encode(&key), now);
+    receiver.poll(time(now, 150));
+    assert_eq!(receiver.plis, 0);
+    assert_eq!(receiver.decoded[0].1, key);
+
+    // Joining in the middle of the stream still asks for one.
+    let mut late = Harness::with(JitterConfig::default());
+    late.receiver.await_parameters();
+    late.feed(encoder.encode(&frame(2, true, 100)), now);
+    late.poll(time(now, 150));
+    assert_eq!(late.plis, 1);
+    assert!(late.decoded.is_empty());
 }

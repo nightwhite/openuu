@@ -19,9 +19,10 @@ use tokio::sync::{Notify, futures::Notified, mpsc, oneshot};
 use tokio::time::{interval, timeout};
 use tokio_tungstenite::tungstenite::{Error as WsError, Message};
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
-use webrtc::api::APIBuilder;
-use webrtc::api::interceptor_registry::register_default_interceptors;
+use webrtc::api::interceptor_registry::{configure_rtcp_reports, configure_twcc_receiver_only};
 use webrtc::api::media_engine::MediaEngine;
+use webrtc::api::setting_engine::SettingEngine;
+use webrtc::api::{API, APIBuilder};
 use webrtc::data_channel::data_channel_init::RTCDataChannelInit;
 use webrtc::ice_transport::ice_candidate::RTCIceCandidateInit;
 use webrtc::ice_transport::ice_connection_state::RTCIceConnectionState;
@@ -41,6 +42,8 @@ use webrtc::rtp_transceiver::rtp_codec::{
 };
 use webrtc::rtp_transceiver::rtp_transceiver_direction::RTCRtpTransceiverDirection;
 use webrtc::stats::StatsReportType;
+
+use crate::input_writer::InputWriter;
 
 fn runtime() -> &'static Runtime {
     static RT: OnceLock<Runtime> = OnceLock::new();
@@ -433,12 +436,15 @@ pub fn spawn_controller_session(
 const AUTH_TIMEOUT: Duration = Duration::from_secs(15);
 const DIRECT_TIMEOUT: Duration = Duration::from_secs(9);
 const RELAY_TIMEOUT: Duration = Duration::from_secs(15);
-const ICE_GRACE: Duration = Duration::from_secs(5);
+/// How long an open session waits for its network to come back.
+const ICE_GRACE: Duration = Duration::from_secs(25);
+const PICTURE_TIMEOUT: Duration = Duration::from_secs(15);
 const NETWORK_LOST: &str = "连接已断开，请检查网络后重试";
 const RELAY_FAILED: &str = "中继连接失败，请检查网络和中继服务后重试";
 const AUTH_FAILED: &str = "设备认证失败，请检查设备授权";
 const HOST_IDENTITY_FAILED: &str = "目标电脑身份验证失败，请重新确认设备授权";
 const TAKEN_OVER: &str = "另一个已配对设备已接管控制权";
+const REVOKED: &str = "设备授权已撤销，请重新授权";
 
 type SignalSocket = WebSocketStream<MaybeTlsStream<tokio::net::TcpStream>>;
 
@@ -458,6 +464,8 @@ struct ControllerSession<'a> {
     rtt_ms: u32,
     fps: u32,
     bitrate_kbps: u32,
+    /// The network is gone for now; the session waits for it.
+    reconnecting: bool,
 }
 
 impl<'a> ControllerSession<'a> {
@@ -480,6 +488,7 @@ impl<'a> ControllerSession<'a> {
             rtt_ms: 0,
             fps: 0,
             bitrate_kbps: 0,
+            reconnecting: false,
         }
     }
 
@@ -515,6 +524,9 @@ impl<'a> ControllerSession<'a> {
         });
         if let Some(reason) = reason {
             payload["reason"] = reason.into();
+        } else if self.reconnecting {
+            // Only what is shown: what input may go is still decided by the phase underneath.
+            payload["phase"] = "reconnecting".into();
         }
         self.emit("state", payload.to_string());
     }
@@ -560,6 +572,50 @@ impl<'a> ControllerSession<'a> {
         if self.opened {
             self.report();
         }
+    }
+
+    /// An ICE state change of this attempt: what ends it, else whether the network is gone.
+    fn ice(
+        &mut self,
+        state: RTCIceConnectionState,
+        recover_by: &mut Option<Instant>,
+        now: Instant,
+    ) -> Option<AttemptOutcome> {
+        let outcome = ice_changed(state, self.opened, recover_by, now);
+        if outcome.is_none() && self.reconnecting != recover_by.is_some() {
+            self.reconnecting = recover_by.is_some();
+            self.report();
+        }
+        outcome
+    }
+
+    /// While the network is gone, input made blind is dropped, not replayed when it is back.
+    /// Releases still wait for it, so that nothing stays held, as do requests and settings.
+    fn holds_back(&self, packet: &OutboundPacket) -> bool {
+        use openuu_core::protocol::KeyAction::Down;
+        self.reconnecting
+            && matches!(
+                packet,
+                OutboundPacket::Pointer(_)
+                    | OutboundPacket::Control(
+                        ControlMessage::KeyEvent { action: Down, .. }
+                            | ControlMessage::MouseButton { action: Down, .. }
+                            | ControlMessage::TextCommit { .. }
+                            | ControlMessage::PairInput { .. }
+                    )
+            )
+    }
+
+    /// Whether the picture has been missing for too long. Time spent locked or cut off is not
+    /// counted.
+    fn picture_overdue(&mut self, now: Instant) -> bool {
+        let Some(since) = self.waiting_video_since.as_mut() else {
+            return false;
+        };
+        if self.locked || self.reconnecting {
+            *since = now;
+        }
+        now.saturating_duration_since(*since) >= PICTURE_TIMEOUT
     }
 
     fn update_path(&mut self, relayed: bool, rtt_ms: u32) {
@@ -626,7 +682,7 @@ fn signal_error(code: &str) -> &'static str {
         "host_locked" => "请先在远端 Mac 上解锁，再重新连接",
         "host_permissions" => "请在远端 Mac 开启屏幕录制和辅助功能",
         "sharing_disabled" => "目标电脑已暂停远程共享",
-        "device_revoked" => "设备授权已撤销，请重新授权",
+        "device_revoked" => REVOKED,
         "unauthorized"
         | "auth_failed"
         | "auth_required"
@@ -654,6 +710,12 @@ fn controller_signal(
         Some(SignalMessage::Error { code, .. }) => Err(signal_error(&code)),
         signal => Ok(signal),
     }
+}
+
+/// Whether trouble on the signaling socket ends the attempt. Picture and input of an open session
+/// do not run through the service, so then only a decision about this controller does.
+fn signal_ends_session(reason: &str, opened: bool) -> bool {
+    !opened || reason == TAKEN_OVER || reason == REVOKED
 }
 
 async fn send_signal(ws: &mut SignalSocket, signal: SignalMessage) -> Result<(), &'static str> {
@@ -980,7 +1042,7 @@ async fn run_video_pipeline(
     peer_tx: &mpsc::UnboundedSender<PeerEvent>,
 ) {
     use crate::jbuf::{JitterConfig, RtpIn};
-    use crate::video_receiver::{RtpClock, VideoEvent, VideoReceiver, send_pli};
+    use crate::video_receiver::{RtpClock, VideoEvent, VideoReceiver, send_nack, send_pli};
 
     let mut config = JitterConfig::default();
     // This is local receiver configuration, not part of the IPC schema.
@@ -1001,9 +1063,8 @@ async fn run_video_pipeline(
     let mut visible = false;
     let mut check_at = None;
     let mut decoding_since = None;
-    if render && receiver.decoder_lost(Instant::now()) {
-        let Some(pc) = pc.upgrade() else { return };
-        let _ = send_pli(&pc, sender_ssrc, media_ssrc).await;
+    if render {
+        receiver.await_parameters();
     }
     loop {
         let deadline = receiver
@@ -1043,6 +1104,10 @@ async fn run_video_pipeline(
                     receiver.recycle_frame(annex_b);
                 }
                 VideoEvent::RequestKeyframe => request = true,
+                VideoEvent::Nack(sequence_numbers) => {
+                    let Some(pc) = pc.upgrade() else { return };
+                    let _ = send_nack(&pc, sender_ssrc, media_ssrc, &sequence_numbers).await;
+                }
             }
         }
         if !missed && check_at.is_some_and(|t| now >= t) {
@@ -1168,20 +1233,8 @@ fn ice_changed(
     None
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn run_peer_attempt(
-    host_id: &str,
-    stream_id: &str,
-    config: &ClientConnectConfig,
-    viewport: &ViewportSpec,
-    ice_servers: Vec<RTCIceServer>,
-    ice_policy: RTCIceTransportPolicy,
-    ws: &mut SignalSocket,
-    outbound_rx: &mut mpsc::UnboundedReceiver<OutboundPacket>,
-    session: &mut ControllerSession<'_>,
-    peer: &mut Option<Arc<RTCPeerConnection>>,
-    ready_tx: oneshot::Sender<()>,
-) -> anyhow::Result<AttemptOutcome> {
+/// The media stack of one connection attempt: what the controller can receive.
+fn controller_api() -> webrtc::error::Result<API> {
     let mut engine = MediaEngine::default();
     let h264_codec = RTCRtpCodecCapability {
         mime_type: "video/H264".into(),
@@ -1224,11 +1277,35 @@ async fn run_peer_attempt(
         RTPCodecType::Audio,
     )?;
 
-    let registry = register_default_interceptors(Registry::new(), &mut engine)?;
-    let api = APIBuilder::new()
+    // Without webrtc-rs's NACK generator, which also asks for frames that were given up on: the
+    // video pipeline asks from what its jitter buffer is still waiting for.
+    let registry = configure_rtcp_reports(Registry::new());
+    let registry = configure_twcc_receiver_only(registry, &mut engine)?;
+    // The default, 64 packets, throws away a repair that arrives behind 150 ms of video.
+    let mut settings = SettingEngine::default();
+    settings.set_srtp_replay_protection_window(1024);
+    Ok(APIBuilder::new()
+        .with_setting_engine(settings)
         .with_media_engine(engine)
         .with_interceptor_registry(registry)
-        .build();
+        .build())
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_peer_attempt(
+    host_id: &str,
+    stream_id: &str,
+    config: &ClientConnectConfig,
+    viewport: &ViewportSpec,
+    ice_servers: Vec<RTCIceServer>,
+    ice_policy: RTCIceTransportPolicy,
+    ws: &mut SignalSocket,
+    outbound_rx: &mut mpsc::UnboundedReceiver<OutboundPacket>,
+    session: &mut ControllerSession<'_>,
+    peer: &mut Option<Arc<RTCPeerConnection>>,
+    ready_tx: oneshot::Sender<()>,
+) -> anyhow::Result<AttemptOutcome> {
+    let api = controller_api()?;
     let pc = Arc::new(
         api.new_peer_connection(RTCConfiguration {
             ice_servers,
@@ -1352,6 +1429,10 @@ async fn run_peer_attempt(
         let _ = tx.send(PeerEvent::Closed);
         Box::pin(async {})
     }));
+    let tx = peer_tx.clone();
+    let input = InputWriter::spawn(Arc::clone(&ctrl_dc), Arc::clone(&ptr_dc), move || {
+        let _ = tx.send(PeerEvent::Closed);
+    });
     ctrl_dc.on_message(Box::new(move |msg| {
         if let Ok(ctrl) = ControlMessage::decode_checked(&msg.data) {
             let _ = peer_tx.send(PeerEvent::Control(ctrl));
@@ -1377,6 +1458,7 @@ async fn run_peer_attempt(
         && config.target_platform == Some(openuu_core::protocol::DevicePlatform::MacOs);
     let mut picture_ready = !wait_for_desktop;
     let mut recover_by: Option<Instant> = None;
+    let mut signaling = true;
     let mut stats_tick = interval(Duration::from_secs(1));
     loop {
         tokio::select! {
@@ -1385,7 +1467,7 @@ async fn run_peer_attempt(
             }
             Some(event) = peer_rx.recv() => match event {
                 PeerEvent::Ice(state) => {
-                    if let Some(outcome) = ice_changed(state, session.opened, &mut recover_by, Instant::now()) {
+                    if let Some(outcome) = session.ice(state, &mut recover_by, Instant::now()) {
                         return Ok(outcome);
                     }
                 }
@@ -1416,30 +1498,22 @@ async fn run_peer_attempt(
             Some(pkt) = outbound_rx.recv(), if session.opened => {
                 if !session.lets_out(&pkt) { continue; }
                 match pkt {
-                    OutboundPacket::Control(c) => {
-                        if let Ok(bytes) = serde_json::to_vec(&c) {
-                            ctrl_dc.send(&bytes.into()).await?;
-                        }
-                    }
-                    OutboundPacket::Pointer(p) => {
-                        if let Ok(bytes) = serde_json::to_vec(&p) {
-                            let _ = ptr_dc.send(&bytes.into()).await;
-                        }
-                    }
+                    _ if session.holds_back(&pkt) => {}
+                    OutboundPacket::Control(c) => input.control(c),
+                    OutboundPacket::Pointer(p) => input.pointer(p),
                 }
             }
-            Some(out_sig) = sig_out_rx.recv() => {
+            Some(out_sig) = sig_out_rx.recv(), if signaling => {
                 if ws.send(Message::Text(out_sig.into())).await.is_err() {
-                    return Ok(AttemptOutcome::Failed(NETWORK_LOST));
+                    if signal_ends_session(NETWORK_LOST, session.opened) {
+                        return Ok(AttemptOutcome::Failed(NETWORK_LOST));
+                    }
+                    signaling = false;
                 }
             }
             _ = stats_tick.tick(), if session.opened => {
-                if let Some(since) = session.waiting_video_since.as_mut() {
-                    if session.locked {
-                        *since = Instant::now();
-                    } else if since.elapsed() >= Duration::from_secs(15) {
-                        return Ok(AttemptOutcome::Failed("未能显示远程画面，请重新连接"));
-                    }
+                if session.picture_overdue(Instant::now()) {
+                    return Ok(AttemptOutcome::Failed("未能显示远程画面，请重新连接"));
                 }
                 let stats = pc.get_stats().await;
                 for report in stats.reports.values() {
@@ -1466,8 +1540,12 @@ async fn run_peer_attempt(
                     }
                 }
             }
-            inbound = ws.next() => match controller_signal(inbound) {
-                Err(reason) => return Ok(AttemptOutcome::Failed(reason)),
+            inbound = ws.next(), if signaling => match controller_signal(inbound) {
+                Err(reason) if signal_ends_session(reason, session.opened) => {
+                    return Ok(AttemptOutcome::Failed(reason));
+                }
+                // Stop reading a socket that is gone; other complaints are passing.
+                Err(reason) => signaling = reason != NETWORK_LOST,
                 Ok(Some(SignalMessage::Answer { sdp, .. })) => {
                     pc.set_remote_description(RTCSessionDescription::answer(sdp)?).await?;
                 }
@@ -1597,6 +1675,260 @@ mod tests {
             ice_changed(Failed, true, &mut deadline, now),
             Some(AttemptOutcome::Failed(NETWORK_LOST))
         );
+    }
+
+    #[test]
+    fn controller_waits_for_the_network_and_says_so() {
+        use RTCIceConnectionState::{Connected, Disconnected};
+        let stop = Notify::new();
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let slot = Arc::new(Mutex::new(String::new()));
+        let mut session = ControllerSession::new(&stop, tx, slot.clone(), Arc::default());
+        let phase = || {
+            let state: serde_json::Value = serde_json::from_str(&slot.lock().unwrap()).unwrap();
+            state["phase"].as_str().unwrap().to_owned()
+        };
+        let now = Instant::now();
+        let after = |seconds| now + Duration::from_secs(seconds);
+        let mut recover_by = None;
+        session.opened = true;
+        session.video_ready(false, now);
+
+        assert_eq!(session.ice(Disconnected, &mut recover_by, now), None);
+        assert_eq!(recover_by, Some(after(25)));
+        assert_eq!(phase(), "reconnecting");
+        let key = |action| {
+            OutboundPacket::Control(ControlMessage::KeyEvent {
+                key_code: 0,
+                modifiers: 0,
+                action,
+            })
+        };
+        let down = openuu_core::protocol::KeyAction::Down;
+        assert!(session.holds_back(&key(down)));
+        assert!(!session.holds_back(&key(openuu_core::protocol::KeyAction::Up)));
+        let pointer = PointerMessage::MouseMove { x: 0.5, y: 0.5 };
+        assert!(session.holds_back(&OutboundPacket::Pointer(pointer)));
+        let restore = ControlMessage::RestorePhysicalDisplay { display_id: None };
+        assert!(!session.holds_back(&OutboundPacket::Control(restore)));
+        // Neither telemetry nor the picture paints over it.
+        session.video_ready(true, now);
+        session.update_path(false, 40);
+        session.video_ready(false, now);
+        assert_eq!(phase(), "reconnecting");
+        // The wait for a picture does not run while there is no network.
+        assert!(!session.picture_overdue(after(20)));
+
+        assert_eq!(session.ice(Connected, &mut recover_by, after(21)), None);
+        assert_eq!(recover_by, None);
+        assert_eq!(phase(), "waiting_video");
+        assert!(!session.holds_back(&key(down)));
+        assert!(!session.picture_overdue(after(34)));
+        assert!(session.picture_overdue(after(35)));
+    }
+
+    #[test]
+    fn controller_keeps_an_open_session_without_the_signaling_service() {
+        for reason in [NETWORK_LOST, signal_error("host_offline"), AUTH_FAILED] {
+            assert!(signal_ends_session(reason, false), "{reason}");
+            assert!(!signal_ends_session(reason, true), "{reason}");
+        }
+        for code in ["connection_replaced", "device_revoked"] {
+            assert!(signal_ends_session(signal_error(code), true), "{code}");
+        }
+    }
+
+    /// The controller's media stack receiving from a sender set up like the host's.
+    struct Loopback {
+        host: RTCPeerConnection,
+        viewer: RTCPeerConnection,
+        track: Arc<webrtc::track::track_local::track_local_static_rtp::TrackLocalStaticRTP>,
+        /// Sequence numbers asked for again, as the sender hears them.
+        asked: mpsc::UnboundedReceiver<Vec<u16>>,
+        /// Sequence numbers that reach the controller.
+        received: mpsc::UnboundedReceiver<u16>,
+        ssrc: u32,
+    }
+
+    impl Loopback {
+        async fn open() -> Self {
+            use webrtc::api::interceptor_registry::register_default_interceptors;
+            use webrtc::rtcp::transport_feedbacks::transport_layer_nack::TransportLayerNack;
+            use webrtc::track::track_local::TrackLocal;
+            use webrtc::track::track_local::track_local_static_rtp::TrackLocalStaticRTP;
+
+            let feedback = |parameter: &str| RTCPFeedback {
+                typ: "nack".into(),
+                parameter: parameter.into(),
+            };
+            let h264 = RTCRtpCodecCapability {
+                mime_type: "video/H264".into(),
+                clock_rate: 90_000,
+                sdp_fmtp_line:
+                    "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e01f".into(),
+                rtcp_feedback: vec![feedback(""), feedback("pli")],
+                ..Default::default()
+            };
+            let mut engine = MediaEngine::default();
+            let codec = RTCRtpCodecParameters {
+                capability: h264.clone(),
+                payload_type: 102,
+                ..Default::default()
+            };
+            engine.register_codec(codec, RTPCodecType::Video).unwrap();
+            let registry = register_default_interceptors(Registry::new(), &mut engine).unwrap();
+            let host = APIBuilder::new()
+                .with_media_engine(engine)
+                .with_interceptor_registry(registry)
+                .build()
+                .new_peer_connection(RTCConfiguration::default())
+                .await
+                .unwrap();
+            let viewer = controller_api()
+                .unwrap()
+                .new_peer_connection(RTCConfiguration::default())
+                .await
+                .unwrap();
+            let receive_only = RTCRtpTransceiverInit {
+                direction: RTCRtpTransceiverDirection::Recvonly,
+                send_encodings: Vec::new(),
+            };
+            viewer
+                .add_transceiver_from_kind(RTPCodecType::Video, Some(receive_only))
+                .await
+                .unwrap();
+            let (track_tx, mut track_rx) = mpsc::unbounded_channel();
+            viewer.on_track(Box::new(move |remote, _, _| {
+                let _ = track_tx.send(remote);
+                Box::pin(async {})
+            }));
+            let track = Arc::new(TrackLocalStaticRTP::new(
+                h264,
+                "video".into(),
+                "test".into(),
+            ));
+            let sender = host
+                .add_track(Arc::clone(&track) as Arc<dyn TrackLocal + Send + Sync>)
+                .await
+                .unwrap();
+
+            let offer = viewer.create_offer(None).await.unwrap();
+            let mut gathered = viewer.gathering_complete_promise().await;
+            viewer.set_local_description(offer).await.unwrap();
+            gathered.recv().await;
+            host.set_remote_description(viewer.local_description().await.unwrap())
+                .await
+                .unwrap();
+            let answer = host.create_answer(None).await.unwrap();
+            let mut gathered = host.gathering_complete_promise().await;
+            host.set_local_description(answer).await.unwrap();
+            gathered.recv().await;
+            viewer
+                .set_remote_description(host.local_description().await.unwrap())
+                .await
+                .unwrap();
+
+            // Reading is what lets the sender's NACK responder see the requests.
+            let (asked_tx, asked) = mpsc::unbounded_channel();
+            tokio::spawn(async move {
+                while let Ok((packets, _)) = sender.read_rtcp().await {
+                    for packet in packets {
+                        if let Some(nack) = packet.as_any().downcast_ref::<TransportLayerNack>() {
+                            let pairs = nack.nacks.iter();
+                            let _ = asked_tx.send(pairs.flat_map(|p| p.packet_list()).collect());
+                        }
+                    }
+                }
+            });
+            let mut sequence_number = 0;
+            let remote = timeout(Duration::from_secs(15), async {
+                loop {
+                    write(&track, sequence_number).await;
+                    sequence_number += 1;
+                    tokio::select! {
+                        Some(remote) = track_rx.recv() => break remote,
+                        _ = tokio::time::sleep(Duration::from_millis(50)) => {}
+                    }
+                }
+            })
+            .await;
+            let Ok(remote) = remote else {
+                let (near, far) = (viewer.connection_state(), host.connection_state());
+                panic!("no video track: viewer {near}, host {far}");
+            };
+            let ssrc = remote.ssrc();
+            let (received_tx, received) = mpsc::unbounded_channel();
+            tokio::spawn(async move {
+                while let Ok((packet, _)) = remote.read_rtp().await {
+                    let _ = received_tx.send(packet.header.sequence_number);
+                }
+            });
+            Self {
+                host,
+                viewer,
+                track,
+                asked,
+                received,
+                ssrc,
+            }
+        }
+
+        async fn close(self) {
+            self.viewer.close().await.unwrap();
+            self.host.close().await.unwrap();
+        }
+    }
+
+    async fn write(
+        track: &webrtc::track::track_local::track_local_static_rtp::TrackLocalStaticRTP,
+        sequence_number: u16,
+    ) {
+        use webrtc::track::track_local::TrackLocalWriter as _;
+        let packet = webrtc::rtp::packet::Packet {
+            header: webrtc::rtp::header::Header {
+                version: 2,
+                sequence_number,
+                timestamp: 100,
+                marker: true,
+                ..Default::default()
+            },
+            payload: bytes::Bytes::from_static(&[0x65, 1, 2, 3]),
+        };
+        track.write_rtp(&packet).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn controller_asks_for_lost_packets_only_when_the_pipeline_says_so() {
+        let mut link = Loopback::open().await;
+        // A gap alone asks for nothing: the video pipeline decides what is still worth it.
+        write(&link.track, 100).await;
+        write(&link.track, 102).await;
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        assert!(link.asked.try_recv().is_err(), "the stack asked on its own");
+
+        crate::video_receiver::send_nack(&link.viewer, 1, link.ssrc, &[101])
+            .await
+            .unwrap();
+        let asked = timeout(Duration::from_secs(5), link.asked.recv()).await;
+        assert_eq!(asked.unwrap(), Some(vec![101]));
+        link.close().await;
+    }
+
+    #[tokio::test]
+    async fn controller_takes_a_repair_that_arrives_behind_many_packets() {
+        let mut link = Loopback::open().await;
+        for sequence_number in (100..200).filter(|&n| n != 101) {
+            write(&link.track, sequence_number).await;
+            // Leave the receiver room to take them off its socket.
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        write(&link.track, 101).await;
+        timeout(Duration::from_secs(5), async {
+            while link.received.recv().await != Some(101) {}
+        })
+        .await
+        .expect("the late packet was thrown away");
+        link.close().await;
     }
 
     #[test]

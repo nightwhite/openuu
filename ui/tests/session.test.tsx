@@ -96,6 +96,21 @@ test("a session shows what it waits for and takes no input before the first pict
   expect(buttons(sent)).toEqual(["left down", "left up"]);
 });
 
+test("a lost network is waited for, and the session goes on when it is back", async () => {
+  const { app, sent, phase, touch } = await connect("ios");
+  await phase("reconnecting");
+  await app.waitFor("网络中断，正在重连…");
+  expect(app.shows("等网络恢复。一直恢复不了会提示重新连接。")).toBe(true);
+  expect(app.shows("可以操作")).toBe(false);
+  await touch(tap(100, 100));
+  expect(buttons(sent)).toEqual([]);
+
+  await phase("connected");
+  await app.waitFor("可以操作");
+  await touch(tap(100, 100));
+  expect(buttons(sent)).toEqual(["left down", "left up"]);
+});
+
 test("a locked Mac can only be watched, and works again once it is unlocked", async () => {
   const { app, sent, touch } = await connect("ipad_os");
   await app.host.send("remoteControl", { type: "session_locked", locked: true });

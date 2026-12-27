@@ -62,7 +62,7 @@ export interface AppLaunchStatus {
 }
 
 export interface SessionStats {
-  phase: "idle" | "probing_direct" | "switching_relay" | "waiting_video" | "connected" | "locked" | "ended" | "failed";
+  phase: "idle" | "probing_direct" | "switching_relay" | "waiting_video" | "connected" | "reconnecting" | "locked" | "ended" | "failed";
   path: "direct" | "relay";
   rttMs: number;
   fps: number;

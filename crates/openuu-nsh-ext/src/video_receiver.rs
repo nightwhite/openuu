@@ -2,8 +2,9 @@
 
 use std::time::{Duration, Instant};
 
-use crate::jbuf::h264::ValidatedAccessUnit;
-use crate::jbuf::keygate::{GateAction, KeyframeGate};
+use crate::jbuf::h264::{ValidatedAccessUnit, is_keyframe_packet};
+use crate::jbuf::keygate::{DEFAULT_PLI_INTERVAL, GateAction, KeyframeGate};
+use crate::jbuf::nack::Nacks;
 use crate::jbuf::{FrameVerdict, JitterBuffer, JitterConfig, RtpIn};
 
 /// Send loss feedback through webrtc-rs 0.14's RTCP interceptor chain.
@@ -27,9 +28,28 @@ pub fn read_sender_reports(
     tokio::spawn(async move { while receiver.read_rtcp().await.is_ok() {} });
 }
 
+/// Ask the sender for these packets again (RTCP NACK).
+pub async fn send_nack(
+    pc: &webrtc::peer_connection::RTCPeerConnection,
+    sender_ssrc: u32,
+    media_ssrc: u32,
+    sequence_numbers: &[u16],
+) -> webrtc::error::Result<usize> {
+    use webrtc::rtcp::transport_feedbacks::transport_layer_nack::{
+        TransportLayerNack, nack_pairs_from_sequence_numbers,
+    };
+    let nack = TransportLayerNack {
+        sender_ssrc,
+        media_ssrc,
+        nacks: nack_pairs_from_sequence_numbers(sequence_numbers),
+    };
+    pc.write_rtcp(&[Box::new(nack)]).await
+}
+
 pub enum VideoEvent {
     Frame { timestamp: u32, annex_b: Vec<u8> },
     RequestKeyframe,
+    Nack(Vec<u16>),
 }
 
 /// Convert the 90 kHz RTP clock into a monotonic presentation timeline.
@@ -65,6 +85,11 @@ const IDLE_PLI_INTERVAL: Duration = Duration::from_secs(5);
 pub struct VideoReceiver {
     buffer: JitterBuffer,
     gate: KeyframeGate,
+    nacks: Nacks,
+    /// The reorder window on a short path; a long round trip widens it.
+    window: Duration,
+    /// Timestamp of the newest frame seen to carry part of a keyframe.
+    keyframe: Option<u32>,
     needs_parameters: bool,
     last_activity: Option<Instant>,
     annex_b_scratch: Vec<u8>,
@@ -73,12 +98,21 @@ pub struct VideoReceiver {
 impl VideoReceiver {
     pub fn new(config: JitterConfig) -> Self {
         Self {
+            window: config.frame_timeout,
             buffer: JitterBuffer::new(config),
             gate: KeyframeGate::default(),
+            nacks: Nacks::default(),
+            keyframe: None,
             needs_parameters: false,
             last_activity: None,
             annex_b_scratch: Vec::new(),
         }
+    }
+
+    /// A renderer that has shown nothing has no SPS/PPS yet. The keyframe a session starts with
+    /// brings them, so unlike [`Self::decoder_lost`] this asks for nothing.
+    pub fn await_parameters(&mut self) {
+        self.needs_parameters = true;
     }
 
     /// A new or reset renderer has no cached SPS/PPS. Treat a frame missed by
@@ -102,12 +136,47 @@ impl VideoReceiver {
     }
 
     pub fn push(&mut self, packet: RtpIn, now: Instant) -> Vec<VideoEvent> {
+        // The repair of a frame already dropped still tells how long the path is.
+        if self.nacks.answered(packet.sequence_number, now) {
+            self.follow_round_trip();
+        }
+        let timestamp = packet.timestamp;
+        let part_of_keyframe = is_keyframe_packet(&packet.payload);
         let progress = self.buffer.last_progress();
         let verdicts = self.buffer.push(packet, now);
         if self.buffer.last_progress() != progress || !verdicts.is_empty() {
             self.observe_activity(now);
         }
-        self.handle(verdicts, now)
+        if part_of_keyframe && self.buffer.holds(timestamp) {
+            self.keyframe = Some(timestamp);
+        }
+        let mut events = self.handle(verdicts, now);
+        self.ask_again(&mut events, now);
+        events
+    }
+
+    fn follow_round_trip(&mut self) {
+        let Some(rtt) = self.nacks.round_trip() else {
+            return;
+        };
+        let window = self.window.max(rtt * 3 / 2 + Duration::from_millis(50));
+        self.buffer.set_frame_timeout(window);
+        self.gate.set_interval(DEFAULT_PLI_INTERVAL.max(rtt * 2));
+    }
+
+    /// A decoder that waits for a keyframe can use nothing else, so only one is worth repairing.
+    fn repairs(&self) -> bool {
+        self.gate.is_synced() || self.gate.is_keyframe_arriving()
+    }
+
+    fn ask_again(&mut self, events: &mut Vec<VideoEvent>, now: Instant) {
+        if !self.repairs() {
+            return;
+        }
+        let due = self.nacks.due(self.buffer.missing(), now);
+        if !due.is_empty() {
+            events.push(VideoEvent::Nack(due));
+        }
     }
 
     pub fn poll(&mut self, now: Instant) -> Vec<VideoEvent> {
@@ -116,6 +185,7 @@ impl VideoReceiver {
             self.observe_activity(now);
         }
         let mut events = self.handle(verdicts, now);
+        self.ask_again(&mut events, now);
         if self.gate.poll(now) {
             events.push(VideoEvent::RequestKeyframe);
         } else if self.idle_deadline().is_some_and(|deadline| now >= deadline) {
@@ -142,6 +212,9 @@ impl VideoReceiver {
             self.buffer.next_deadline(),
             self.gate.next_deadline(now),
             self.idle_deadline(),
+            self.repairs()
+                .then(|| self.nacks.next_deadline(self.buffer.missing()))
+                .flatten(),
         ]
         .into_iter()
         .flatten()
@@ -149,6 +222,8 @@ impl VideoReceiver {
     }
 
     fn handle(&mut self, verdicts: Vec<FrameVerdict>, now: Instant) -> Vec<VideoEvent> {
+        let arriving = self.keyframe.is_some_and(|ts| self.buffer.holds(ts));
+        self.gate.set_keyframe_arriving(arriving);
         let mut events = Vec::new();
         for verdict in verdicts {
             match verdict {
@@ -228,7 +303,7 @@ mod tests {
             .into_iter()
             .find_map(|event| match event {
                 VideoEvent::Frame { annex_b, .. } => Some(annex_b),
-                VideoEvent::RequestKeyframe => None,
+                VideoEvent::RequestKeyframe | VideoEvent::Nack(_) => None,
             })
             .expect("expected a decoded frame")
     }

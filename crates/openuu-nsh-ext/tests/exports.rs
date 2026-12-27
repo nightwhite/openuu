@@ -12,7 +12,7 @@ use openuu_hostd::{
 };
 use openuu_nsh_ext::{HostControl, OpenuuAuth, OpenuuSession, VirtualScreenPresets};
 use openuu_server::{AppState, SignalConfig, build_router};
-use tokio::sync::broadcast;
+use tokio::sync::{Notify, broadcast};
 
 #[test]
 fn declarations_include_openuu_exports_and_exclude_video_buffers() {
@@ -282,6 +282,27 @@ impl SystemBridge for LoopbackBridge {
     }
 }
 
+/// A way to the service of the controller's own, which `notify_waiters` cuts.
+async fn cuttable_link(service: std::net::SocketAddr) -> (std::net::SocketAddr, Arc<Notify>) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let cut = Arc::new(Notify::new());
+    let on_cut = Arc::clone(&cut);
+    tokio::spawn(async move {
+        while let Ok((mut client, _)) = listener.accept().await {
+            let mut server = tokio::net::TcpStream::connect(service).await.unwrap();
+            let cut = Arc::clone(&on_cut);
+            tokio::spawn(async move {
+                tokio::select! {
+                    _ = tokio::io::copy_bidirectional(&mut client, &mut server) => {}
+                    _ = cut.notified() => {}
+                }
+            });
+        }
+    });
+    (address, cut)
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
 async fn mac_controller_pairs_authenticates_and_connects_over_webrtc() {
     let dir = std::env::temp_dir().join(format!("openuu-nsh-e2e-{}", std::process::id()));
@@ -361,11 +382,12 @@ async fn mac_controller_pairs_authenticates_and_connects_over_webrtc() {
     .unwrap();
     assert!(pair_json.contains("fingerprint"), "{pair_json}");
 
+    let (link, cut_link) = cuttable_link(addr).await;
     let mut session = OpenuuSession::new("mac-local".into());
     session
         .configure(
             serde_json::json!({
-                "signal_url": ws_url,
+                "signal_url": format!("ws://{link}/ws"),
                 "host_pubkey_b64": host_pub_b64,
                 "device_id": "mac-ctrl-1",
                 "data_dir": dir.to_string_lossy(),
@@ -411,6 +433,13 @@ async fn mac_controller_pairs_authenticates_and_connects_over_webrtc() {
     let launch = wait_for_app_event(&session, "app_launch_result").await;
     assert_eq!(launch["request_id"], 42);
     assert_eq!(launch["pid"], 900);
+
+    // The picture and input do not run through the service: losing it must not end the session.
+    // Everything below happens without it.
+    cut_link.notify_waiters();
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    let st = session.state_json();
+    assert!(st.contains("\"connected\""), "{st}");
 
     // Sound that arrives first must not keep the picture from being received. The controller asks
     // for a keyframe as soon as it reads a picture it cannot decode.
@@ -497,6 +526,55 @@ async fn mac_controller_pairs_authenticates_and_connects_over_webrtc() {
         InjectedAction::Key { key_code: 0, down: false, .. },
         InjectedAction::UnicodeText(text),
     ] if text == "你好"));
+
+    // Only the newest mouse move waits, so a burst is not replayed on the Mac move by move.
+    let moves = || {
+        let actions = bridge.actions.lock().unwrap();
+        let moved = actions.iter().filter_map(|action| match action {
+            InjectedAction::Move { x, .. } => Some(*x),
+            _ => None,
+        });
+        moved.collect::<Vec<_>>()
+    };
+    let before = moves().len();
+    for step in 1..=200 {
+        let x = f64::from(step) / 400.0;
+        publish(&stream, ViewInputEvent::PointerMove { x, y: 0.5 });
+    }
+    tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        while moves().last() != Some(&960.0) {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the newest mouse position never arrived");
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    let burst = moves().len() - before;
+    assert!(
+        burst <= 20,
+        "{burst} of 200 moves made in one go reached the Mac"
+    );
+
+    // Far more moves than may be unacknowledged at once (about 50): each acknowledgement makes
+    // room again.
+    let before = moves().len();
+    for step in 1..=200 {
+        let x = 0.5 - f64::from(step) / 800.0;
+        publish(&stream, ViewInputEvent::PointerMove { x, y: 0.5 });
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        while moves().last() != Some(&480.0) {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the pointer stopped following");
+    let followed = moves().len() - before;
+    assert!(
+        followed > 100,
+        "only {followed} of 200 steady moves arrived"
+    );
 
     // macOS can take a second to answer the permission check that repeats during a session. Clicks
     // must not wait for it.

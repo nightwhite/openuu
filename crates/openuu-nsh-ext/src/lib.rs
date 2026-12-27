@@ -1,6 +1,7 @@
 pub mod account_client;
 mod client;
 mod host_ipc;
+mod input_writer;
 pub mod jbuf;
 #[cfg(target_os = "macos")]
 pub mod mac_ffi;
