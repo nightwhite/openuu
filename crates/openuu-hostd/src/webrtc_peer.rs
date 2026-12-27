@@ -1230,8 +1230,10 @@ pub async fn run_signaling_loop(
                 // Respect a system stop even when the data channel is healthy.
                 // Require a fresh connection instead of silently restarting capture.
                 if matches!(lock_state, Err(DaemonError::CaptureStopped)) {
-                    // Nobody stopped a replaced bridge: with no reason, the controller comes back.
-                    if !bridge.capture_lost() {
+                    // Nobody stopped a replaced bridge, or a capture that never started: with no
+                    // reason, the controller comes back.
+                    let ran = daemon.lock().unwrap().capturing_desktop;
+                    if ran && !bridge.capture_lost() {
                         daemon.lock().unwrap().remember_sharing_stopped();
                         if let Some(alive) = active_peer_alive.take() {
                             alive.store(false, Ordering::SeqCst);
