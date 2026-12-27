@@ -835,8 +835,12 @@ async fn trusted_devices_exchange_ciphertext_only_while_both_allow_it() {
     assert!(network_peers(&mut to_a).await.is_empty());
     assert!(network_peers(&mut to_b).await.is_empty());
     to_b.send(a.frame(b"late")).await.unwrap();
+    // The service takes what one device sends in order, so this answer shows that the frame was
+    // taken while A did not allow B. Nothing orders two connections against each other.
+    b.allow(&mut to_b, &[&a]).await;
+    assert!(network_peers(&mut to_b).await.is_empty());
     a.allow(&mut to_a, &[&b]).await;
-    // The late frame would have arrived before this list.
+    // Had the frame gone through, it would have arrived before this list.
     assert_eq!(network_peers(&mut to_a).await, ["Mac 2"]);
     assert_eq!(network_peers(&mut to_b).await, ["Mac 1"]);
 
