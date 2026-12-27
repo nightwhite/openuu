@@ -50,6 +50,48 @@ import Testing
 }
 
 @MainActor
+@Test func thePictureTakesTheKeyboardBackFromASearchField() async throws {
+    _ = NSApplication.shared
+    let window = TestViewerWindow(contentRect: NSRect(x: 0, y: 0, width: 640, height: 400),
+                                  styleMask: [.titled], backing: .buffered, defer: false)
+    window.isReleasedWhenClosed = false
+    let handle = try #require(openuu_mac_video_view_create())
+    let address = try #require(openuu_mac_video_view_get_nsview(handle))
+    let view = Unmanaged<NativeH264DisplayView>.fromOpaque(address).takeUnretainedValue()
+    defer {
+        view.disableInputCapture()
+        window.close()
+        openuu_mac_video_view_destroy(handle)
+    }
+    func settle() async {
+        await withCheckedContinuation { continuation in DispatchQueue.main.async { continuation.resume() } }
+    }
+    window.contentView?.addSubview(view)
+    openuu_mac_video_view_set_input_handler(handle, { _, _, _, _, _, _, _, _, _, _, _ in },
+                                            { _, _, _ in }, nil)
+    await settle()
+    // The window list's search field, as typed into.
+    let search = NSTextField(frame: NSRect(x: 0, y: 0, width: 200, height: 24))
+    window.contentView?.addSubview(search)
+    window.makeFirstResponder(search)
+    #expect(window.firstResponder is NSTextView)
+    openuu_mac_video_view_take_keyboard(handle)
+    await settle()
+    #expect(window.firstResponder === view)
+    search.removeFromSuperview()
+    #expect(window.firstResponder === view)
+
+    // A view that takes no input leaves the keyboard where it is.
+    openuu_mac_video_view_set_input_handler(handle, nil, nil, nil)
+    await settle()
+    window.contentView?.addSubview(search)
+    window.makeFirstResponder(search)
+    openuu_mac_video_view_take_keyboard(handle)
+    await settle()
+    #expect(window.firstResponder is NSTextView)
+}
+
+@MainActor
 @Test func desktopViewerBindsInputBeforeOrAfterJoiningItsWindow() async throws {
     _ = NSApplication.shared
     #expect(Bundle.main.object(forInfoDictionaryKey: "OpenuuRemoteApp") == nil)

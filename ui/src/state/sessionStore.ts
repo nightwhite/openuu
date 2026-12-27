@@ -835,7 +835,6 @@ function openWindow(windowId: number, automatic: boolean): void {
 
 function abortActiveControlWork(): void {
   // Keep the retry prompt clear of the previous device's controls.
-  shortcutPassthrough.set(false);
   imeOpen.set(false);
   dragLocked.set(false);
   if (retryTarget) drawerOpen.set(false);
@@ -943,10 +942,12 @@ export function retryControlSession(): void {
   const target = retryTarget;
   if (!target || !["failed", "ended"].includes(sessionStats().phase)) return;
   const sound = audioEnabled();
+  const shortcuts = shortcutPassthrough();
   // A new stream ID resets the decoder even when the viewer stays mounted.
   startControlSession(target, true);
-  // Trying again is the same visit: a muted Mac stays muted.
+  // Trying again is the same visit: a muted Mac stays muted, and the shortcuts go where they went.
   audioEnabled.set(sound);
+  shortcutPassthrough.set(shortcuts);
 }
 
 export function startControlSession(hostItem: HostItem, retryable = false): void {
