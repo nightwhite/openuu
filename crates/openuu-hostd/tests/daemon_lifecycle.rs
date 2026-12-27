@@ -612,6 +612,7 @@ fn authenticated_takeover_keeps_virtual_display_and_clears_old_input() {
             y: 0.5,
             button: MouseButtonKind::Left,
             action: KeyAction::Down,
+            clicks: None,
         })
         .unwrap();
 
@@ -1058,6 +1059,7 @@ fn window_capture_routes_input_only_to_the_selected_window() {
             y: 0.5,
             button: MouseButtonKind::Left,
             action: KeyAction::Down,
+            clicks: None,
         })
         .unwrap();
     assert!(bridge.calls.lock().unwrap().iter().any(|call| {
@@ -1142,6 +1144,7 @@ fn failed_virtual_display_reshape_blocks_input_until_bounds_are_restored() {
                     y: 0.5,
                     button: MouseButtonKind::Left,
                     action: KeyAction::Down,
+                    clicks: None,
                 })
                 .is_err()
         );
@@ -1700,6 +1703,7 @@ fn lock_screen_and_grace_expiry_release_input_and_restore_layout() {
             y: 0.5,
             button: MouseButtonKind::Left,
             action: KeyAction::Down,
+            clicks: None,
         })
         .unwrap();
 

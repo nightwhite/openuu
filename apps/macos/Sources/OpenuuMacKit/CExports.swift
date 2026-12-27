@@ -289,9 +289,10 @@ public func openuu_mac_video_view_destroy(_ ptr: UnsafeMutableRawPointer?) {
 
 /// Callback for one pointer/button/wheel/key event captured by a native video
 /// view. The kind selects which of the scalar fields carry meaning:
-/// 1 = move, 2 = button, 3 = wheel, 4 = key.
+/// 1 = move, 2 = button, 3 = wheel, 4 = key. The scalar after the modifiers is a
+/// button's click count, 0 when it has none.
 public typealias OpenuuVideoInputCallback = @convention(c) (
-    UInt32, Double, Double, Double, Double, UInt32, UInt32, UInt32, UInt16, UInt64,
+    UInt32, Double, Double, Double, Double, UInt32, UInt32, UInt32, UInt16, UInt64, UInt32,
     UnsafeMutableRawPointer?
 ) -> Void
 
@@ -324,13 +325,14 @@ public func openuu_mac_video_view_set_input_handler(
             box.view.onInput = { event in
                 switch event {
                 case .pointerMove(let x, let y):
-                    input(1, x, y, 0, 0, 0, 0, 0, 0, 0, userPointer)
-                case .button(let x, let y, let button, let down):
-                    input(2, x, y, 0, 0, button.rawValue, down ? 1 : 0, 0, 0, 0, userPointer)
+                    input(1, x, y, 0, 0, 0, 0, 0, 0, 0, 0, userPointer)
+                case .button(let x, let y, let button, let down, let clicks):
+                    input(2, x, y, 0, 0, button.rawValue, down ? 1 : 0, 0, 0, 0,
+                          UInt32(clamping: clicks ?? 0), userPointer)
                 case .wheel(let dx, let dy, let precise):
-                    input(3, 0, 0, dx, dy, 0, 0, precise ? 1 : 0, 0, 0, userPointer)
+                    input(3, 0, 0, dx, dy, 0, 0, precise ? 1 : 0, 0, 0, 0, userPointer)
                 case .key(let keyCode, let modifiers, let down):
-                    input(4, 0, 0, 0, 0, 0, down ? 1 : 0, 0, keyCode, modifiers, userPointer)
+                    input(4, 0, 0, 0, 0, 0, down ? 1 : 0, 0, keyCode, modifiers, 0, userPointer)
                 }
             }
             box.view.onText = { value in

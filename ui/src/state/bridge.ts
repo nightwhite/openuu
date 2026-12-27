@@ -576,7 +576,10 @@ export const openuuBridge = {
             .catch(() => {});
         },
         sendTextCommit(text: string) {
-          void host.call("openuu.sendControl", { type: "text_commit", text }).catch(() => {});
+          // The host takes at most 512 UTF-8 bytes per commit; 128 characters never exceed that.
+          for (const piece of text.match(/[^]{1,128}/gu) ?? []) {
+            void host.call("openuu.sendControl", { type: "text_commit", text: piece }).catch(() => {});
+          }
         },
         async sendClipboard(text: string) {
           try {

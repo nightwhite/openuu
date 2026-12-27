@@ -1693,6 +1693,7 @@ mod tests {
                 y: 0.5,
                 button: MouseButtonKind::Left,
                 action,
+                clicks: None,
             })
         };
         let now = Instant::now();

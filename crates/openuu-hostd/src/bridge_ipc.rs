@@ -266,6 +266,7 @@ fn window_action_request(pid: i32, window_id: u32, action: &InjectedAction) -> V
             y,
             button,
             pressed,
+            ..
         } => json!({
             "type": "button", "x": normalized(*x), "y": normalized(*y),
             "button": match button {
@@ -518,6 +519,7 @@ impl SystemBridge for SubprocessSystemBridge {
                 y,
                 button,
                 pressed,
+                clicks,
             } => {
                 let b = match button {
                     MouseButtonKind::Left => "left",
@@ -530,6 +532,7 @@ impl SystemBridge for SubprocessSystemBridge {
                     "y": y,
                     "button": b,
                     "down": pressed,
+                    "clicks": clicks,
                 }))
             }
             InjectedAction::Wheel { dx, dy, precise } => self.send_fire_and_forget(json!({
@@ -740,6 +743,7 @@ mod tests {
                 y: WINDOW_INPUT_EXTENT / 4.0,
                 button: MouseButtonKind::Left,
                 pressed: true,
+                clicks: Some(2),
             },
             InjectedAction::Wheel {
                 dx: 0.0,
@@ -846,6 +850,42 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn a_desktop_click_reaches_the_bridge_with_its_count() {
+        let fixture = FakeBridgeFixture::start(|dir| {
+            format!(
+                "#!/bin/sh\nwhile IFS= read -r line; do\n  printf '%s\\n' \"$line\" >> '{}'\ndone\n",
+                dir.join("stdin.log").display()
+            )
+        });
+        fixture
+            .bridge
+            .as_ref()
+            .unwrap()
+            .inject_action(&InjectedAction::Button {
+                x: 12.0,
+                y: 34.0,
+                button: MouseButtonKind::Left,
+                pressed: true,
+                clicks: Some(2),
+            })
+            .unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(1);
+        let line = loop {
+            if let Ok(recorded) = std::fs::read_to_string(fixture.dir.join("stdin.log"))
+                && recorded.ends_with('\n')
+            {
+                break recorded;
+            }
+            assert!(std::time::Instant::now() < deadline, "no line arrived");
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        let line: Value = serde_json::from_str(line.trim()).unwrap();
+        assert_eq!(line["op"], "inject_button");
+        assert_eq!(line["clicks"], 2);
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn newly_granted_screen_recording_restarts_the_bridge_once() {
         let fixture = FakeBridgeFixture::start(|dir| {
             format!(
@@ -887,6 +927,7 @@ mod tests {
             y: WINDOW_INPUT_EXTENT - 1.0,
             button: MouseButtonKind::Right,
             pressed: true,
+            clicks: None,
         };
         assert_eq!(
             window_action_request(91, 42, &button),

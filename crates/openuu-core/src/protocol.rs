@@ -305,6 +305,9 @@ pub enum ControlMessage {
         y: f64,
         button: MouseButtonKind,
         action: KeyAction,
+        /// The controller's click count, so a double click does not depend on when the two arrive.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        clicks: Option<u8>,
     },
     KeyEvent {
         key_code: u16,
@@ -360,6 +363,18 @@ pub enum ProtocolError {
 
 fn is_valid_unit_coord(v: f64) -> bool {
     v.is_finite() && (0.0..=1.0).contains(&v)
+}
+
+/// Cuts `text` between characters into pieces that each fit one `text_commit`.
+pub fn text_commit_chunks(mut text: &str) -> impl Iterator<Item = &str> {
+    std::iter::from_fn(move || {
+        if text.is_empty() {
+            return None;
+        }
+        let (piece, rest) = text.split_at(text.floor_char_boundary(MAX_TEXT_COMMIT_BYTES));
+        text = rest;
+        Some(piece)
+    })
 }
 
 pub fn is_valid_app_id(app_id: &str) -> bool {
@@ -653,6 +668,50 @@ mod tests {
         })
         .unwrap();
         assert!(!success.contains("error"));
+    }
+
+    #[test]
+    fn a_long_commit_splits_between_characters_into_pieces_the_host_accepts() {
+        // 600 Chinese characters are 1,800 bytes; the emoji sits across the 512-byte mark.
+        for text in ["字".repeat(600), "a".repeat(510) + "👋" + &"好".repeat(400)] {
+            let pieces: Vec<&str> = text_commit_chunks(&text).collect();
+            assert_eq!(pieces.concat(), text);
+            for piece in &pieces {
+                let frame = serde_json::to_vec(&ControlMessage::TextCommit {
+                    text: (*piece).into(),
+                })
+                .unwrap();
+                ControlMessage::decode_checked(&frame).unwrap();
+            }
+        }
+        let lengths: Vec<usize> = text_commit_chunks(&"字".repeat(600))
+            .map(|piece| piece.chars().count())
+            .collect();
+        assert_eq!(lengths, [170, 170, 170, 90]);
+        assert_eq!(text_commit_chunks("").count(), 0);
+    }
+
+    #[test]
+    fn a_mouse_button_carries_an_optional_click_count() {
+        let older = br#"{"type":"mouse_button","x":0.5,"y":0.5,"button":"left","action":"down"}"#;
+        let decoded = ControlMessage::decode_checked(older).unwrap();
+        assert!(matches!(
+            decoded,
+            ControlMessage::MouseButton { clicks: None, .. }
+        ));
+        // Without a count nothing changes on the wire, and a host that predates it ignores it.
+        assert_eq!(
+            serde_json::to_string(&decoded).unwrap().as_bytes(),
+            older.as_slice()
+        );
+        let counted = br#"{"type":"mouse_button","x":0.5,"y":0.5,"button":"left","action":"down","clicks":2,"later":1}"#;
+        assert!(matches!(
+            ControlMessage::decode_checked(counted).unwrap(),
+            ControlMessage::MouseButton {
+                clicks: Some(2),
+                ..
+            }
+        ));
     }
 
     #[test]

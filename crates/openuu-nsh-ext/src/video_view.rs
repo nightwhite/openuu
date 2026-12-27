@@ -40,6 +40,7 @@ extern "C" fn on_native_input(
     precise: u32,
     key_code: u16,
     modifiers: u64,
+    clicks: u32,
     user_data: *mut c_void,
 ) {
     let Some(stream_id) = view_input::stream_for_handle(user_data as usize) else {
@@ -47,16 +48,7 @@ extern "C" fn on_native_input(
     };
     let event = match kind {
         KIND_POINTER_MOVE => ViewInputEvent::PointerMove { x, y },
-        KIND_BUTTON => ViewInputEvent::Button {
-            x,
-            y,
-            button: if button == 1 {
-                "right".into()
-            } else {
-                "left".into()
-            },
-            down: down != 0,
-        },
+        KIND_BUTTON => ViewInputEvent::native_button(x, y, button, down, clicks),
         KIND_WHEEL => ViewInputEvent::Wheel {
             dx,
             dy,

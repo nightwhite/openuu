@@ -108,8 +108,8 @@ fn auth_and_session_validation_enforce_wallet_and_text_limits() {
 
     let session = OpenuuSession::new("mac-studio".into());
     assert!(session.send_text_commit("你好".into()).is_ok());
-    let too_long = "字".repeat(171); // 513 bytes > 512
-    assert!(session.send_text_commit(too_long).is_err());
+    // More than one message holds is split, never refused: the field was already cleared.
+    assert!(session.send_text_commit("字".repeat(171)).is_ok());
     assert!(
         session
             .send_app_control(
@@ -447,6 +447,7 @@ async fn mac_controller_pairs_authenticates_and_connects_over_webrtc() {
                 y: 0.5,
                 button: "left".into(),
                 down,
+                clicks: Some(2),
             },
         );
     }
@@ -490,8 +491,8 @@ async fn mac_controller_pairs_authenticates_and_connects_over_webrtc() {
         .unwrap();
     actions.remove(pointer);
     assert!(matches!(actions.as_slice(), [
-        InjectedAction::Button { x: 480.0, y: 540.0, pressed: true, .. },
-        InjectedAction::Button { pressed: false, .. },
+        InjectedAction::Button { x: 480.0, y: 540.0, pressed: true, clicks: Some(2), .. },
+        InjectedAction::Button { pressed: false, clicks: Some(2), .. },
         InjectedAction::Key { key_code: 0, down: true, .. },
         InjectedAction::Key { key_code: 0, down: false, .. },
         InjectedAction::UnicodeText(text),
@@ -512,6 +513,7 @@ async fn mac_controller_pairs_authenticates_and_connects_over_webrtc() {
                 y: 0.5,
                 button: "left".into(),
                 down: click % 2 == 0,
+                clicks: None,
             },
         );
         while bridge.actions.lock().unwrap().len() == before {
@@ -526,6 +528,34 @@ async fn mac_controller_pairs_authenticates_and_connects_over_webrtc() {
         slowest.as_millis() < 500,
         "a click waited {slowest:?} for a permission check"
     );
+
+    // A long commit, from the native view or from a text field, arrives whole in pieces the host accepts.
+    for from_view in [true, false] {
+        let long = "长文本👋".repeat(100); // 1,600 bytes
+        let before = bridge.actions.lock().unwrap().len();
+        if from_view {
+            publish(&stream, ViewInputEvent::Text { text: long.clone() });
+        } else {
+            session.send_text_commit(long.clone()).unwrap();
+        }
+        let typed = || {
+            bridge.actions.lock().unwrap()[before..]
+                .iter()
+                .filter_map(|action| match action {
+                    InjectedAction::UnicodeText(piece) => Some(piece.as_str()),
+                    _ => None,
+                })
+                .collect::<String>()
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            while typed().len() < long.len() {
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("a long commit never arrived whole");
+        assert_eq!(typed(), long);
+    }
 
     // A second session with the same Mac, this one waiting for a picture that never comes: its
     // viewer is aimed at a Mac, and no native view draws here. The release of a key must still go

@@ -22,6 +22,19 @@ public final class NativeH264DisplayView: NSView {
     private var heldKeys = Set<UInt16>()
     private var heldButtons = Set<RemoteViewButton>()
 
+    let composition = CompositionLabel(labelWithString: "")
+    var markedText = ""
+    var markedSelection = NSRange()
+    var discardingMarkedText = false
+    /// What the input method inserts while it handles a key.
+    var insertedByKey: String?
+    /// Set when the input method hands a key back, as a Korean one does after committing on Return.
+    private var passedOn = false
+    /// Stands in for this Mac's input method in tests.
+    var inputMethod: ((NSEvent) -> Bool)?
+    /// The last click inside the picture. Composed text is drawn there.
+    private var lastClick: CGPoint?
+
     private var acceptsInput: Bool {
         capturesInput && window?.isKeyWindow == true && window?.attachedSheet == nil
             && !isHiddenOrHasHiddenAncestor
@@ -37,7 +50,14 @@ public final class NativeH264DisplayView: NSView {
         wantsLayer = true
         layer?.backgroundColor = CGColor(red: 0.071, green: 0.082, blue: 0.122, alpha: 1.0)
         displayLayer.videoGravity = .resizeAspect
+        displayLayer.zPosition = -1 // Below the composed text.
         layer?.addSublayer(displayLayer)
+        composition.drawsBackground = true
+        composition.backgroundColor = .textBackgroundColor
+        composition.isHidden = true
+        addSubview(composition)
+        // Holding a letter repeats it on the other Mac instead of offering accents here.
+        UserDefaults.standard.register(defaults: ["ApplePressAndHoldEnabled": false])
     }
 
     @available(*, unavailable)
@@ -103,12 +123,14 @@ public final class NativeH264DisplayView: NSView {
     }
 
     private func releaseHeldInput() {
-        for code in heldKeys { onInput?(.key(keyCode: code, modifiers: 0, down: false)) }
+        discardMarkedText()
         if let point = lastPointer {
             for button in heldButtons {
-                onInput?(.button(x: point.x, y: point.y, button: button, down: false))
+                onInput?(.button(x: point.x, y: point.y, button: button, down: false, clicks: nil))
             }
         }
+        // Modifiers come up after the buttons, so a modifier-drag ends as what it was.
+        for code in heldKeys { onInput?(.key(keyCode: code, modifiers: 0, down: false)) }
         heldKeys.removeAll()
         heldButtons.removeAll()
         lastPointer = nil
@@ -117,11 +139,23 @@ public final class NativeH264DisplayView: NSView {
     public override func layout() {
         super.layout()
         displayLayer.frame = bounds
+        composition.frame = compositionFrame
+    }
+
+    /// Composed text sits at the last click, or at the bottom of the picture before there was one.
+    var compositionFrame: NSRect {
+        let picture = renderedVideoRect
+        let anchor = lastClick.map {
+            CGPoint(x: picture.minX + $0.x * picture.width, y: picture.maxY - $0.y * picture.height)
+        } ?? CGPoint(x: picture.midX, y: picture.minY + 24)
+        let size = composition.intrinsicContentSize
+        return NSRect(x: max(bounds.minX, min(anchor.x, bounds.maxX - size.width)),
+                      y: max(bounds.minY, anchor.y - size.height / 2), width: size.width, height: size.height)
     }
 
     /// Size of the video currently displayed, used to map a click onto the
     /// rendered picture rather than onto the letterboxed view.
-    private var videoSize: CGSize = .zero
+    var videoSize: CGSize = .zero
 
     /// The rectangle the video occupies inside the view.
     ///
@@ -136,10 +170,12 @@ public final class NativeH264DisplayView: NSView {
     // picture or use its dimensions to target the new desktop.
     func resetVideo() {
         releaseHeldInput()
+        lastClick = nil
         videoSize = .zero
         displayLayer.removeFromSuperlayer()
         displayLayer = AVSampleBufferDisplayLayer()
         displayLayer.videoGravity = .resizeAspect
+        displayLayer.zPosition = -1
         displayLayer.frame = bounds
         layer?.addSublayer(displayLayer)
     }
@@ -185,14 +221,19 @@ public final class NativeH264DisplayView: NSView {
         return RemoteVideoLayout.normalizedPoint(point, in: renderedVideoRect)
     }
 
+    /// The same, held at the picture's edge for what began inside it.
+    private func clampedVideoPoint(_ event: NSEvent) -> CGPoint? {
+        let point = convert(event.locationInWindow, from: nil)
+        return RemoteVideoLayout.clampedPoint(point, in: renderedVideoRect)
+    }
+
     private func report(_ event: RemoteViewInput) {
         guard acceptsInput else { return }
         switch event {
         case .pointerMove(let x, let y):
             lastPointer = CGPoint(x: x, y: y)
-        case .button(let x, let y, let button, let down):
+        case .button(let x, let y, let button, let down, _):
             if down {
-                guard window?.makeFirstResponder(self) == true else { return }
                 heldButtons.insert(button)
             } else if heldButtons.remove(button) == nil { return }
             lastPointer = CGPoint(x: x, y: y)
@@ -206,19 +247,42 @@ public final class NativeH264DisplayView: NSView {
         onInput?(event)
     }
 
-    /// The last pointer position that was inside the picture.
-    ///
-    /// A button released outside the picture (on a letterbox bar, or outside
-    /// the window) still has to reach the host: dropping the release would
-    /// leave the remote button held down.
-    private func releasePoint(_ event: NSEvent) -> CGPoint? {
-        if let point = normalizedVideoPoint(event) { return point }
-        return lastPointer
+    private func buttonDown(_ button: RemoteViewButton, _ event: NSEvent) {
+        guard let point = normalizedVideoPoint(event), acceptsInput,
+              window?.makeFirstResponder(self) == true else { return }
+        commitMarkedText()
+        syncModifiers(event.modifierFlags)
+        lastClick = point
+        report(.button(x: point.x, y: point.y, button: button, down: true, clicks: event.clickCount))
     }
 
-    public override func mouseDown(with event: NSEvent) {
-        guard let point = normalizedVideoPoint(event) else { return }
-        report(.button(x: point.x, y: point.y, button: .left, down: true))
+    private func drag(_ event: NSEvent) {
+        guard let point = heldButtons.isEmpty ? normalizedVideoPoint(event) : clampedVideoPoint(event) else { return }
+        report(.pointerMove(x: point.x, y: point.y))
+    }
+
+    /// A release outside the picture (or the window) still has to reach the host:
+    /// dropping it would leave the remote button held down.
+    private func buttonUp(_ button: RemoteViewButton, _ event: NSEvent) {
+        guard let point = clampedVideoPoint(event) ?? lastPointer else { return }
+        report(.button(x: point.x, y: point.y, button: button, down: false, clicks: event.clickCount))
+    }
+
+    public override func mouseDown(with event: NSEvent) { buttonDown(.left, event) }
+    public override func mouseDragged(with event: NSEvent) { drag(event) }
+    public override func mouseUp(with event: NSEvent) { buttonUp(.left, event) }
+    public override func rightMouseDown(with event: NSEvent) { buttonDown(.right, event) }
+    public override func rightMouseDragged(with event: NSEvent) { drag(event) }
+    public override func rightMouseUp(with event: NSEvent) { buttonUp(.right, event) }
+
+    public override func otherMouseDown(with event: NSEvent) {
+        if event.buttonNumber == 2 { buttonDown(.middle, event) }
+    }
+
+    public override func otherMouseDragged(with event: NSEvent) { drag(event) }
+
+    public override func otherMouseUp(with event: NSEvent) {
+        if event.buttonNumber == 2 { buttonUp(.middle, event) }
     }
 
     public override func mouseMoved(with event: NSEvent) {
@@ -226,33 +290,9 @@ public final class NativeH264DisplayView: NSView {
         report(.pointerMove(x: point.x, y: point.y))
     }
 
-    public override func mouseDragged(with event: NSEvent) {
-        guard let point = normalizedVideoPoint(event) else { return }
-        report(.pointerMove(x: point.x, y: point.y))
-    }
-
-    public override func mouseUp(with event: NSEvent) {
-        guard let point = releasePoint(event) else { return }
-        report(.button(x: point.x, y: point.y, button: .left, down: false))
-    }
-
-    public override func rightMouseDown(with event: NSEvent) {
-        guard let point = normalizedVideoPoint(event) else { return }
-        report(.button(x: point.x, y: point.y, button: .right, down: true))
-    }
-
-    public override func rightMouseDragged(with event: NSEvent) {
-        guard let point = normalizedVideoPoint(event) else { return }
-        report(.pointerMove(x: point.x, y: point.y))
-    }
-
-    public override func rightMouseUp(with event: NSEvent) {
-        guard let point = releasePoint(event) else { return }
-        report(.button(x: point.x, y: point.y, button: .right, down: false))
-    }
-
     public override func scrollWheel(with event: NSEvent) {
         guard normalizedVideoPoint(event) != nil else { return }
+        syncModifiers(event.modifierFlags)
         report(.wheel(
             dx: Double(event.scrollingDeltaX),
             dy: Double(event.scrollingDeltaY),
@@ -260,10 +300,55 @@ public final class NativeH264DisplayView: NSView {
         ))
     }
 
+    // MARK: - Keys
+
+    private func reportKey(_ code: UInt16, _ flags: NSEvent.ModifierFlags, down: Bool) {
+        report(.key(keyCode: code, modifiers: UInt64(flags.rawValue), down: down))
+    }
+
+    private func interpret(_ event: NSEvent) -> Bool {
+        inputMethod?(event) ?? inputContext?.handleEvent(event) ?? false
+    }
+
+    /// Whether these are characters to type. Return, Tab, Esc, Delete, arrows and function keys are not.
+    private static func isText(_ text: String) -> Bool {
+        !text.isEmpty && text.unicodeScalars.allSatisfy {
+            $0.value >= 0x20 && $0.value != 0x7F && !(0xF700...0xF8FF).contains($0.value)
+        }
+    }
+
     public override func keyDown(with event: NSEvent) {
         // ⌘ combinations go over only through ShortcutInterceptor. Otherwise they stay on this Mac.
         guard !event.modifierFlags.contains(.command) else { return super.keyDown(with: event) }
-        forwardKey(event, down: true)
+        guard hasInputFocus else { return }
+        let flags = event.modifierFlags
+        let characters = event.characters ?? ""
+        if !hasMarkedText(), flags.contains(.control)
+            || (flags.contains(.option) && !characters.isEmpty) // An Option dead key composes here.
+            || (!characters.isEmpty && !Self.isText(characters)) {
+            forwardKey(event, down: true)
+        } else {
+            compose(event)
+        }
+    }
+
+    /// Gives a typing key to this Mac's input method. What it composes stays here, what it commits is
+    /// sent as text, and a key it has no use for, or a plain space, goes to the other Mac as a key.
+    private func compose(_ event: NSEvent) {
+        let composing = hasMarkedText()
+        insertedByKey = ""
+        passedOn = false
+        let handled = interpret(event)
+        let text = insertedByKey ?? ""
+        insertedByKey = nil
+        if composing || hasMarkedText() {
+            if !text.isEmpty { onText?(text) }
+            if passedOn, !hasMarkedText() { forwardKey(event, down: true) }
+        } else if Self.isText(text), !(event.keyCode == 0x31 && text == " ") {
+            onText?(text) // Not a plain space: as a key it can be held (to pan) and keeps Shift.
+        } else if !handled || !text.isEmpty {
+            forwardKey(event, down: true)
+        }
     }
 
     public override func keyUp(with event: NSEvent) {
@@ -271,24 +356,43 @@ public final class NativeH264DisplayView: NSView {
     }
 
     func forwardKey(_ event: NSEvent, down: Bool) {
-        report(.key(keyCode: event.keyCode, modifiers: UInt64(event.modifierFlags.rawValue), down: down))
+        reportKey(event.keyCode, event.modifierFlags, down: down)
+    }
+
+    /// Overriding this also stops the beep for a command nothing here performs.
+    public override func doCommand(by selector: Selector) { passedOn = true }
+
+    private static let modifierKeys: [(flag: NSEvent.ModifierFlags, codes: [UInt16])] = [
+        (.shift, [0x38, 0x3C]), (.control, [0x3B, 0x3E]), (.option, [0x3A, 0x3D]), (.command, [0x37, 0x36]),
+    ]
+
+    /// Brings the other Mac's modifier keys in line with `flags`. `changed` is the key a flags event names.
+    /// Pressed alone they stay here: only the pointer needs them there, and a bare Shift switches its input method.
+    private func syncModifiers(_ flags: NSEvent.ModifierFlags, changed: UInt16? = nil) {
+        for (flag, codes) in Self.modifierKeys {
+            let held = codes.filter(heldKeys.contains)
+            let named = changed.flatMap { codes.contains($0) ? $0 : nil }
+            if !flags.contains(flag) {
+                for code in held { reportKey(code, flags, down: false) }
+            } else if let named, held.contains(named) {
+                reportKey(named, flags, down: false) // The other key of the pair still holds it.
+            } else if named != nil || held.isEmpty, changed == nil || !held.isEmpty || !heldButtons.isEmpty {
+                reportKey(named ?? codes[0], flags, down: true)
+            }
+        }
     }
 
     public override func flagsChanged(with event: NSEvent) {
-        // Modifier-only presses carry no key code of their own; the following
-        // key event already carries the updated modifier mask.
-    }
-
-    public override func insertText(_ insertString: Any) {
-        guard hasInputFocus, let text = insertString as? String else { return }
-        onText?(text)
+        guard hasInputFocus else { return }
+        _ = interpret(event) // Some input methods switch language on Shift.
+        syncModifiers(event.modifierFlags, changed: event.keyCode)
     }
 }
 
 /// One input event captured from a remote-application video view.
 public enum RemoteViewInput {
     case pointerMove(x: Double, y: Double)
-    case button(x: Double, y: Double, button: RemoteViewButton, down: Bool)
+    case button(x: Double, y: Double, button: RemoteViewButton, down: Bool, clicks: Int?)
     case wheel(dx: Double, dy: Double, precise: Bool)
     case key(keyCode: UInt16, modifiers: UInt64, down: Bool)
 }
@@ -297,6 +401,7 @@ public enum RemoteViewInput {
 public enum RemoteViewButton: UInt32 {
     case left = 0
     case right = 1
+    case middle = 2
 }
 
 /// While `forwarding`, ⌘ combinations go to the other Mac instead of this app's menu. The view tracks
@@ -325,6 +430,7 @@ public final class ShortcutInterceptor {
         guard event.modifierFlags.contains(.command), forwarding || !down,
               let view = event.window?.firstResponder as? NativeH264DisplayView, view.hasInputFocus
         else { return event }
+        if down { view.commitMarkedText() } // What is being composed arrives first.
         view.forwardKey(event, down: down)
         return nil
     }

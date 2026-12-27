@@ -16,6 +16,7 @@ pub type ViewInputFn = extern "C" fn(
     precise: u32,
     key_code: u16,
     modifiers: u64,
+    clicks: u32,
     user_data: *mut c_void,
 );
 

@@ -31,6 +31,7 @@ private struct BridgeRequest: Decodable {
     let precise: Bool?
     let button: BridgeMouseButton?
     let down: Bool?
+    let clicks: Int64?
     let keyCode: UInt16?
     let modifiers: UInt64?
     let text: String?
@@ -423,7 +424,8 @@ let decoder = JSONDecoder()
             injector.mouseButton(
                 req.button ?? .left,
                 down: req.down ?? true,
-                at: CGPoint(x: req.x ?? 0, y: req.y ?? 0)
+                at: CGPoint(x: req.x ?? 0, y: req.y ?? 0),
+                clicks: req.clicks
             )
         }
     case "inject_wheel":

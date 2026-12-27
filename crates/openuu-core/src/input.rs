@@ -35,6 +35,7 @@ pub enum InjectedAction {
         y: f64,
         button: MouseButtonKind,
         pressed: bool,
+        clicks: Option<u8>,
     },
     Wheel {
         dx: f64,
@@ -120,6 +121,7 @@ impl InputStateTracker {
                 y,
                 button,
                 action,
+                clicks,
             } => {
                 let (cx, cy) = map_to_display(*x, *y, target)?;
                 self.last_x = cx;
@@ -137,6 +139,7 @@ impl InputStateTracker {
                     y: cy,
                     button: *button,
                     pressed,
+                    clicks: *clicks,
                 }))
             }
             ControlMessage::KeyEvent {
@@ -176,6 +179,7 @@ impl InputStateTracker {
                 y: self.last_y,
                 button,
                 pressed: false,
+                clicks: None,
             });
         }
         while let Some((key_code, modifiers)) = self.pressed_keys.pop() {
@@ -245,6 +249,7 @@ mod tests {
                     y: 0.5,
                     button: MouseButtonKind::Left,
                     action: KeyAction::Down,
+                    clicks: None,
                 },
                 &target,
             )
@@ -272,6 +277,26 @@ mod tests {
             }
         );
 
+        let double = tracker
+            .apply_control(
+                &ControlMessage::MouseButton {
+                    x: 0.6,
+                    y: 0.6,
+                    button: MouseButtonKind::Left,
+                    action: KeyAction::Down,
+                    clicks: Some(2),
+                },
+                &target,
+            )
+            .unwrap();
+        assert!(matches!(
+            double,
+            Some(InjectedAction::Button {
+                clicks: Some(2),
+                ..
+            })
+        ));
+
         let released = tracker.release_all();
         assert_eq!(
             released,
@@ -281,6 +306,7 @@ mod tests {
                     y: 480.0,
                     button: MouseButtonKind::Left,
                     pressed: false,
+                    clicks: None,
                 },
                 InjectedAction::Key {
                     key_code: 0x37,
