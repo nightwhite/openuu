@@ -1,3 +1,5 @@
+mod common;
+
 use std::sync::{Arc, Mutex};
 
 use openuu_core::auth::HostIdentity;
@@ -2771,4 +2773,457 @@ async fn control_socket_bind_account_persists_binding_and_blocks_legacy_pairing(
 
     server.abort();
     let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+/// A controller in a session with a private-service host whose signaling link can be cut.
+mod signaling_outage {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
+
+    use base64::Engine as _;
+    use base64::engine::general_purpose::STANDARD;
+    use futures_util::{SinkExt as _, StreamExt as _};
+    use openuu_core::auth::{MasterIdentity, device_auth_transcript};
+    use openuu_core::ledger::TrustedDeviceRecord;
+    use openuu_core::protocol::SignalMessage;
+    use openuu_core::service::{SERVICE_KEY_HEADER, ServiceSettings, private_host_id};
+    use openuu_hostd::HostDaemonConfig;
+    use openuu_hostd::bridge_ipc::MediaEvent;
+    use openuu_server::testsupport::TestDatabase;
+    use openuu_server::{AppState, SignalConfig, build_private_router};
+    use tokio::sync::{broadcast, mpsc};
+    use tokio_tungstenite::tungstenite::Message;
+    use tokio_tungstenite::tungstenite::client::IntoClientRequest as _;
+    use webrtc::api::APIBuilder;
+    use webrtc::api::media_engine::MediaEngine;
+    use webrtc::data_channel::RTCDataChannel;
+    use webrtc::ice_transport::ice_candidate::RTCIceCandidateInit;
+    use webrtc::peer_connection::RTCPeerConnection;
+    use webrtc::peer_connection::configuration::RTCConfiguration;
+    use webrtc::peer_connection::sdp::session_description::RTCSessionDescription;
+    use webrtc::rtp_transceiver::RTCRtpTransceiverInit;
+    use webrtc::rtp_transceiver::rtp_codec::RTPCodecType;
+    use webrtc::rtp_transceiver::rtp_transceiver_direction::RTCRtpTransceiverDirection;
+
+    use super::*;
+
+    const SERVICE_KEY: &str = "outage-test-service-key-0001";
+
+    struct Rig {
+        link: common::CuttableLink,
+        data_dir: std::path::PathBuf,
+        daemon: Arc<Mutex<HostDaemon>>,
+        bridge: Arc<MockBridge>,
+        trusted_id: String,
+        media_tx: broadcast::Sender<MediaEvent>,
+        pc: Arc<RTCPeerConnection>,
+        control: Arc<RTCDataChannel>,
+        pointer: Arc<RTCDataChannel>,
+        messages: mpsc::UnboundedReceiver<ControlMessage>,
+        video_packets: Arc<AtomicUsize>,
+        _db: TestDatabase,
+    }
+
+    async fn eventually(what: &str, mut done: impl FnMut() -> bool) {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while !done() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("timed out waiting until {what}"));
+    }
+
+    impl Rig {
+        async fn connected() -> Self {
+            let db = TestDatabase::new().await;
+            let cfg = SignalConfig {
+                bind_addr: "127.0.0.1:0".parse().unwrap(),
+                stun_urls: Vec::new(),
+                turn_urls: Vec::new(),
+                turn_shared_secret: None,
+                turn_ttl_secs: 600,
+                database_url: db.database_url().to_string(),
+                webauthn: openuu_server::webauthn::WebAuthnConfig::default(),
+                allow_legacy_mode: true,
+                trust_proxy_headers: false,
+            };
+            let listener = tokio::net::TcpListener::bind(cfg.bind_addr).await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let router =
+                build_private_router(AppState::new(cfg).await.unwrap(), SERVICE_KEY.into());
+            tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+            let link = common::CuttableLink::to(addr).await;
+
+            let data_dir =
+                std::env::temp_dir().join(format!("ou-outage-{:x}", rand::random::<u64>()));
+            let mut profile =
+                ServiceSettings::new(&format!("http://{}", link.addr), SERVICE_KEY).unwrap();
+            profile.sharing = true;
+            ServiceSettings::update(&data_dir, |_| Ok(profile.clone())).unwrap();
+            let identity = HostIdentity::generate();
+            let host_id = private_host_id(&identity.public_key_bytes());
+            let controller = MasterIdentity::generate();
+            let trusted_id = format!("{}iphone-1", profile.trust_prefix());
+            let mut ledger = LedgerStore::open_in_memory().unwrap();
+            ledger
+                .upsert_trusted_device(&TrustedDeviceRecord {
+                    device_id: trusted_id.clone(),
+                    name: "iPhone".into(),
+                    platform: DevicePlatform::Ios,
+                    pubkey_pem: controller.public_key_bytes().to_vec(),
+                    created_at: 1,
+                    last_seen_at: 1,
+                    revoked: false,
+                })
+                .unwrap();
+            let bridge = Arc::new(MockBridge::new(BridgePermissions {
+                screen_recording: true,
+                accessibility: true,
+                screen_locked: false,
+            }));
+            let daemon = Arc::new(Mutex::new(HostDaemon::new(
+                ledger,
+                identity,
+                bridge.clone(),
+            )));
+            let (media_tx, _) = broadcast::channel(64);
+            let config = HostDaemonConfig {
+                data_dir: data_dir.clone(),
+                signal_url: "ws://127.0.0.1:1/ws".into(),
+                host_id: "unused".into(),
+                host_name: "Test Mac".into(),
+                bridge_bin: Default::default(),
+                helper_bin: Default::default(),
+            };
+            let (host, media) = (daemon.clone(), media_tx.clone());
+            tokio::spawn(async move {
+                // As hostd runs it: start over whenever the loop returns.
+                loop {
+                    let _ = openuu_hostd::webrtc_peer::run_signaling_loop(
+                        host.clone(),
+                        config.clone(),
+                        media.clone(),
+                    )
+                    .await;
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+            });
+            eventually("the host is registered", || {
+                daemon.lock().unwrap().service_online
+            })
+            .await;
+
+            let mut request = format!("ws://{addr}/ws").into_client_request().unwrap();
+            request
+                .headers_mut()
+                .insert(SERVICE_KEY_HEADER, SERVICE_KEY.parse().unwrap());
+            let (mut ws, _) = tokio_tungstenite::connect_async(request).await.unwrap();
+
+            let mut engine = MediaEngine::default();
+            engine.register_default_codecs().unwrap();
+            let api = APIBuilder::new().with_media_engine(engine).build();
+            let pc = Arc::new(
+                api.new_peer_connection(RTCConfiguration::default())
+                    .await
+                    .unwrap(),
+            );
+            let receive = RTCRtpTransceiverInit {
+                direction: RTCRtpTransceiverDirection::Recvonly,
+                send_encodings: Vec::new(),
+            };
+            pc.add_transceiver_from_kind(RTPCodecType::Video, Some(receive))
+                .await
+                .unwrap();
+            let video_packets = Arc::new(AtomicUsize::new(0));
+            let received = video_packets.clone();
+            pc.on_track(Box::new(move |track, _, _| {
+                let received = received.clone();
+                tokio::spawn(async move {
+                    while track.read_rtp().await.is_ok() {
+                        received.fetch_add(1, Ordering::SeqCst);
+                    }
+                });
+                Box::pin(async {})
+            }));
+            let control = pc.create_data_channel("control", None).await.unwrap();
+            let pointer = pc.create_data_channel("pointer", None).await.unwrap();
+            let (message_tx, messages) = mpsc::unbounded_channel();
+            control.on_message(Box::new(move |message| {
+                if let Ok(message) = ControlMessage::decode_checked(&message.data) {
+                    let _ = message_tx.send(message);
+                }
+                Box::pin(async {})
+            }));
+            let (candidate_tx, mut candidates) = mpsc::unbounded_channel();
+            let to_host = host_id.clone();
+            pc.on_ice_candidate(Box::new(move |candidate| {
+                if let Some(candidate) = candidate.and_then(|c| c.to_json().ok()) {
+                    let _ = candidate_tx.send(SignalMessage::IceCandidate {
+                        host_id: to_host.clone(),
+                        device_id: "iphone-1".into(),
+                        candidate: candidate.candidate,
+                        sdp_mid: candidate.sdp_mid,
+                        sdp_mline_index: candidate.sdp_mline_index,
+                    });
+                }
+                Box::pin(async {})
+            }));
+
+            let send = |signal: &SignalMessage| {
+                Message::Text(serde_json::to_string(signal).unwrap().into())
+            };
+            ws.send(send(&SignalMessage::ConnectHello {
+                host_id: host_id.clone(),
+                device_id: "iphone-1".into(),
+                device_cert_json: None,
+                known_revocation_seq: None,
+            }))
+            .await
+            .unwrap();
+            let deadline = tokio::time::sleep(Duration::from_secs(10));
+            tokio::pin!(deadline);
+            while control.ready_state()
+                != webrtc::data_channel::data_channel_state::RTCDataChannelState::Open
+            {
+                tokio::select! {
+                    _ = &mut deadline => panic!("the control channel did not open"),
+                    _ = tokio::time::sleep(Duration::from_millis(20)) => {}
+                    Some(candidate) = candidates.recv() => ws.send(send(&candidate)).await.unwrap(),
+                    Some(Ok(Message::Text(text))) = ws.next() => {
+                        match serde_json::from_str::<SignalMessage>(&text).unwrap() {
+                            SignalMessage::ConnectChallenge { nonce_b64, .. } => {
+                                let nonce: [u8; 32] =
+                                    STANDARD.decode(&nonce_b64).unwrap().try_into().unwrap();
+                                let proof =
+                                    controller.sign(&device_auth_transcript("iphone-1", &nonce));
+                                ws.send(send(&SignalMessage::ConnectResponse {
+                                    host_id: host_id.clone(),
+                                    device_id: "iphone-1".into(),
+                                    nonce_b64,
+                                    device_sig_b64: STANDARD.encode(proof),
+                                }))
+                                .await
+                                .unwrap();
+                                let offer = pc.create_offer(None).await.unwrap();
+                                pc.set_local_description(offer.clone()).await.unwrap();
+                                ws.send(send(&SignalMessage::Offer {
+                                    host_id: host_id.clone(),
+                                    device_id: "iphone-1".into(),
+                                    sdp: offer.sdp,
+                                }))
+                                .await
+                                .unwrap();
+                            }
+                            SignalMessage::Answer { sdp, .. } => pc
+                                .set_remote_description(RTCSessionDescription::answer(sdp).unwrap())
+                                .await
+                                .unwrap(),
+                            SignalMessage::IceCandidate {
+                                candidate, sdp_mid, sdp_mline_index, ..
+                            } => {
+                                let _ = pc
+                                    .add_ice_candidate(RTCIceCandidateInit {
+                                        candidate,
+                                        sdp_mid,
+                                        sdp_mline_index,
+                                        username_fragment: None,
+                                    })
+                                    .await;
+                            }
+                            SignalMessage::Error { code, message, .. } => panic!("{code}: {message}"),
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            let handshake = ControlMessage::Handshake {
+                device_id: "iphone-1".into(),
+                platform: DevicePlatform::Ios,
+                viewport: ViewportSpec {
+                    width: 1320,
+                    height: 2868,
+                    scale: 3.0,
+                    orientation: Orientation::Portrait,
+                    virtual_display: true,
+                },
+            };
+            control
+                .send(&serde_json::to_vec(&handshake).unwrap().into())
+                .await
+                .unwrap();
+            let mut rig = Self {
+                link,
+                data_dir,
+                daemon,
+                bridge,
+                trusted_id,
+                media_tx,
+                pc,
+                control,
+                pointer,
+                messages,
+                video_packets,
+                _db: db,
+            };
+            assert!(matches!(
+                rig.next_message().await,
+                ControlMessage::WindowList { .. }
+            ));
+            rig
+        }
+
+        async fn next_message(&mut self) -> ControlMessage {
+            tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    match self.messages.recv().await.expect("control channel closed") {
+                        ControlMessage::PathReport { .. } => {}
+                        message => return message,
+                    }
+                }
+            })
+            .await
+            .expect("no control message")
+        }
+
+        fn pointer_moves(&self) -> usize {
+            let calls = self.bridge.calls.lock().unwrap();
+            calls
+                .iter()
+                .filter(|c| c.starts_with("inject:Move"))
+                .count()
+        }
+
+        async fn move_pointer(&self) {
+            // A closed channel shows as a pointer that never moves.
+            let movement = PointerMessage::MouseMove { x: 0.5, y: 0.5 };
+            let _ = self
+                .pointer
+                .send(&serde_json::to_vec(&movement).unwrap().into())
+                .await;
+        }
+
+        async fn assert_controlling(&self) {
+            let moves = self.pointer_moves();
+            tokio::time::timeout(Duration::from_secs(10), async {
+                while self.pointer_moves() == moves {
+                    self.move_pointer().await;
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+            })
+            .await
+            .expect("the pointer did not move");
+        }
+
+        async fn cut_signaling(&self) {
+            self.link.cut();
+            eventually("the host notices", || {
+                !self.daemon.lock().unwrap().service_online
+            })
+            .await;
+        }
+
+        async fn assert_session_ended(&self) {
+            eventually("the session ends", || {
+                self.daemon.lock().unwrap().active_controller_id.is_none()
+                    && (self.bridge.calls.lock().unwrap().iter())
+                        .any(|c| c == "retire_virtual_display:99")
+            })
+            .await;
+            let moves = self.pointer_moves();
+            let _ = self
+                .control
+                .send(
+                    &serde_json::to_vec(&ControlMessage::RequestWindows)
+                        .unwrap()
+                        .into(),
+                )
+                .await;
+            let _ = self
+                .pointer
+                .send(
+                    &serde_json::to_vec(&PointerMessage::MouseMove { x: 0.1, y: 0.1 })
+                        .unwrap()
+                        .into(),
+                )
+                .await;
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            assert_eq!(self.pointer_moves(), moves, "input after the session ended");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_live_session_outlives_the_signaling_service_and_stays_gated() {
+        let mut rig = Rig::connected().await;
+        rig.cut_signaling().await;
+
+        rig.assert_controlling().await;
+        let packets = rig.video_packets.load(Ordering::SeqCst);
+        let mut pts_us = 0;
+        eventually("the picture keeps coming", || {
+            pts_us += 16_666;
+            let _ = rig.media_tx.send(MediaEvent::VideoH264 {
+                pts_us,
+                annex_b: vec![0, 0, 0, 1, 0x61, 0x11],
+            });
+            rig.video_packets.load(Ordering::SeqCst) > packets + 3
+        })
+        .await;
+
+        // A locked Mac still takes no input.
+        rig.bridge.permissions.lock().unwrap().screen_locked = true;
+        assert_eq!(
+            rig.next_message().await,
+            ControlMessage::SessionLocked { locked: true }
+        );
+        let moves = rig.pointer_moves();
+        rig.move_pointer().await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(rig.pointer_moves(), moves, "input reached a locked Mac");
+        rig.bridge.permissions.lock().unwrap().screen_locked = false;
+        assert_eq!(
+            rig.next_message().await,
+            ControlMessage::SessionLocked { locked: false }
+        );
+
+        // The host registers again, and it is still the same session.
+        rig.link.restore();
+        eventually("the host is back", || {
+            rig.daemon.lock().unwrap().service_online
+        })
+        .await;
+        rig.assert_controlling().await;
+        assert!(
+            !(rig.bridge.calls.lock().unwrap().iter()).any(|c| c == "retire_virtual_display:99")
+        );
+
+        rig.cut_signaling().await;
+        {
+            let daemon = rig.daemon.lock().unwrap();
+            assert!((daemon.ledger.lock().unwrap().revoke_device(&rig.trusted_id)).unwrap());
+            daemon.session_abort_notify.notify_waiters();
+        }
+        rig.assert_session_ended().await;
+        rig.pc.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn sharing_switched_off_during_a_signaling_outage_ends_the_session() {
+        let rig = Rig::connected().await;
+        rig.cut_signaling().await;
+        rig.assert_controlling().await;
+        ServiceSettings::update(&rig.data_dir, |old| {
+            let mut settings = old.unwrap();
+            settings.sharing = false;
+            Ok(settings)
+        })
+        .unwrap();
+        rig.daemon
+            .lock()
+            .unwrap()
+            .account_reload_notify
+            .notify_waiters();
+        rig.assert_session_ended().await;
+        rig.pc.close().await.unwrap();
+    }
 }

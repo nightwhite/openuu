@@ -1069,6 +1069,15 @@ impl HostDaemon {
         self.peer_generation == generation
     }
 
+    /// The path to a peer is down but may come back: nothing it holds stays down meanwhile.
+    pub fn release_held_input_for(&mut self, generation: u64) {
+        if self.is_current_peer(generation) {
+            for act in self.input.release_all() {
+                let _ = self.inject_current_action(&act);
+            }
+        }
+    }
+
     pub fn on_peer_disconnected_for(
         &mut self,
         generation: u64,

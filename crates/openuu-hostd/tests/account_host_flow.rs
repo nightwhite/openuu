@@ -1,3 +1,5 @@
+mod common;
+
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -1413,4 +1415,313 @@ async fn host_preserves_remote_rename_across_local_sharing_toggle() {
 
     loop_task.abort();
     rig.signal_task.abort();
+}
+
+/// A certified phone in a session with a host that reaches signaling only through the returned link.
+/// `trusted_owner` is the owner key the host checks certificates and revocations against.
+async fn session_behind_a_cuttable_link(
+    rig: &TestRig,
+    trusted_owner: &MasterIdentity,
+) -> (
+    common::CuttableLink,
+    Arc<webrtc::peer_connection::RTCPeerConnection>,
+) {
+    let link =
+        common::CuttableLink::to(rig.base.trim_start_matches("http://").parse().unwrap()).await;
+    {
+        let d = rig.daemon.lock().unwrap();
+        let mut ledger = d.ledger.lock().unwrap();
+        let mut binding = ledger.get_host_account_binding().unwrap().unwrap();
+        binding.signal_url = format!("ws://{}/ws", link.addr);
+        binding.owner_pubkey_b64 = STANDARD.encode(trusted_owner.public_key_bytes());
+        ledger.bind_host_account_clearing_legacy(&binding).unwrap();
+    }
+    let (daemon, config, media) = (
+        Arc::clone(&rig.daemon),
+        rig.host_cfg.clone(),
+        rig.media_tx.clone(),
+    );
+    tokio::spawn(async move {
+        // As hostd runs it: start over whenever the loop returns.
+        loop {
+            let _ = run_signaling_loop(daemon.clone(), config.clone(), media.clone()).await;
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    });
+    wait_host_online(rig).await;
+
+    let (key, _, token) = enroll_controller(rig, "dev_active_phone").await;
+    let cert = DeviceCertificate::sign(
+        trusted_owner,
+        DeviceCertParams {
+            cert_version: 1,
+            device_id: "dev_active_phone".into(),
+            device_pubkey: DeviceSubkeyVerifyingKey::Ed25519(key.verifying_key().to_bytes()),
+            host_pubkey_b64: None,
+            platform: DevicePlatform::Ios,
+            capabilities: DeviceCapabilities {
+                can_be_controlled: false,
+                can_control: true,
+            },
+            issued_at_unix: 1_733_280_001,
+        },
+    );
+    let (mut ws, _) = tokio_tungstenite::connect_async(&rig.ws_url).await.unwrap();
+    let send =
+        |signal: SignalMessage| Message::Text(serde_json::to_string(&signal).unwrap().into());
+    ws.send(send(SignalMessage::AuthSession {
+        session_token: token,
+        device_id: "dev_active_phone".into(),
+        actor: DeviceActor::Controller,
+        last_revocation_seq: 0,
+    }))
+    .await
+    .unwrap();
+    let _snapshot = ws.next().await.unwrap().unwrap();
+    ws.send(send(SignalMessage::ConnectHello {
+        host_id: "dev_mac_host".into(),
+        device_id: "dev_active_phone".into(),
+        device_cert_json: Some(serde_json::to_string(&cert).unwrap()),
+        known_revocation_seq: Some(0),
+    }))
+    .await
+    .unwrap();
+    let SignalMessage::ConnectChallenge { nonce_b64, .. } = next_non_directory_msg(&mut ws).await
+    else {
+        panic!("expected ConnectChallenge");
+    };
+    let nonce: [u8; 32] = STANDARD.decode(&nonce_b64).unwrap().try_into().unwrap();
+    let proof = key.sign(&device_auth_transcript("dev_active_phone", &nonce));
+    ws.send(send(SignalMessage::ConnectResponse {
+        host_id: "dev_mac_host".into(),
+        device_id: "dev_active_phone".into(),
+        nonce_b64,
+        device_sig_b64: STANDARD.encode(proof.to_bytes()),
+    }))
+    .await
+    .unwrap();
+
+    let pc = Arc::new(
+        APIBuilder::new()
+            .build()
+            .new_peer_connection(RTCConfiguration::default())
+            .await
+            .unwrap(),
+    );
+    let control = pc.create_data_channel("control", None).await.unwrap();
+    let (open_tx, mut opened) = tokio::sync::mpsc::channel::<()>(2);
+    control.on_open(Box::new(move || {
+        let _ = open_tx.try_send(());
+        Box::pin(async {})
+    }));
+    let offer = pc.create_offer(None).await.unwrap();
+    let mut gathered = pc.gathering_complete_promise().await;
+    pc.set_local_description(offer).await.unwrap();
+    let _ = tokio::time::timeout(Duration::from_secs(8), gathered.recv()).await;
+    ws.send(send(SignalMessage::Offer {
+        host_id: "dev_mac_host".into(),
+        device_id: "dev_active_phone".into(),
+        sdp: pc.local_description().await.unwrap().sdp,
+    }))
+    .await
+    .unwrap();
+    // The answer comes first; anything the host trickles after it is added too.
+    let deadline = tokio::time::sleep(Duration::from_secs(10));
+    tokio::pin!(deadline);
+    loop {
+        tokio::select! {
+            _ = &mut deadline => panic!("the control channel did not open"),
+            _ = opened.recv() => break,
+            Some(Ok(Message::Text(text))) = ws.next() => match serde_json::from_str(&text).unwrap() {
+                SignalMessage::Answer { sdp, .. } => pc
+                    .set_remote_description(RTCSessionDescription::answer(sdp).unwrap())
+                    .await
+                    .unwrap(),
+                SignalMessage::IceCandidate { candidate, sdp_mid, sdp_mline_index, .. } => {
+                    let _ = pc
+                        .add_ice_candidate(RTCIceCandidateInit {
+                            candidate,
+                            sdp_mid,
+                            sdp_mline_index,
+                            username_fragment: None,
+                        })
+                        .await;
+                }
+                _ => {}
+            },
+        }
+    }
+    let handshake = ControlMessage::Handshake {
+        device_id: "dev_active_phone".into(),
+        platform: DevicePlatform::Ios,
+        viewport: ViewportSpec {
+            width: 1320,
+            height: 2868,
+            scale: 3.0,
+            orientation: Orientation::Portrait,
+            virtual_display: true,
+        },
+    };
+    control
+        .send(&serde_json::to_vec(&handshake).unwrap().into())
+        .await
+        .unwrap();
+    assert!(
+        wait_condition(Duration::from_secs(5), || {
+            (rig.bridge.calls.lock().unwrap().iter())
+                .any(|c| c.starts_with("create_virtual_display:"))
+        })
+        .await,
+        "the session did not start"
+    );
+    (link, pc)
+}
+
+async fn wait_host_offline(rig: &TestRig) {
+    let offline = wait_until(Duration::from_secs(5), || async move {
+        let directory: Value = rig
+            .http
+            .get(format!("{}/v2/devices", rig.base))
+            .bearer_auth(&rig.owner_tok)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        (directory["devices"].as_array().unwrap().iter())
+            .any(|d| d["device_id"] == "dev_mac_host" && d["online"] == false)
+    })
+    .await;
+    assert!(offline, "the server did not see the host leave");
+}
+
+async fn revoke(rig: &TestRig, device_id: &str) {
+    let event = RevocationEvent::sign(&rig.owner, 1, device_id.into(), 1_733_280_700);
+    rig.http
+        .post(format!("{}/v2/devices/{device_id}/revoke/finish", rig.base))
+        .bearer_auth(&rig.owner_tok)
+        .json(&json!({ "event": event }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+}
+
+fn session_ended(rig: &TestRig) -> bool {
+    rig.daemon.lock().unwrap().active_controller_id.is_none()
+        && (rig.bridge.calls.lock().unwrap().iter()).any(|c| c == "retire_virtual_display:99")
+}
+
+#[tokio::test]
+async fn a_revocation_issued_during_a_signaling_outage_ends_the_session_when_the_host_is_back() {
+    let rig = setup_rig(true).await;
+    let (link, pc) = session_behind_a_cuttable_link(&rig, &rig.owner).await;
+    link.cut();
+    wait_host_offline(&rig).await;
+
+    revoke(&rig, "dev_active_phone").await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(!session_ended(&rig), "the outage itself ended the session");
+
+    // As after a server restart, the host has to sign in again.
+    rig.signal_state.sessions.write().await.clear();
+    link.restore();
+    assert!(
+        wait_condition(Duration::from_secs(10), || session_ended(&rig)).await,
+        "a revoked controller kept its session: {:?}",
+        rig.bridge.calls.lock().unwrap()
+    );
+    pc.close().await.unwrap();
+    rig.signal_task.abort();
+}
+
+#[tokio::test]
+async fn sharing_switched_off_during_an_account_signaling_outage_ends_the_session() {
+    let rig = setup_rig(true).await;
+    let (link, pc) = session_behind_a_cuttable_link(&rig, &rig.owner).await;
+    link.cut();
+    wait_host_offline(&rig).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(!session_ended(&rig), "the outage itself ended the session");
+
+    // What the control socket does for SetSharingEnabled.
+    {
+        let d = rig.daemon.lock().unwrap();
+        d.ledger
+            .lock()
+            .unwrap()
+            .set_host_sharing_enabled(false)
+            .unwrap();
+        d.session_abort_notify.notify_waiters();
+        d.account_reload_notify.notify_waiters();
+    }
+    assert!(
+        wait_condition(Duration::from_secs(5), || session_ended(&rig)).await,
+        "sharing was switched off but the session went on: {:?}",
+        rig.bridge.calls.lock().unwrap()
+    );
+    pc.close().await.unwrap();
+    rig.signal_task.abort();
+}
+
+#[tokio::test]
+async fn a_host_revoked_during_a_signaling_outage_ends_the_session_and_unbinds() {
+    let rig = setup_rig(true).await;
+    let (link, pc) = session_behind_a_cuttable_link(&rig, &rig.owner).await;
+    link.cut();
+    wait_host_offline(&rig).await;
+
+    revoke(&rig, "dev_mac_host").await;
+    link.restore();
+    assert!(
+        wait_condition(Duration::from_secs(10), || {
+            let unbound = rig
+                .daemon
+                .lock()
+                .unwrap()
+                .ledger
+                .lock()
+                .unwrap()
+                .get_host_account_binding()
+                .unwrap()
+                .is_none();
+            unbound && session_ended(&rig)
+        })
+        .await,
+        "a revoked host kept its session or its binding"
+    );
+    pc.close().await.unwrap();
+    rig.signal_task.abort();
+}
+
+/// The host trusts another key than the one that signs this account's revocations.
+async fn unverifiable_revocations_end_the_session(during_outage: bool) {
+    let rig = setup_rig(true).await;
+    let (link, pc) = session_behind_a_cuttable_link(&rig, &MasterIdentity::generate()).await;
+    enroll_controller(&rig, "dev_other").await;
+    if during_outage {
+        link.cut();
+        wait_host_offline(&rig).await;
+    }
+    revoke(&rig, "dev_other").await;
+    link.restore();
+    assert!(
+        wait_condition(Duration::from_secs(10), || session_ended(&rig)).await,
+        "an unverifiable revocation list left the session running: {:?}",
+        rig.bridge.calls.lock().unwrap()
+    );
+    pc.close().await.unwrap();
+    rig.signal_task.abort();
+}
+
+#[tokio::test]
+async fn a_revocation_that_cannot_be_checked_ends_the_session() {
+    unverifiable_revocations_end_the_session(false).await;
+}
+
+#[tokio::test]
+async fn a_missed_revocation_that_cannot_be_checked_ends_the_session() {
+    unverifiable_revocations_end_the_session(true).await;
 }

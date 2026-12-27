@@ -79,6 +79,13 @@ struct MediaTelemetry {
 /// 500 ms PLI retry cadence with 100 ms jitter headroom.
 const KEYFRAME_REQUEST_MIN_INTERVAL: Duration = Duration::from_millis(400);
 
+/// A live service answers every ping, so `SIGNAL_SILENCE` without a frame means a dead socket.
+const SIGNAL_PING: Duration = Duration::from_millis(if cfg!(test) { 200 } else { 20_000 });
+const SIGNAL_SILENCE: Duration = Duration::from_millis(if cfg!(test) { 1_000 } else { 50_000 });
+const SIGNAL_REDIAL_DELAY: Duration = Duration::from_secs(3);
+/// Controllers allow 9 s to connect, so the answer cannot wait for a slow STUN or TURN server.
+const ANSWER_GATHER_WAIT: Duration = Duration::from_secs(3);
+
 /// Reusable RTCP read buffer sized above typical compound RTCP packets so
 /// legal oversized compounds (>1460 B) do not fail with `ErrBufferShort`.
 const RTCP_READ_BUFFER_BYTES: usize = 8192;
@@ -550,6 +557,105 @@ async fn refresh_host_token_if_needed(
     Ok(())
 }
 
+fn store_token(ctx: &mut Option<AccountSessionCtx>, token: Option<String>) {
+    if let (Some(ctx), Some(token)) = (ctx, token) {
+        ctx.session_token = token;
+        ctx.token_issued_at = Instant::now();
+    }
+}
+
+fn shared_http_client() -> &'static reqwest::Client {
+    static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+    CLIENT.get_or_init(|| {
+        reqwest::Client::builder()
+            .timeout(Duration::from_secs(8))
+            .build()
+            .expect("reqwest HTTP client")
+    })
+}
+
+type SignalSocket =
+    tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
+
+/// How this host introduces itself on a new signaling socket.
+#[derive(Clone)]
+enum Hello {
+    Register(SignalMessage),
+    Account {
+        signal_url: String,
+        device_id: String,
+        identity: HostIdentity,
+    },
+}
+
+/// What it takes to reach the signaling service, owned so redialing can run beside a session.
+#[derive(Clone)]
+struct Dialer {
+    daemon: Arc<Mutex<HostDaemon>>,
+    request: tokio_tungstenite::tungstenite::handshake::client::Request,
+    hello: Hello,
+}
+
+impl Dialer {
+    /// Returns the introduced socket and, for an account host, its new session token.
+    async fn dial(self, delay: Duration) -> Result<(SignalSocket, Option<String>), HostAuthError> {
+        tokio::time::sleep(delay).await;
+        let (hello, token) = match self.hello {
+            Hello::Register(register) => (register, None),
+            Hello::Account {
+                signal_url,
+                device_id,
+                identity,
+            } => {
+                let token = authenticate_host_session_checked(
+                    shared_http_client(),
+                    &signal_url,
+                    &device_id,
+                    &identity,
+                )
+                .await?;
+                let last_revocation_seq = {
+                    let d = self.daemon.lock().unwrap();
+                    let ledger = d.ledger.lock().unwrap();
+                    ledger.max_revocation_seq().unwrap_or(0)
+                };
+                let auth = SignalMessage::AuthSession {
+                    session_token: token.clone(),
+                    device_id,
+                    actor: DeviceActor::Host,
+                    last_revocation_seq,
+                };
+                (auth, Some(token))
+            }
+        };
+        let hello = serde_json::to_string(&hello).map_err(|e| HostAuthError::Other(e.into()))?;
+        let (mut socket, _) = timeout(
+            Duration::from_secs(10),
+            tokio_tungstenite::connect_async(self.request),
+        )
+        .await
+        .map_err(|e| HostAuthError::Other(e.into()))?
+        .map_err(|e| HostAuthError::Other(e.into()))?;
+        socket
+            .send(Message::Text(hello.into()))
+            .await
+            .map_err(|e| HostAuthError::Other(e.into()))?;
+        Ok((socket, token))
+    }
+}
+
+/// A send that fails gives the socket up, and the loop redials.
+async fn send_signal(socket: &mut Option<SignalSocket>, frame: Message) -> bool {
+    let sent = match socket {
+        Some(open) => open.send(frame).await.is_ok(),
+        None => false,
+    };
+    if !sent {
+        *socket = None;
+    }
+    sent
+}
+
 fn unbind_local_host_account(daemon: &Arc<Mutex<HostDaemon>>) {
     let d = daemon.lock().unwrap();
     let mut ledger = d.ledger.lock().unwrap();
@@ -602,14 +708,12 @@ pub async fn run_signaling_loop(
         audio_enabled,
         bridge,
         initial_binding,
-        initial_rev_seq,
     ) = {
         let d = daemon.lock().unwrap();
         let abort_rx = d.session_abort_notify.subscribe();
         let reload_rx = d.account_reload_notify.subscribe();
         let ledger = d.ledger.lock().unwrap();
         let binding = ledger.get_host_account_binding().ok().flatten();
-        let rev_seq = ledger.max_revocation_seq().unwrap_or(0);
         (
             d.identity.clone(),
             STANDARD.encode(d.identity.public_key_bytes()),
@@ -618,19 +722,8 @@ pub async fn run_signaling_loop(
             Arc::clone(&d.audio_enabled),
             Arc::clone(&d.bridge),
             binding,
-            rev_seq,
         )
     };
-
-    fn shared_http_client() -> &'static reqwest::Client {
-        static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
-        CLIENT.get_or_init(|| {
-            reqwest::Client::builder()
-                .timeout(Duration::from_secs(8))
-                .build()
-                .expect("reqwest HTTP client")
-        })
-    }
 
     let service = if initial_binding.is_none() {
         ServiceSettings::load(&config.data_dir)?
@@ -652,21 +745,6 @@ pub async fn run_signaling_loop(
     let (effective_signal_url, effective_host_id, mut account_ctx) =
         if let Some(binding) = initial_binding {
             let owner_pubkey = binding.owner_pubkey_bytes()?;
-            let session_token = match authenticate_host_session_checked(
-                shared_http_client(),
-                &binding.signal_url,
-                &binding.device_id,
-                &host_identity,
-            )
-            .await
-            {
-                Ok(tok) => tok,
-                Err(HostAuthError::DeviceRevoked) => {
-                    unbind_local_host_account(&daemon);
-                    return Ok(());
-                }
-                Err(HostAuthError::Other(err)) => return Err(err),
-            };
             let sig_url = binding.signal_url.clone();
             let dev_id = binding.device_id.clone();
             let initial_display_name = binding.display_name.clone();
@@ -679,7 +757,7 @@ pub async fn run_signaling_loop(
                     owner_pubkey,
                     device_id: dev_id,
                     signal_url: sig_url,
-                    session_token,
+                    session_token: String::new(),
                     token_issued_at: Instant::now(),
                     snapshot_synced: false,
                     last_synced_display_name: initial_display_name,
@@ -718,38 +796,45 @@ pub async fn run_signaling_loop(
     request
         .headers_mut()
         .insert(WINDOWS_PLATFORM_CAPABILITY_HEADER, "1".parse()?);
-    let (ws, _) = timeout(
-        Duration::from_secs(10),
-        tokio_tungstenite::connect_async(request),
-    )
-    .await??;
-    let (mut ws_sink, mut ws_stream) = ws.split();
-    let (out_tx, mut out_rx) = mpsc::channel::<String>(128);
-
-    if let Some(ref ctx) = account_ctx {
-        let auth_msg = SignalMessage::AuthSession {
-            session_token: ctx.session_token.clone(),
-            device_id: ctx.device_id.clone(),
-            actor: DeviceActor::Host,
-            last_revocation_seq: initial_rev_seq,
-        };
-        ws_sink
-            .send(Message::Text(serde_json::to_string(&auth_msg)?.into()))
-            .await?;
-    } else {
-        let register = SignalMessage::RegisterHost {
-            host_id: effective_host_id.clone(),
-            host_name: if service.is_some() {
-                config.private_name(&effective_host_id)
-            } else {
-                config.host_name.clone()
+    let dialer = Dialer {
+        daemon: Arc::clone(&daemon),
+        request,
+        hello: match &account_ctx {
+            Some(ctx) => Hello::Account {
+                signal_url: ctx.signal_url.clone(),
+                device_id: ctx.device_id.clone(),
+                identity: host_identity.clone(),
             },
-            host_pubkey_b64: host_pubkey_b64.clone(),
-        };
-        ws_sink
-            .send(Message::Text(serde_json::to_string(&register)?.into()))
-            .await?;
-    }
+            None => Hello::Register(SignalMessage::RegisterHost {
+                host_id: effective_host_id.clone(),
+                host_name: if service.is_some() {
+                    config.private_name(&effective_host_id)
+                } else {
+                    config.host_name.clone()
+                },
+                host_pubkey_b64: host_pubkey_b64.clone(),
+            }),
+        },
+    };
+    let mut socket = match dialer.clone().dial(Duration::ZERO).await {
+        Ok((open, token)) => {
+            store_token(&mut account_ctx, token);
+            Some(open)
+        }
+        Err(HostAuthError::DeviceRevoked) => {
+            unbind_local_host_account(&daemon);
+            return Ok(());
+        }
+        Err(HostAuthError::Other(err)) => return Err(err),
+    };
+    let (out_tx, mut out_rx) = mpsc::channel::<String>(128);
+    // Only polled while `redialing`, and replaced first.
+    let redial = dialer.clone().dial(SIGNAL_REDIAL_DELAY);
+    tokio::pin!(redial);
+    let mut redialing = false;
+    let mut last_heard = Instant::now();
+    let mut ping = interval(SIGNAL_PING);
+    ping.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
     let mut active_pc: Option<Arc<RTCPeerConnection>> = None;
     let mut active_peer_alive: Option<Arc<AtomicBool>> = None;
@@ -768,8 +853,57 @@ pub async fn run_signaling_loop(
     let mut tick = interval(Duration::from_millis(500));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
+    // The peer outlives this socket, so the arms below keep enforcing revocation, sharing and lock.
     loop {
+        if socket.is_none() && !redialing {
+            // Whatever was agreed over that socket goes with it.
+            pending_nonces.clear();
+            pending_account_keys.clear();
+            authenticated_devices.clear();
+            if let Some(ctx) = &mut account_ctx {
+                ctx.snapshot_synced = false;
+            }
+            last_publication = None;
+            if service.is_some() {
+                let mut d = daemon.lock().unwrap();
+                d.service_online = false;
+                d.pairing_published = false;
+            }
+            redial.set(dialer.clone().dial(SIGNAL_REDIAL_DELAY));
+            redialing = true;
+        }
         tokio::select! {
+            _ = ping.tick(), if socket.is_some() => {
+                send_signal(&mut socket, Message::Ping(Vec::new().into())).await;
+            }
+            _ = tokio::time::sleep_until((last_heard + SIGNAL_SILENCE).into()), if socket.is_some() => {
+                socket = None;
+            }
+            connected = &mut redial, if redialing => match connected {
+                Ok((open, token)) => {
+                    store_token(&mut account_ctx, token);
+                    socket = Some(open);
+                    redialing = false;
+                    last_heard = Instant::now();
+                }
+                Err(HostAuthError::DeviceRevoked) => {
+                    teardown_active_session(
+                        &daemon,
+                        &mut active_peer_alive,
+                        &mut active_pc,
+                        &mut active_ctrl_dc,
+                        &mut active_device,
+                        &mut active_telemetry,
+                    )
+                    .await;
+                    unbind_local_host_account(&daemon);
+                    return Ok(());
+                }
+                Err(HostAuthError::Other(err)) => {
+                    eprintln!("[openuu-hostd] signaling reconnect: {err}");
+                    redial.set(dialer.clone().dial(SIGNAL_REDIAL_DELAY));
+                }
+            },
             Ok(()) = reload_rx.changed() => {
                 let latest = {
                     let d = daemon.lock().unwrap();
@@ -974,10 +1108,9 @@ pub async fn run_signaling_loop(
                 if publication != last_publication {
                     let (code, expires_at_unix) = publication.clone().unwrap_or_default();
                     let msg = SignalMessage::PublishPairing { host_id: effective_host_id.clone(), code, expires_at_unix };
-                    if ws_sink.send(Message::Text(serde_json::to_string(&msg)?.into())).await.is_err() {
-                        break;
+                    if send_signal(&mut socket, Message::Text(serde_json::to_string(&msg)?.into())).await {
+                        last_publication = publication;
                     }
-                    last_publication = publication;
                 }
                 if grace_expired {
                     if let Some(alive) = active_peer_alive.take() {
@@ -1060,19 +1193,25 @@ pub async fn run_signaling_loop(
                 }
             }
             Some(msg_str) = out_rx.recv() => {
-                if ws_sink.send(Message::Text(msg_str.into())).await.is_err() {
-                    break;
-                }
+                // With no socket this is dropped: it answers a conversation that ended with it.
+                send_signal(&mut socket, Message::Text(msg_str.into())).await;
             }
-            inbound = ws_stream.next() => {
+            inbound = async { socket.as_mut().unwrap().next().await }, if socket.is_some() => {
+                last_heard = Instant::now();
                 let txt = match inbound {
                     Some(Ok(Message::Text(txt))) => txt,
                     Some(Ok(Message::Ping(_))) => {
-                        if ws_sink.flush().await.is_err() { break; }
+                        // The pong is already queued.
+                        if let Some(open) = &mut socket && open.flush().await.is_err() {
+                            socket = None;
+                        }
                         continue;
                     }
                     Some(Ok(Message::Pong(_))) => continue,
-                    _ => break,
+                    _ => {
+                        socket = None;
+                        continue;
+                    }
                 };
                 let Ok(signal) = serde_json::from_str::<SignalMessage>(&txt) else { continue };
                 match signal {
@@ -1097,7 +1236,9 @@ pub async fn run_signaling_loop(
                             d.pairing_published = false;
                         }
                     }
-                    SignalMessage::Error { code, .. } if service.is_some() && code == "host_conflict" => break,
+                    SignalMessage::Error { code, .. } if service.is_some() && code == "host_conflict" => {
+                        socket = None;
+                    }
                     SignalMessage::DeviceDirectorySnapshot {
                         devices,
                         revocations,
@@ -1108,7 +1249,7 @@ pub async fn run_signaling_loop(
                                 .iter()
                                 .find(|d| d.device_id == ctx.device_id)
                                 .map(|d| d.display_name.clone());
-                            let (applied_seq, active_revoked, self_revoked) = {
+                            let (applied, active_revoked, self_revoked) = {
                                 let d = daemon.lock().unwrap();
                                 let mut ledger = d.ledger.lock().unwrap();
                                 if let Some(ref name) = server_self_name
@@ -1116,27 +1257,35 @@ pub async fn run_signaling_loop(
                                 {
                                     let _ = ledger.update_host_display_name(name);
                                 }
-                                let seq = ledger
-                                    .apply_revocation_events(&ctx.owner_pubkey, &revocations)?;
+                                let applied = ledger
+                                    .apply_revocation_events(&ctx.owner_pubkey, &revocations);
                                 let self_rev = ledger
                                     .is_account_device_revoked(&ctx.device_id)
                                     .unwrap_or(false);
                                 if self_rev {
                                     let _ = ledger.unbind_host_account();
                                 }
-                                let act_rev = active_device
-                                    .as_deref()
-                                    .is_some_and(|dev| {
-                                        ledger.is_account_device_revoked(dev).unwrap_or(true)
-                                    });
-                                (seq, act_rev, self_rev)
+                                // A list that cannot be applied leaves trust unknown.
+                                let act_rev = active_device.as_deref().is_some_and(|dev| {
+                                    applied.is_err()
+                                        || ledger.is_account_device_revoked(dev).unwrap_or(true)
+                                });
+                                (applied, act_rev, self_rev)
                             };
                             if let Some(name) = server_self_name {
                                 ctx.last_synced_display_name = name;
                             }
-                            ctx.snapshot_synced = true;
-                            let ack = SignalMessage::RevocationAck { applied_seq };
-                            let _ = out_tx.send(serde_json::to_string(&ack)?).await;
+                            ctx.snapshot_synced = applied.is_ok();
+                            match applied {
+                                Ok(applied_seq) => {
+                                    let ack = SignalMessage::RevocationAck { applied_seq };
+                                    let _ = out_tx.send(serde_json::to_string(&ack)?).await;
+                                }
+                                Err(err) => {
+                                    eprintln!("[openuu-hostd] revocation list rejected: {err}");
+                                    socket = None;
+                                }
+                            }
                             if self_revoked || active_revoked {
                                 teardown_active_session(
                                     &daemon,
@@ -1155,11 +1304,11 @@ pub async fn run_signaling_loop(
                     }
                     SignalMessage::RevocationSync { events } => {
                         if let Some(ref ctx) = account_ctx {
-                            let (applied_seq, revoked_ids, active_revoked, self_revoked) = {
+                            let (applied, revoked_ids, active_revoked, self_revoked) = {
                                 let d = daemon.lock().unwrap();
                                 let mut ledger = d.ledger.lock().unwrap();
-                                let seq =
-                                    ledger.apply_revocation_events(&ctx.owner_pubkey, &events)?;
+                                let applied =
+                                    ledger.apply_revocation_events(&ctx.owner_pubkey, &events);
                                 let self_rev = ledger
                                     .is_account_device_revoked(&ctx.device_id)
                                     .unwrap_or(false);
@@ -1171,17 +1320,26 @@ pub async fn run_signaling_loop(
                                     .map(|e| e.revoked_device_id.clone())
                                     .collect();
                                 let act_rev = active_device.as_deref().is_some_and(|dev| {
-                                    ledger.is_account_device_revoked(dev).unwrap_or(true)
+                                    applied.is_err()
+                                        || ledger.is_account_device_revoked(dev).unwrap_or(true)
                                 });
-                                (seq, ids, act_rev, self_rev)
+                                (applied, ids, act_rev, self_rev)
                             };
                             for id in revoked_ids {
                                 authenticated_devices.remove(&id);
                                 pending_nonces.remove(&id);
                                 pending_account_keys.remove(&id);
                             }
-                            let ack = SignalMessage::RevocationAck { applied_seq };
-                            let _ = out_tx.send(serde_json::to_string(&ack)?).await;
+                            match applied {
+                                Ok(applied_seq) => {
+                                    let ack = SignalMessage::RevocationAck { applied_seq };
+                                    let _ = out_tx.send(serde_json::to_string(&ack)?).await;
+                                }
+                                Err(err) => {
+                                    eprintln!("[openuu-hostd] revocation list rejected: {err}");
+                                    socket = None;
+                                }
+                            }
                             if self_revoked || active_revoked {
                                 teardown_active_session(
                                     &daemon,
@@ -1834,7 +1992,7 @@ pub async fn run_signaling_loop(
 
                         let peer_alive = Arc::new(AtomicBool::new(true));
                         let telemetry = Arc::new(MediaTelemetry::default());
-                        let (pc, ctrl_dc, answer_sdp) = accept_webrtc_offer(
+                        let (pc, ctrl_dc) = accept_webrtc_offer(
                             sdp,
                             ice_servers,
                             OfferContext {
@@ -1859,13 +2017,6 @@ pub async fn run_signaling_loop(
                         prev_frames = 0;
                         prev_bytes = 0;
                         last_tick_at = Instant::now();
-
-                        let ans = SignalMessage::Answer {
-                            host_id,
-                            device_id,
-                            sdp: answer_sdp,
-                        };
-                        let _ = out_tx.send(serde_json::to_string(&ans)?).await;
                     }
                     SignalMessage::IceCandidate { host_id, device_id, candidate, sdp_mid, sdp_mline_index } => {
                         if host_id != effective_host_id { continue; }
@@ -1902,18 +2053,6 @@ pub async fn run_signaling_loop(
             }
         }
     }
-    if service.is_some() && active_pc.is_some() {
-        teardown_active_session(
-            &daemon,
-            &mut active_peer_alive,
-            &mut active_pc,
-            &mut active_ctrl_dc,
-            &mut active_device,
-            &mut active_telemetry,
-        )
-        .await;
-    }
-    Ok(())
 }
 
 async fn check_offer_readiness(daemon: Arc<Mutex<HostDaemon>>) -> Result<(), DaemonError> {
@@ -2122,7 +2261,6 @@ async fn accept_webrtc_offer(
 ) -> anyhow::Result<(
     Arc<RTCPeerConnection>,
     Arc<Mutex<Option<Arc<webrtc::data_channel::RTCDataChannel>>>>,
-    String,
 )> {
     let OfferContext {
         daemon,
@@ -2230,12 +2368,13 @@ async fn accept_webrtc_offer(
     }
     .unzip();
 
-    let ice_out = out_tx.clone();
+    // Held until the answer is queued: a controller drops any candidate that arrives first.
+    let (candidate_tx, mut candidates) = mpsc::unbounded_channel::<String>();
     let ice_host = host_id.clone();
     let ice_dev = device_id.clone();
     let ice_alive = Arc::clone(&peer_alive);
     pc.on_ice_candidate(Box::new(move |cand| {
-        let tx = ice_out.clone();
+        let tx = candidate_tx.clone();
         let h = ice_host.clone();
         let d = ice_dev.clone();
         let alive = Arc::clone(&ice_alive);
@@ -2254,7 +2393,7 @@ async fn accept_webrtc_offer(
                     sdp_mline_index: json_cand.sdp_mline_index,
                 };
                 if let Ok(s) = serde_json::to_string(&msg) {
-                    let _ = tx.send(s).await;
+                    let _ = tx.send(s);
                 }
             }
         })
@@ -2288,16 +2427,25 @@ async fn accept_webrtc_offer(
     let daemon_dc = Arc::clone(&daemon);
     let alive_dc = Arc::clone(&peer_alive);
     let authenticated_dev = device_id.clone();
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let shutdown_dc = shutdown_tx.clone();
 
     pc.on_data_channel(Box::new(move |dc| {
         let daemon = Arc::clone(&daemon_dc);
         let alive = Arc::clone(&alive_dc);
         let ctrl_dc_register = Arc::clone(&ctrl_dc_register);
         let expected_dev = authenticated_dev.clone();
+        let shutdown = shutdown_dc.clone();
         Box::pin(async move {
             let label = dc.label().to_string();
             if label == "control" {
                 *ctrl_dc_register.lock().unwrap() = Some(Arc::clone(&dc));
+                // Left, or SCTP died on a failed send: unlike a silent path, neither comes back.
+                let (daemon, alive) = (Arc::clone(&daemon), Arc::clone(&alive));
+                dc.on_close(Box::new(move || {
+                    end_peer(&daemon, &alive, &shutdown, peer_generation);
+                    Box::pin(async {})
+                }));
             }
             let dc_reply = Arc::clone(&dc);
             dc.on_message(Box::new(move |msg| {
@@ -2427,26 +2575,36 @@ async fn accept_webrtc_offer(
         })
     }));
 
-    let (shutdown_tx, shutdown_rx) = watch::channel(false);
     let daemon_state = Arc::clone(&daemon);
     let alive_state = Arc::clone(&peer_alive);
+    let bridge_state = Arc::clone(&bridge);
+    let interrupted = Arc::new(AtomicBool::new(false));
     pc.on_peer_connection_state_change(Box::new(move |state| {
         let daemon = Arc::clone(&daemon_state);
         let alive = Arc::clone(&alive_state);
+        let bridge = Arc::clone(&bridge_state);
+        let interrupted = Arc::clone(&interrupted);
         let shutdown_tx = shutdown_tx.clone();
         Box::pin(async move {
-            if matches!(
-                state,
-                RTCPeerConnectionState::Closed
-                    | RTCPeerConnectionState::Failed
-                    | RTCPeerConnectionState::Disconnected
-            ) {
-                let _ = shutdown_tx.send(true);
-                if !alive.swap(false, Ordering::SeqCst) {
-                    return;
+            match state {
+                // ICE often recovers by itself: keep the peer and media, release what was held.
+                RTCPeerConnectionState::Disconnected => {
+                    interrupted.store(true, Ordering::SeqCst);
+                    daemon
+                        .lock()
+                        .unwrap()
+                        .release_held_input_for(peer_generation);
                 }
-                let mut d = daemon.lock().unwrap();
-                let _ = d.on_peer_disconnected_for(peer_generation, now_millis());
+                RTCPeerConnectionState::Connected => {
+                    if interrupted.swap(false, Ordering::SeqCst) && alive.load(Ordering::SeqCst) {
+                        // The picture lost frames that later ones build on.
+                        tokio::task::spawn_blocking(move || bridge.request_keyframe());
+                    }
+                }
+                RTCPeerConnectionState::Failed | RTCPeerConnectionState::Closed => {
+                    end_peer(&daemon, &alive, &shutdown_tx, peer_generation);
+                }
+                _ => {}
             }
         })
     }));
@@ -2557,13 +2715,41 @@ async fn accept_webrtc_offer(
             KEYFRAME_REQUEST_MIN_INTERVAL,
         );
     }
-    let _ = timeout(Duration::from_secs(8), gathered.recv()).await;
-    let sdp = pc
-        .local_description()
-        .await
-        .map(|d| d.sdp)
-        .unwrap_or_default();
-    Ok((pc, ctrl_dc_slot, sdp))
+    let _ = timeout(ANSWER_GATHER_WAIT, gathered.recv()).await;
+    let answer = SignalMessage::Answer {
+        host_id,
+        device_id,
+        sdp: pc
+            .local_description()
+            .await
+            .map(|d| d.sdp)
+            .unwrap_or_default(),
+    };
+    let _ = out_tx.send(serde_json::to_string(&answer)?).await;
+    tokio::spawn(async move {
+        while let Some(candidate) = candidates.recv().await {
+            if !peer_alive.load(Ordering::Acquire) || out_tx.send(candidate).await.is_err() {
+                break;
+            }
+        }
+    });
+    Ok((pc, ctrl_dc_slot))
+}
+
+/// Ends a peer for good: its media stops and its session waits out the grace period.
+fn end_peer(
+    daemon: &Mutex<HostDaemon>,
+    alive: &AtomicBool,
+    shutdown: &watch::Sender<bool>,
+    generation: u64,
+) {
+    let _ = shutdown.send(true);
+    if alive.swap(false, Ordering::SeqCst) {
+        let _ = daemon
+            .lock()
+            .unwrap()
+            .on_peer_disconnected_for(generation, now_millis());
+    }
 }
 
 #[cfg(test)]
@@ -2597,6 +2783,7 @@ mod tests {
         /// How many of the next status checks report that the capture has stopped.
         stopped_answers: AtomicUsize,
         commits: Mutex<Vec<(u32, String)>>,
+        injected: Mutex<Vec<InjectedAction>>,
         media_tx: Option<broadcast::Sender<MediaEvent>>,
         pts_us: Arc<AtomicI64>,
     }
@@ -2611,6 +2798,7 @@ mod tests {
                 status_gate: Mutex::new(None),
                 stopped_answers: AtomicUsize::new(0),
                 commits: Mutex::new(Vec::new()),
+                injected: Mutex::default(),
                 media_tx,
                 pts_us,
             }
@@ -2716,7 +2904,8 @@ mod tests {
         fn retire_virtual_display(&self, _: u32) -> Result<bool, DaemonError> {
             Ok(true)
         }
-        fn inject_action(&self, _: &InjectedAction) -> Result<(), DaemonError> {
+        fn inject_action(&self, action: &InjectedAction) -> Result<(), DaemonError> {
+            self.injected.lock().unwrap().push(action.clone());
             Ok(())
         }
         fn start_media(&self, _: u32, _: u32, _: u32) -> Result<(), DaemonError> {
@@ -2884,9 +3073,155 @@ mod tests {
         bridge: Arc<PliTestBridge>,
         media_tx: broadcast::Sender<MediaEvent>,
         track_rx: mpsc::UnboundedReceiver<Arc<webrtc::track::track_remote::TrackRemote>>,
+        daemon: Arc<Mutex<HostDaemon>>,
+        ctrl_dc: Arc<webrtc::data_channel::RTCDataChannel>,
+        replies:
+            mpsc::UnboundedReceiver<Result<ControlMessage, openuu_core::protocol::ProtocolError>>,
+        /// Taken already when a window pair was opened while connecting.
+        opened: Option<tokio::sync::oneshot::Receiver<()>>,
+        path: Option<FlakyPath>,
+    }
+
+    impl MediaPeers {
+        /// The desktop handshake, after which this controller's input is accepted.
+        async fn start_session(&mut self) -> anyhow::Result<()> {
+            let alive = Arc::clone(&self.peer_alive);
+            let alive = move || alive.load(Ordering::SeqCst);
+            timeout(Duration::from_secs(30), self.opened.take().unwrap())
+                .await
+                .unwrap_or_else(|_| {
+                    panic!("the control channel did not open (alive: {})", alive())
+                })?;
+            self.ctrl_dc.send_text(json!({"type":"handshake", "device_id":"dev-test", "platform":"mac_os",
+                "viewport":{"width":1920, "height":1080, "scale":1, "orientation":"landscape", "virtual_display":false}
+            }).to_string()).await?;
+            let reply = timeout(Duration::from_secs(30), self.replies.recv())
+                .await
+                .unwrap_or_else(|_| panic!("no reply to the handshake (alive: {})", alive()));
+            assert!(matches!(reply, Some(Ok(ControlMessage::WindowList { .. }))));
+            Ok(())
+        }
+
+        async fn send(&self, message: ControlMessage) -> anyhow::Result<()> {
+            self.ctrl_dc
+                .send(&serde_json::to_vec(&message)?.into())
+                .await?;
+            Ok(())
+        }
+
+        async fn close(self) -> anyhow::Result<()> {
+            self.peer_alive.store(false, Ordering::SeqCst);
+            self.host_pc.close().await?;
+            self.client_pc.close().await?;
+            Ok(())
+        }
+    }
+
+    async fn eventually(what: &str, mut done: impl FnMut() -> bool) {
+        timeout(Duration::from_secs(15), async {
+            while !done() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("timed out waiting until {what}"));
+    }
+
+    /// The only way between two peers: every packet passes here, and can be swallowed.
+    struct FlakyPath {
+        down: Arc<AtomicBool>,
+        /// Where the host sends to reach the client, and the other way round.
+        client_for_host: std::net::SocketAddr,
+        host_for_client: std::net::SocketAddr,
+    }
+
+    impl FlakyPath {
+        async fn between(
+            host: std::net::SocketAddr,
+            client: std::net::SocketAddr,
+        ) -> anyhow::Result<Self> {
+            let near_host = Arc::new(tokio::net::UdpSocket::bind("0.0.0.0:0").await?);
+            let near_client = Arc::new(tokio::net::UdpSocket::bind("0.0.0.0:0").await?);
+            let down = Arc::new(AtomicBool::new(false));
+            let path = Self {
+                down: Arc::clone(&down),
+                client_for_host: (host.ip(), near_host.local_addr()?.port()).into(),
+                host_for_client: (client.ip(), near_client.local_addr()?.port()).into(),
+            };
+            for (from, out, only, to) in [
+                (
+                    Arc::clone(&near_host),
+                    Arc::clone(&near_client),
+                    host,
+                    client,
+                ),
+                (near_client, near_host, client, host),
+            ] {
+                let down = Arc::clone(&down);
+                tokio::spawn(async move {
+                    let mut buffer = vec![0u8; 65536];
+                    while let Ok((len, source)) = from.recv_from(&mut buffer).await {
+                        if source == only && !down.load(Ordering::SeqCst) {
+                            let _ = out.send_to(&buffer[..len], to).await;
+                        }
+                    }
+                });
+            }
+            Ok(path)
+        }
+    }
+
+    /// A candidate whose source address survives: build machines can masquerade bridge interfaces.
+    async fn direct_host_candidate(sdp: &str) -> anyhow::Result<std::net::SocketAddr> {
+        let candidates = sdp
+            .lines()
+            .filter_map(|line| line.strip_prefix("a=candidate:"))
+            .filter_map(|line| {
+                let field: Vec<_> = line.split_whitespace().collect();
+                (field[2].eq_ignore_ascii_case("udp") && field[7] == "host")
+                    .then(|| format!("{}:{}", field[4], field[5]).parse().ok())?
+            })
+            .filter(std::net::SocketAddr::is_ipv4);
+        for candidate in candidates {
+            let from = tokio::net::UdpSocket::bind((candidate.ip(), 0)).await?;
+            let into = tokio::net::UdpSocket::bind("0.0.0.0:0").await?;
+            from.send_to(&[0], (candidate.ip(), into.local_addr()?.port()))
+                .await?;
+            let sent_from = from.local_addr()?;
+            let seen = timeout(Duration::from_secs(1), into.recv_from(&mut [0])).await;
+            if seen.is_ok_and(|seen| seen.is_ok_and(|(_, source)| source == sent_from)) {
+                return Ok(candidate);
+            }
+        }
+        anyhow::bail!("no IPv4 host candidate keeps its source address")
+    }
+
+    fn without_candidates(sdp: &str) -> String {
+        sdp.split_inclusive('\n')
+            .filter(|line| {
+                !line.starts_with("a=candidate:") && !line.starts_with("a=end-of-candidates")
+            })
+            .collect()
+    }
+
+    fn only_candidate(addr: std::net::SocketAddr) -> RTCIceCandidateInit {
+        RTCIceCandidateInit {
+            candidate: format!(
+                "candidate:1 1 udp 2130706431 {} {} typ host",
+                addr.ip(),
+                addr.port()
+            ),
+            sdp_mid: Some("0".into()),
+            sdp_mline_index: Some(0),
+            username_fragment: None,
+        }
     }
 
     async fn connect_media_peers(pair: bool) -> anyhow::Result<MediaPeers> {
+        connect_media_peers_over(pair, false).await
+    }
+
+    async fn connect_media_peers_over(pair: bool, flaky: bool) -> anyhow::Result<MediaPeers> {
         let (media_tx, _) = broadcast::channel::<MediaEvent>(64);
         let pts_us = Arc::new(AtomicI64::new(10_000));
         let bridge = Arc::new(PliTestBridge::new(
@@ -2898,7 +3233,7 @@ mod tests {
             HostIdentity::from_seed([7u8; 32]),
             Arc::clone(&bridge) as Arc<dyn SystemBridge>,
         )));
-        let (out_tx, _out_rx) = mpsc::channel::<String>(32);
+        let (out_tx, mut out_rx) = mpsc::channel::<String>(32);
         let peer_alive = Arc::new(AtomicBool::new(true));
         let audio_enabled = Arc::new(AtomicBool::new(false));
         let telemetry = Arc::new(MediaTelemetry::default());
@@ -2993,11 +3328,19 @@ mod tests {
         let _ = timeout(Duration::from_secs(8), client_gather.recv()).await;
         let offer_sdp = client_pc.local_description().await.unwrap().sdp;
 
-        let (host_pc, _host_dc, answer_sdp) = accept_webrtc_offer(
-            offer_sdp,
+        let client_addr = match flaky {
+            true => Some(direct_host_candidate(&offer_sdp).await?),
+            false => None,
+        };
+        let (host_pc, _host_dc) = accept_webrtc_offer(
+            if flaky {
+                without_candidates(&offer_sdp)
+            } else {
+                offer_sdp
+            },
             Vec::new(),
             OfferContext {
-                daemon,
+                daemon: Arc::clone(&daemon),
                 peer_generation: 0,
                 bridge: Arc::clone(&bridge) as Arc<dyn SystemBridge>,
                 media_rx: media_tx.subscribe(),
@@ -3010,6 +3353,21 @@ mod tests {
             },
         )
         .await?;
+        let first = out_rx.recv().await.unwrap();
+        let SignalMessage::Answer {
+            sdp: answer_sdp, ..
+        } = serde_json::from_str(&first)?
+        else {
+            panic!("expected the answer, got {first}");
+        };
+        let (answer_sdp, path) = match client_addr {
+            Some(client_addr) => {
+                let host_addr = direct_host_candidate(&answer_sdp).await?;
+                let path = FlakyPath::between(host_addr, client_addr).await?;
+                (without_candidates(&answer_sdp), Some(path))
+            }
+            None => (answer_sdp, None),
+        };
         let answer = RTCSessionDescription::answer(answer_sdp)?;
         let sdp = answer.unmarshal()?;
         let videos: Vec<_> = sdp
@@ -3027,9 +3385,19 @@ mod tests {
             );
         }
         client_pc.set_remote_description(answer).await?;
+        if let Some(path) = &path {
+            host_pc
+                .add_ice_candidate(only_candidate(path.client_for_host))
+                .await?;
+            client_pc
+                .add_ice_candidate(only_candidate(path.host_for_client))
+                .await?;
+        }
+        let mut opened = Some(opened);
         if pair {
             // Send the iPad's wire shape over the actual ordered channel. Both
             // windows belong to the same PID, so PID-only routing would fail.
+            let opened = opened.take().unwrap();
             timeout(Duration::from_secs(8), async {
                 opened.await?;
                 ctrl_dc.send_text(json!({"type":"handshake", "device_id":"dev-test", "platform":"ipad_os",
@@ -3057,6 +3425,11 @@ mod tests {
             bridge,
             media_tx,
             track_rx,
+            daemon,
+            ctrl_dc,
+            replies,
+            opened,
+            path,
         })
     }
 
@@ -3070,6 +3443,7 @@ mod tests {
             bridge,
             media_tx,
             mut track_rx,
+            ..
         } = connect_media_peers(false).await?;
         let pts_us = &bridge.pts_us;
 
@@ -3596,6 +3970,233 @@ mod tests {
 
         sender_pc.close().await?;
         receiver_pc.close().await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_path_blip_releases_held_input_and_keeps_the_session() -> anyhow::Result<()> {
+        use openuu_core::protocol::KeyAction;
+        let mut peers = connect_media_peers_over(false, true).await?;
+        peers.start_session().await?;
+        let alive = Arc::clone(&peers.peer_alive);
+        let remote = timeout(Duration::from_secs(30), async {
+            let mut pts_us = 0;
+            loop {
+                peers.media_tx.send(MediaEvent::VideoH264 {
+                    pts_us,
+                    annex_b: vec![0, 0, 0, 1, 0x61, 0x11],
+                })?;
+                pts_us += 16_666;
+                tokio::select! {
+                    Some(track) = peers.track_rx.recv() => break anyhow::Ok(track),
+                    _ = tokio::time::sleep(Duration::from_millis(50)) => {}
+                }
+            }
+        })
+        .await
+        .unwrap_or_else(|_| {
+            panic!(
+                "no video before the blip (alive: {})",
+                alive.load(Ordering::SeqCst)
+            )
+        })?;
+        let bridge = Arc::clone(&peers.bridge);
+        let injected = move || bridge.injected.lock().unwrap().clone();
+        let command = |action| ControlMessage::KeyEvent {
+            key_code: 55,
+            modifiers: 0x10_0000,
+            action,
+        };
+        let press = br#"{"type":"mouse_button","x":0.5,"y":0.5,"button":"left","action":"down"}"#;
+        peers.send(ControlMessage::decode_checked(press)?).await?;
+        peers.send(command(KeyAction::Down)).await?;
+        eventually("the key and button are down", || injected().len() == 2).await;
+
+        let down = Arc::clone(&peers.path.as_ref().unwrap().down);
+        down.store(true, Ordering::SeqCst);
+        eventually("the host sees the path drop", || {
+            peers.host_pc.connection_state() == RTCPeerConnectionState::Disconnected
+        })
+        .await;
+        eventually("nothing is left held down", || injected().len() == 4).await;
+        assert!(matches!(
+            injected()[2..],
+            [
+                InjectedAction::Button { pressed: false, .. },
+                InjectedAction::Key {
+                    key_code: 55,
+                    down: false,
+                    ..
+                }
+            ]
+        ));
+        assert!(
+            peers.peer_alive.load(Ordering::SeqCst),
+            "a blip ended the peer"
+        );
+        assert!(peers.daemon.lock().unwrap().session.can_inject_input());
+        assert_eq!(peers.bridge.keyframe_requests.load(Ordering::SeqCst), 0);
+
+        down.store(false, Ordering::SeqCst);
+        // The host asks for a keyframe itself, and its IDR reaches the controller.
+        timeout(Duration::from_secs(15), async {
+            loop {
+                let (packet, _) = remote.read_rtp().await?;
+                if packet.payload.first().is_some_and(|byte| byte & 0x1f == 5) {
+                    break anyhow::Ok(());
+                }
+            }
+        })
+        .await
+        .expect("no keyframe after the path came back")?;
+        assert_eq!(peers.bridge.keyframe_requests.load(Ordering::SeqCst), 1);
+        peers.send(command(KeyAction::Down)).await?;
+        eventually("input works again", || injected().len() == 5).await;
+        peers.close().await
+    }
+
+    #[tokio::test]
+    async fn a_controller_that_closes_the_control_channel_ends_the_peer_at_once()
+    -> anyhow::Result<()> {
+        let mut peers = connect_media_peers(false).await?;
+        peers.start_session().await?;
+        peers.client_pc.close().await?;
+        // Far sooner than ICE, which needs 30 seconds to give a silent peer up.
+        timeout(Duration::from_secs(3), async {
+            while peers.peer_alive.load(Ordering::SeqCst) {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await?;
+        assert!(matches!(
+            peers.daemon.lock().unwrap().session.state(),
+            openuu_core::session::SessionState::GracePeriod { .. }
+        ));
+        peers.host_pc.close().await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn the_answer_leads_and_does_not_wait_for_a_silent_stun_server() -> anyhow::Result<()> {
+        // Takes STUN requests and never replies, like a server the network cannot reach.
+        let silent = tokio::net::UdpSocket::bind("127.0.0.1:0").await?;
+        let mut engine = MediaEngine::default();
+        engine.register_default_codecs()?;
+        let api = APIBuilder::new().with_media_engine(engine).build();
+        let client = api.new_peer_connection(RTCConfiguration::default()).await?;
+        client
+            .add_transceiver_from_kind(RTPCodecType::Video, None)
+            .await?;
+        client.create_data_channel("control", None).await?;
+        let offer = client.create_offer(None).await?;
+        client.set_local_description(offer.clone()).await?;
+
+        let (media_tx, _) = broadcast::channel(4);
+        let (out_tx, mut out_rx) = mpsc::channel::<String>(128);
+        let bridge = Arc::new(PliTestBridge::new(None, Arc::new(AtomicI64::new(0))));
+        let daemon = Arc::new(Mutex::new(HostDaemon::new(
+            LedgerStore::open_in_memory()?,
+            HostIdentity::from_seed([7u8; 32]),
+            Arc::clone(&bridge) as Arc<dyn SystemBridge>,
+        )));
+        let started = Instant::now();
+        let (host, _) = accept_webrtc_offer(
+            offer.sdp,
+            vec![RTCIceServer {
+                urls: vec![format!("stun:{}", silent.local_addr()?)],
+                ..Default::default()
+            }],
+            OfferContext {
+                daemon,
+                bridge: bridge as Arc<dyn SystemBridge>,
+                media_rx: media_tx.subscribe(),
+                host_id: "host-test".into(),
+                device_id: "dev-test".into(),
+                out_tx,
+                peer_alive: Arc::new(AtomicBool::new(true)),
+                peer_generation: 0,
+                audio_enabled: Arc::new(AtomicBool::new(false)),
+                telemetry: Arc::new(MediaTelemetry::default()),
+            },
+        )
+        .await?;
+        let took = started.elapsed();
+        assert!(took < Duration::from_secs(4), "the answer waited {took:?}");
+
+        let next = |raw: Option<String>| serde_json::from_str::<SignalMessage>(&raw.unwrap());
+        let SignalMessage::Answer { sdp, .. } = next(out_rx.recv().await)? else {
+            panic!("a message overtook the answer");
+        };
+        assert!(sdp.contains("typ host"), "no candidates in the answer");
+        // Candidates found by then still follow it, for a controller that trickles.
+        let trickled = timeout(Duration::from_secs(2), out_rx.recv()).await?;
+        assert!(matches!(
+            next(trickled)?,
+            SignalMessage::IceCandidate { .. }
+        ));
+        host.close().await?;
+        client.close().await?;
+        Ok(())
+    }
+
+    /// A signaling loop for a host with no account, pointed at a bare WebSocket server.
+    async fn signaling_against(
+        listener: &tokio::net::TcpListener,
+    ) -> anyhow::Result<tokio::task::JoinHandle<anyhow::Result<()>>> {
+        let daemon = Arc::new(Mutex::new(HostDaemon::new(
+            LedgerStore::open_in_memory()?,
+            HostIdentity::from_seed([7u8; 32]),
+            Arc::new(PliTestBridge::new(None, Arc::new(AtomicI64::new(0)))),
+        )));
+        let config = HostDaemonConfig {
+            data_dir: std::env::temp_dir().join(format!("ou-ws-{}", rand::random::<u64>())),
+            signal_url: format!("ws://{}/ws", listener.local_addr()?),
+            host_id: "host-test".into(),
+            host_name: "Test Mac".into(),
+            bridge_bin: Default::default(),
+            helper_bin: Default::default(),
+        };
+        let media_tx = broadcast::channel(4).0;
+        Ok(tokio::spawn(run_signaling_loop(daemon, config, media_tx)))
+    }
+
+    #[tokio::test]
+    async fn a_signaling_socket_that_stops_answering_is_replaced() -> anyhow::Result<()> {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let signaling = signaling_against(&listener).await?;
+        let (stream, _) = listener.accept().await?;
+        // Open and never read, so no ping is ever answered.
+        let _held = tokio_tungstenite::accept_async(stream).await?;
+        let (stream, _) = timeout(Duration::from_secs(10), listener.accept()).await??;
+        let mut socket = tokio_tungstenite::accept_async(stream).await?;
+        let hello = timeout(Duration::from_secs(5), socket.next())
+            .await?
+            .unwrap()?;
+        assert!(matches!(
+            serde_json::from_str(hello.to_text()?)?,
+            SignalMessage::RegisterHost { .. }
+        ));
+        signaling.abort();
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn an_answering_signaling_socket_is_pinged_and_kept() -> anyhow::Result<()> {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let signaling = signaling_against(&listener).await?;
+        let (stream, _) = listener.accept().await?;
+        let mut socket = tokio_tungstenite::accept_async(stream).await?;
+        let mut pings = 0;
+        // Reading answers each ping. This lasts well past the silence limit.
+        let _ = timeout(Duration::from_secs(3), async {
+            while let Some(Ok(message)) = socket.next().await {
+                pings += usize::from(message.is_ping());
+            }
+        })
+        .await;
+        assert!(pings >= 5, "only {pings} pings");
+        assert!(!signaling.is_finished(), "a live socket was dropped");
+        signaling.abort();
         Ok(())
     }
 }
