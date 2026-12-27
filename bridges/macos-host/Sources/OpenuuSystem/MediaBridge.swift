@@ -227,6 +227,7 @@ public final class VideoToolboxH264Encoder: @unchecked Sendable {
         var newest = 0
         var waiting: Picture?
         var encoding: Int?
+        var retired = false
     }
 
     private let session: VTCompressionSession
@@ -423,6 +424,14 @@ public final class VideoToolboxH264Encoder: @unchecked Sendable {
 
     public var usesLowLatencyRateControl: Bool { lowLatencyRateControl }
 
+    /// Another encoder takes over the stream. A late picture of the old size from this one would break it.
+    func retire() {
+        line.withLock {
+            $0.retired = true
+            $0.waiting = nil
+        }
+    }
+
     public func requestKeyframe() {
         keyframeState.withLock { $0 = true }
     }
@@ -445,7 +454,7 @@ public final class VideoToolboxH264Encoder: @unchecked Sendable {
 
     private func handIn(_ picture: Picture, retry: Bool = false) {
         let replaced = line.withLock { line -> Bool in
-            if retry, picture.number != line.newest { return false }
+            if line.retired || (retry && picture.number != line.newest) { return false }
             let replaced = line.waiting != nil
             line.newest += 1
             line.waiting = picture
@@ -867,6 +876,7 @@ public final class MediaBridge: NSObject, SCStreamOutput, SCStreamDelegate, @unc
         try await existing.updateConfiguration(config)
         try state.withLock { current in
             guard current.stream === existing else { throw MediaBridgeError.captureStopped }
+            current.encoder?.retire()
             current.encoder = nextEncoder
         }
         nextEncoder.requestKeyframe()
@@ -887,6 +897,7 @@ public final class MediaBridge: NSObject, SCStreamOutput, SCStreamDelegate, @unc
         state.withLock { s in
             if let expected, s.stream !== expected { return nil }
             let previous = s.stream
+            s.encoder?.retire()
             s = MutableState()
             videoQueue.async {
                 self.idleTimer?.cancel()

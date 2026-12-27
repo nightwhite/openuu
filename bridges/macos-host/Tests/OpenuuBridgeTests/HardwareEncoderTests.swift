@@ -230,6 +230,20 @@ private func soon(_ done: () -> Bool) -> Bool {
         #expect(media.metrics.snapshot().idleRefeeds == 0)
     }
 
+    @Test func aReplacedEncoderTakesNoMorePictures() throws {
+        let frames = OSAllocatedUnfairLock(initialState: 0)
+        let encoder = try VideoToolboxH264Encoder(
+            width: 320, height: 240, onFrame: { _, _ in frames.withLock { $0 += 1 } }, onError: { _ in }
+        )
+        let picture = try blankPicture(width: 320, height: 240)
+        encoder.encode(pixelBuffer: picture, pts: .zero, forceKeyframe: true)
+        try encoder.flush()
+        encoder.retire()
+        encoder.encode(pixelBuffer: picture, pts: CMTime(value: 1, timescale: 30), forceKeyframe: true)
+        try encoder.flush()
+        #expect(frames.withLock { $0 } == 1)
+    }
+
     /// An iPad turning or another window replaces the encoder while a picture is still in it.
     @Test func replacingAnEncoderWithAPictureInItLeavesNothingStuck() throws {
         nonisolated(unsafe) let pictures = try [blankPicture(width: 1668, height: 2388), blankPicture(width: 2388, height: 1668)]

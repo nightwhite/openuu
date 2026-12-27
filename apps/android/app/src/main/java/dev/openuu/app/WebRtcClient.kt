@@ -464,7 +464,16 @@ class WebRtcClient(
             override fun onIceConnectionChange(state: PeerConnection.IceConnectionState) {
                 mainHandler.post {
                     if (gen != sessionGen) return@post
-                    if (state == PeerConnection.IceConnectionState.FAILED) escalateToRelayIfNeeded(gen)
+                    when (state) {
+                        // The direct path works. The control channel may open later than the deadline.
+                        PeerConnection.IceConnectionState.CONNECTED,
+                        PeerConnection.IceConnectionState.COMPLETED -> {
+                            probeTimeoutRunnable?.let { mainHandler.removeCallbacks(it) }
+                            probeTimeoutRunnable = null
+                        }
+                        PeerConnection.IceConnectionState.FAILED -> escalateToRelayIfNeeded(gen)
+                        else -> {}
+                    }
                 }
             }
             override fun onIceConnectionReceivingChange(receiving: Boolean) {}
