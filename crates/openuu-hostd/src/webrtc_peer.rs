@@ -1532,6 +1532,7 @@ pub async fn run_signaling_loop(
                         device_id,
                         device_cert_json,
                         known_revocation_seq,
+                        ..
                     } => {
                         if host_id != effective_host_id { continue; }
                         if device_id.starts_with("private:") { continue; }

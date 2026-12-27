@@ -573,6 +573,7 @@ async fn account_bound_host_authenticates_autonomously_and_accepts_certified_con
                 device_id: "dev_iphone_new".into(),
                 device_cert_json: Some(serde_json::to_string(&ctrl_cert).unwrap()),
                 known_revocation_seq: Some(0),
+                resume: false,
             })
             .unwrap()
             .into(),
@@ -698,6 +699,7 @@ async fn account_bound_host_rejects_uncertified_legacy_connect_and_forged_cert()
                 device_id: "dev_ctrl_bad".into(),
                 device_cert_json: None,
                 known_revocation_seq: None,
+                resume: false,
             })
             .unwrap()
             .into(),
@@ -734,6 +736,7 @@ async fn account_bound_host_rejects_uncertified_legacy_connect_and_forged_cert()
                 device_id: "dev_ctrl_bad".into(),
                 device_cert_json: Some(serde_json::to_string(&forged).unwrap()),
                 known_revocation_seq: Some(0),
+                resume: false,
             })
             .unwrap()
             .into(),
@@ -784,6 +787,7 @@ async fn host_respects_sharing_disabled_toggle_and_rejects_with_sharing_disabled
                 device_id: "dev_ctrl_blocked".into(),
                 device_cert_json: Some(serde_json::to_string(&cert).unwrap()),
                 known_revocation_seq: Some(0),
+                resume: false,
             })
             .unwrap()
             .into(),
@@ -834,6 +838,7 @@ async fn live_revocation_sync_aborts_active_session_and_restores_windows() {
                 device_id: "dev_active_phone".into(),
                 device_cert_json: Some(serde_json::to_string(&ctrl_cert).unwrap()),
                 known_revocation_seq: Some(0),
+                resume: false,
             })
             .unwrap()
             .into(),
@@ -1081,6 +1086,7 @@ async fn offline_host_reconnect_applies_missed_revocation_before_accepting_conne
                 device_id: "dev_valid_phone".into(),
                 device_cert_json: Some(serde_json::to_string(&rev_cert).unwrap()),
                 known_revocation_seq: Some(1),
+                resume: false,
             })
             .unwrap()
             .into(),
@@ -1101,6 +1107,7 @@ async fn offline_host_reconnect_applies_missed_revocation_before_accepting_conne
                 device_id: "dev_valid_phone".into(),
                 device_cert_json: Some(serde_json::to_string(&ok_cert).unwrap()),
                 known_revocation_seq: Some(1),
+                resume: false,
             })
             .unwrap()
             .into(),
@@ -1200,6 +1207,7 @@ async fn host_catches_up_revocations_when_connect_hello_has_higher_known_revocat
                 device_id: "dev_ahead_phone".into(),
                 device_cert_json: Some(serde_json::to_string(&ok_cert).unwrap()),
                 known_revocation_seq: Some(5),
+                resume: false,
             })
             .unwrap()
             .into(),
@@ -1267,6 +1275,7 @@ async fn host_catches_up_via_v2_revocations_even_after_host_token_expires() {
                 device_id: "dev_ahead_phone".into(),
                 device_cert_json: Some(serde_json::to_string(&ok_cert).unwrap()),
                 known_revocation_seq: Some(1),
+                resume: false,
             })
             .unwrap()
             .into(),
@@ -1482,6 +1491,7 @@ impl Phone {
             device_id: device_id.into(),
             device_cert_json: Some(serde_json::to_string(&cert).unwrap()),
             known_revocation_seq: Some(0),
+            resume: false,
         }))
         .await
         .unwrap();

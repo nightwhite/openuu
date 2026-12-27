@@ -257,6 +257,7 @@ async fn rejects_controller_spoofing_host_responses_and_duplicate_host_hijack() 
                 device_id: "iphone-17".into(),
                 device_cert_json: None,
                 known_revocation_seq: None,
+                resume: false,
             })
             .unwrap()
             .into(),

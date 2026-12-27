@@ -530,6 +530,7 @@ async fn fresh_control_socket_must_complete_the_same_host_and_device_challenge()
         device_id: device_id.clone(),
         device_cert_json: None,
         known_revocation_seq: None,
+        resume: false,
     };
     relayed(&mut control, &mut host, hello.clone()).await;
     rejected(&mut pairing, hello, "controller_conflict").await;
@@ -664,6 +665,7 @@ async fn a_reconnecting_controller_takes_over_its_dead_socket_and_never_a_live_o
         device_id: device_id.clone(),
         device_cert_json: None,
         known_revocation_seq: None,
+        resume: false,
     };
     let mut old = service.socket().await;
     let mut new = service.socket().await;

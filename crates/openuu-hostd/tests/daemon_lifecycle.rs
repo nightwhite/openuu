@@ -1985,6 +1985,7 @@ async fn signaling_loop_enforces_challenge_auth_ice_and_revocation() {
         device_id: "iphone-1".into(),
         device_cert_json: None,
         known_revocation_seq: None,
+        resume: false,
     };
     ctrl_ws
         .send(tokio_tungstenite::tungstenite::Message::Text(
@@ -3024,6 +3025,7 @@ mod signaling_outage {
                 device_id: "iphone-1".into(),
                 device_cert_json: None,
                 known_revocation_seq: None,
+                resume: false,
             }))
             .await
             .unwrap();

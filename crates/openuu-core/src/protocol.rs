@@ -157,6 +157,10 @@ pub enum SignalMessage {
         device_cert_json: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         known_revocation_seq: Option<u64>,
+        /// The controller is reconnecting by itself. The host refuses it once that session was
+        /// ended on purpose, so a computer that comes back cannot take the screen from another.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        resume: bool,
     },
     ConnectChallenge {
         host_id: String,
@@ -661,6 +665,7 @@ mod tests {
             device_id: "iphone-17".into(),
             device_cert_json: None,
             known_revocation_seq: None,
+            resume: false,
         };
         let encoded_hello = serde_json::to_vec(&hello).unwrap();
         assert_eq!(
@@ -853,6 +858,7 @@ mod tests {
                 device_id: "dev-1".into(),
                 device_cert_json: None,
                 known_revocation_seq: None,
+                resume: false,
             }
         );
 

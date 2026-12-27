@@ -341,6 +341,9 @@ pub struct ClientConnectConfig {
     pub device_cert_json: Option<String>,
     #[serde(default)]
     pub known_revocation_seq: Option<u64>,
+    /// The app is reconnecting on its own, without the user asking.
+    #[serde(default)]
+    pub resume: bool,
 }
 
 #[derive(Debug)]
@@ -982,6 +985,7 @@ async fn authenticate(
         device_id: config.device_id.clone(),
         device_cert_json: config.device_cert_json.clone(),
         known_revocation_seq: config.known_revocation_seq,
+        resume: config.resume,
     };
     send_signal(&mut ws, hello).await?;
 
