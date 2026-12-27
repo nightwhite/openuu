@@ -1,4 +1,5 @@
 import AppKit
+import Carbon.HIToolbox
 import CoreGraphics
 import Foundation
 import OpenuuBridgeCore
@@ -7,6 +8,8 @@ import OpenuuBridgeCore
 public final class InputInjector {
     private var pressedButtons: Set<BridgeMouseButton> = []
     private var pressedKeys: Set<UInt16> = []
+    /// Keys whose text was typed in their place, so there is nothing of theirs to release.
+    private var typedKeys: Set<UInt16> = []
     private var lastPoint: CGPoint = .zero
     private var lastClickTime: TimeInterval?
     private var lastClickLocation: CGPoint?
@@ -14,9 +17,19 @@ public final class InputInjector {
     private var clickState: Int64 = 1
     private var scrollRemainder = CGSize.zero
     private let emit: (CGEvent) -> Void
+    private let plainLayout: @MainActor () -> Bool
 
-    public init(emit: @escaping (CGEvent) -> Void = { $0.post(tap: .cghidEventTap) }) {
+    public init(emit: @escaping (CGEvent) -> Void = { $0.post(tap: .cghidEventTap) },
+                plainLayout: @escaping @MainActor () -> Bool = { InputInjector.plainLayoutSelected() }) {
         self.emit = emit
+        self.plainLayout = plainLayout
+    }
+
+    /// Whether this Mac types through a plain keyboard layout, not an input method that composes.
+    public static func plainLayoutSelected() -> Bool {
+        guard let source = TISCopyCurrentKeyboardInputSource()?.takeRetainedValue(),
+              let type = TISGetInputSourceProperty(source, kTISPropertyInputSourceType) else { return false }
+        return CFEqual(Unmanaged<CFString>.fromOpaque(type).takeUnretainedValue(), kTISTypeKeyboardLayout)
     }
 
     /// The modifiers the controller holds. Stamped on pointer events, which are made before the window
@@ -122,14 +135,27 @@ public final class InputInjector {
         }
     }
 
-    public func key(keyCode: UInt16, modifiers: UInt64, down: Bool) {
+    /// `text` is what the controller's layout types for a key that is typing. Older controllers send none.
+    public func key(keyCode: UInt16, modifiers: UInt64, down: Bool, text: String? = nil) {
+        // An input method here would compose the key again, so it only gets the text.
+        if down, let text, !plainLayout() {
+            typedKeys.insert(keyCode)
+            commitUnicodeText(text)
+            return
+        }
         if down {
             pressedKeys.insert(keyCode)
         } else {
-            pressedKeys.remove(keyCode)
+            // A release stays here if the key was typed as text, unless it is also held.
+            let typed = typedKeys.remove(keyCode) != nil
+            if pressedKeys.remove(keyCode) == nil, typed { return }
         }
         if let ev = CGEvent(keyboardEventSource: nil, virtualKey: keyCode, keyDown: down) {
             ev.flags = CGEventFlags(rawValue: modifiers)
+            if let text {
+                var units = Array(text.utf16)
+                ev.keyboardSetUnicodeString(stringLength: units.count, unicodeString: &units)
+            }
             emit(ev)
         }
     }
@@ -242,6 +268,7 @@ public final class InputInjector {
             }
         }
         pressedKeys.removeAll()
+        typedKeys.removeAll()
     }
 
     /// Releases standard mouse buttons and modifier keys unconditionally after an abrupt daemon crash.
@@ -266,5 +293,6 @@ public final class InputInjector {
         }
         pressedButtons.removeAll()
         pressedKeys.removeAll()
+        typedKeys.removeAll()
     }
 }

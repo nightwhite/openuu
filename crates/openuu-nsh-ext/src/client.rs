@@ -5,10 +5,11 @@ use std::time::{Duration, Instant};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
-use futures_util::{FutureExt as _, SinkExt as _, StreamExt as _, future::Shared};
+use futures_util::{FutureExt as _, SinkExt as _, Stream, StreamExt as _, future::Shared};
 use openuu_core::auth::{MasterIdentity, PinnedHost, device_auth_transcript};
 use openuu_core::protocol::{
-    ControlMessage, KeyAction, MouseButtonKind, PointerMessage, SignalMessage, ViewportSpec,
+    ControlMessage, EndReason, KeyAction, MouseButtonKind, PairAction, PointerMessage,
+    SignalMessage, ViewportSpec,
 };
 use openuu_core::service::ServiceSettings;
 use rand::RngCore as _;
@@ -439,6 +440,8 @@ const RELAY_TIMEOUT: Duration = Duration::from_secs(15);
 /// How long an open session waits for its network to come back.
 const ICE_GRACE: Duration = Duration::from_secs(25);
 const PICTURE_TIMEOUT: Duration = Duration::from_secs(15);
+/// An open session's Mac reports on the control channel twice a second.
+const QUIET_AFTER: Duration = Duration::from_secs(1);
 const NETWORK_LOST: &str = "连接已断开，请检查网络后重试";
 const RELAY_FAILED: &str = "中继连接失败，请检查网络和中继服务后重试";
 const AUTH_FAILED: &str = "设备认证失败，请检查设备授权";
@@ -449,6 +452,7 @@ const AUTH_TIMED_OUT: &str = "连接认证超时，请检查网络和目标电�
 const SERVICE_UNREACHABLE: &str = "无法连接信令服务，请检查网络后重试";
 const HOST_ABSENT: &str = "远端 Mac 已离线，请确认已开启共享";
 const NO_RELAY: &str = "未配置中继服务器，且当前网络无法直连";
+const CAPTURE_STOPPED: &str = "对方停止了屏幕共享";
 
 type SignalSocket = WebSocketStream<MaybeTlsStream<tokio::net::TcpStream>>;
 
@@ -461,6 +465,9 @@ struct ControllerSession<'a> {
     gate: Arc<AtomicU8>,
     /// Mouse buttons that went over and were not lifted yet.
     held_buttons: Vec<MouseButtonKind>,
+    /// The same for keys, and the keys whose press was dropped as made blind.
+    held_keys: Vec<u16>,
+    blind_keys: Vec<u16>,
     opened: bool,
     locked: bool,
     waiting_video_since: Option<Instant>,
@@ -470,6 +477,12 @@ struct ControllerSession<'a> {
     bitrate_kbps: u32,
     /// The network is gone for now; the session waits for it.
     reconnecting: bool,
+    /// When the Mac was last heard on the control channel.
+    heard: Instant,
+    /// The control channel has had no answer for a while, and has brought nothing from the Mac.
+    stalled: bool,
+    /// A press was dropped since the link last answered.
+    press_dropped: bool,
 }
 
 impl<'a> ControllerSession<'a> {
@@ -485,6 +498,8 @@ impl<'a> ControllerSession<'a> {
             state_slot,
             gate,
             held_buttons: Vec::new(),
+            held_keys: Vec::new(),
+            blind_keys: Vec::new(),
             opened: false,
             locked: false,
             waiting_video_since: None,
@@ -493,6 +508,9 @@ impl<'a> ControllerSession<'a> {
             fps: 0,
             bitrate_kbps: 0,
             reconnecting: false,
+            heard: Instant::now(),
+            stalled: false,
+            press_dropped: false,
         }
     }
 
@@ -537,22 +555,55 @@ impl<'a> ControllerSession<'a> {
     }
 
     /// The last look before `packet` goes over: a lock or a decoder reset may have arrived while
-    /// it was queued. Without a picture, only a button that did go over is lifted there, as a lone
-    /// mouse-up would move that computer's pointer.
+    /// it was queued. Only a button that did go over is lifted there, as a lone mouse-up would move
+    /// that computer's pointer. Nor is a key lifted whose press was dropped as made blind: the
+    /// release would sit in the ordered channel and delay what follows it.
     fn lets_out(&mut self, packet: &OutboundPacket) -> bool {
         let gate = self.gate.load(Ordering::Relaxed);
         if !passes(gate, packet) {
             return false;
         }
-        if let OutboundPacket::Control(ControlMessage::MouseButton { button, action, .. }) = packet
-        {
-            let held = self.held_buttons.contains(button);
-            self.held_buttons.retain(|other| other != button);
-            if *action == KeyAction::Down {
-                self.held_buttons.push(*button);
-            } else if gate == RELEASES {
-                return held;
+        if self.holds_back(packet) {
+            match packet {
+                OutboundPacket::Control(ControlMessage::KeyEvent { key_code, .. })
+                    if !self.held_keys.contains(key_code) =>
+                {
+                    self.blind_keys.push(*key_code);
+                }
+                OutboundPacket::Control(
+                    ControlMessage::MouseButton { .. }
+                    | ControlMessage::PairInput {
+                        action: PairAction::Tap { .. },
+                        ..
+                    },
+                ) => self.press_dropped = true,
+                _ => {}
             }
+            return false;
+        }
+        match packet {
+            OutboundPacket::Control(ControlMessage::MouseButton { button, action, .. }) => {
+                let held = self.held_buttons.contains(button);
+                self.held_buttons.retain(|other| other != button);
+                if *action == KeyAction::Down {
+                    self.held_buttons.push(*button);
+                } else {
+                    return held;
+                }
+            }
+            OutboundPacket::Control(ControlMessage::KeyEvent {
+                key_code, action, ..
+            }) => {
+                let blind = self.blind_keys.contains(key_code);
+                self.blind_keys.retain(|other| other != key_code);
+                self.held_keys.retain(|other| other != key_code);
+                if *action == KeyAction::Down {
+                    self.held_keys.push(*key_code);
+                } else {
+                    return !blind;
+                }
+            }
+            _ => {}
         }
         true
     }
@@ -594,21 +645,44 @@ impl<'a> ControllerSession<'a> {
         outcome
     }
 
-    /// While the network is gone, input made blind is dropped, not replayed when it is back.
-    /// Releases still wait for it, so that nothing stays held, as do requests and settings.
+    /// Input made blind is dropped, not replayed when the link is back: all of it while the network
+    /// is gone. While the link only does not answer, what goes where the pointer is goes too, but
+    /// typing is kept, as the ordered channel delivers it once the link answers. Not after a dropped
+    /// press: it may have been meant for what that press would have picked. Releases still wait, so
+    /// that nothing stays held, as do requests and settings.
     fn holds_back(&self, packet: &OutboundPacket) -> bool {
         use openuu_core::protocol::KeyAction::Down;
-        self.reconnecting
-            && matches!(
-                packet,
-                OutboundPacket::Pointer(_)
-                    | OutboundPacket::Control(
-                        ControlMessage::KeyEvent { action: Down, .. }
-                            | ControlMessage::MouseButton { action: Down, .. }
-                            | ControlMessage::TextCommit { .. }
-                            | ControlMessage::PairInput { .. }
-                    )
+        let pointed = matches!(
+            packet,
+            OutboundPacket::Pointer(_)
+                | OutboundPacket::Control(
+                    ControlMessage::MouseButton { action: Down, .. }
+                        | ControlMessage::PairInput {
+                            action: PairAction::Tap { .. } | PairAction::Scroll { .. },
+                            ..
+                        }
+                )
+        );
+        let typed = matches!(
+            packet,
+            OutboundPacket::Control(
+                ControlMessage::KeyEvent { action: Down, .. }
+                    | ControlMessage::TextCommit { .. }
+                    | ControlMessage::PairInput {
+                        action: PairAction::Key { .. } | PairAction::Text { .. },
+                        ..
+                    }
             )
+        );
+        (self.reconnecting && (pointed || typed))
+            || (self.stalled && (pointed || (typed && self.press_dropped)))
+    }
+
+    /// An acknowledgement comes back behind the Mac's pictures, so a full uplink there delays it
+    /// although input still gets through. While the Mac's reports keep coming, the link is not blind.
+    fn note_stall(&mut self, unanswered: bool, now: Instant) {
+        self.stalled = unanswered && now.saturating_duration_since(self.heard) >= QUIET_AFTER;
+        self.press_dropped &= self.stalled || self.reconnecting;
     }
 
     /// Whether the picture has been missing for too long. Time spent locked or cut off is not
@@ -629,8 +703,12 @@ impl<'a> ControllerSession<'a> {
         self.report();
     }
 
-    fn control(&mut self, ctrl: ControlMessage) {
+    /// What the Mac says on the control channel: the end of the attempt, if that is what it says.
+    fn control(&mut self, ctrl: ControlMessage) -> Option<AttemptOutcome> {
         match ctrl {
+            ControlMessage::SessionEnded { reason } => {
+                return Some(AttemptOutcome::Failed(ended(reason)));
+            }
             ControlMessage::WindowList { windows, error } => {
                 // The list clears the UI error, so it must be delivered first.
                 if let Ok(data) = serde_json::to_string(&windows) {
@@ -659,6 +737,7 @@ impl<'a> ControllerSession<'a> {
                 self.locked = locked;
                 if locked {
                     self.held_buttons.clear();
+                    self.held_keys.clear();
                 }
                 self.emit("locked", locked);
                 self.report();
@@ -676,6 +755,14 @@ impl<'a> ControllerSession<'a> {
             ControlMessage::ClipboardText { text } => self.emit("clipboard", text),
             _ => {}
         }
+        None
+    }
+}
+
+fn ended(reason: EndReason) -> &'static str {
+    match reason {
+        EndReason::TakenOver => TAKEN_OVER,
+        EndReason::CaptureStopped => CAPTURE_STOPPED,
     }
 }
 
@@ -743,6 +830,44 @@ fn controller_signal(
 /// do not run through the service, so then only a decision about this controller does.
 fn signal_ends_session(reason: &str, opened: bool) -> bool {
     !opened || reason == TAKEN_OVER || reason == REVOKED
+}
+
+/// How long to wait to hear why the peer closed. A host without `session_ended` writes its
+/// takeover notice only after answering the new viewer, so the close arrives first. It answers
+/// that one about as fast as it answered this controller, after at most 3 s of gathering.
+fn close_wait(answered_after: Duration) -> Duration {
+    answered_after
+        .saturating_add(Duration::from_secs(1))
+        .clamp(Duration::from_secs(2), Duration::from_secs(4))
+}
+
+/// Why the peer closed an open session: a lost network, unless the Mac or the service says within
+/// `wait` that it was meant.
+async fn close_reason(
+    mut signals: impl Stream<Item = Result<Message, WsError>> + Unpin,
+    events: &mut mpsc::UnboundedReceiver<PeerEvent>,
+    wait: Duration,
+) -> &'static str {
+    let told = async {
+        loop {
+            tokio::select! {
+                // What the Mac itself said may be queued behind the close.
+                biased;
+                Some(event) = events.recv() => {
+                    if let PeerEvent::Control(ControlMessage::SessionEnded { reason }) = event {
+                        break ended(reason);
+                    }
+                }
+                frame = signals.next() => match controller_signal(frame) {
+                    Err(reason) if signal_ends_session(reason, true) => break reason,
+                    // The socket is gone, and with it anything it could still say.
+                    Err(NETWORK_LOST) => break NETWORK_LOST,
+                    _ => {}
+                }
+            }
+        }
+    };
+    timeout(wait, told).await.unwrap_or(NETWORK_LOST)
 }
 
 async fn send_signal(ws: &mut SignalSocket, signal: SignalMessage) -> Result<(), &'static str> {
@@ -1476,6 +1601,8 @@ async fn run_peer_attempt(
     if let Err(reason) = send_signal(ws, offer).await {
         return Ok(AttemptOutcome::Failed(reason));
     }
+    let offered = Instant::now();
+    let mut answered_after = Duration::MAX;
 
     let mut ready_tx = Some(ready_tx);
     // Window-only hosts need an app selection before they can send video.
@@ -1496,7 +1623,12 @@ async fn run_peer_attempt(
                         return Ok(outcome);
                     }
                 }
-                PeerEvent::Closed => return Ok(AttemptOutcome::NegotiationFailed),
+                PeerEvent::Closed if !session.opened => return Ok(AttemptOutcome::NegotiationFailed),
+                PeerEvent::Closed => {
+                    let wait = close_wait(answered_after);
+                    let reason = close_reason(&mut *ws, &mut peer_rx, wait).await;
+                    return Ok(AttemptOutcome::Failed(reason));
+                }
                 PeerEvent::Open => {
                     let Some(ready) = ready_tx.take() else { continue };
                     let hs = ControlMessage::Handshake {
@@ -1517,13 +1649,18 @@ async fn run_peer_attempt(
                         if session.opened { session.video_ready(ready, Instant::now()); }
                     }
                 }
-                PeerEvent::Control(ctrl) if session.opened => session.control(ctrl),
+                PeerEvent::Control(ctrl) if session.opened => {
+                    session.heard = Instant::now();
+                    if let Some(outcome) = session.control(ctrl) {
+                        return Ok(outcome);
+                    }
+                }
                 PeerEvent::Control(_) => {}
             },
             Some(pkt) = outbound_rx.recv(), if session.opened => {
+                session.note_stall(input.stalled(), Instant::now());
                 if !session.lets_out(&pkt) { continue; }
                 match pkt {
-                    _ if session.holds_back(&pkt) => {}
                     OutboundPacket::Control(c) => input.control(c),
                     OutboundPacket::Pointer(p) => input.pointer(p),
                 }
@@ -1572,6 +1709,7 @@ async fn run_peer_attempt(
                 // Stop reading a socket that is gone; other complaints are passing.
                 Err(reason) => signaling = reason != NETWORK_LOST,
                 Ok(Some(SignalMessage::Answer { sdp, .. })) => {
+                    answered_after = offered.elapsed();
                     pc.set_remote_description(RTCSessionDescription::answer(sdp)?).await?;
                 }
                 Ok(Some(SignalMessage::IceCandidate { candidate, sdp_mid, sdp_mline_index, .. })) => {
@@ -1772,6 +1910,7 @@ mod tests {
             HOST_IDENTITY_FAILED,
             signal_error("host_locked"),
             signal_error("sharing_disabled"),
+            CAPTURE_STOPPED,
         ] {
             assert!(!trying_again_may_help(reason), "{reason}");
         }
@@ -2110,6 +2249,170 @@ mod tests {
         session.control(ControlMessage::SessionLocked { locked: false });
         session.video_ready(false, now);
         assert!(!session.lets_out(&button(KeyAction::Up)));
+    }
+
+    #[test]
+    fn controller_drops_blind_input_and_lifts_only_what_went_over() {
+        use MouseButtonKind::{Left, Right};
+        use RTCIceConnectionState::{Connected, Disconnected};
+        let stop = Notify::new();
+        let (events, _events_rx) = mpsc::unbounded_channel();
+        let mut session = ControllerSession::new(&stop, events, Arc::default(), Arc::default());
+        let button = |button, action| {
+            OutboundPacket::Control(ControlMessage::MouseButton {
+                x: 0.5,
+                y: 0.5,
+                button,
+                action,
+                clicks: None,
+            })
+        };
+        let now = Instant::now();
+        let mut recover_by = None;
+        session.opened = true;
+        session.video_ready(true, now);
+        // A drag under way, then the network goes.
+        assert!(session.lets_out(&button(Left, KeyAction::Down)));
+        session.ice(Disconnected, &mut recover_by, now);
+        // A click made blind: neither half of it may go, now or later.
+        assert!(!session.lets_out(&button(Right, KeyAction::Down)));
+        assert!(!session.lets_out(&button(Right, KeyAction::Up)));
+        assert!(session.lets_out(&button(Left, KeyAction::Up)));
+        session.ice(Connected, &mut recover_by, now);
+        // Answering again.
+        session.note_stall(false, now);
+        assert!(!session.lets_out(&button(Right, KeyAction::Up)));
+
+        // While the control channel only does not answer, typing still goes and what goes where
+        // the pointer is does not, until a press has been dropped.
+        let text = OutboundPacket::Control(ControlMessage::TextCommit { text: "a".into() });
+        let pointer = OutboundPacket::Pointer(PointerMessage::MouseMove { x: 0.5, y: 0.5 });
+        let request = OutboundPacket::Control(ControlMessage::RequestWindows);
+        let pair = |action| {
+            OutboundPacket::Control(ControlMessage::PairInput {
+                request_id: 1,
+                window_id: 2,
+                action,
+            })
+        };
+        session.stalled = true;
+        assert!(session.lets_out(&text));
+        assert!(session.lets_out(&pair(PairAction::Text { text: "a".into() })));
+        assert!(!session.lets_out(&pointer));
+        assert!(!session.lets_out(&pair(PairAction::Scroll { dx: 0.0, dy: 1.0 })));
+        assert!(!session.lets_out(&button(Left, KeyAction::Down)));
+        assert!(!session.lets_out(&button(Left, KeyAction::Up)));
+        assert!(!session.lets_out(&text));
+        assert!(!session.lets_out(&pair(PairAction::Text { text: "a".into() })));
+        assert!(session.lets_out(&request));
+        session.note_stall(false, now);
+        assert!(session.lets_out(&text));
+
+        // A key pressed blind is not lifted either, but one already held is, even after it repeated.
+        let key = |key_code, action| {
+            OutboundPacket::Control(ControlMessage::KeyEvent {
+                key_code,
+                modifiers: 0,
+                action,
+                text: None,
+            })
+        };
+        assert!(session.lets_out(&key(1, KeyAction::Down)));
+        session.reconnecting = true;
+        assert!(!session.lets_out(&key(1, KeyAction::Down)));
+        assert!(!session.lets_out(&key(2, KeyAction::Down)));
+        assert!(session.lets_out(&key(1, KeyAction::Up)));
+        assert!(!session.lets_out(&key(2, KeyAction::Up)));
+        session.reconnecting = false;
+        assert!(session.lets_out(&key(2, KeyAction::Down)));
+        assert!(session.lets_out(&key(2, KeyAction::Up)));
+
+        // An acknowledgement alone may only be late, while the Mac is still heard.
+        session.heard = now;
+        for (unanswered, at, held) in [(true, 500, false), (true, 1000, true), (false, 1000, false)]
+        {
+            session.note_stall(unanswered, now + Duration::from_millis(at));
+            assert_eq!(
+                !session.lets_out(&pointer),
+                held,
+                "{unanswered} after {at} ms"
+            );
+        }
+
+        // A lock lifts everything on the Mac, so a press made blind after it is a new one.
+        session.stalled = false;
+        assert!(session.lets_out(&key(3, KeyAction::Down)));
+        session.control(ControlMessage::SessionLocked { locked: true });
+        session.control(ControlMessage::SessionLocked { locked: false });
+        session.reconnecting = true;
+        assert!(!session.lets_out(&key(3, KeyAction::Down)));
+        assert!(!session.lets_out(&key(3, KeyAction::Up)));
+    }
+
+    #[test]
+    fn controller_ends_for_good_when_the_mac_says_why() {
+        let stop = Notify::new();
+        let (events, _events_rx) = mpsc::unbounded_channel();
+        let mut session = ControllerSession::new(&stop, events, Arc::default(), Arc::default());
+        session.opened = true;
+        for (said, reason) in [
+            (EndReason::TakenOver, TAKEN_OVER),
+            (EndReason::CaptureStopped, CAPTURE_STOPPED),
+        ] {
+            assert_eq!(
+                session.control(ControlMessage::SessionEnded { reason: said }),
+                Some(AttemptOutcome::Failed(reason))
+            );
+        }
+        assert_eq!(
+            session.control(ControlMessage::SessionLocked { locked: true }),
+            None
+        );
+    }
+
+    #[test]
+    fn controller_waits_longer_for_the_reason_from_a_host_that_answers_slowly() {
+        for (answered_after, wait) in [(100, 2000), (2000, 3000), (3200, 4000), (9000, 4000)] {
+            let answered_after = Duration::from_millis(answered_after);
+            assert_eq!(close_wait(answered_after), Duration::from_millis(wait));
+        }
+    }
+
+    #[tokio::test]
+    async fn controller_hears_why_the_peer_closed_before_it_calls_the_network_lost() {
+        use futures_util::stream;
+        let text = |value: serde_json::Value| Ok(Message::Text(value.to_string().into()));
+        let (events_tx, mut events) = mpsc::unbounded_channel();
+        let soon = Duration::from_millis(50);
+        let never = Duration::from_secs(3600);
+        // A host without `session_ended` writes its notice only after it has closed the peer.
+        let takeover = json!({"type":"takeover_notice", "host_id":"h", "new_device_id":"d"});
+        let revoked = json!({"type":"error", "code":"device_revoked", "message":""});
+        let offline = json!({"type":"error", "code":"host_offline", "message":""});
+        for (said, wait, reason) in [
+            (
+                vec![Ok(Message::Ping(Default::default())), text(takeover)],
+                never,
+                TAKEN_OVER,
+            ),
+            (vec![text(revoked)], never, REVOKED),
+            (vec![Ok(Message::Close(None))], never, NETWORK_LOST),
+            (vec![text(offline)], soon, NETWORK_LOST),
+        ] {
+            let signals = stream::iter(said).chain(stream::pending());
+            assert_eq!(close_reason(signals, &mut events, wait).await, reason);
+        }
+
+        // The Mac's own word, read only after the close was noticed.
+        let stopped = ControlMessage::SessionEnded {
+            reason: EndReason::CaptureStopped,
+        };
+        events_tx.send(PeerEvent::Closed).unwrap();
+        events_tx.send(PeerEvent::Control(stopped)).unwrap();
+        assert_eq!(
+            close_reason(stream::pending(), &mut events, never).await,
+            CAPTURE_STOPPED
+        );
     }
 
     #[test]

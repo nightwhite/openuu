@@ -41,6 +41,8 @@ extern "C" fn on_native_input(
     key_code: u16,
     modifiers: u64,
     clicks: u32,
+    text: *const c_char,
+    text_len: usize,
     user_data: *mut c_void,
 ) {
     let Some(stream_id) = view_input::stream_for_handle(user_data as usize) else {
@@ -58,6 +60,7 @@ extern "C" fn on_native_input(
             key_code,
             modifiers,
             down: down != 0,
+            text: copied_text(text, text_len),
         },
         _ => return,
     };
@@ -66,24 +69,24 @@ extern "C" fn on_native_input(
 
 /// Receives one composed text event (IME commit) from the native view.
 extern "C" fn on_native_text(text: *const c_char, len: usize, user_data: *mut c_void) {
-    if text.is_null() || len == 0 {
+    let Some(text) = copied_text(text, len) else {
         return;
-    }
+    };
     let Some(stream_id) = view_input::stream_for_handle(user_data as usize) else {
         return;
     };
+    view_input::publish(&stream_id, ViewInputEvent::Text { text });
+}
+
+/// The text the native side passed, if it passed any.
+fn copied_text(text: *const c_char, len: usize) -> Option<String> {
+    if text.is_null() || len == 0 {
+        return None;
+    }
     // SAFETY: the native side passes a live UTF-8 buffer of `len` bytes; the
     // bytes are copied out before the call returns.
     let bytes = unsafe { std::slice::from_raw_parts(text as *const u8, len) };
-    let Ok(decoded) = std::str::from_utf8(bytes) else {
-        return;
-    };
-    view_input::publish(
-        &stream_id,
-        ViewInputEvent::Text {
-            text: decoded.to_string(),
-        },
-    );
+    std::str::from_utf8(bytes).ok().map(str::to_owned)
 }
 
 pub(crate) fn bound_handle(stream_id: &str) -> Option<usize> {
@@ -216,4 +219,42 @@ pub(crate) fn register(components: &nsh_platform_macos::Components) {
             })
         }),
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use super::*;
+
+    #[test]
+    fn a_native_key_keeps_the_text_it_types() {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let log = Arc::clone(&seen);
+        view_input::set_input_sink(
+            "native-key",
+            Arc::new(move |event| log.lock().unwrap().push(event)),
+        );
+        let handle = view_input::allocate_handle();
+        view_input::bind_handle(handle, "native-key");
+        for (down, text) in [(1, "z"), (0, "")] {
+            let (bytes, len) = (text.as_ptr().cast(), text.len());
+            let view = handle as *mut c_void;
+            on_native_input(
+                KIND_KEY, 0.0, 0.0, 0.0, 0.0, 0, down, 0, 16, 0, 0, bytes, len, view,
+            );
+        }
+        view_input::release_handle(handle);
+        view_input::clear_input_sink("native-key");
+        let key = |down, text: Option<&str>| ViewInputEvent::Key {
+            key_code: 16,
+            modifiers: 0,
+            down,
+            text: text.map(str::to_owned),
+        };
+        assert_eq!(
+            *seen.lock().unwrap(),
+            [key(true, Some("z")), key(false, None)]
+        );
+    }
 }

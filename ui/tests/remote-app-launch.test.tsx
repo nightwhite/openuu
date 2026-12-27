@@ -72,6 +72,13 @@ test("a remote-app bundle waits for a verified directory snapshot before connect
     error: "应用不存在",
   });
   await app.waitFor("启动失败：应用不存在");
+  // The failure brought up the list once. Closed, it stays closed while the session goes on reporting.
+  await app.waitFor("打开应用");
+  await app.press("关闭");
+  await app.wait(600);
+  await app.host.send("sessionStatus", { phase: "connected", path: "direct", rttMs: 9 });
+  await app.wait(600);
+  expect(app.shows("打开应用")).toBe(false);
 });
 
 test("a Windows app can open as a separate Mac application", async () => {

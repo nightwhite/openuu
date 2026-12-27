@@ -40,6 +40,8 @@ pub enum ViewInputEvent {
         key_code: u16,
         modifiers: u64,
         down: bool,
+        /// What the controller's keyboard layout types for this key, when it is typing.
+        text: Option<String>,
     },
     Text {
         text: String,

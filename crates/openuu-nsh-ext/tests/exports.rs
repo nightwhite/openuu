@@ -487,6 +487,7 @@ async fn mac_controller_pairs_authenticates_and_connects_over_webrtc() {
                 key_code: 0,
                 modifiers: 0,
                 down,
+                text: down.then(|| "q".into()),
             },
         );
     }
@@ -522,10 +523,10 @@ async fn mac_controller_pairs_authenticates_and_connects_over_webrtc() {
     assert!(matches!(actions.as_slice(), [
         InjectedAction::Button { x: 480.0, y: 540.0, pressed: true, clicks: Some(2), .. },
         InjectedAction::Button { pressed: false, clicks: Some(2), .. },
-        InjectedAction::Key { key_code: 0, down: true, .. },
-        InjectedAction::Key { key_code: 0, down: false, .. },
+        InjectedAction::Key { key_code: 0, down: true, text: Some(typed), .. },
+        InjectedAction::Key { key_code: 0, down: false, text: None, .. },
         InjectedAction::UnicodeText(text),
-    ] if text == "你好"));
+    ] if typed == "q" && text == "你好"));
 
     // Only the newest mouse move waits, so a burst is not replayed on the Mac move by move.
     let moves = || {
@@ -555,7 +556,7 @@ async fn mac_controller_pairs_authenticates_and_connects_over_webrtc() {
         "{burst} of 200 moves made in one go reached the Mac"
     );
 
-    // Far more moves than may be unacknowledged at once (about 50): each acknowledgement makes
+    // Far more moves than may be unacknowledged at once (about 10): each acknowledgement makes
     // room again.
     let before = moves().len();
     for step in 1..=200 {
@@ -694,6 +695,7 @@ async fn mac_controller_pairs_authenticates_and_connects_over_webrtc() {
                     key_code: 7,
                     modifiers: 0,
                     down,
+                    text: None,
                 },
             );
         }
@@ -1126,6 +1128,59 @@ async fn private_service_code_connects_only_the_selected_mac_and_survives_restar
     })
     .await
     .expect("the second Mac must accept its own code");
+
+    // Another device takes that Mac over. The one that had it is told so and stays away, although
+    // the Mac closes its connection before it says why.
+    let other = base.join("other");
+    service::configure(&other, &origin, &key).await.unwrap();
+    let dir = base.join("first");
+    assert_eq!(
+        ipc(&dir, serde_json::json!({"op":"new_service_code"})).await["ok"],
+        true
+    );
+    let code = tokio::time::timeout(Duration::from_secs(8), async {
+        loop {
+            let status = ipc(&dir, serde_json::json!({"op":"service_status"})).await;
+            if let Some(code) = status["code"].as_str() {
+                break code.to_string();
+            }
+            tokio::time::sleep(Duration::from_millis(40)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let second = service::pair_by_code(&other, &code).await.unwrap();
+    let second: serde_json::Value = serde_json::from_str(&second).unwrap();
+    let mut taker = OpenuuSession::new(id.clone());
+    taker.configure(serde_json::json!({"signal_url":second["signalUrl"],"host_pubkey_b64":second["hostPubkeyB64"],"device_id":second["deviceId"],"data_dir":other}).to_string()).unwrap();
+    taker.connect(serde_json::json!({"width":1280,"height":720,"scale":1.0,"orientation":"landscape","virtual_display":false}).to_string());
+    let ended = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let raw = session.recv_event().await.expect("event stream closed");
+            let event: serde_json::Value = serde_json::from_str(&raw).unwrap();
+            if event["event"] == "state" {
+                let data = event["data"].as_str().unwrap();
+                let state: serde_json::Value = serde_json::from_str(data).unwrap();
+                if state["phase"] == "failed" {
+                    break state;
+                }
+            }
+        }
+    })
+    .await
+    .expect("the controller that was taken over never heard of it");
+    assert_eq!(ended["reason"], "另一个已配对设备已接管控制权");
+    assert_eq!(ended["network"], false);
+    session.disconnect();
+    let mut session = taker;
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while host.lock().unwrap().active_controller_id.as_deref() != second["deviceId"].as_str() {
+            tokio::time::sleep(Duration::from_millis(40)).await;
+        }
+    })
+    .await
+    .expect("the other device must have the Mac");
+
     openuu_hostd::runtime::settle_before_exit(host).await;
     assert!(host.lock().unwrap().active_controller_id.is_none());
     tokio::time::timeout(Duration::from_secs(3), async {

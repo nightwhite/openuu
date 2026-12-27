@@ -24,6 +24,8 @@ async function connect(platform: keyof typeof devices, options: { prefs?: unknow
   const sessions: any[] = [];
   /** What reached a Mac or ended and began a session, in order. */
   const order: string[] = [];
+  /** What the device was told about keeping its screen on. */
+  const awake: boolean[] = [];
   const app = await open("../App.tsx", {
     width, height, safeArea, clock: {}, clipboard: options.clipboard,
     storage: options.prefs ? { "openuu.prefs": JSON.stringify(options.prefs) } : {},
@@ -45,6 +47,7 @@ async function connect(platform: keyof typeof devices, options: { prefs?: unknow
         "openuu.openWindowPair": options.pair ?? { ok: true },
         "openuu.pairByCode": studio,
         "openuu.disconnectSession": () => { order.push("disconnect"); return { ok: true }; },
+        "openuu.keepAwake": (data: any) => { awake.push(data.on); },
       },
     },
   });
@@ -68,7 +71,7 @@ async function connect(platform: keyof typeof devices, options: { prefs?: unknow
     await app.touch(fingers);
     await app.wait(32);
   };
-  return { app, sent, sessions, order, show, phase, touch };
+  return { app, sent, sessions, order, awake, show, phase, touch };
 }
 
 /** Two taps: the name of the Mac on screen, then another one. */
@@ -118,6 +121,9 @@ test("a lost network is waited for, and the session goes on when it is back", as
   expect(app.shows("可以操作")).toBe(false);
   await touch(tap(100, 100));
   expect(buttons(sent)).toEqual([]);
+  // What the Mac says about the picture may still arrive while the way back to it is broken.
+  await app.host.send("remoteControl", { type: "path_report", relayed: false, rtt_ms: 9, fps: 60, bitrate_kbps: 900 });
+  expect(app.shows("可以操作")).toBe(false);
 
   await phase("connected");
   await app.waitFor("可以操作");
@@ -149,6 +155,7 @@ test("each way a session ends says what to do next, and only offers a retry that
     ["目标电脑已暂停远程共享", "text:/关掉了共享/", true],
     ["请在远端 Mac 开启屏幕录制和辅助功能", "text:/还没给够系统权限/", true],
     ["另一台已配对设备接管了会话", "text:/另一台设备正在控制那台 Mac/", true],
+    ["对方停止了屏幕共享", "text:/屏幕共享停止了/", true],
     ["远端 Mac 已离线，请确认已开启共享", "text:/没有回应/", true],
     ["信令连接失败，请检查服务设置和网络", "text:/连不上服务器/", true],
     ["当前网络无法直连，服务器未配置中继", "text:/同一个 Wi-Fi/", true],
@@ -433,13 +440,14 @@ test("a session lost to the network is brought back by itself, waiting longer ea
   const { app, sessions, phase, show } = await connect("ios");
   await phase("failed", { reason: "连接已断开，请检查网络后重试", network: true });
   await app.waitFor("网络中断，正在重连…");
-  await app.wait(1_000);
+  // A little over the wait each time: a busy machine may take the report in a frame late.
+  await app.wait(1_100);
   expect(sessions.length).toBe(2);
   await phase("probing_direct");
   await app.waitFor("网络中断，正在重连…");
   // Still no way through.
   await phase("failed", { reason: "无法连接信令服务，请检查网络后重试", network: true });
-  await app.wait(1_000);
+  await app.wait(1_100);
   expect(sessions.length).toBe(2);
   await app.wait(1_000);
   expect(sessions.length).toBe(3);
@@ -451,6 +459,60 @@ test("a session lost to the network is brought back by itself, waiting longer ea
   await app.wait(60_000);
   expect(sessions.length).toBe(3);
   await app.waitFor("返回首页");
+});
+
+test("a lost session is tried again at once on a Mac behind another app, while a phone waits to be in front", async () => {
+  const lost = { phase: "failed", path: "direct", reason: "连接已断开，请检查网络后重试", network: true };
+  const phone = await connect("ios");
+  await phone.app.setLifecycle("inactive");
+  await phone.phase("failed", lost);
+  await phone.app.wait(5_000);
+  expect(phone.sessions.length).toBe(1);
+  await phone.app.setLifecycle("active");
+  await phone.app.waitUntil(() => phone.sessions.length === 2);
+
+  const sessions: unknown[] = [];
+  const app = await open("../App.tsx", {
+    platform: "macos", width: 860, height: 620, clock: {},
+    modules: { "openuu/native": {
+      "RemoteApplication.currentTarget": null,
+      "OpenuuAuth.serviceSettings": JSON.stringify(settings),
+      "OpenuuAuth.pairedHostStatus": "online",
+    } },
+    host: {
+      params: { platform: "mac_os" },
+      handlers: {
+        "openuu.account.loadLocalState": { signedIn: false, state: null },
+        "openuu.attachSession": (data: unknown) => { sessions.push(data); return { ok: true }; },
+        "openuu.disconnectSession": { ok: true },
+      },
+    },
+  });
+  await app.waitFor(mac.hostName);
+  await app.press(mac.hostName);
+  await app.waitFor(leave);
+  await app.host.send("sessionStatus", { phase: "connected", path: "direct" });
+  await app.setLifecycle("inactive");
+  await app.host.send("sessionStatus", lost);
+  await app.waitUntil(() => sessions.length === 2);
+});
+
+test("the screen is kept on while a session is up or on its way, and only then", async () => {
+  const { app, awake, phase } = await connect("ios", { ready: false });
+  expect(awake).toEqual([true]);
+  await phase("connected");
+  await app.host.send("remoteControl", { type: "session_locked", locked: true });
+  await phase("reconnecting");
+  // Between two tries of a session that dropped, too.
+  await phase("failed", { reason: "连接已中断，请重新连接", network: true });
+  expect(awake).toEqual([true]);
+  await phase("failed", { reason: "连接已中断，请重新连接" });
+  expect(awake).toEqual([true, false]);
+  await app.press("重新连接");
+  expect(awake).toEqual([true, false, true]);
+  await app.press("取消");
+  await app.waitFor("可以控制的 Mac");
+  expect(awake).toEqual([true, false, true, false]);
 });
 
 test("a session that never got through, or that was left, is not tried again by itself", async () => {

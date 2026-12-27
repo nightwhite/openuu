@@ -1,4 +1,4 @@
-import { effect, lifecycle, nativeComponent, signal, Text, untracked, View } from "nsh";
+import { computed, effect, host, lifecycle, nativeComponent, signal, Text, untracked, View } from "nsh";
 import { AppWindow, type IconNode, Keyboard, X } from "lucide";
 import { KeyBar } from "../components/session/KeyBar";
 import { MacSwitcher } from "../components/session/MacSwitcher";
@@ -34,7 +34,10 @@ const OpenuuVideo = nativeComponent<{ streamId: string }>("openuu.video", {
 function TextEntry() {
   const text = signal("");
   const error = signal("");
+  const waiting = () => sessionView() !== "ready";
   function send() {
+    // While nothing gets through, the words stay where they are.
+    if (waiting()) return;
     const failure = commitImeText(text());
     error.set(failure ?? "");
     if (!failure) text.set("");
@@ -46,7 +49,7 @@ function TextEntry() {
           <ThemedInput accessibilityLabel="要输入的文字" placeholder="在这里打字，再发给对方" value={text()}
             onChange={(e) => text.set(e.value)} returnKeyType="send" onSubmit={send} />
         </View>
-        <View><Button onPress={send}>发送</Button></View>
+        <View><Button disabled={waiting()} onPress={send}>发送</Button></View>
       </View>
       <If when={error()}>{(words) => <Text class="text-destructive-foreground" style={{ fontSize: 13 }}>{words()}</Text>}</If>
     </View>
@@ -57,6 +60,13 @@ function TextEntry() {
 export function MobileHud() {
   const named = () => formFactor() === "tablet";
   const off = () => sessionView() !== "ready";
+  // A phone or tablet that locks itself takes the session with it.
+  const up = computed(() => sessionView() !== "ended");
+  effect(() => {
+    if (!up()) return;
+    host.post("openuu.keepAwake", { on: true });
+    return () => host.post("openuu.keepAwake", { on: false });
+  });
   effect(() => {
     if (!usesNativeKeyboard()) return;
     // A list over the session needs the room, and what is typed there is not for the Mac.

@@ -660,14 +660,14 @@ fn a_dropped_frame_is_no_longer_asked_for() {
     receiver.feed(packets, time(now, 1000));
     receiver.poll(time(now, 1249));
     assert_eq!(receiver.nacks, [lost]);
-    // Asked again after a round trip, then given up together with its frame at 1350.
+    // Asked again after a round trip, then given up together with its frame at 1550.
     receiver.poll(time(now, 1250));
     assert_eq!(receiver.nacks, [lost, lost]);
-    receiver.poll(time(now, 1350));
+    receiver.poll(time(now, 1550));
     assert_eq!(receiver.plis, 1);
-    receiver.feed(encoder.encode(&frame(5, false, 100)), time(now, 1400));
-    receiver.poll(time(now, 1600));
-    receiver.poll(time(now, 1900));
+    receiver.feed(encoder.encode(&frame(5, false, 100)), time(now, 1600));
+    receiver.poll(time(now, 1800));
+    receiver.poll(time(now, 2100));
     assert_eq!(receiver.nacks, [lost, lost]);
 }
 
@@ -683,8 +683,8 @@ fn a_dropped_frame_is_given_up_although_the_next_one_waits() {
     receiver.feed(next, time(now, 1280));
     let tail = [head[2].sequence_number, head[3].sequence_number];
     assert_eq!(receiver.nacks, tail);
-    receiver.poll(time(now, 1350));
-    receiver.poll(time(now, 1530));
+    receiver.poll(time(now, 1550));
+    receiver.poll(time(now, 1730));
     assert_eq!(receiver.nacks, tail, "asked for a frame that was dropped");
 }
 
@@ -696,10 +696,10 @@ fn the_late_tail_of_a_dropped_frame_is_not_asked_for() {
 
     let slow = encoder.encode(&frame(4, false, 4000));
     receiver.feed(slow[..2].to_vec(), time(now, 1000));
-    receiver.poll(time(now, 1350));
+    receiver.poll(time(now, 1550));
     assert_eq!(receiver.plis, 1);
-    receiver.push(slow[3].clone(), time(now, 1400));
-    receiver.feed(encoder.encode(&frame(5, false, 100)), time(now, 1410));
+    receiver.push(slow[3].clone(), time(now, 1600));
+    receiver.feed(encoder.encode(&frame(5, false, 100)), time(now, 1610));
     assert!(receiver.nacks.is_empty(), "{:?}", receiver.nacks);
 }
 
@@ -711,23 +711,23 @@ fn while_the_decoder_waits_only_a_keyframe_is_repaired() {
     let mut packets = encoder.encode(&frame(4, false, 3000));
     packets.remove(1);
     receiver.feed(packets, time(now, 1000));
-    receiver.poll(time(now, 1350));
+    receiver.poll(time(now, 1550));
     assert_eq!(receiver.plis, 1);
     receiver.nacks.clear();
 
     // Its successors are of no use, so neither are their lost packets.
     let mut next = encoder.encode(&frame(5, false, 3000));
     next.remove(1);
-    receiver.feed(next, time(now, 1360));
-    receiver.poll(time(now, 1700));
+    receiver.feed(next, time(now, 1560));
+    receiver.poll(time(now, 2100));
     assert!(receiver.nacks.is_empty(), "{:?}", receiver.nacks);
 
     let key = keyframe_with_parameters(6);
     let mut packets = encoder.encode(&key);
     let lost = packets.remove(1);
-    receiver.feed(packets, time(now, 1800));
+    receiver.feed(packets, time(now, 2200));
     assert_eq!(receiver.nacks, [lost.sequence_number]);
-    receiver.push(lost, time(now, 2000));
+    receiver.push(lost, time(now, 2400));
     assert_eq!(receiver.decoded.len(), 1);
     assert_eq!(receiver.decoded[0].1, key);
 }
@@ -751,7 +751,7 @@ fn one_slow_repair_does_not_stretch_the_window() {
     let mut packets = encoder.encode(&frame(6, false, 3000));
     packets.remove(1);
     receiver.feed(packets, time(now, 2100));
-    receiver.poll(time(now, 2600));
+    receiver.poll(time(now, 2700));
     assert_eq!(receiver.plis, 1, "the window grew with one slow repair");
 }
 
@@ -766,8 +766,88 @@ fn an_outage_is_left_to_a_keyframe() {
     let lost = packets.remove(1);
     receiver.feed(packets, time(now, 1000));
     assert_eq!(receiver.nacks, [lost.sequence_number], "replayed an outage");
-    receiver.poll(time(now, 1350));
+    receiver.poll(time(now, 1550));
     assert_eq!(receiver.plis, 1);
+}
+
+#[test]
+fn a_second_request_can_still_repair_the_frame() {
+    let now = Instant::now();
+    let mut encoder = Encoder::new(100);
+    let mut receiver = timed_path(now, &mut encoder, 200);
+    let inter = frame(4, false, 3000);
+    let mut packets = encoder.encode(&inter);
+    let lost = packets.remove(1);
+    receiver.feed(packets, time(now, 1000));
+    // The first repair is lost too: asked again 1.25 round trips later, answered one after that.
+    receiver.poll(time(now, 1250));
+    assert_eq!(receiver.nacks, [lost.sequence_number; 2]);
+    receiver.push(lost, time(now, 1450));
+    assert_eq!(receiver.plis, 0);
+    assert_eq!(receiver.decoded[0].1, inter);
+}
+
+#[test]
+fn the_wait_for_a_second_request_has_a_ceiling() {
+    let now = Instant::now();
+    let mut encoder = Encoder::new(100);
+    let mut receiver = timed_path(now, &mut encoder, 300);
+    let mut packets = encoder.encode(&frame(4, false, 3000));
+    packets.remove(1);
+    receiver.feed(packets, time(now, 1000));
+    receiver.poll(time(now, 1599));
+    assert_eq!(receiver.plis, 0);
+    receiver.poll(time(now, 1600));
+    assert_eq!(receiver.plis, 1);
+}
+
+#[test]
+fn a_lost_packet_is_asked_for_a_few_times_at_most() {
+    let now = Instant::now();
+    let mut encoder = Encoder::new(100);
+    let mut receiver = Harness::with(JitterConfig::default());
+    // A keyframe that takes seconds to arrive, one packet of it lost.
+    let mut key = keyframe_with_parameters(1);
+    key.extend_from_slice(&frame(1, true, 40_000));
+    let mut packets = encoder.encode(&key);
+    let lost = packets.remove(1).sequence_number;
+    let mut at = 0;
+    for packet in packets {
+        receiver.push(packet, time(now, at));
+        receiver.poll(time(now, at + 90));
+        at += 100;
+    }
+    assert_eq!(receiver.nacks, [lost; 4]);
+    // No wake-up is left over for the packet that is no longer asked for.
+    let after = time(now, at);
+    let next = receiver.receiver.next_deadline(after);
+    assert!(next.is_none_or(|next| next > after), "{next:?}");
+}
+
+#[test]
+fn the_tail_of_a_dropped_frame_is_asked_for_only_once() {
+    let now = Instant::now();
+    let mut encoder = Encoder::new(100);
+    let mut receiver = timed_path(now, &mut encoder, 200);
+
+    let mut slow = encoder.encode(&frame(4, false, 4000));
+    let tail = slow.split_off(2);
+    receiver.feed(slow, time(now, 1000));
+    receiver.poll(time(now, 1550));
+    assert_eq!(receiver.plis, 1);
+    // The screen stood still since, so what comes next is the keyframe asked for.
+    let key = keyframe_with_parameters(5);
+    let mut packets = encoder.encode(&key);
+    let rest = packets.split_off(1);
+    receiver.feed(packets, time(now, 1800));
+    let wanted: Vec<u16> = tail.iter().map(|packet| packet.sequence_number).collect();
+    assert_eq!(receiver.nacks, wanted);
+    // The repairs come, too late for their frame.
+    receiver.feed(tail, time(now, 2000));
+    receiver.feed(rest, time(now, 2010));
+    receiver.poll(time(now, 2600));
+    assert_eq!(receiver.nacks, wanted, "asked for again");
+    assert_eq!(receiver.decoded[0].1, key);
 }
 
 #[test]

@@ -70,6 +70,7 @@ public final class MediaSession {
     private let displays: VirtualDisplayManager
     private let windows: AXWindowManager
     private let injector: InputInjector
+    private let power: PowerAssertions
     private let onVideoFrame: @Sendable (String, Data, Int64) -> Void
     private let onAudioPcm: @Sendable (Data, Int64) -> Void
     private let onError: @Sendable (Error) -> Void
@@ -94,6 +95,10 @@ public final class MediaSession {
     /// One change of the running capture at a time: each suspends while ScreenCaptureKit works.
     private var changing = false
     private var queued: [CheckedContinuation<Void, Never>] = []
+    /// Tests put a fake here: they do not record the screen.
+    var startStream: @MainActor (MediaBridge, CGDirectDisplayID, Int, Int, Int, Int32) async throws -> Void = {
+        try await $0.start(displayID: $1, encodeWidth: $2, encodeHeight: $3, bitrateBps: $4, fps: $5)
+    }
 
     /// A touch controller takes two picture pixels for one point of this Mac. A shrunk picture has fewer.
     static func scrollScale(width: Int, height: Int, showsPointer: Bool, scale: Double = 1) -> Double {
@@ -111,12 +116,14 @@ public final class MediaSession {
     }
 
     public init(displays: VirtualDisplayManager, windows: AXWindowManager, injector: InputInjector,
+                power: PowerAssertions = PowerAssertions(),
                 onVideoFrame: @escaping @Sendable (String, Data, Int64) -> Void,
                 onAudioPcm: @escaping @Sendable (Data, Int64) -> Void,
                 onError: @escaping @Sendable (Error) -> Void) {
         self.displays = displays
         self.windows = windows
         self.injector = injector
+        self.power = power
         self.onVideoFrame = onVideoFrame
         self.onAudioPcm = onAudioPcm
         self.onError = onError
@@ -193,13 +200,15 @@ public final class MediaSession {
         applySoon()
     }
 
-    /// Moves the ladder on while the link estimate stands still.
+    /// Moves the ladder on while the link estimate stands still, and tells it what the pictures take.
     private func startPacer() {
         pacer?.cancel()
         pacer = Task { [weak self] in
             while !Task.isCancelled {
                 try? await Task.sleep(for: .seconds(1))
-                if !Task.isCancelled { self?.stepLadder() }
+                guard !Task.isCancelled, let self else { return }
+                ladder.encoded(total: streams.reduce(0) { $0 + $1.metrics.snapshot().encodedBytes }, now: .now)
+                stepLadder()
             }
         }
     }
@@ -239,6 +248,8 @@ public final class MediaSession {
             changing = true
         }
         defer {
+            // Only between changes, so that a restart of the capture never lets the display go.
+            power.keepDisplayAwake(!streams.isEmpty)
             if queued.isEmpty { changing = false } else { queued.removeFirst().resume() }
         }
         return try await work()
@@ -271,8 +282,7 @@ public final class MediaSession {
             desktop = (displayID, encodeWidth, encodeHeight)
             scrollScale = scrolls
             do {
-                try await stream.start(displayID: displayID, encodeWidth: size.width,
-                                       encodeHeight: size.height, bitrateBps: pictureShare, fps: profile.fps)
+                try await startStream(stream, displayID, size.width, size.height, pictureShare, profile.fps)
             } catch {
                 await stopStreams()
                 throw error

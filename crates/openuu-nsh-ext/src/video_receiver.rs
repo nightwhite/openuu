@@ -81,6 +81,8 @@ impl RtpClock {
 }
 
 const IDLE_PLI_INTERVAL: Duration = Duration::from_secs(5);
+/// How far waiting for a second request's answer may stretch the reorder window.
+const SECOND_REQUEST_WAIT: Duration = Duration::from_millis(600);
 
 pub struct VideoReceiver {
     buffer: JitterBuffer,
@@ -159,8 +161,13 @@ impl VideoReceiver {
         let Some(rtt) = self.nacks.round_trip() else {
             return;
         };
-        let window = self.window.max(rtt * 3 / 2 + Duration::from_millis(50));
-        self.buffer.set_frame_timeout(window);
+        let margin = Duration::from_millis(50);
+        // The second request goes after 1.25 round trips and is answered one later. A path too
+        // long for that still gets the time one answer takes.
+        let repair = (rtt * 5 / 2 + margin)
+            .min(SECOND_REQUEST_WAIT)
+            .max(rtt * 3 / 2 + margin);
+        self.buffer.set_frame_timeout(self.window.max(repair));
         self.gate.set_interval(DEFAULT_PLI_INTERVAL.max(rtt * 2));
     }
 

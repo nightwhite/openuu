@@ -209,6 +209,15 @@ pub trait SystemBridge: Send + Sync {
     fn show_pointer(&self, _visible: bool) -> Result<(), DaemonError> {
         Ok(())
     }
+    /// Holds off idle sleep while this Mac is shared: asleep, it cannot be reached.
+    fn set_keep_awake(&self, _enabled: bool) -> Result<(), DaemonError> {
+        Ok(())
+    }
+    /// Says that again while it holds. An idle Mac asks its bridge for nothing else, so this is what
+    /// replaces one that ended and gave up its hold on sleep.
+    fn renew_keep_awake(&self) -> Result<(), DaemonError> {
+        Ok(())
+    }
     fn set_clipboard(&self, text: &str) -> Result<(), DaemonError>;
     fn release_stuck_inputs_on_recovery(&self) -> Result<(), DaemonError>;
 }

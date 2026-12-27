@@ -7,8 +7,8 @@ use webrtc::rtcp::packet::Packet;
 use webrtc::rtcp::receiver_report::ReceiverReport;
 use webrtc::rtp::extension::abs_send_time_extension::unix2ntp;
 
-/// A scrolling MacBook screen at full size takes about twice this. A link that has it is soon found.
-const START_BPS: u32 = 2_000_000;
+/// Less than a small uplink carries, so that a session does not open behind a full queue.
+const START_BPS: u32 = 800_000;
 /// Until the link is first found short its size is anyone's guess, and worth finding quickly.
 const FIRST_CLIMB: f64 = 1.25;
 const FLOOR_BPS: u32 = 200_000;
@@ -19,6 +19,12 @@ const DECIDE_EVERY: Duration = Duration::from_millis(800);
 /// A round trip this much longer than the shortest one means a queue.
 const QUEUE_LIMIT: Duration = Duration::from_millis(100);
 const QUEUE_CLEAR: Duration = Duration::from_millis(50);
+/// A queue this long is seconds of lag unless far less goes into it.
+const QUEUE_LONG: Duration = Duration::from_millis(500);
+/// Of fewer packets than this, a single one lost is more loss than backs off.
+const TELLING_PACKETS: usize = 10;
+/// A still window is sent once a second. Silent for this long, it takes no share of the link.
+const SHARED_FOR: Duration = Duration::from_secs(3);
 /// How many decisions the shortest round trip is taken from, so that a new network path is learnt.
 const ROUND_TRIPS: usize = 60;
 /// How many decisions back the busiest one counts. Reports lag behind what they tell of, and an
@@ -34,13 +40,22 @@ pub struct RateControl {
     sent_bytes: u64,
     /// What went out per second before each of the last decisions, newest first.
     recent_bps: [f64; RECENT],
-    /// The worst loss reported since the last decision.
-    fraction_lost: u8,
+    streams: Vec<Stream>,
     found_short: bool,
     rtt: Option<Duration>,
     recent_rtts: VecDeque<Duration>,
     /// When the keyframes sent so far have left this Mac's link.
     keyframe_sent_by: Option<Instant>,
+}
+
+/// The pictures of one stream. A window pair has two.
+struct Stream {
+    ssrc: u32,
+    /// Sent since the last decision.
+    packets: usize,
+    /// The worst loss reported since then.
+    fraction_lost: u8,
+    sent_at: Option<Instant>,
 }
 
 impl RateControl {
@@ -50,7 +65,7 @@ impl RateControl {
             decided_at: now,
             sent_bytes: 0,
             recent_bps: [0.0; RECENT],
-            fraction_lost: 0,
+            streams: Vec::new(),
             found_short: false,
             rtt: None,
             recent_rtts: VecDeque::new(),
@@ -62,9 +77,26 @@ impl RateControl {
         self.bps
     }
 
-    /// Counts a picture that goes out now.
-    pub fn sent(&mut self, now: Instant, bytes: usize, keyframe: bool) {
+    fn stream(&mut self, ssrc: u32) -> &mut Stream {
+        let at = self.streams.iter().position(|stream| stream.ssrc == ssrc);
+        let at = at.unwrap_or_else(|| {
+            self.streams.push(Stream {
+                ssrc,
+                packets: 0,
+                fraction_lost: 0,
+                sent_at: None,
+            });
+            self.streams.len() - 1
+        });
+        &mut self.streams[at]
+    }
+
+    /// Counts a picture of the stream `ssrc` that goes out now.
+    pub fn sent(&mut self, now: Instant, ssrc: u32, bytes: usize, packets: usize, keyframe: bool) {
         self.sent_bytes += bytes as u64;
+        let stream = self.stream(ssrc);
+        stream.packets += packets;
+        stream.sent_at = Some(now);
         if keyframe {
             let on_the_wire = Duration::from_secs_f64(bytes as f64 * 8.0 / f64::from(self.bps));
             // A second window's keyframe queues behind the first.
@@ -94,21 +126,39 @@ impl RateControl {
         for block in reports.filter(|block| ssrc.is_none_or(|ssrc| block.ssrc == ssrc)) {
             let rtt = round_trip(SystemTime::now(), block.last_sender_report, block.delay);
             changed = self
-                .report(Instant::now(), block.fraction_lost, rtt)
+                .report(Instant::now(), block.ssrc, block.fraction_lost, rtt)
                 .or(changed);
         }
         changed
     }
 
-    /// Takes in one report. Returns a changed bitrate.
-    fn report(&mut self, now: Instant, fraction_lost: u8, rtt: Option<Duration>) -> Option<u32> {
-        self.fraction_lost = self.fraction_lost.max(fraction_lost);
+    /// Takes in one report about the stream `ssrc`. Returns a changed bitrate.
+    fn report(
+        &mut self,
+        now: Instant,
+        ssrc: u32,
+        fraction_lost: u8,
+        rtt: Option<Duration>,
+    ) -> Option<u32> {
+        let stream = self.stream(ssrc);
+        stream.fraction_lost = stream.fraction_lost.max(fraction_lost);
         self.rtt = rtt.or(self.rtt);
         let elapsed = now.saturating_duration_since(self.decided_at);
         if elapsed < DECIDE_EVERY {
             return None;
         }
-        let loss = f64::from(std::mem::take(&mut self.fraction_lost)) / 256.0;
+        let (mut worst, mut sharing) = (0, 0.0);
+        for stream in &mut self.streams {
+            let lost = std::mem::take(&mut stream.fraction_lost);
+            if std::mem::take(&mut stream.packets) >= TELLING_PACKETS {
+                worst = worst.max(lost);
+            }
+            let shared = |at| now.saturating_duration_since(at) < SHARED_FOR;
+            if stream.sent_at.is_some_and(shared) {
+                sharing += 1.0;
+            }
+        }
+        let loss = f64::from(worst) / 256.0;
         let sent_bps = std::mem::take(&mut self.sent_bytes) as f64 * 8.0 / elapsed.as_secs_f64();
         self.decided_at = now;
         self.recent_bps.rotate_right(1);
@@ -117,14 +167,21 @@ impl RateControl {
 
         let (queue, draining) = self.queue();
         let mut next = f64::from(self.bps);
-        // A nearly still screen says nothing about the link: of two packets, one lost is half. A part
-        // of the target is enough, as one window of two may be still.
+        // A nearly still screen says nothing about the link: of two packets, one lost is half. A
+        // quarter of the target is enough to back off from. Climbing takes two thirds of what one
+        // picture may use. At half, a screen that is only typed on raises the target to twice what
+        // the link has carried, and the first scroll fills the queue with seconds of pictures.
         if peak * 4.0 >= next {
             if loss > 0.1 || (queue > QUEUE_LIMIT && !draining) {
                 // The link choked on what went out, which may be far below the target.
-                next = next.min(peak.max(next / 2.0)) * (1.0 - loss / 2.0).min(0.85);
+                let keep = if queue > QUEUE_LONG && !draining {
+                    0.6
+                } else {
+                    0.85
+                };
+                next = next.min(peak.max(next / 2.0)) * (1.0 - loss / 2.0).min(keep);
                 self.found_short = true;
-            } else if loss < 0.02 && queue < QUEUE_CLEAR {
+            } else if peak * 1.5 * sharing >= next && loss < 0.02 && queue < QUEUE_CLEAR {
                 next *= if self.found_short { 1.08 } else { FIRST_CLIMB };
             }
         }
@@ -174,6 +231,9 @@ mod tests {
     use super::*;
 
     const MS: Duration = Duration::from_millis(1);
+    /// The stream of the only picture, and of the other window of a pair.
+    const STREAM: u32 = 1;
+    const SECOND_STREAM: u32 = 2;
 
     /// Feeds one report a second, after what was sent in that second.
     struct Run {
@@ -192,9 +252,21 @@ mod tests {
 
         fn second(&mut self, loss_percent: u8, rtt_ms: u32, sent_bps: u32) -> u32 {
             self.now += Duration::from_secs(1);
-            self.control.sent(self.now, sent_bps as usize / 8, false);
+            self.send(STREAM, sent_bps);
+            self.report(STREAM, loss_percent, rtt_ms)
+        }
+
+        /// What one stream sends in a second.
+        fn send(&mut self, ssrc: u32, bps: u32) {
+            let bytes = bps as usize / 8;
+            let packets = bytes.div_ceil(1180);
+            self.control.sent(self.now, ssrc, bytes, packets, false);
+        }
+
+        fn report(&mut self, ssrc: u32, loss_percent: u8, rtt_ms: u32) -> u32 {
             let fraction = (u32::from(loss_percent) * 256 / 100) as u8;
-            self.control.report(self.now, fraction, Some(MS * rtt_ms));
+            self.control
+                .report(self.now, ssrc, fraction, Some(MS * rtt_ms));
             self.control.bitrate()
         }
 
@@ -207,11 +279,11 @@ mod tests {
     #[test]
     fn backs_off_in_proportion_to_loss() {
         let mut run = Run::new();
-        assert_eq!(run.control.bitrate(), 2_000_000);
+        assert_eq!(run.control.bitrate(), 800_000);
         // Some loss is not congestion, but it stops the climb.
-        assert_eq!(run.full(5, 50), 2_000_000);
-        assert_eq!(run.full(20, 50), 1_700_000);
-        assert_eq!(run.full(50, 50), 1_275_000);
+        assert_eq!(run.full(5, 50), 800_000);
+        assert_eq!(run.full(20, 50), 680_000);
+        assert_eq!(run.full(50, 50), 510_000);
     }
 
     #[test]
@@ -228,24 +300,63 @@ mod tests {
     }
 
     #[test]
+    fn backs_off_harder_while_a_long_queue_stays() {
+        let mut run = Run::new();
+        assert_eq!(run.full(0, 50), 1_000_000);
+        assert_eq!(run.full(0, 450), 850_000);
+        // 600 ms of queue now, and it grows.
+        assert_eq!(run.full(0, 650), 510_000);
+        // Still long, but draining.
+        assert_eq!(run.full(0, 400), 510_000);
+    }
+
+    #[test]
     fn climbs_only_while_the_link_is_in_use_and_slowly_once_it_was_found_short() {
         let mut run = Run::new();
-        assert_eq!(run.second(0, 50, 10_000), 2_000_000);
-        assert_eq!(run.second(0, 50, 10_000), 2_000_000);
-        // A part of the target is use enough: one window of two, or an encoder that skips pictures.
-        assert_eq!(run.second(0, 50, 600_000), 2_500_000);
-        assert_eq!(run.full(0, 50), 3_125_000);
-        assert_eq!(run.full(20, 50), 2_656_250);
-        assert_eq!(run.full(0, 50), 2_868_750);
+        assert_eq!(run.second(0, 50, 10_000), 800_000);
+        assert_eq!(run.second(0, 50, 10_000), 800_000);
+        // Under two thirds of the target, the link has hardly been tried.
+        assert_eq!(run.second(0, 50, 530_000), 800_000);
+        assert_eq!(run.second(0, 50, 540_000), 1_000_000);
+        assert_eq!(run.full(0, 50), 1_250_000);
+        assert_eq!(run.full(20, 50), 1_062_500);
+        assert_eq!(run.full(0, 50), 1_147_500);
+    }
+
+    /// Each window of a pair may use half of the target, and the still one hardly any.
+    #[test]
+    fn climbs_while_one_window_of_a_pair_moves() {
+        let mut run = Run::new();
+        for expected in [1_000_000, 1_250_000, 1_562_500] {
+            run.now += Duration::from_secs(1);
+            run.send(SECOND_STREAM, 8_000);
+            run.send(STREAM, run.control.bitrate() * 9 / 20);
+            assert_eq!(run.report(STREAM, 0, 50), expected);
+        }
+    }
+
+    #[test]
+    fn takes_loss_only_from_a_stream_that_sent_enough_to_tell() {
+        let mut run = Run::new();
+        let mut second = |ssrc, loss_percent| {
+            run.now += Duration::from_secs(1);
+            run.send(STREAM, run.control.bitrate());
+            run.send(SECOND_STREAM, 8_000);
+            run.report(ssrc, loss_percent, 50)
+        };
+        // The still window sent one packet: that one lost says nothing about the link.
+        assert_eq!(second(SECOND_STREAM, 50), 1_000_000);
+        assert_eq!(second(STREAM, 20), 850_000);
     }
 
     #[test]
     fn counts_the_busiest_of_the_last_three_seconds() {
         let mut run = Run::new();
-        assert_eq!(run.full(0, 50), 2_500_000);
-        assert_eq!(run.second(0, 50, 10_000), 3_125_000);
-        assert_eq!(run.second(0, 50, 10_000), 3_906_250);
-        assert_eq!(run.second(0, 50, 10_000), 3_906_250);
+        // One busy second, far over the target.
+        assert_eq!(run.second(0, 50, 2_000_000), 1_000_000);
+        assert_eq!(run.second(0, 50, 10_000), 1_250_000);
+        assert_eq!(run.second(0, 50, 10_000), 1_562_500);
+        assert_eq!(run.second(0, 50, 10_000), 1_562_500);
     }
 
     #[test]
@@ -274,22 +385,24 @@ mod tests {
     /// The bridge may send less than the target, for a small picture or a simple one.
     #[test]
     fn backs_off_from_what_was_really_sent() {
-        assert_eq!(Run::new().second(20, 50, 1_200_000), 1_020_000);
+        assert_eq!(Run::new().second(20, 50, 480_000), 408_000);
         // Never by more than half of the target at once.
-        assert_eq!(Run::new().second(20, 50, 600_000), 850_000);
+        assert_eq!(Run::new().second(20, 50, 240_000), 340_000);
     }
 
     #[test]
     fn many_reports_within_a_second_count_as_one() {
         let now = Instant::now();
         let mut control = RateControl::new(now);
-        control.sent(now, 250_000, false);
+        control.sent(now, STREAM, 250_000, 212, false);
         for tick in 1..8 {
             let lost = if tick == 3 { 64 } else { 0 };
-            assert_eq!(control.report(now + MS * 100 * tick, lost, None), None);
+            let at = now + MS * 100 * tick;
+            assert_eq!(control.report(at, STREAM, lost, None), None);
         }
         // The loss among them is not forgotten.
-        assert_eq!(control.report(now + MS * 800, 0, None), Some(1_700_000));
+        let changed = control.report(now + MS * 800, STREAM, 0, None);
+        assert_eq!(changed, Some(680_000));
     }
 
     /// A 1 Mbit/s link with a one second queue: the rate settles around it and does not collapse.
@@ -319,22 +432,85 @@ mod tests {
         assert!(mean_rtt < 250, "{mean_rtt} ms: {rates:?}");
     }
 
+    /// Runs a 1 Mbit/s link whose queue holds eight seconds, as a home router's may. The round
+    /// trip shown is that of the last sender report to get through, as old as on a real link.
+    /// `sends` gives what goes out in a second, from the second and the target. Returns the target
+    /// and the round trip of each second.
+    fn through_a_deep_queue(seconds: u32, sends: impl Fn(u32, f64) -> f64) -> Vec<(u32, u32)> {
+        const LINK: f64 = 1_000_000.0;
+        let mut run = Run::new();
+        let (mut queued, mut rtt, mut on_the_way) = (0.0_f64, 80, VecDeque::new());
+        let mut shown = Vec::new();
+        for second in 0..seconds {
+            let sending = sends(second, f64::from(run.control.bitrate()));
+            let waiting = (queued + sending - LINK).max(0.0);
+            queued = waiting.min(8.0 * LINK);
+            let loss = (100.0 * (waiting - queued) / sending) as u8;
+            let delay = queued / LINK;
+            let trip = 80 + (delay * 1000.0) as u32;
+            on_the_way.push_back((f64::from(second) + delay, trip));
+            while on_the_way
+                .front()
+                .is_some_and(|&(through, _)| through <= f64::from(second))
+            {
+                rtt = on_the_way.pop_front().unwrap().1;
+            }
+            let rate = run.second(loss, rtt, sending as u32);
+            shown.push((rate, trip));
+        }
+        shown
+    }
+
+    #[test]
+    fn does_not_fill_a_deep_queue_before_it_shows() {
+        let seconds = through_a_deep_queue(60, |_, target| target);
+        let worst = seconds.iter().map(|(_, trip)| *trip).max().unwrap();
+        assert!(worst < 1_500, "{worst} ms: {seconds:?}");
+        let later = &seconds[20..];
+        assert!(
+            later
+                .iter()
+                .all(|(rate, _)| (600_000..=1_250_000).contains(rate)),
+            "{seconds:?}"
+        );
+        let mean = later.iter().map(|(_, trip)| trip).sum::<u32>() / later.len() as u32;
+        assert!(mean < 250, "{mean} ms: {seconds:?}");
+    }
+
+    /// Typing, then scrolling: what typing sends must not let the target run so far ahead that the
+    /// scroll fills the queue for seconds.
+    #[test]
+    fn a_scroll_after_typing_does_not_fill_the_queue() {
+        let seconds = through_a_deep_queue(90, |second, target| {
+            if second < 30 {
+                target.min(800_000.0)
+            } else {
+                target * 0.9
+            }
+        });
+        let scroll = &seconds[30..];
+        let worst = scroll.iter().map(|(_, trip)| *trip).max().unwrap();
+        assert!(worst < 1_000, "{worst} ms: {seconds:?}");
+        let lowest = scroll.iter().map(|(rate, _)| *rate).min().unwrap();
+        assert!(lowest >= 400_000, "{lowest}: {seconds:?}");
+    }
+
     #[test]
     fn a_keyframe_is_on_its_way_for_its_size_and_a_round_trip() {
         let now = Instant::now();
         let mut control = RateControl::new(now);
-        // 250_000 bytes take one second at 2 Mbit/s. An ordinary picture holds nothing back.
-        control.sent(now, 250_000, false);
+        // 100_000 bytes take one second at 800 kbit/s. An ordinary picture holds nothing back.
+        control.sent(now, STREAM, 100_000, 85, false);
         assert!(!control.keyframe_on_the_way(now));
-        control.sent(now, 250_000, true);
+        control.sent(now, STREAM, 100_000, 85, true);
         assert!(control.keyframe_on_the_way(now + MS * 990));
         assert!(!control.keyframe_on_the_way(now + MS * 1_010));
-        control.sent(now, 250_000, true);
+        control.sent(now, STREAM, 100_000, 85, true);
         assert!(control.keyframe_on_the_way(now + MS * 1_990));
-        control.report(now, 0, Some(MS * 100));
+        control.report(now, STREAM, 0, Some(MS * 100));
         assert!(control.keyframe_on_the_way(now + MS * 2_090));
         assert!(!control.keyframe_on_the_way(now + MS * 2_110));
-        control.sent(now, 10_000_000, true);
+        control.sent(now, STREAM, 10_000_000, 8_475, true);
         assert!(!control.keyframe_on_the_way(now + MS * 5_110));
     }
 
@@ -351,11 +527,12 @@ mod tests {
         })];
         let due = || {
             let mut control = RateControl::new(Instant::now() - MS * 1_000);
-            control.sent(Instant::now(), 500_000, false);
+            control.sent(Instant::now(), 7, 250_000, 212, false);
+            control.sent(Instant::now(), 8, 250_000, 212, false);
             control
         };
-        assert_eq!(due().receive(&packets, Some(7)), Some(2_500_000));
-        assert_eq!(due().receive(&packets, Some(8)), Some(1_500_000));
+        assert_eq!(due().receive(&packets, Some(7)), Some(1_000_000));
+        assert_eq!(due().receive(&packets, Some(8)), Some(600_000));
     }
 
     #[test]

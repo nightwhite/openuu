@@ -17,11 +17,18 @@ const MIN_RETRY: Duration = Duration::from_millis(40);
 const MIN_ROUND_TRIP: Duration = Duration::from_millis(20);
 const MAX_ROUND_TRIP: Duration = Duration::from_secs(1);
 const SAMPLES: usize = 5;
+/// Asking for one packet more often than this only adds to what crowds the link.
+const MOST_REQUESTS: u8 = 4;
+
+struct Asked {
+    first: Instant,
+    last: Instant,
+    times: u8,
+}
 
 #[derive(Default)]
 pub(crate) struct Nacks {
-    /// Sequence number to when it was asked for first and last.
-    asked: HashMap<u16, (Instant, Instant)>,
+    asked: HashMap<u16, Asked>,
     /// How long the last answers took.
     samples: VecDeque<Duration>,
 }
@@ -40,21 +47,28 @@ impl Nacks {
             .map_or(UNTIMED_RETRY, |rtt| (rtt + rtt / 4).max(MIN_RETRY))
     }
 
-    /// Those of `missing` to ask for now: a new gap at once, then about once per round trip.
+    /// Those of `missing` to ask for now: a new gap at once, then about once per round trip, a few
+    /// times at most.
     pub(crate) fn due(&mut self, missing: impl Iterator<Item = u16>, now: Instant) -> Vec<u16> {
         let retry = self.retry();
         self.asked
-            .retain(|_, (first, _)| now.duration_since(*first) < REMEMBER);
+            .retain(|_, asked| now.duration_since(asked.first) < REMEMBER);
         let mut due: Vec<u16> = missing.take(AT_ONCE).collect();
         due.retain(|&seq| match self.asked.entry(seq) {
             Entry::Vacant(slot) => {
-                slot.insert((now, now));
+                slot.insert(Asked {
+                    first: now,
+                    last: now,
+                    times: 1,
+                });
                 true
             }
             Entry::Occupied(mut slot) => {
-                let again = now.duration_since(slot.get().1) >= retry;
+                let asked = slot.get_mut();
+                let again = asked.times < MOST_REQUESTS && now.duration_since(asked.last) >= retry;
                 if again {
-                    slot.get_mut().1 = now;
+                    asked.last = now;
+                    asked.times += 1;
                 }
                 again
             }
@@ -64,16 +78,18 @@ impl Nacks {
 
     /// When the next of `missing` is to be asked for again.
     pub(crate) fn next_deadline(&self, missing: impl Iterator<Item = u16>) -> Option<Instant> {
-        let (_, last) = missing
+        let last = missing
             .take(AT_ONCE)
             .filter_map(|seq| self.asked.get(&seq))
-            .min_by_key(|(_, last)| *last)?;
+            .filter(|asked| asked.times < MOST_REQUESTS)
+            .map(|asked| asked.last)
+            .min()?;
         last.checked_add(self.retry())
     }
 
     /// `seq` arrived. Returns whether it had been asked for, which times the path.
     pub(crate) fn answered(&mut self, seq: u16, now: Instant) -> bool {
-        let Some((first, _)) = self.asked.remove(&seq) else {
+        let Some(Asked { first, .. }) = self.asked.remove(&seq) else {
             return false;
         };
         let sample = now.duration_since(first);

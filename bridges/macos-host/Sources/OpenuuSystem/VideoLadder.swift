@@ -21,6 +21,12 @@ struct VideoLadder {
     static let holdUp = Duration.seconds(3)
     /// A larger size costs a keyframe, which a short link takes a while to carry.
     static let holdSizeUp = Duration.seconds(8)
+    /// Pictures that take under half the link this long are of a screen that stands still. It sends too
+    /// little to raise the estimate, so once that has not fallen for `holdSteady` a step up is tried.
+    static let holdStill = Duration.seconds(5)
+    static let holdSteady = Duration.seconds(10)
+    /// A try the link does not carry doubles the wait for the next, up to this.
+    static let longestPatience = Duration.seconds(160)
 
     private(set) var mode: VideoMode
     /// Windows keep their size: only their frame rate gives way.
@@ -30,6 +36,11 @@ struct VideoLadder {
     /// Until the link is cut once, a low estimate only means that it is still being learnt.
     private var cut = false
     private var changedAt: ContinuousClock.Instant?
+    private var fellAt: ContinuousClock.Instant?
+    private var seen: (total: UInt64, at: ContinuousClock.Instant)?
+    private var stillSince: ContinuousClock.Instant?
+    private var triedAt: ContinuousClock.Instant?
+    private var patience = Self.holdSteady
 
     init(mode: VideoMode = .auto) { self.mode = mode }
 
@@ -63,15 +74,33 @@ struct VideoLadder {
     /// The most one picture may use in this mode.
     var ceiling: Int? { mode == .standard ? 3_000_000 : nil }
 
-    mutating func measured(_ bps: Int) {
-        if let link, bps < link { cut = true }
+    mutating func measured(_ bps: Int, now: ContinuousClock.Instant = .now) {
+        if let link, bps < link {
+            cut = true
+            fellAt = now
+            if let triedAt, triedAt.duration(to: now) < Self.holdSteady {
+                patience = min(patience * 2, Self.longestPatience)
+                self.triedAt = nil
+            }
+        }
         link = bps
+    }
+
+    /// `total` counts the bytes the encoders have put out. Other pictures count from zero again.
+    mutating func encoded(total: UInt64, now: ContinuousClock.Instant) {
+        if let link, let seen, total >= seen.total,
+           Double(total - seen.total) * 8 < Double(link) / 2 * (seen.at.duration(to: now) / .seconds(1)) {
+            stillSince = stillSince ?? now
+        } else {
+            stillSince = nil
+        }
+        seen = (total, now)
     }
 
     /// Goes down to what fits at once, as each change of size costs a keyframe, and up one step at a
     /// time. `pixels` counts all pictures at full size. Returns whether it moved.
     mutating func advance(pixels: Int, now: ContinuousClock.Instant) -> Bool {
-        guard cut, let link else { return false }
+        guard let link else { return false }
         let steps = steps
         let current = min(step, steps.count - 1)
         func fits(_ index: Int, margin: Double = 1) -> Bool {
@@ -82,11 +111,21 @@ struct VideoLadder {
             changedAt.map { $0.duration(to: now) >= hold } ?? true
         }
         var next = current
-        if !fits(current), current + 1 < steps.count, held(Self.holdDown) {
+        if cut, !fits(current), current + 1 < steps.count, held(Self.holdDown) {
             next = (current + 1..<steps.count).first { fits($0) } ?? steps.count - 1
-        } else if current > 0, fits(current - 1, margin: Self.headroom),
+        } else if current > 0,
                   held(steps[current - 1].scale == steps[current].scale ? Self.holdUp : Self.holdSizeUp) {
-            next = current - 1
+            if fits(current - 1, margin: Self.headroom) {
+                next = current - 1
+                patience = Self.holdSteady
+                triedAt = nil
+            } else if let stillSince, stillSince.duration(to: now) >= Self.holdStill,
+                      fellAt.map({ $0.duration(to: now) >= patience }) ?? true {
+                next = current - 1
+                // Forgotten until the estimate falls again, or the picture would drop straight back.
+                cut = false
+                triedAt = now
+            }
         }
         step = next
         guard next != current else { return false }

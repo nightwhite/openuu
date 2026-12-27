@@ -21,7 +21,7 @@ import Testing
     window.contentView?.addSubview(view)
     view.inputMethod = { _ in false } // Never this Mac's own.
     var keys: [String] = []
-    view.onInput = { if case .key(let code, _, let down) = $0 { keys.append("\(code) \(down ? "down" : "up")") } }
+    view.onInput = { if case .key(let code, _, let down, _) = $0 { keys.append("\(code) \(down ? "down" : "up")") } }
     view.enableInputCapture()
     #expect(window.firstResponder === view)
     let shortcuts = ShortcutInterceptor()
@@ -68,7 +68,7 @@ import Testing
         await withCheckedContinuation { continuation in DispatchQueue.main.async { continuation.resume() } }
     }
     window.contentView?.addSubview(view)
-    openuu_mac_video_view_set_input_handler(handle, { _, _, _, _, _, _, _, _, _, _, _, _ in },
+    openuu_mac_video_view_set_input_handler(handle, { _, _, _, _, _, _, _, _, _, _, _, _, _, _ in },
                                             { _, _, _ in }, nil)
     await settle()
     // The window list's search field, as typed into.
@@ -116,7 +116,7 @@ import Testing
             record.deallocate()
         }
         if attachFirst { window.contentView?.addSubview(view) }
-        openuu_mac_video_view_set_input_handler(handle, { kind, _, _, _, _, _, _, _, _, _, clicks, context in
+        openuu_mac_video_view_set_input_handler(handle, { kind, _, _, _, _, _, _, _, _, _, clicks, _, _, context in
             // A second click in a row is recorded as 22: the count crosses the C boundary.
             context?.assumingMemoryBound(to: [UInt32].self).pointee.append(clicks > 1 ? kind * 10 + clicks : kind)
         }, { _, _, context in
@@ -207,8 +207,8 @@ import Testing
             case .pointerMove(let x, let y): sent.append(String(format: "move %.2f %.2f", x, y))
             case .button(let x, let y, let button, let down, let clicks):
                 sent.append(String(format: "\(button) \(down ? "down" : "up") %.2f %.2f x\(clicks ?? 0)", x, y))
-            case .key(let code, let flags, let down):
-                sent.append("key \(code) \(down ? "down" : "up")")
+            case .key(let code, let flags, let down, let text):
+                sent.append("key \(code) \(down ? "down" : "up")" + (text.map { " \($0)" } ?? ""))
                 modifiers.append(flags)
             case .wheel: sent.append("wheel")
             }
@@ -369,9 +369,13 @@ private func taps(_ codes: UInt16...) -> [String] {
     #expect(viewer.modifiers[12] == UInt64(NSEvent.ModifierFlags.control.rawValue))
     #expect(asked.isEmpty)
 
+    // A key the input method only passes through goes over as that key, with what it types here.
     viewer.sent = []
-    try viewer.type(0, "a")
-    try viewer.type(0, "A", .shift)
+    viewer.modifiers = []
+    view.keyDown(with: try viewer.event(.keyDown, 0, "a"))
+    view.keyDown(with: try viewer.event(.keyDown, 0, "a")) // Held: a game over there sees it held.
+    view.keyUp(with: try viewer.event(.keyUp, 0, "a"))
+    try viewer.type(11, "B", .shift)
     view.keyDown(with: try viewer.event(.keyDown, 49, " "))
     view.keyDown(with: try viewer.event(.keyDown, 49, " ")) // Held: it repeats.
     view.keyUp(with: try viewer.event(.keyUp, 49, " "))
@@ -379,9 +383,50 @@ private func taps(_ codes: UInt16...) -> [String] {
     try viewer.type(102, "")
     try viewer.type(10, "§")
     viewer.insert("👋") // Dictation or the character viewer, with no key.
-    // A space the input method has no use for is a real key, so it can be held down.
-    #expect(viewer.sent == ["text a", "text A", "key 49 down", "key 49 down", "key 49 up", "text ，"]
-                + taps(10) + ["text 👋"])
+    let syllables = String(repeating: "क", count: 11) // 33 bytes, more than one key carries.
+    try viewer.type(12, syllables)
+    // A space goes as the bare key.
+    #expect(viewer.sent == ["key 0 down a", "key 0 down a", "key 0 up", "key 11 down B", "key 11 up",
+                            "key 49 down", "key 49 down", "key 49 up", "text ，"]
+                + taps(10) + ["text 👋", "text \(syllables)"])
+    #expect(viewer.modifiers[3] == UInt64(NSEvent.ModifierFlags.shift.rawValue))
+}
+
+@MainActor
+@Test func aTypingKeysTextCrossesToTheController() async throws {
+    _ = NSApplication.shared
+    let window = TestViewerWindow(contentRect: NSRect(x: 0, y: 0, width: 640, height: 400),
+                                  styleMask: [.titled], backing: .buffered, defer: false)
+    window.isReleasedWhenClosed = false
+    let handle = try #require(openuu_mac_video_view_create())
+    let address = try #require(openuu_mac_video_view_get_nsview(handle))
+    let view = Unmanaged<NativeH264DisplayView>.fromOpaque(address).takeUnretainedValue()
+    let record = UnsafeMutablePointer<[String]>.allocate(capacity: 1)
+    record.initialize(to: [])
+    defer {
+        view.disableInputCapture()
+        window.close()
+        openuu_mac_video_view_destroy(handle)
+        record.deinitialize(count: 1)
+        record.deallocate()
+    }
+    window.contentView?.addSubview(view)
+    openuu_mac_video_view_set_input_handler(handle, { kind, _, _, _, _, _, down, _, code, _, _, text, length, context in
+        let typed = text.map { String(decoding: UnsafeRawBufferPointer(start: $0, count: length), as: UTF8.self) }
+        context?.assumingMemoryBound(to: [String].self).pointee.append("\(kind) \(code) \(down) \(typed ?? "")")
+    }, { _, _, _ in }, record)
+    await withCheckedContinuation { continuation in DispatchQueue.main.async { continuation.resume() } }
+    view.inputMethod = { _ in
+        view.insertText("é", replacementRange: NSRange(location: NSNotFound, length: 0))
+        return true
+    }
+    for type in [NSEvent.EventType.keyDown, .keyUp] {
+        let key = try #require(NSEvent.keyEvent(with: type, location: .zero, modifierFlags: [], timestamp: 1,
+                                                windowNumber: window.windowNumber, context: nil, characters: "é",
+                                                charactersIgnoringModifiers: "é", isARepeat: false, keyCode: 19))
+        if type == .keyDown { view.keyDown(with: key) } else { view.keyUp(with: key) }
+    }
+    #expect(record.pointee == ["4 19 1 é", "4 19 0 "])
 }
 
 @MainActor

@@ -29,6 +29,13 @@ public final class MainViewController: UIViewController {
     private let imeField = RemoteKeyboardField()
     private var windowPair: WindowPairController?
     private var pendingQrReply: NshHostReply?
+    /// The windows with a session: the screen stays on while there is one, as locking it ends the session.
+    private static var awake: Set<ObjectIdentifier> = []
+
+    private func keepAwake(_ on: Bool) {
+        if on { Self.awake.insert(ObjectIdentifier(self)) } else { Self.awake.remove(ObjectIdentifier(self)) }
+        UIApplication.shared.isIdleTimerDisabled = !Self.awake.isEmpty
+    }
 
     deinit {
         NotificationCenter.default.removeObserver(self)
@@ -1106,6 +1113,11 @@ public final class MainViewController: UIViewController {
             reply.resolve(["ok": true])
         }
 
+        // The page knows when a session is up or on its way, also between two tries.
+        app.handle("openuu.keepAwake") { [weak self] data, _ in
+            self?.keepAwake((data as? [String: Any])?["on"] as? Bool == true)
+        }
+
         app.handle("openuu.focusIme") { [weak self] data, reply in
             let focused = (data as? [String: Any])?["focused"] as? Bool ?? true
             if let self, focused, self.windowPair == nil {
@@ -1560,21 +1572,16 @@ public final class MainViewController: UIViewController {
                         deviceId: snap.deviceId
                     )
                 } catch {
-                    if case DeviceKeyStoreError.authenticationCanceled = error {
+                    switch error {
+                    case DeviceKeyStoreError.authenticationCanceled, DeviceKeyStoreError.authenticationInterrupted,
+                         DeviceKeyStoreError.authenticationFailed:
                         self.directoryNeedsAuthResume = true
                         self.app.send("accountEvent", [
                             "type": "connection_state",
                             "state": "auth_required",
                         ])
                         return
-                    }
-                    if case DeviceKeyStoreError.authenticationFailed = error {
-                        self.directoryNeedsAuthResume = true
-                        self.app.send("accountEvent", [
-                            "type": "connection_state",
-                            "state": "auth_required",
-                        ])
-                        return
+                    default: break
                     }
                     if self.directoryGeneration == generation, self.accountCache.load() != nil {
                         self.scheduleAccountDirectoryReconnect(generation: generation, forceRefreshToken: true)
@@ -1876,6 +1883,8 @@ extension MainViewController {
     func endRemoteSession() {
         resignRemoteInput()
         webRtc.disconnect()
+        // The page of a closed window says nothing more.
+        keepAwake(false)
     }
 }
 

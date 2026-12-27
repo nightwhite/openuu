@@ -70,7 +70,9 @@ import Testing
 /// An injector that collects its events. Nothing is posted to the system.
 @MainActor private final class Recorder {
     var events: [CGEvent] = []
-    lazy var injector = InputInjector { [unowned self] in events.append($0) }
+    var plainLayout = true
+    lazy var injector = InputInjector(emit: { [unowned self] in events.append($0) },
+                                      plainLayout: { [unowned self] in plainLayout })
 
     func take() -> [CGEvent] {
         defer { events = [] }
@@ -100,6 +102,57 @@ private func typed(_ event: CGEvent) -> String {
     for type in [CGEventType.keyDown, .keyUp] {
         #expect(events.filter { $0.type == type }.map(typed).joined() == text)
     }
+}
+
+private func codes(_ events: [CGEvent]) -> [Int64] {
+    events.map { $0.getIntegerValueField(.keyboardEventKeycode) }
+}
+
+@MainActor
+@Test func aTypingKeyStaysThatKeyOnAPlainLayout() {
+    let recorder = Recorder()
+    let shift = CGEventFlags.maskShift.rawValue
+    // A German controller's Z, on the key a US layout calls Y.
+    recorder.injector.key(keyCode: 0x10, modifiers: shift, down: true, text: "Z")
+    recorder.injector.key(keyCode: 0x10, modifiers: shift, down: false)
+    let events = recorder.take()
+    #expect(codes(events) == [0x10, 0x10])
+    #expect(events.map(\.type) == [.keyDown, .keyUp])
+    #expect(events.first.map(typed) == "Z")
+    #expect(events.allSatisfy { $0.flags.contains(.maskShift) })
+}
+
+@MainActor
+@Test func anInputMethodGetsOnlyTheTextOfATypingKey() {
+    let recorder = Recorder()
+    recorder.plainLayout = false
+    let injector = recorder.injector
+    injector.key(keyCode: 0x2D, modifiers: 0, down: true, text: "n")
+    injector.key(keyCode: 0x2D, modifiers: 0, down: true, text: "n") // Held: it repeats.
+    injector.key(keyCode: 0x2D, modifiers: 0, down: false)
+    let events = recorder.take()
+    #expect(codes(events) == [0x31, 0x31, 0x31, 0x31])
+    #expect(events.map(typed) == ["n", "n", "n", "n"])
+    injector.releaseAll()
+    #expect(recorder.take().isEmpty)
+
+    // A key without text is no typing, or comes from an older controller: it goes as it is.
+    injector.key(keyCode: 0x2D, modifiers: 0, down: true)
+    injector.key(keyCode: 0x2D, modifiers: 0, down: false)
+    #expect(codes(recorder.take()) == [0x2D, 0x2D])
+}
+
+@MainActor
+@Test func aHeldKeyIsReleasedAlthoughAnInputMethodTookOver() {
+    let recorder = Recorder()
+    recorder.injector.key(keyCode: 0x0D, modifiers: 0, down: true, text: "w")
+    recorder.plainLayout = false
+    recorder.injector.key(keyCode: 0x0D, modifiers: 0, down: true, text: "w")
+    _ = recorder.take()
+    recorder.injector.key(keyCode: 0x0D, modifiers: 0, down: false)
+    let released = recorder.take()
+    #expect(codes(released) == [0x0D])
+    #expect(released.map(\.type) == [.keyUp])
 }
 
 @MainActor

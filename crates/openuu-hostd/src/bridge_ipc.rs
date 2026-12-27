@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::io::{BufRead as _, BufReader, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::Duration;
 
@@ -80,6 +80,8 @@ pub struct SubprocessSystemBridge {
     /// Held during a status check. One can restart the bridge, which would leave another unanswered.
     checking: Mutex<()>,
     next_id: AtomicU64,
+    /// What the bridge was last told, to say again to one that replaces it.
+    keep_awake: AtomicBool,
     pub media_tx: broadcast::Sender<MediaEvent>,
 }
 
@@ -97,6 +99,7 @@ impl SubprocessSystemBridge {
             pending,
             checking: Mutex::new(()),
             next_id: AtomicU64::new(1),
+            keep_awake: AtomicBool::new(false),
             media_tx,
         })
     }
@@ -185,6 +188,12 @@ impl SubprocessSystemBridge {
             &self.pending,
             &self.media_tx,
         )?;
+        if self.keep_awake.load(Ordering::Relaxed) {
+            // A bridge that does not take this has ended, and the next write finds that out.
+            let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+            let line = json!({"op": "keep_awake", "enabled": true, "id": id});
+            let _ = writeln!(process.stdin, "{line}").and_then(|()| process.stdin.flush());
+        }
         let stopped = MediaEvent::Error("the capture program restarted".into());
         let _ = self.media_tx.send(stopped);
         Ok(())
@@ -279,14 +288,22 @@ fn window_action_request(pid: i32, window_id: u32, action: &InjectedAction) -> V
         InjectedAction::Wheel { dx, dy, precise } => json!({
             "type": "wheel", "dx": dx, "dy": dy, "precise": precise,
         }),
+        // The Windows bridge takes no text with a key. It types the text, and drops the release of
+        // a key it never pressed.
+        InjectedAction::UnicodeText(text)
+        | InjectedAction::Key {
+            down: true,
+            text: Some(text),
+            ..
+        } => json!({"type": "text", "text": text}),
         InjectedAction::Key {
             key_code,
             modifiers,
             down,
+            ..
         } => json!({
             "type": "key", "keyCode": key_code, "modifiers": modifiers, "down": down,
         }),
-        InjectedAction::UnicodeText(text) => json!({"type": "text", "text": text}),
     };
     json!({"op": "inject_window_action", "pid": pid, "windowID": window_id, "action": action})
 }
@@ -545,11 +562,13 @@ impl SystemBridge for SubprocessSystemBridge {
                 key_code,
                 modifiers,
                 down,
+                text,
             } => self.send_fire_and_forget(json!({
                 "op": "inject_key",
                 "keyCode": key_code,
                 "modifiers": modifiers,
                 "down": down,
+                "text": text,
             })),
             InjectedAction::UnicodeText(text) => {
                 self.send_fire_and_forget(json!({"op": "inject_text", "text": text}))
@@ -674,6 +693,18 @@ impl SystemBridge for SubprocessSystemBridge {
         self.send_fire_and_forget(json!({"op": "show_pointer", "visible": visible}))
     }
 
+    fn set_keep_awake(&self, enabled: bool) -> Result<(), DaemonError> {
+        self.keep_awake.store(enabled, Ordering::Relaxed);
+        self.send_fire_and_forget(json!({"op": "keep_awake", "enabled": enabled}))
+    }
+
+    fn renew_keep_awake(&self) -> Result<(), DaemonError> {
+        if !self.keep_awake.load(Ordering::Relaxed) {
+            return Ok(());
+        }
+        self.send_fire_and_forget(json!({"op": "keep_awake", "enabled": true}))
+    }
+
     fn set_clipboard(&self, text: &str) -> Result<(), DaemonError> {
         self.call(json!({"op": "set_clipboard", "text": text}))?;
         Ok(())
@@ -762,6 +793,7 @@ mod tests {
                 key_code: 55,
                 modifiers: 1 << 20,
                 down: true,
+                text: None,
             },
             InjectedAction::UnicodeText("hello".into()),
         ];
@@ -871,6 +903,53 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn a_bridge_that_replaces_another_is_told_again_to_keep_awake() {
+        let fixture = FakeBridgeFixture::start(|dir| {
+            format!(
+                "#!/bin/sh\nwhile IFS= read -r line; do\n  printf '%s\\n' \"$line\" >> '{}'\ndone\n",
+                dir.join("stdin.log").display()
+            )
+        });
+        let bridge = fixture.bridge.as_ref().unwrap();
+        let sent = |count: usize| {
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            loop {
+                let log =
+                    std::fs::read_to_string(fixture.dir.join("stdin.log")).unwrap_or_default();
+                if log.lines().count() >= count && log.ends_with('\n') {
+                    let told = |line| {
+                        let line: Value = serde_json::from_str(line).unwrap();
+                        format!("{} {}", line["op"].as_str().unwrap(), line["enabled"])
+                    };
+                    break log.lines().map(told).collect::<Vec<_>>();
+                }
+                assert!(std::time::Instant::now() < deadline, "{log}");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        };
+        let end_bridge = || {
+            let mut process = bridge.process.lock().unwrap();
+            process.child.kill().unwrap();
+            process.child.wait().unwrap();
+        };
+
+        bridge.set_keep_awake(true).unwrap();
+        sent(1);
+        end_bridge();
+        // The new one is told on starting, then by the renewal that started it.
+        bridge.renew_keep_awake().unwrap();
+        assert_eq!(sent(3), ["keep_awake true"; 3]);
+
+        bridge.set_keep_awake(false).unwrap();
+        sent(4);
+        end_bridge();
+        bridge.renew_keep_awake().unwrap();
+        bridge.set_bitrate(750_000).unwrap();
+        assert_eq!(sent(5)[3..], ["keep_awake false", "set_bitrate null"]);
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn a_desktop_click_reaches_the_bridge_with_its_count() {
         let fixture = FakeBridgeFixture::start(|dir| {
             format!(
@@ -903,6 +982,38 @@ mod tests {
         let line: Value = serde_json::from_str(line.trim()).unwrap();
         assert_eq!(line["op"], "inject_button");
         assert_eq!(line["clicks"], 2);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_typing_key_reaches_the_bridge_with_its_text() {
+        let fixture = FakeBridgeFixture::start(|dir| {
+            format!("#!/bin/sh\ncat >> '{}'\n", dir.join("stdin.log").display())
+        });
+        fixture
+            .bridge
+            .as_ref()
+            .unwrap()
+            .inject_action(&InjectedAction::Key {
+                key_code: 16,
+                modifiers: 0,
+                down: true,
+                text: Some("z".into()),
+            })
+            .unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let line = loop {
+            let log = std::fs::read_to_string(fixture.dir.join("stdin.log")).unwrap_or_default();
+            if log.ends_with('\n') {
+                break log;
+            }
+            assert!(std::time::Instant::now() < deadline, "no line arrived");
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        let line: Value = serde_json::from_str(line.trim()).unwrap();
+        assert_eq!(line["op"], "inject_key");
+        assert_eq!(line["keyCode"], 16);
+        assert_eq!(line["text"], "z");
     }
 
     #[cfg(unix)]
@@ -962,10 +1073,21 @@ mod tests {
             key_code: 55,
             modifiers: 1 << 20,
             down: false,
+            text: None,
         };
         assert_eq!(
             window_action_request(91, 42, &key)["action"],
             json!({"type": "key", "keyCode": 55, "modifiers": 1 << 20, "down": false})
+        );
+        let typed = InjectedAction::Key {
+            key_code: 16,
+            modifiers: 0,
+            down: true,
+            text: Some("z".into()),
+        };
+        assert_eq!(
+            window_action_request(91, 42, &typed)["action"],
+            json!({"type": "text", "text": "z"})
         );
     }
 }

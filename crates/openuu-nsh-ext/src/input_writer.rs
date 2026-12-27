@@ -1,12 +1,13 @@
 //! Puts the viewer's input on the data channels from a task of its own, so that a slow link never
-//! stalls the session loop. Of the mouse moves only the newest one waits.
+//! stalls the session loop. Of the mouse moves only the newest one waits, and wheel turns add up
+//! while the link is full.
 
 use std::future::Future;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use bytes::Bytes;
-use openuu_core::protocol::{ControlMessage, PointerMessage};
+use openuu_core::protocol::{ControlMessage, MAX_WHEEL_DELTA, PointerMessage};
 use serde::Serialize;
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
@@ -17,9 +18,20 @@ use crate::client::OutboundPacket;
 
 /// About 125 moves a second.
 const MOVE_INTERVAL: Duration = Duration::from_millis(8);
-/// Unacknowledged pointer bytes, about 30 moves: 60 a second still pass on a 500 ms round trip,
-/// and a stalled link has no more than these to replay.
-const POINTER_BUDGET: usize = 2 * 1024;
+/// Unacknowledged pointer bytes, about 10 moves. What an outage swallowed counts until it is
+/// acknowledged, and after a timeout SCTP has only one packet's room for anything new.
+const POINTER_BUDGET: usize = 700;
+/// Control data that has waited this long without progress is not getting through.
+const STALLED_AFTER: Duration = Duration::from_secs(1);
+const LOOK_INTERVAL: Duration = Duration::from_millis(100);
+/// While the pointer is over its budget or the control channel is stalled, something new still
+/// goes this often: its acknowledgement shows SCTP what to send again without waiting for the
+/// backed-off timer.
+const TRICKLE_INTERVAL: Duration = Duration::from_secs(1);
+/// What goes then. No host takes it for a message, so all it does is get acknowledged. It is one
+/// byte because SCTP sends nothing, on either channel, past data that does not fit its window, and
+/// an empty message would read as the channel closing.
+const PROBE: &[u8] = b"0";
 
 /// A data channel, or a recorder in tests.
 pub(crate) trait Channel: Send + Sync + 'static {
@@ -37,9 +49,79 @@ impl Channel for Arc<RTCDataChannel> {
     }
 }
 
-/// The session loop's end of the writer. Neither method waits for the link.
+/// What the control channel was given and has not heard back about.
+#[derive(Default)]
+struct Backlog {
+    /// Since when none of it has been acknowledged.
+    since: Option<Instant>,
+    /// Bytes unacknowledged at the last look, and those given to it since.
+    bytes: usize,
+}
+
+impl Backlog {
+    fn give(&mut self, bytes: usize, now: Instant) {
+        self.bytes += bytes;
+        self.since.get_or_insert(now);
+    }
+
+    fn look(&mut self, unacknowledged: usize, now: Instant) {
+        if unacknowledged == 0 {
+            self.since = None;
+        } else if unacknowledged < self.bytes {
+            self.since = Some(now);
+        }
+        self.bytes = unacknowledged;
+    }
+
+    fn stalled(&self, now: Instant) -> bool {
+        self.since
+            .is_some_and(|since| now.duration_since(since) >= STALLED_AFTER)
+    }
+}
+
+/// Pointer input that has not gone over yet, in the order it is to go.
+#[derive(Default)]
+struct Waiting {
+    /// The move the wheel was turned after.
+    aimed: Option<PointerMessage>,
+    /// The wheel turns since, added up.
+    wheel: Option<PointerMessage>,
+    newest: Option<PointerMessage>,
+}
+
+impl Waiting {
+    fn is_empty(&self) -> bool {
+        self.wheel.is_none() && self.newest.is_none()
+    }
+
+    async fn turn(&mut self, mut dx: f64, mut dy: f64, precise: bool, pointer: &impl Channel) {
+        let add = |a: f64, b: f64| (a + b).clamp(-MAX_WHEEL_DELTA, MAX_WHEEL_DELTA);
+        match self.wheel {
+            Some(PointerMessage::Wheel {
+                dx: x,
+                dy: y,
+                precise: unit,
+            }) if unit == precise => (dx, dy) = (add(x, dx), add(y, dy)),
+            // Pixels and lines do not add up.
+            Some(_) => self.send(pointer).await,
+            None => {}
+        }
+        self.aimed = self.newest.take().or(self.aimed.take());
+        self.wheel = Some(PointerMessage::Wheel { dx, dy, precise });
+    }
+
+    async fn send(&mut self, pointer: &impl Channel) {
+        let waiting = [self.aimed.take(), self.wheel.take(), self.newest.take()];
+        for message in waiting.into_iter().flatten() {
+            send(pointer, &message).await;
+        }
+    }
+}
+
+/// The session loop's end of the writer. No method waits for the link.
 pub(crate) struct InputWriter {
     packets: mpsc::UnboundedSender<OutboundPacket>,
+    backlog: Arc<Mutex<Backlog>>,
     task: JoinHandle<()>,
 }
 
@@ -51,11 +133,17 @@ impl InputWriter {
         on_failure: impl FnOnce() + Send + 'static,
     ) -> Self {
         let (packets, queued) = mpsc::unbounded_channel();
+        let backlog = Arc::default();
+        let shared = Arc::clone(&backlog);
         let task = tokio::spawn(async move {
-            write(queued, control, pointer).await;
+            write(queued, control, pointer, shared).await;
             on_failure();
         });
-        Self { packets, task }
+        Self {
+            packets,
+            backlog,
+            task,
+        }
     }
 
     pub(crate) fn control(&self, message: ControlMessage) {
@@ -64,6 +152,11 @@ impl InputWriter {
 
     pub(crate) fn pointer(&self, message: PointerMessage) {
         let _ = self.packets.send(OutboundPacket::Pointer(message));
+    }
+
+    /// Whether the control channel has had no answer for a while.
+    pub(crate) fn stalled(&self) -> bool {
+        self.backlog.lock().unwrap().stalled(Instant::now())
     }
 }
 
@@ -78,41 +171,67 @@ async fn write(
     mut packets: mpsc::UnboundedReceiver<OutboundPacket>,
     control: impl Channel,
     pointer: impl Channel,
+    backlog: Arc<Mutex<Backlog>>,
 ) {
-    let mut newest = None;
+    let mut waiting = Waiting::default();
     let mut next_move = Instant::now();
+    let mut next_look = next_move;
+    // When the pointer channel was last given something by the clock.
+    let mut pointer_at = next_move;
+    let probe = Bytes::from_static(PROBE);
     loop {
+        let unanswered = backlog.lock().unwrap().since.is_some();
         tokio::select! {
             // Take in all that is queued before choosing which move to send.
             biased;
             packet = packets.recv() => match packet {
                 None => return,
                 Some(OutboundPacket::Pointer(position @ PointerMessage::MouseMove { .. })) => {
-                    newest = Some(position);
+                    waiting.newest = Some(position);
                 }
-                Some(packet) => {
-                    // The move happened first, so a click, key or scroll must follow it.
-                    if let Some(position) = newest.take() {
-                        send(&pointer, &position).await;
+                Some(OutboundPacket::Pointer(PointerMessage::Wheel { dx, dy, precise })) => {
+                    waiting.turn(dx, dy, precise, &pointer).await;
+                    if pointer.buffered().await <= POINTER_BUDGET {
+                        waiting.send(&pointer).await;
                     }
-                    match packet {
-                        OutboundPacket::Control(message) => {
-                            if !send(&control, &message).await {
-                                return;
-                            }
-                        }
-                        OutboundPacket::Pointer(message) => {
-                            send(&pointer, &message).await;
-                        }
+                }
+                Some(OutboundPacket::Control(message)) => {
+                    // The move happened first, so a click or key must follow it.
+                    waiting.send(&pointer).await;
+                    let Ok(bytes) = serde_json::to_vec(&message) else { continue };
+                    // Should an outage take both, SCTP gives this one up, and the host's answer to
+                    // that restarts the retransmission timer. Otherwise the message waits out a
+                    // timer that backed off for as long as the outage lasted.
+                    pointer.send(probe.clone()).await;
+                    backlog.lock().unwrap().give(bytes.len(), Instant::now());
+                    if !control.send(bytes.into()).await {
+                        return;
                     }
                 }
             },
-            _ = tokio::time::sleep_until(next_move), if newest.is_some() => {
-                next_move = Instant::now() + MOVE_INTERVAL;
-                if pointer.buffered().await <= POINTER_BUDGET
-                    && let Some(position) = newest.take()
-                {
-                    send(&pointer, &position).await;
+            _ = tokio::time::sleep_until(next_move), if !waiting.is_empty() => {
+                let now = Instant::now();
+                next_move = now + MOVE_INTERVAL;
+                if pointer.buffered().await <= POINTER_BUDGET {
+                    pointer_at = now;
+                    waiting.send(&pointer).await;
+                } else if now >= pointer_at + TRICKLE_INTERVAL {
+                    pointer_at = now;
+                    pointer.send(probe.clone()).await;
+                }
+            }
+            _ = tokio::time::sleep_until(next_look), if unanswered => {
+                let now = Instant::now();
+                next_look = now + LOOK_INTERVAL;
+                let unacknowledged = control.buffered().await;
+                let stalled = {
+                    let mut backlog = backlog.lock().unwrap();
+                    backlog.look(unacknowledged, now);
+                    backlog.stalled(now)
+                };
+                if stalled && now >= pointer_at + TRICKLE_INTERVAL {
+                    pointer_at = now;
+                    pointer.send(probe.clone()).await;
                 }
             }
         }
@@ -145,12 +264,21 @@ mod tests {
 
     impl Channel for Fake {
         async fn send(&self, bytes: Bytes) -> bool {
+            if bytes.as_ref() == PROBE {
+                self.sent
+                    .lock()
+                    .unwrap()
+                    .push(format!("{} probe", self.name));
+                return true;
+            }
             let message: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
             let kind = message["type"].as_str().unwrap();
-            let line = match message["x"].as_f64() {
-                Some(x) => format!("{} {kind} {x}", self.name),
-                None => format!("{} {kind}", self.name),
-            };
+            let mut line = format!("{} {kind}", self.name);
+            for field in ["x", "dx", "dy"] {
+                if let Some(value) = message[field].as_f64() {
+                    line.push_str(&format!(" {value}"));
+                }
+            }
             self.sent.lock().unwrap().push(line);
             true
         }
@@ -160,15 +288,20 @@ mod tests {
         }
     }
 
-    fn writer() -> (InputWriter, Fake, Arc<Mutex<Vec<String>>>) {
+    fn fakes() -> (InputWriter, Fake, Fake, Arc<Mutex<Vec<String>>>) {
         let sent = Arc::default();
         let fake = |name| Fake {
             name,
             sent: Arc::clone(&sent),
             buffered: Arc::default(),
         };
-        let pointer = fake("pointer");
-        let writer = InputWriter::spawn(fake("control"), pointer.clone(), || {});
+        let (control, pointer) = (fake("control"), fake("pointer"));
+        let writer = InputWriter::spawn(control.clone(), pointer.clone(), || {});
+        (writer, control, pointer, sent)
+    }
+
+    fn writer() -> (InputWriter, Fake, Arc<Mutex<Vec<String>>>) {
+        let (writer, _, pointer, sent) = fakes();
         (writer, pointer, sent)
     }
 
@@ -177,6 +310,10 @@ mod tests {
             x: f64::from(x),
             y: 0.0,
         }
+    }
+
+    fn wheel(dx: f64, dy: f64, precise: bool) -> PointerMessage {
+        PointerMessage::Wheel { dx, dy, precise }
     }
 
     fn key() -> ControlMessage {
@@ -206,18 +343,22 @@ mod tests {
         settle().await;
         assert_eq!(
             *sent.lock().unwrap(),
-            ["pointer mouse_move 999", "control key_event"]
+            [
+                "pointer mouse_move 999",
+                "pointer probe",
+                "control key_event"
+            ]
         );
 
         for x in 1000..1005 {
             input.pointer(moved(x));
         }
         settle().await;
-        assert_eq!(sent.lock().unwrap().len(), 2);
+        assert_eq!(sent.lock().unwrap().len(), 3);
         // The link caught up: one move goes, the newest.
         pointer.buffered.store(0, Ordering::Relaxed);
         settle().await;
-        assert_eq!(sent.lock().unwrap()[2..], ["pointer mouse_move 1004"]);
+        assert_eq!(sent.lock().unwrap()[3..], ["pointer mouse_move 1004"]);
     }
 
     #[tokio::test]
@@ -259,10 +400,131 @@ mod tests {
             *sent.lock().unwrap(),
             [
                 "pointer mouse_move 1",
-                "pointer wheel",
+                "pointer wheel 0 3",
                 "pointer mouse_move 2",
+                "pointer probe",
                 "control mouse_button 2",
             ]
         );
+    }
+
+    #[tokio::test]
+    async fn less_than_a_packet_of_pointer_bytes_waits_for_an_acknowledgement() {
+        let (input, pointer, sent) = writer();
+        pointer.buffered.store(800, Ordering::Relaxed);
+        input.pointer(moved(1));
+        settle().await;
+        assert!(
+            sent.lock().unwrap().is_empty(),
+            "{:?}",
+            sent.lock().unwrap()
+        );
+        pointer.buffered.store(600, Ordering::Relaxed);
+        settle().await;
+        assert_eq!(*sent.lock().unwrap(), ["pointer mouse_move 1"]);
+    }
+
+    #[tokio::test]
+    async fn something_new_still_goes_about_once_a_second_while_the_link_is_full() {
+        let (input, pointer, sent) = writer();
+        pointer.buffered.store(1 << 20, Ordering::Relaxed);
+        let started = Instant::now();
+        for x in 0..44 {
+            input.pointer(moved(x));
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        let most = started.elapsed().as_secs() as usize;
+        let sent = sent.lock().unwrap();
+        assert!(
+            (1..=most).contains(&sent.len()),
+            "{sent:?} in {most} seconds"
+        );
+        assert!(sent.iter().all(|line| line == "pointer probe"), "{sent:?}");
+    }
+
+    #[tokio::test]
+    async fn wheel_turns_add_up_while_the_link_is_full() {
+        let (input, pointer, sent) = writer();
+        pointer.buffered.store(1 << 20, Ordering::Relaxed);
+        input.pointer(wheel(1.0, 3.0, true));
+        input.pointer(moved(1));
+        input.pointer(wheel(1.0, 4.0, true));
+        input.pointer(moved(2));
+        settle().await;
+        assert!(
+            sent.lock().unwrap().is_empty(),
+            "{:?}",
+            sent.lock().unwrap()
+        );
+        pointer.buffered.store(0, Ordering::Relaxed);
+        settle().await;
+        assert_eq!(
+            *sent.lock().unwrap(),
+            [
+                "pointer mouse_move 1",
+                "pointer wheel 2 7",
+                "pointer mouse_move 2",
+            ]
+        );
+
+        // Never more than the host takes, and pixels do not add up with lines.
+        sent.lock().unwrap().clear();
+        pointer.buffered.store(1 << 20, Ordering::Relaxed);
+        input.pointer(wheel(0.0, 9000.0, true));
+        input.pointer(wheel(0.0, 9000.0, true));
+        input.pointer(wheel(0.0, -1.0, false));
+        settle().await;
+        pointer.buffered.store(0, Ordering::Relaxed);
+        settle().await;
+        assert_eq!(
+            *sent.lock().unwrap(),
+            ["pointer wheel 0 10000", "pointer wheel 0 -1"]
+        );
+    }
+
+    #[test]
+    fn the_control_channel_is_stalled_only_without_progress() {
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        let mut backlog = Backlog::default();
+        assert!(!backlog.stalled(at(5000)), "nothing was sent");
+
+        backlog.give(80, at(0));
+        backlog.look(80, at(100));
+        assert!(!backlog.stalled(at(900)));
+        assert!(backlog.stalled(at(1000)));
+        // Something got through, even though more was given to it meanwhile.
+        backlog.give(80, at(1000));
+        backlog.look(100, at(1100));
+        assert!(!backlog.stalled(at(2000)));
+        assert!(backlog.stalled(at(2100)));
+        backlog.look(0, at(2200));
+        assert!(!backlog.stalled(at(9000)));
+        // The wait is counted anew from the next send.
+        backlog.give(80, at(9000));
+        assert!(!backlog.stalled(at(9900)));
+    }
+
+    #[tokio::test]
+    async fn an_unanswered_control_channel_stalls_and_is_probed() {
+        let (input, control, _pointer, sent) = fakes();
+        control.buffered.store(1000, Ordering::Relaxed);
+        input.control(key());
+        settle().await;
+        assert!(!input.stalled());
+        // Something that can be given up goes ahead of the message, and again while it waits.
+        assert_eq!(
+            *sent.lock().unwrap(),
+            ["pointer probe", "control key_event"]
+        );
+        tokio::time::sleep(Duration::from_millis(1200)).await;
+        assert!(input.stalled());
+        assert_eq!(sent.lock().unwrap()[2..], ["pointer probe"]);
+        // It answers again.
+        control.buffered.store(0, Ordering::Relaxed);
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        assert!(!input.stalled());
+        // A host takes the probe for nothing it knows, and leaves it at that.
+        assert!(PointerMessage::decode_checked(PROBE).is_err());
     }
 }

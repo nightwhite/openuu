@@ -267,14 +267,17 @@ impl JitterBuffer {
             return result;
         }
         if self.closed_timestamps.contains(&packet.timestamp) {
-            // The sequence number is newer than everything consumed, so this
-            // cannot be a retransmission of the closed frame. A reused
-            // timestamp within the deduplication window is ambiguous: it may
-            // be genuine forward content (an IDR!) that must not vanish
-            // silently, since predictive frames after it would poison the
-            // reference chain. Drop it as loss and let the keyframe gate
-            // request recovery; the codec layer cannot validate it because
-            // its continuity is unprovable either way.
+            // Newer than everything consumed: either the rest of a frame that
+            // was given up on, answering a request, or a reused timestamp
+            // within the deduplication window. The latter may be genuine
+            // forward content (an IDR!) that must not vanish silently, since
+            // predictive frames after it would poison the reference chain.
+            // Drop it as loss and let the keyframe gate request recovery; the
+            // codec layer cannot validate it because its continuity is
+            // unprovable either way. It counts as seen, or it would be asked
+            // for again until the next frame resolves.
+            self.consumed = Some(seq);
+            self.cursor = None;
             result.push(FrameVerdict::Dropped {
                 timestamp: packet.timestamp,
                 reason: DropReason::Incomplete,

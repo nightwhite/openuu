@@ -57,6 +57,7 @@ public final class WebRtcClient: NSObject {
     private var conflicts = 0
     private var macAnswered = false
     private var pointerMove = LatestPointerMove()
+    private var link = IOSSessionLink()
     private var probeTimer: Timer?
     private var statsTimer: Timer?
     private var sessionTarget: IOSSessionTarget?
@@ -216,6 +217,7 @@ public final class WebRtcClient: NSObject {
         conflicts = 0
         macAnswered = false
         pointerMove = LatestPointerMove()
+        link = IOSSessionLink()
         controlChannel?.close()
         pointerChannel?.close()
         controlChannel = nil
@@ -252,6 +254,7 @@ public final class WebRtcClient: NSObject {
 
     @discardableResult
     public func sendControl(_ payload: [String: Any]) -> Bool {
+        guard !link.drops(payload) else { return false }
         // A click lands where the pointer is, so the move that was waiting goes first.
         if payload["type"] as? String == "mouse_button" { flushPointerMove() }
         guard let channel = controlChannel,
@@ -264,13 +267,14 @@ public final class WebRtcClient: NSObject {
 
     public func sendTextCommit(_ text: String) throws {
         let data = try IOSTextCommitBuilder.buildPayload(text: text)
-        guard let channel = controlChannel, channel.readyState == .open else { return }
+        guard let channel = controlChannel, channel.readyState == .open, !link.lost else { return }
         channel.sendData(RTCDataBuffer(data: data, isBinary: false))
     }
 
     public func sendPointer(_ payload: [String: Any]) {
         guard let channel = pointerChannel,
               channel.readyState == .open,
+              !link.drops(payload),
               let data = try? JSONSerialization.data(withJSONObject: payload, options: []) else {
             return
         }
@@ -590,7 +594,7 @@ public final class WebRtcClient: NSObject {
                 }
                 self.previousVideoBytes = bytesRecv
                 self.previousStatsTimestampUs = tsUs
-                self.report("connected", relayed: relayed, rttMs: rttMs, fps: fps, kbps: kbps)
+                self.report(self.link.phase, relayed: relayed, rttMs: rttMs, fps: fps, kbps: kbps)
             }
         }
     }
@@ -694,7 +698,10 @@ public final class WebRtcClient: NSObject {
                     self.startPeerConnection(policy: .all)
                 } catch {
                     guard self.sessionGen == generation else { return }
-                    self.failConnection(error.localizedDescription)
+                    // A prompt the system took down, as when the screen locks, was not refused: a later try may
+                    // go through.
+                    let interrupted = if case DeviceKeyStoreError.authenticationInterrupted = error { true } else { false }
+                    self.failConnection(error.localizedDescription, network: interrupted)
                 }
             }
         } else if type == "answer", let sdp = json["sdp"] as? String {
@@ -713,8 +720,7 @@ public final class WebRtcClient: NSObject {
             switch IOSSignalRefusal.of(code: json["code"] as? String, message: json["message"] as? String,
                                        service: usesService, retried: conflicts) {
             case .fail(let reason):
-                let passing = ["host_offline", "controller_conflict"].contains(json["code"] as? String ?? "")
-                failConnection(reason, network: passing)
+                failConnection(reason, network: IOSSignalRefusal.passes(code: json["code"] as? String))
             case .retry:
                 conflicts += 1
                 let generation = sessionGen
@@ -751,11 +757,20 @@ extension WebRtcClient: RTCPeerConnectionDelegate {
     nonisolated public func peerConnectionShouldNegotiate(_ peerConnection: RTCPeerConnection) {}
     nonisolated public func peerConnection(_ peerConnection: RTCPeerConnection, didChange newState: RTCIceConnectionState) {
         Task { @MainActor [weak self] in
-            guard let self, self.peerConnection === peerConnection, newState == .failed else { return }
-            if self.statsTimer != nil {
+            guard let self, self.peerConnection === peerConnection else { return }
+            switch newState {
+            case .failed where self.statsTimer != nil:
                 self.failConnection("连接已中断，请重新连接", network: true)
-            } else {
+            case .failed:
                 self.escalateToRelayIfNeeded()
+            case .disconnected, .connected, .completed:
+                // An open session waits out a lost network, until ICE gives up on it.
+                guard let stats = self.statsTimer, self.link.changed(lost: newState == .disconnected) else { return }
+                // A move still waiting for the channel would arrive long after it was made.
+                if self.link.lost { self.pointerMove = LatestPointerMove() }
+                // Said now rather than with the next second.
+                stats.fire()
+            default: break
             }
         }
     }
@@ -813,6 +828,14 @@ extension WebRtcClient: RTCDataChannelDelegate {
         }
         Task { @MainActor [weak self, dataChannel] in
             guard let self, self.controlChannel === dataChannel else { return }
+            if let reason = IOSSessionEnd.reason(of: json) {
+                // The Mac is about to close this on purpose.
+                let stream = self.activeStreamId
+                self.disconnect()
+                self.report("ended", reason: reason, stream: stream)
+                return
+            }
+            if json["type"] as? String == "session_locked" { self.link.locked = json["locked"] as? Bool == true }
             var message = json
             message["streamId"] = self.activeStreamId
             self.delegate?.webRtcClient(self, didReceiveControl: message)

@@ -75,11 +75,12 @@ fn register_view_input_sink(stream_id: &str, outbound: ControllerSender) {
                     key_code,
                     modifiers,
                     down,
+                    text,
                 } => OutboundPacket::Control(ControlMessage::KeyEvent {
                     key_code,
                     modifiers,
                     action: if down { KeyAction::Down } else { KeyAction::Up },
-                    text: None,
+                    text,
                 }),
                 crate::view_input::ViewInputEvent::Text { text } => {
                     for piece in text_commit_chunks(&text) {

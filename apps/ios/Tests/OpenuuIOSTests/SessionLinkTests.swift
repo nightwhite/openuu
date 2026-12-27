@@ -1,4 +1,5 @@
 import Foundation
+import LocalAuthentication
 import Testing
 @testable import OpenuuIOSCore
 
@@ -16,6 +17,97 @@ import Testing
     #expect(pointer.offer(moves[1], buffered: 53) == nil)
     #expect(pointer.offer(moves[2], buffered: 0) == moves[2])
     #expect(pointer.take() == nil)
+}
+
+@Test func whileTheNetworkIsGoneOnlyReleasesAndRequestsGo() {
+    var link = IOSSessionLink()
+    func sent(_ type: String, _ action: String? = nil) -> Bool {
+        var message = ["type": type]
+        message["action"] = action
+        return !link.drops(message)
+    }
+    let blind = [("mouse_move", nil), ("wheel", nil), ("text_commit", nil), ("pair_input", nil),
+                 ("mouse_button", "down"), ("key_event", "down")]
+    let others = [("mouse_button", "up"), ("key_event", "up"), ("handshake", nil), ("switch_window", nil),
+                  ("clipboard_text", nil), ("video_mode", nil), ("close_window_pair", nil)]
+    #expect(link.phase == "connected")
+    for (type, action) in blind + others { #expect(sent(type, action), "\(type)") }
+
+    let lost = link.changed(lost: true)
+    #expect(lost)
+    #expect(link.phase == "reconnecting")
+    for (type, action) in blind { #expect(!sent(type, action), "\(type)") }
+    for (type, action) in others { #expect(sent(type, action), "\(type)") }
+    // ICE says the same thing again: nothing new to report.
+    let again = link.changed(lost: true)
+    #expect(!again)
+
+    let back = link.changed(lost: false)
+    #expect(back)
+    #expect(link.phase == "connected")
+    #expect(sent("mouse_button", "down"))
+}
+
+@Test func theReleaseOfAPressThatNeverWentDoesNotGoEither() {
+    var link = IOSSessionLink()
+    func button(_ name: String, _ action: String) -> Bool {
+        !link.drops(["type": "mouse_button", "button": name, "action": action])
+    }
+    // Held since before the network went: its release has to arrive.
+    #expect(button("right", "down"))
+    _ = link.changed(lost: true)
+    #expect(button("right", "up"))
+    // Clicked at a frozen picture: a lone release would move the Mac's pointer, whenever it arrives.
+    #expect(!button("left", "down"))
+    #expect(!button("left", "up"))
+    #expect(!button("left", "down"))
+    _ = link.changed(lost: false)
+    #expect(!button("left", "up"))
+    #expect(button("left", "down"))
+    #expect(button("left", "up"))
+}
+
+@Test func aLockedMacIsStillLockedAfterTheNetworkComesBack() {
+    var link = IOSSessionLink()
+    link.locked = true
+    #expect(link.phase == "locked")
+    _ = link.changed(lost: true)
+    #expect(link.phase == "reconnecting")
+    _ = link.changed(lost: false)
+    #expect(link.phase == "locked")
+    link.locked = false
+    #expect(link.phase == "connected")
+}
+
+@Test func onlyAPromptTheSystemTookDownCountsAsInterrupted() {
+    #expect(IOSPromptFailure.of(LAError(.systemCancel)) == .interrupted)
+    #expect(IOSPromptFailure.of(LAError(.userCancel)) == .canceled)
+    #expect(IOSPromptFailure.of(LAError(.appCancel)) == .canceled)
+    #expect(IOSPromptFailure.of(LAError(.authenticationFailed)) == .refused)
+    #expect(IOSPromptFailure.of(nil) == .refused)
+}
+
+@Test func theMacSaysWhyItEndedASession() {
+    func reason(_ message: [String: Any]) -> String? { IOSSessionEnd.reason(of: message) }
+    #expect(reason(["type": "session_ended", "reason": "taken_over"]) == "另一台已配对设备接管了会话")
+    #expect(reason(["type": "session_ended", "reason": "capture_stopped"]) == "对方停止了屏幕共享")
+    #expect(reason(["type": "session_ended", "reason": "something_newer"]) == nil)
+    #expect(reason(["type": "session_locked", "reason": "taken_over"]) == nil)
+}
+
+@Test func onlyARefusalThatPassesByItselfIsTriedAgainLater() {
+    for code in ["host_offline", "host_syncing", "ice_config_failed", "controller_conflict"] {
+        #expect(IOSSignalRefusal.passes(code: code), "\(code)")
+    }
+    for code in ["unauthorized", "host_locked", "device_revoked", nil] {
+        #expect(!IOSSignalRefusal.passes(code: code), "\(code ?? "none")")
+    }
+    for service in [true, false] {
+        #expect(IOSSignalRefusal.of(code: "ice_config_failed", message: "raw", service: service, retried: 0)
+                == .fail("无法获取连接配置，请检查网络和中继服务"))
+        #expect(IOSSignalRefusal.of(code: "host_syncing", message: "raw", service: service, retried: 0)
+                == .fail("目标电脑正在同步授权，请稍后重试"))
+    }
 }
 
 @Test func aRefusalSaysWhatIsWrongAndAConflictIsTriedAgain() {

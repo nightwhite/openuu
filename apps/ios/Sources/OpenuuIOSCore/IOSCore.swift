@@ -1,6 +1,7 @@
 import CoreMedia
 import CryptoKit
 import Foundation
+import LocalAuthentication
 
 public enum IOSIcePolicy: String, Equatable, Sendable {
     case all
@@ -80,13 +81,84 @@ public enum IOSSignalRefusal: Equatable, Sendable {
     case retry
     case fail(String)
 
+    /// Trouble which may be over by the next try: nothing was decided against this device.
+    public static func passes(code: String?) -> Bool {
+        ["host_offline", "host_syncing", "ice_config_failed", "controller_conflict"].contains(code ?? "")
+    }
+
     public static func of(code: String?, message: String?, service: Bool, retried: Int) -> IOSSignalRefusal {
         switch code {
         case "controller_conflict": return retried < 3 ? .retry : .fail("这台设备上一次的连接还没结束，请稍后再试")
         case "host_offline": return .fail(IOSServiceError.offline.rawValue)
+        case "host_syncing": return .fail("目标电脑正在同步授权，请稍后重试")
+        case "ice_config_failed": return .fail("无法获取连接配置，请检查网络和中继服务")
         case "host_locked" where service: return .fail("请先在远端 Mac 上解锁，再重新连接")
         case "host_permissions" where service: return .fail("请在远端 Mac 开启屏幕录制和辅助功能")
         default: return .fail(service ? "Mac 拒绝连接，请确认已开启共享并完成配对" : message ?? "连接被拒绝")
+        }
+    }
+}
+
+/// An open session's way to its Mac: what the status says, and what may still be sent.
+public struct IOSSessionLink: Sendable {
+    /// The network is gone for now; the session waits for it.
+    public private(set) var lost = false
+    public var locked = false
+    /// Buttons whose press was dropped. A lone release would move the Mac's pointer, so theirs is dropped too.
+    private var unsent: Set<String> = []
+
+    public init() {}
+
+    public var phase: String { lost ? "reconnecting" : locked ? "locked" : "connected" }
+
+    /// False when nothing changed.
+    public mutating func changed(lost: Bool) -> Bool {
+        guard self.lost != lost else { return false }
+        self.lost = lost
+        return true
+    }
+
+    /// Whether `message` is not to be sent. Input made blind is dropped, not replayed once the network is back.
+    /// Releases still go, so that nothing stays held, as do requests and settings.
+    public mutating func drops(_ message: [String: Any]) -> Bool {
+        let down = message["action"] as? String == "down"
+        switch message["type"] as? String {
+        case "mouse_button":
+            guard let button = message["button"] as? String else { return lost && down }
+            if !down { return unsent.remove(button) != nil }
+            if lost { unsent.insert(button) } else { unsent.remove(button) }
+            return lost
+        case "key_event": return lost && down
+        case "mouse_move", "wheel", "text_commit", "pair_input": return lost
+        default: return false
+        }
+    }
+}
+
+/// The controlled Mac says why before it ends a session on purpose. Such a session is not tried again by itself.
+public enum IOSSessionEnd {
+    public static func reason(of message: [String: Any]) -> String? {
+        guard message["type"] as? String == "session_ended" else { return nil }
+        switch message["reason"] as? String {
+        case "taken_over": return "另一台已配对设备接管了会话"
+        case "capture_stopped": return "对方停止了屏幕共享"
+        default: return nil
+        }
+    }
+}
+
+/// Why a Face ID, Touch ID or passcode prompt did not succeed.
+public enum IOSPromptFailure: Equatable, Sendable {
+    /// The system took the prompt down, as when the screen locks: nobody said no.
+    case interrupted
+    case canceled
+    case refused
+
+    public static func of(_ error: Error?) -> IOSPromptFailure {
+        switch (error as? LAError)?.code {
+        case .systemCancel: .interrupted
+        case .userCancel, .appCancel: .canceled
+        default: .refused
         }
     }
 }

@@ -5,6 +5,7 @@ import { BarButton, SessionBar } from "../components/session/SessionBar";
 import { SessionOverlay } from "../components/session/SessionOverlay";
 import { WindowPicker } from "../components/session/WindowPicker";
 import {
+  activeHostPlatform,
   activeSession,
   audioEnabled,
   drawerOpen,
@@ -37,8 +38,10 @@ export function DesktopViewer() {
         <BarButton icon={AppWindow} label="窗口" named={named()} on={drawerOpen()} disabled={!ready()} onPress={() => drawerOpen.set(true)} />
         <BarButton icon={audioEnabled() ? Volume2 : VolumeX} label={audioEnabled() ? "关掉对方声音" : "播放对方声音"}
           disabled={!ready()} onPress={toggleRemoteAudio} />
-        <VideoModeMenu disabled={!ready()} onOpen={(open) => choosingPicture.set(open)}
-          trigger={(icon, label) => <BarButton icon={icon} label={label} named={named()} disabled={!ready()} />} />
+        <If when={activeHostPlatform() !== "windows"}>
+          <VideoModeMenu disabled={!ready()} onOpen={(open) => choosingPicture.set(open)}
+            trigger={(icon, label) => <BarButton icon={icon} label={label} named={named()} disabled={!ready()} />} />
+        </If>
         <BarButton icon={Command} label={ready() && shortcutPassthrough() ? "快捷键发给对方" : "快捷键留在本机"} named={named()}
           on={ready() && shortcutPassthrough()} disabled={!ready()} onPress={() => shortcutPassthrough.set(!shortcutPassthrough())} />
       </SessionBar>

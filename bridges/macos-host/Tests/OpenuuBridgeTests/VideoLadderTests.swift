@@ -84,6 +84,79 @@ private let pixels = 3024 * 1964
     #expect(moved && ladder.profile == VideoProfile(scale: 1, fps: 30))
 }
 
+/// The estimate fell from 8 to 3.4 Mbit/s. Full size needs 3.6, and 4.6 to return to it.
+private final class Cut {
+    var ladder = VideoLadder()
+    let start = ContinuousClock.now
+    var bytes: UInt64 = 0
+
+    init() {
+        ladder.measured(8_000_000, now: start)
+        ladder.measured(3_400_000, now: start)
+        _ = ladder.advance(pixels: pixels, now: start)
+    }
+
+    /// The second in which the pictures took `bps`. Returns whether the picture changed.
+    func second(_ second: Int, taking bps: Int = 50_000) -> Bool {
+        bytes += UInt64(bps / 8)
+        ladder.encoded(total: bytes, now: start + .seconds(second))
+        return ladder.advance(pixels: pixels, now: start + .seconds(second))
+    }
+
+    func estimate(_ bps: Int, at second: Int) {
+        ladder.measured(bps, now: start + .seconds(second))
+    }
+}
+
+@Test func aStillScreenReturnsToFullSizeAfterACut() {
+    let run = Cut()
+    #expect(run.ladder.profile == VideoProfile(scale: 0.75, fps: 60))
+    for second in 1..<10 { #expect(!run.second(second)) }
+    #expect(run.second(10) && run.ladder.profile == VideoProfile(scale: 1, fps: 60))
+    // The estimate that did not fit it does not take it back, until it falls again.
+    for second in 11..<30 { #expect(!run.second(second)) }
+    run.estimate(3_300_000, at: 30)
+    #expect(run.second(30) && run.ladder.profile == VideoProfile(scale: 0.75, fps: 60))
+}
+
+@Test func onlyAStillScreenIsTriedAtALargerSize() {
+    let run = Cut()
+    // Half the estimate or more is a screen that moves.
+    for second in 1...20 { #expect(!run.second(second, taking: 1_700_000)) }
+    for second in 21...24 { #expect(!run.second(second)) }
+    // Other pictures count from zero, and stillness starts over with them.
+    run.bytes = 0
+    for second in 25...30 { #expect(!run.second(second)) }
+    #expect(run.second(31))
+}
+
+@Test func aTryTheLinkDoesNotCarryWaitsLongerForTheNext() {
+    let run = Cut()
+    var second = 0
+    func untilItMoves() -> Int {
+        let from = second
+        repeat { second += 1 } while !run.second(second) && second < from + 1_000
+        return second - from
+    }
+    var waits: [Int] = []
+    for attempt in 1...7 {
+        waits.append(untilItMoves())
+        // The larger picture filled a queue.
+        second += 2
+        run.estimate(3_400_000 - attempt * 10_000, at: second)
+        #expect(run.second(second) && run.ladder.profile.scale == 0.75)
+    }
+    #expect(waits == [10, 20, 40, 80, 160, 160, 160])
+
+    // An estimate that carries the size on its own starts the waiting over.
+    run.estimate(8_000_000, at: second)
+    _ = untilItMoves()
+    second += 30
+    run.estimate(3_000_000, at: second)
+    _ = run.second(second)
+    #expect(untilItMoves() == 10)
+}
+
 @Test @MainActor func aScaledPictureStaysEncodableAndScrollsAsFar() {
     func scaled(_ width: Int, _ height: Int, by scale: Double) -> [Int] {
         let size = MediaSession.scaled(width: width, height: height, by: scale)

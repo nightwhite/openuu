@@ -94,6 +94,7 @@ export interface TrustedDevice {
 }
 
 const params = getHostParams();
+const handheld = params.platform === "ios" || params.platform === "ipad_os";
 
 export const initialFormFactor: FormFactor = deriveFormFactor(params);
 
@@ -321,7 +322,7 @@ export function toggleRemoteAudio(): void {
 }
 
 export function usesNativeKeyboard(): boolean {
-  return (params.platform === "ios" || params.platform === "ipad_os") && activeHostPlatform() === "mac_os";
+  return handheld && activeHostPlatform() === "mac_os";
 }
 
 host.on("imeDismissed", () => {
@@ -940,8 +941,9 @@ function reconnectNow(): void {
   const waiting = reconnecting;
   const target = retryTarget;
   if (!waiting || !target) return;
-  // Nothing connects from the background, and time spent there does not count.
-  if (lifecycle() !== "active") {
+  // An iPhone or iPad connects nothing from the background, and time spent there does not count. A Mac's
+  // window is as often watched while another app is in front, so a Mac does not wait.
+  if (handheld && lifecycle() !== "active") {
     reconnecting = { ...waiting, until: Date.now() + RECONNECT_FOR_MS, timer: setTimeout(reconnectNow, 1_000) };
     return;
   }
@@ -959,9 +961,6 @@ function again(target: HostItem): void {
   audioEnabled.set(sound);
   shortcutPassthrough.set(shortcuts);
 }
-
-/** Only the native views of iPhone and iPad report their first picture. The Mac client reports it as a phase. */
-const reportsPicture = params.platform === "ios" || params.platform === "ipad_os";
 
 // A phone or tablet starts on an empty virtual display, so the first window
 // list of a session also picks what to show on it.
@@ -1034,7 +1033,8 @@ export function startControlSession(hostItem: HostItem, retryable = false): void
   pairOpen.set(false);
   pairReturnToDesktop = false;
   videoSize.set(null);
-  awaitingPicture.set(reportsPicture);
+  // Only the native views of iPhone and iPad report their first picture. The Mac client reports it as a phase.
+  awaitingPicture.set(handheld);
   say("");
   activeHostId.set(hostItem.hostId);
   activeHostName.set(hostItem.hostName);
@@ -1219,7 +1219,8 @@ host.on<Record<string, unknown>>("remoteControl", (msg) => {
     if (prev.phase === "failed" || prev.phase === "ended") return;
     reportConnection({
       ...prev,
-      phase: prev.phase === "locked" || prev.phase === "waiting_video" ? prev.phase : "connected",
+      // A report that still gets through does not say that the way back to the Mac works.
+      phase: ["locked", "waiting_video", "reconnecting"].includes(prev.phase) ? prev.phase : "connected",
       path: msg.relayed ? "relay" : "direct",
       rttMs: Number(msg.rtt_ms ?? prev.rttMs),
       fps: Math.round(Number(msg.fps ?? prev.fps)),

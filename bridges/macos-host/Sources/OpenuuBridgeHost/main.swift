@@ -40,6 +40,7 @@ private struct BridgeRequest: Decodable {
     let bitrateBps: Int?
     let visible: Bool?
     let mode: String?
+    let enabled: Bool?
 }
 
 private struct DisplayRectPayload: Encodable {
@@ -225,8 +226,9 @@ let vdm = VirtualDisplayManager(helperURL: helperURL)
 let axm = AXWindowManager()
 let appCatalog = ApplicationCatalog()
 let injector = InputInjector()
+let power = PowerAssertions()
 let media = MediaSession(
-    displays: vdm, windows: axm, injector: injector,
+    displays: vdm, windows: axm, injector: injector, power: power,
     onVideoFrame: { event, data, ptsMicros in
         let payload: [String: String] = [
             "event": event,
@@ -385,6 +387,8 @@ let decoder = JSONDecoder()
         } catch {
             writeJsonLine(BridgeResponse<Bool>(id: req.id, ok: false, data: nil, error: "\(error)"))
         }
+    case "keep_awake":
+        power.keepSystemAwake(req.enabled ?? false)
     case "show_pointer":
         media.showsPointer = req.visible ?? true
     case "reset_video":
@@ -440,7 +444,8 @@ let decoder = JSONDecoder()
         }
     case "inject_key":
         await MainActor.run {
-            injector.key(keyCode: req.keyCode ?? 0, modifiers: req.modifiers ?? 0, down: req.down ?? false)
+            injector.key(keyCode: req.keyCode ?? 0, modifiers: req.modifiers ?? 0, down: req.down ?? false,
+                         text: req.text)
         }
     case "inject_text":
         await MainActor.run { injector.commitUnicodeText(req.text ?? "") }
@@ -470,9 +475,11 @@ Task { @MainActor in
             await handleRequest(line)
         }
         await media.stop()
+        power.releaseAll()
         exit(EXIT_SUCCESS)
     } catch {
         await media.stop()
+        power.releaseAll()
         exit(EXIT_FAILURE)
     }
 }

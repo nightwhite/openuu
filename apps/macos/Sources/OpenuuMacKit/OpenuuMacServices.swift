@@ -237,7 +237,7 @@ public final class NativeH264DisplayView: NSView {
                 heldButtons.insert(button)
             } else if heldButtons.remove(button) == nil { return }
             lastPointer = CGPoint(x: x, y: y)
-        case .key(let code, _, let down):
+        case .key(let code, _, let down, _):
             guard hasInputFocus else { return }
             if down { heldKeys.insert(code) }
             else if heldKeys.remove(code) == nil { return }
@@ -302,8 +302,8 @@ public final class NativeH264DisplayView: NSView {
 
     // MARK: - Keys
 
-    private func reportKey(_ code: UInt16, _ flags: NSEvent.ModifierFlags, down: Bool) {
-        report(.key(keyCode: code, modifiers: UInt64(flags.rawValue), down: down))
+    private func reportKey(_ code: UInt16, _ flags: NSEvent.ModifierFlags, down: Bool, text: String? = nil) {
+        report(.key(keyCode: code, modifiers: UInt64(flags.rawValue), down: down, text: text))
     }
 
     private func interpret(_ event: NSEvent) -> Bool {
@@ -332,8 +332,9 @@ public final class NativeH264DisplayView: NSView {
         }
     }
 
-    /// Gives a typing key to this Mac's input method. What it composes stays here, what it commits is
-    /// sent as text, and a key it has no use for, or a plain space, goes to the other Mac as a key.
+    /// Gives a typing key to this Mac's input method. What it composes stays here, what it makes of a
+    /// key is sent as text, and a key it only passes through, or has no use for, goes to the other Mac
+    /// as a key: it can be held there, and a game or a virtual machine sees which one it is.
     private func compose(_ event: NSEvent) {
         let composing = hasMarkedText()
         insertedByKey = ""
@@ -345,9 +346,14 @@ public final class NativeH264DisplayView: NSView {
             if !text.isEmpty { onText?(text) }
             if passedOn, !hasMarkedText() { forwardKey(event, down: true) }
         } else if Self.isText(text), !(event.keyCode == 0x31 && text == " ") {
-            onText?(text) // Not a plain space: as a key it can be held (to pan) and keeps Shift.
+            // One key carries at most 32 bytes.
+            if text == event.characters, text.utf8.count <= 32 {
+                forwardKey(event, down: true, text: text)
+            } else {
+                onText?(text)
+            }
         } else if !handled || !text.isEmpty {
-            forwardKey(event, down: true)
+            forwardKey(event, down: true) // A plain space too, without text.
         }
     }
 
@@ -355,8 +361,8 @@ public final class NativeH264DisplayView: NSView {
         forwardKey(event, down: false)
     }
 
-    func forwardKey(_ event: NSEvent, down: Bool) {
-        reportKey(event.keyCode, event.modifierFlags, down: down)
+    func forwardKey(_ event: NSEvent, down: Bool, text: String? = nil) {
+        reportKey(event.keyCode, event.modifierFlags, down: down, text: text)
     }
 
     /// Overriding this also stops the beep for a command nothing here performs.
@@ -394,7 +400,8 @@ public enum RemoteViewInput {
     case pointerMove(x: Double, y: Double)
     case button(x: Double, y: Double, button: RemoteViewButton, down: Bool, clicks: Int?)
     case wheel(dx: Double, dy: Double, precise: Bool)
-    case key(keyCode: UInt16, modifiers: UInt64, down: Bool)
+    /// `text` is what this Mac's keyboard layout types for the key, when it is typing.
+    case key(keyCode: UInt16, modifiers: UInt64, down: Bool, text: String? = nil)
 }
 
 /// The mouse buttons a remote-application window can report.

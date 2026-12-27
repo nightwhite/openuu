@@ -846,6 +846,32 @@ test("Android to Mac and iPhone to Windows keep manual text entry", async () => 
   }
 });
 
+test("manual text waits in its box while the network is gone", async () => {
+  const texts: string[] = [];
+  const app = await open("../App.tsx", {
+    host: {
+      params: { platform: "ios", hostPlatform: "windows", initialScreen: "control" },
+      handlers: {
+        "openuu.focusIme": () => ({ focused: true }),
+        "openuu.sendControl": (data: any) => { if (data.type === "text_commit") texts.push(data.text); return { ok: true }; },
+      },
+    },
+  });
+  const field = "label:要输入的文字";
+  await app.press("键盘");
+  await app.type(field, "你好");
+  await app.host.send("sessionStatus", { phase: "reconnecting", path: "direct" });
+  await app.submit(field);
+  expect(app.value(field)).toBe("你好");
+  expect(app.enabled("role:button[发送]")).toBe(false);
+  expect(texts).toEqual([]);
+
+  await app.host.send("sessionStatus", { phase: "connected", path: "direct" });
+  await app.press("发送");
+  expect(texts).toEqual(["你好"]);
+  expect(app.value(field)).toBe("");
+});
+
 test("long manual text reaches the Mac whole, in pieces it accepts", async () => {
   const sent: any[] = [];
   const app = await open("../App.tsx", {
