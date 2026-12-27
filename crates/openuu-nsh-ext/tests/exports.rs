@@ -683,6 +683,7 @@ async fn mac_controller_pairs_authenticates_and_connects_over_webrtc() {
                     y: 0.5,
                     button: "left".into(),
                     down,
+                    clicks: None,
                 },
             );
         }

@@ -1,6 +1,6 @@
 import { type JSX, Text, View } from "nsh";
 import { Button as Pressable } from "nsh/base";
-import { Eye, type IconNode, LoaderCircle, MousePointerClick, Unplug } from "lucide";
+import { ChevronDown, Eye, type IconNode, LoaderCircle, MousePointerClick, Unplug } from "lucide";
 import { activeHostName } from "../../state/sessionStore";
 import { connectingText, routeText, type SessionView, sessionView } from "../../state/sessionView";
 import { Icon } from "../Icon";
@@ -55,8 +55,27 @@ export function BarButton(props: { icon: IconNode; label: string; named?: boolea
   );
 }
 
+/** The Mac on screen. Where there is another one to go to, pressing the name lists them. */
+function MacName(props: { onPress?: () => void }) {
+  const Name = () => (
+    <Text class="text-foreground" style={{ flexShrink: 1, fontSize: 14, fontWeight: "700", numberOfLines: 1 }}>{activeHostName()}</Text>
+  );
+  return (
+    <If when={props.onPress} else={<Name />}>
+      <Pressable accessibilityLabel="换一台 Mac" accessibilityValue={{ text: activeHostName() }} onPress={() => props.onPress?.()}
+        hitSlop={{ top: 8, bottom: 20, left: 6, right: 12 }} class="rounded-(--radius-control) active:bg-track"
+        style={{ alignSelf: "flex-start", maxWidth: "100%" }}>
+        <View class="flex-row items-center gap-1">
+          <Name />
+          <Icon icon={ChevronDown} size={14} class="tint-muted-foreground" />
+        </View>
+      </Pressable>
+    </If>
+  );
+}
+
 /** The toolbar of a session. It has a place of its own above the picture. */
-export function SessionBar(props: { height: number; detailed?: boolean; leading?: JSX.Element; children?: JSX.Element }) {
+export function SessionBar(props: { height: number; detailed?: boolean; leading?: JSX.Element; children?: JSX.Element; onName?: () => void }) {
   return (
     <View class="border-b border-border bg-background" style={{
       paddingTop: "env(safe-area-inset-top)",
@@ -66,7 +85,7 @@ export function SessionBar(props: { height: number; detailed?: boolean; leading?
       <View class="flex-row items-center gap-1" style={{ minHeight: props.height - 1 }}>
         {props.leading}
         <View style={{ flex: 1, minWidth: 0, paddingHorizontal: 6 }}>
-          <Text class="text-foreground" style={{ fontSize: 14, fontWeight: "700", numberOfLines: 1 }}>{activeHostName()}</Text>
+          <MacName onPress={props.onName} />
           <SessionStatus detailed={props.detailed ?? false} />
         </View>
         {props.children}

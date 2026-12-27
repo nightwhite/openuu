@@ -56,6 +56,41 @@ public struct IOSSessionTarget: Sendable {
     }
 }
 
+/// While the pointer channel still holds unsent bytes only the newest move waits: an older one would only arrive late.
+public struct LatestPointerMove: Sendable {
+    private var waiting: Data?
+    public init() {}
+
+    /// The move to send now, or nil when it has to wait.
+    public mutating func offer(_ move: Data, buffered: UInt64) -> Data? {
+        waiting = buffered > 0 ? move : nil
+        return buffered > 0 ? nil : move
+    }
+
+    /// The waiting move: for when the channel has drained, and ahead of a click or a scroll.
+    public mutating func take() -> Data? {
+        defer { waiting = nil }
+        return waiting
+    }
+}
+
+/// What an error from the signaling server means for a session being opened.
+public enum IOSSignalRefusal: Equatable, Sendable {
+    /// The server still holds this device's earlier connection, which it usually drops within moments.
+    case retry
+    case fail(String)
+
+    public static func of(code: String?, message: String?, service: Bool, retried: Int) -> IOSSignalRefusal {
+        switch code {
+        case "controller_conflict": return retried < 3 ? .retry : .fail("这台设备上一次的连接还没结束，请稍后再试")
+        case "host_offline": return .fail(IOSServiceError.offline.rawValue)
+        case "host_locked" where service: return .fail("请先在远端 Mac 上解锁，再重新连接")
+        case "host_permissions" where service: return .fail("请在远端 Mac 开启屏幕录制和辅助功能")
+        default: return .fail(service ? "Mac 拒绝连接，请确认已开启共享并完成配对" : message ?? "连接被拒绝")
+        }
+    }
+}
+
 /// Input is valid only after a tap on the current pair. Never retarget an IME callback.
 public struct PairFocus {
     public let requestID: UInt64

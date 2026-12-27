@@ -18,6 +18,8 @@ export function MacList(props: {
   busy: boolean;
   /** The Mac being opened. */
   opening: string;
+  /** The Mac of the session this list is shown over. */
+  current?: string;
   onOpen: (mac: PairedHost) => void;
 }) {
   const query = signal("");
@@ -50,7 +52,8 @@ export function MacList(props: {
       <If when={shown().length} else={<Text class="text-muted-foreground" style={{ fontSize: 15 }}>没有叫这个名字的 Mac</Text>}>
         <View class="overflow-hidden rounded-(--radius-container) border border-border bg-card">
           <Each of={shown()} key={(mac) => mac.hostId}>{(mac, index) => (
-            <Pressable accessibilityLabel={mac().hostName} accessibilityHint="连接这台 Mac"
+            <Pressable accessibilityLabel={mac().hostName} accessibilityHint={mac().hostId === props.current ? undefined : "连接这台 Mac"}
+              accessibilityState={{ selected: mac().hostId === props.current }}
               accessibilityValue={{ text: label(mac()) }} disabled={props.busy} onPress={() => props.onOpen(mac())}
               class={`flex-row items-center gap-3 px-4 py-3 hover:bg-hover focus-visible:bg-hover active:bg-track ${index() ? "border-t border-border" : ""}`}
               style={{ minHeight: 68 }}>
@@ -72,7 +75,7 @@ export function MacList(props: {
                 </View>
               </View>
               <Text class="text-info-foreground" style={{ fontSize: 15, fontWeight: "600" }}>
-                {props.opening === mac().hostId ? "连接中…" : "连接"}
+                {mac().hostId === props.current ? "当前" : props.opening === mac().hostId ? "连接中…" : "连接"}
               </Text>
             </Pressable>
           )}</Each>

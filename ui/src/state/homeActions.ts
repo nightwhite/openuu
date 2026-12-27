@@ -1,9 +1,9 @@
-import type { Signal } from "nsh";
+import { signal, type Signal } from "nsh";
 import { openuuBridge, type PairedHost, type PairedHostStatus, type ServiceSettings } from "./bridge";
 import type { PairOutcome, Service } from "./service";
 import { serviceError } from "./serviceErrors";
 import type { HomeView } from "./homeService";
-import { startControlSession } from "./sessionStore";
+import { activeHostId, startControlSession } from "./sessionStore";
 
 export interface HomeActionContext {
   service: Service;
@@ -13,15 +13,33 @@ export interface HomeActionContext {
   isDisposed: () => boolean;
 }
 
+/** The saved profile the session on screen was opened from, so that it can offer the other Macs. */
+const sessionProfile = signal<ServiceSettings | null>(null);
+
+type Opening = { service: Pick<Service, "settings">; status: HomeActionContext["status"] };
+
 /** Opens a session with a Mac whose identity matches what was saved when it was paired. */
-export function openPairedMac(ctx: HomeActionContext, target: PairedHost, saved: boolean): boolean {
+export function openPairedMac(ctx: Opening, target: PairedHost, saved: boolean): boolean {
   const profile = ctx.service.settings();
   const pin = profile.hosts.find((h) => h.hostId === target?.hostId);
   if (!identityMatches(profile, target, pin, saved)) return false;
   const { hostId, hostName, hostPubkeyB64, fingerprint, signalUrl, deviceId } = target;
   const online = !saved || ctx.status()[hostId] === "online";
+  // A Mac paired a moment ago is not in the list this screen read before.
+  sessionProfile.set(pin ? profile : { ...profile, hosts: [...profile.hosts, target] });
   startControlSession({ hostId, hostName, hostPubkeyB64, fingerprint, signalUrl, deviceId, online, lastLatencyMs: null }, true);
   return true;
+}
+
+/** The Macs a session can go between without going home: none unless there is another one to go to. */
+export function switchableMacs(): PairedHost[] {
+  const macs = sessionProfile()?.hosts ?? [];
+  return macs.length > 1 && macs.some((mac) => mac.hostId === activeHostId()) ? macs : [];
+}
+
+export function switchPairedMac(target: PairedHost, status: Record<string, PairedHostStatus>): void {
+  const profile = sessionProfile();
+  if (profile) openPairedMac({ service: { settings: () => profile }, status: () => status }, target, true);
 }
 
 function identityMatches(profile: ServiceSettings, target: PairedHost, pin: PairedHost | undefined, saved: boolean): boolean {

@@ -1,12 +1,14 @@
 import { effect, lifecycle, nativeComponent, signal, Text, untracked, View } from "nsh";
 import { AppWindow, type IconNode, Keyboard, X } from "lucide";
 import { KeyBar } from "../components/session/KeyBar";
+import { MacSwitcher } from "../components/session/MacSwitcher";
 import { MoreMenu } from "../components/session/MoreMenu";
 import { BarButton, SessionBar } from "../components/session/SessionBar";
 import { SessionOverlay } from "../components/session/SessionOverlay";
 import { TouchStage } from "../components/session/TouchStage";
 import { WindowPicker } from "../components/session/WindowPicker";
 import { Button, ThemedInput } from "../components/UiPrimitives";
+import { switchableMacs } from "../state/homeActions";
 import { prefs } from "../state/prefs";
 import {
   activeSession,
@@ -16,6 +18,7 @@ import {
   formFactor,
   hardwareKeyboard,
   imeOpen,
+  macListOpen,
   pairOpen,
   SESSION_BAR,
   setImeOpen,
@@ -56,14 +59,14 @@ export function MobileHud() {
   const off = () => sessionView() !== "ready";
   effect(() => {
     if (!usesNativeKeyboard()) return;
-    // The window picker needs the room, and what is typed there is not for the Mac.
-    if (drawerOpen()) untracked(() => setImeOpen(false));
+    // A list over the session needs the room, and what is typed there is not for the Mac.
+    if (drawerOpen() || macListOpen()) untracked(() => setImeOpen(false));
     // A real keyboard is there to be typed on: no button to find first, also after coming back to the app.
     else if (hardwareKeyboard() && !off() && !pairOpen() && lifecycle() === "active") untracked(() => setImeOpen(true));
   });
   return (
     <View class="flex-1 bg-background">
-      <SessionBar height={SESSION_BAR} detailed={named()}
+      <SessionBar height={SESSION_BAR} detailed={named()} onName={switchableMacs().length ? () => macListOpen.set(true) : undefined}
         leading={<BarButton icon={X} label="断开" named={named()} onPress={endControlSession} />}>
         <BarButton icon={AppWindow} label="窗口" named={named()} on={drawerOpen()} disabled={off()} onPress={() => drawerOpen.set(true)} />
         <BarButton icon={Keyboard} label="键盘" named={named()} on={imeOpen()} disabled={off()} onPress={() => setImeOpen(!imeOpen())} />
@@ -79,6 +82,7 @@ export function MobileHud() {
       <If when={prefs().keyBar}><KeyBar /></If>
       <View style={{ paddingBottom: "env(safe-area-inset-bottom)" }} />
       <WindowPicker />
+      <MacSwitcher />
     </View>
   );
 }

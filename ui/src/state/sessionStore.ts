@@ -170,6 +170,8 @@ function startingDisplay(): "main" | "virtual" {
 export const pointerMode = computed<PointerMode>(() => prefs().pointer ?? (initialFormFactor === "tablet" ? "direct" : "trackpad"));
 export const dragLocked = signal<boolean>(false);
 export const drawerOpen = signal<boolean>(false);
+/** The list of paired Macs is open over the session. */
+export const macListOpen = signal(false);
 export const imeOpen = signal<boolean>(false);
 export const remoteClipboard = signal<string>("");
 export const audioEnabled = signal<boolean>(true);
@@ -263,6 +265,8 @@ export function toggleDragLock(): void {
 
 /** Leaves no button down on a Mac that is about to be out of reach. */
 function letGo(): void {
+  // Also after a mouse click of the other button, which leaves 「按住左键」 as the only record of that one.
+  if (dragLocked()) clickMouseButton("left", false);
   if (holding) clickMouseButton(holding, false);
 }
 
@@ -977,7 +981,8 @@ export function startControlSession(hostItem: HostItem, retryable = false): void
     if (activeSessionGen === gen && activeSession() === s) handleSessionEvent(event);
   });
 
-  selectedDisplay.set(startingDisplay());
+  // A Mac last used as a whole desktop starts there: no virtual display is made only to be taken away again.
+  selectedDisplay.set(prefs().macs[hostItem.hostId]?.desktop ? "main" : startingDisplay());
   // A fresh (or replaced) session must not inherit any in-flight control work
   // or stale window cache from the previous one.
   cancelAppsRequest();
@@ -1070,6 +1075,7 @@ export function endControlSession(): void {
   appListState.set({ phase: "idle", message: null });
   setWindowsList([]);
   drawerOpen.set(false);
+  macListOpen.set(false);
   imeOpen.set(false);
   videoSize.set(null);
   awaitingPicture.set(false);
@@ -1099,8 +1105,14 @@ host.on<{ streamId: string; width: number; height: number }>("videoSize", (size)
   awaitingPicture.set(false);
 });
 
+/** iPhone and iPad name the session a report is about. One that was left says nothing about the next Mac. */
+const stale = (report: unknown): boolean => {
+  const { streamId } = report as { streamId?: string };
+  return !!streamId && streamId !== activeSession()?.streamId;
+};
+
 function receiveHostStatus(next: SessionStats): void {
-  if (activeSession() && next && typeof next.phase === "string") {
+  if (activeSession() && next && typeof next.phase === "string" && !stale(next)) {
     const current = sessionStats().phase;
     if ((current === "failed" || current === "ended") && next.phase !== "failed" && next.phase !== "ended") return;
     reportConnection({
@@ -1121,7 +1133,7 @@ host.on<SessionStats>("stats", receiveHostStatus);
 host.on<SessionStats>("sessionStatus", receiveHostStatus);
 
 host.on<Record<string, unknown>>("remoteControl", (msg) => {
-  if (!activeSession() || !msg || typeof msg.type !== "string") return;
+  if (!activeSession() || !msg || typeof msg.type !== "string" || stale(msg)) return;
   if (msg.type === "window_list" && Array.isArray(msg.windows)) {
     receiveWindows(msg.windows);
     if (typeof msg.error === "string" && msg.error.length > 0) {

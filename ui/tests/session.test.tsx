@@ -4,6 +4,7 @@ const mac = {
   hostId: "mac-home", hostName: "书房 Mac mini", hostPubkeyB64: "TEST_PUBLIC_KEY",
   fingerprint: "AA-BB-CC", signalUrl: "wss://192.0.2.8:9443/ws", deviceId: "controller-1",
 };
+const studio = { ...mac, hostId: "mac-studio", hostName: "工作室 Mac", hostPubkeyB64: "STUDIO_KEY", fingerprint: "DD-EE-FF" };
 const settings = { serverUrl: "https://192.0.2.8:9443", configured: true, hosts: [mac], sharing: false, online: false };
 const picture = "label:远程画面";
 const leave = "role:button[断开]";
@@ -17,10 +18,12 @@ type App = Awaited<ReturnType<typeof open>>;
 type Finger = { type: "down" | "move" | "up" | "pause"; target?: string; position?: { x: number; y: number }; duration?: number };
 
 /** From the home screen into a session with the paired Mac, as a person does: one tap. */
-async function connect(platform: keyof typeof devices, options: { prefs?: unknown; clipboard?: string; ready?: boolean; pair?: () => unknown; sendControl?: (data: any) => unknown } = {}) {
+async function connect(platform: keyof typeof devices, options: { prefs?: unknown; clipboard?: string; ready?: boolean; pair?: () => unknown; sendControl?: (data: any) => unknown; macs?: (typeof mac)[] } = {}) {
   const { width, height, scale, safeArea } = devices[platform];
   const sent: any[] = [];
   const sessions: any[] = [];
+  /** What reached a Mac or ended and began a session, in order. */
+  const order: string[] = [];
   const app = await open("../App.tsx", {
     width, height, safeArea, clock: {}, clipboard: options.clipboard,
     storage: options.prefs ? { "openuu.prefs": JSON.stringify(options.prefs) } : {},
@@ -28,15 +31,20 @@ async function connect(platform: keyof typeof devices, options: { prefs?: unknow
       params: { platform, widthPt: width, heightPt: height, scale },
       handlers: {
         "openuu.account.loadLocalState": { signedIn: false, state: null },
-        "openuu.serviceSettings": settings,
+        "openuu.serviceSettings": { ...settings, hosts: options.macs ?? settings.hosts },
         "openuu.pairedHostStatus": "online",
-        "openuu.attachSession": (data: any) => { sessions.push(data); return { ok: true }; },
-        "openuu.sendControl": options.sendControl ?? ((data: any) => { sent.push(data); return { ok: true }; }),
+        "openuu.attachSession": (data: any) => { sessions.push(data); order.push(`attach ${data.hostId}`); return { ok: true }; },
+        "openuu.sendControl": options.sendControl ?? ((data: any) => {
+          if (data.type === "mouse_button") order.push(`${data.button} ${data.action}`);
+          sent.push(data);
+          return { ok: true };
+        }),
         "openuu.sendPointer": (data: any) => { sent.push(data); return { ok: true }; },
         "openuu.focusIme": (data: any) => { sent.push({ type: "keyboard", on: data.focused }); return { focused: data.focused }; },
         "openuu.placeIme": (data: any) => { sent.push({ type: "place", ...data }); },
         "openuu.openWindowPair": options.pair ?? { ok: true },
-        "openuu.disconnectSession": { ok: true },
+        "openuu.pairByCode": studio,
+        "openuu.disconnectSession": () => { order.push("disconnect"); return { ok: true }; },
       },
     },
   });
@@ -60,7 +68,13 @@ async function connect(platform: keyof typeof devices, options: { prefs?: unknow
     await app.touch(fingers);
     await app.wait(32);
   };
-  return { app, sent, sessions, show, phase, touch };
+  return { app, sent, sessions, order, show, phase, touch };
+}
+
+/** Two taps: the name of the Mac on screen, then another one. */
+async function switchTo(app: App, name: string) {
+  await app.press("role:button[换一台 Mac]");
+  await app.press(name);
 }
 
 const finger = (id: number, ...actions: Finger[]) => ({ id, actions: actions.map((a) => a.type === "down" ? { target: picture, ...a } : a) });
@@ -144,6 +158,8 @@ test("each way a session ends says what to do next, and only offers a retry that
     ["服务密钥无效，请重新配置", "text:/更改服务器/", false],
     ["目标电脑身份验证失败，请重新确认设备授权", "text:/为了安全没有连接/", false],
     ["服务、设备或 Mac 身份与配对记录不符，已停止连接", "text:/为了安全没有连接/", false],
+    ["目标 Mac 当前未在线或已关闭共享", "text:/现在不在线/", true],
+    ["这台设备上一次的连接还没结束，请稍后再试", "text:/过一会儿，再重新连接/", true],
   ];
   for (const [reason, advice, retry] of endings) {
     await phase("failed", { reason });
@@ -228,10 +244,22 @@ test("without a window to open the whole desktop shows, and that choice is remem
   const prefs = JSON.parse(stuck.app.storage()["openuu.prefs"]);
   expect(prefs.macs["mac-home"].desktop).toBe(true);
   const again = await connect("ipad_os", { ready: false, prefs });
+  // No virtual display is made only to be taken away again.
+  const virtual = (session: any) => JSON.parse(session.viewportJson).virtual_display;
+  expect(virtual(again.sessions[0])).toBe(false);
+  expect(virtual(stuck.sessions[0])).toBe(true);
   await again.phase("connected");
   await again.app.host.send("windows", [editor]);
-  expect(whole(again.sent)).toBe(1);
+  expect(whole(again.sent)).toBe(0);
   expect(again.sent.some((m) => m.type === "switch_window")).toBe(false);
+
+  // A window chosen from there still gets a display of its own.
+  await again.show(1600, 1000);
+  await again.app.press("role:button[窗口]");
+  await again.app.waitFor("label:编辑器");
+  await again.app.press("label:编辑器");
+  expect(virtual(again.sessions.at(-1))).toBe(true);
+  expect(again.sent.filter((m) => m.type === "switch_window").length).toBe(1);
 });
 
 test("on an iPad a finger points at the picture itself, also between black bars", async () => {
@@ -678,4 +706,164 @@ test("a clipboard send finishing after the session changed never says it arrived
   await app.waitFor("没能发到对方的剪贴板，请确认连接正常后再试");
   expect(app.shows("已发到对方的剪贴板，在那边粘贴就行")).toBe(false);
   expect(sessions.length).toBe(2);
+});
+
+test("the Mac's name in a session opens the other Macs, and a second tap switches without going home", async () => {
+  for (const platform of ["ios", "ipad_os"] as const) {
+    const prefs = { macs: { [studio.hostId]: { at: 1, desktop: true } } };
+    const { app, order, sessions } = await connect(platform, { macs: [mac, studio], prefs });
+    const current = () => app.accessibility("role:button[换一台 Mac]")?.value;
+    expect(current()).toBe(mac.hostName);
+    order.length = 0;
+
+    // Looking, closing again, or pressing the Mac on screen leaves the session alone.
+    for (const leaveBy of ["role:button[关闭]", mac.hostName]) {
+      await app.press("role:button[换一台 Mac]");
+      await app.waitFor(studio.hostName);
+      await app.clock!.runFor(600);
+      expect(app.shows("当前")).toBe(true);
+      // A sheet from the bottom on a phone, a panel at the side on an iPad.
+      const row = app.layout(`role:button[${studio.hostName}]`)!;
+      if (platform === "ios") expect(row.y).toBeGreaterThan(devices.ios.height / 2);
+      else expect(row.x).toBeGreaterThan(devices.ipad_os.width / 2);
+      await app.press(leaveBy);
+      await app.clock!.runFor(600);
+      expect(app.shows(studio.hostName)).toBe(false);
+    }
+    expect(order).toEqual([]);
+    expect(app.shows("可以操作")).toBe(true);
+
+    await switchTo(app, studio.hostName);
+    expect(order).toEqual(["disconnect", `attach ${studio.hostId}`]);
+    const session = sessions.at(-1);
+    expect(session.hostPubkeyB64).toBe(studio.hostPubkeyB64);
+    expect(session.streamId).not.toBe(sessions[0].streamId);
+    // Each Mac keeps its own choice of window or desktop.
+    expect(JSON.parse(session.viewportJson).virtual_display).toBe(false);
+    expect(current()).toBe(studio.hostName);
+    expect(app.shows("role:button[取消]")).toBe(true);
+    expect(app.shows("可以控制的 Mac")).toBe(false);
+
+    await app.clock!.runFor(600);
+    await switchTo(app, mac.hostName);
+    expect(JSON.parse(sessions.at(-1).viewportJson).virtual_display).toBe(true);
+  }
+});
+
+test("nothing held or still moving on one Mac reaches the next", async () => {
+  const { app, order, sent, show, phase, touch } = await connect("ipad_os", { macs: [mac, studio], prefs: { macs: {}, keyBar: true } });
+  const ready = async () => {
+    await phase("connected");
+    await show(1600, 1000);
+    await app.waitFor("可以操作");
+    sent.length = 0;
+  };
+  const next = async (target: typeof mac) => {
+    order.length = 0;
+    await switchTo(app, target.hostName);
+  };
+  const lift = () => touch([{ id: 1, actions: [{ type: "up" }] }]);
+
+  // 「按住左键」, then a click of the other button: the left one is still down there.
+  await app.press("role:button[按住左键]");
+  await app.host.send("pictureMouse", { x: 300, y: 300, button: "right", down: true });
+  await app.host.send("pictureMouse", { x: 300, y: 300, button: "right", down: false });
+  await next(studio);
+  expect(order).toEqual(["left up", "disconnect", `attach ${studio.hostId}`]);
+  await ready();
+  expect(app.shows("role:button[松开左键]")).toBe(false);
+
+  // A drag under way: its button comes up on the Mac it was pressed on.
+  await touch([finger(1, { type: "down", position: { x: 400, y: 400 } }, { type: "pause", duration: 600 }, { type: "move", position: { x: 440, y: 400 } })]);
+  expect(order.at(-1)).toBe("left down");
+  await next(mac);
+  expect(order).toEqual(["left up", "disconnect", `attach ${mac.hostId}`]);
+  await ready();
+  await lift();
+  expect(sent).toEqual([]);
+
+  // A finger held still would be a right click on lifting.
+  await touch([finger(1, { type: "down", position: { x: 400, y: 400 } }, { type: "pause", duration: 600 })]);
+  await next(studio);
+  await ready();
+  await lift();
+  expect(sent).toEqual([]);
+
+  // A flick still gliding.
+  await app.host.send("pictureScroll", { dx: 0, dy: 4, vx: 0, vy: 1200 });
+  await next(mac);
+  await ready();
+  await app.clock!.runFor(1_000);
+  expect(sent).toEqual([]);
+
+  // Fingers work as before on the Mac that is now on screen.
+  await touch(tap(200, 200));
+  expect(buttons(sent)).toEqual(["left down", "left up"]);
+});
+
+test("what the last Mac still reports changes nothing on the next one", async () => {
+  const { app, sent, sessions } = await connect("ios", { macs: [mac, studio] });
+  await switchTo(app, studio.hostName);
+  const [before, now] = sessions.map((session) => session.streamId);
+  sent.length = 0;
+  const status = (streamId: string, phase: string, more: Record<string, unknown> = {}) =>
+    app.host.send("sessionStatus", { streamId, phase, path: "direct", ...more });
+  const control = (streamId: string, message: Record<string, unknown>) => app.host.send("remoteControl", { streamId, ...message });
+
+  await status(before, "connected", { rttMs: 99 });
+  await control(before, { type: "session_locked", locked: true });
+  await control(before, { type: "window_list", windows: [editor] });
+  await status(before, "failed", { reason: "连接已中断，请重新连接" });
+  expect(app.shows("只能看")).toBe(false);
+  expect(app.shows(`和「${studio.hostName}」断开了`)).toBe(false);
+  expect(app.count("正在连接…")).toBe(2);
+  expect(sent).toEqual([]);
+
+  await status(now, "connected", { rttMs: 8 });
+  await control(now, { type: "window_list", windows: [editor] });
+  expect(sent.filter((m) => m.type === "switch_window").length).toBe(1);
+  await status(now, "failed", { reason: "连接已中断，请重新连接" });
+  expect(app.shows(`和「${studio.hostName}」断开了`)).toBe(true);
+});
+
+test("the wait for one Mac is not counted against the next", async () => {
+  const { app } = await connect("ios", { ready: false, macs: [mac, studio] });
+  await app.clock!.runFor(9_000);
+  await switchTo(app, studio.hostName);
+  await app.clock!.runFor(2_000);
+  expect(app.shows("text:/等得有点久/")).toBe(false);
+  await app.clock!.runFor(9_000);
+  expect(app.shows("text:/等得有点久/")).toBe(true);
+});
+
+test("choosing another Mac takes the keyboard off the one on screen", async () => {
+  const { app, sent } = await connect("ipad_os", { macs: [mac, studio] });
+  const keyboard = () => sent.filter((m) => m.type === "keyboard").map((m) => m.on);
+  await app.host.send("hardwareKeyboard", { attached: true });
+  expect(keyboard()).toEqual([true]);
+  await app.press("role:button[换一台 Mac]");
+  await app.waitFor(studio.hostName);
+  expect(keyboard()).toEqual([true, false]);
+  await app.press("role:button[关闭]");
+  await app.clock!.runFor(600);
+  expect(keyboard()).toEqual([true, false, true]);
+
+  // Choosing one does not bring it back for the Mac being left.
+  await switchTo(app, studio.hostName);
+  await app.clock!.runFor(600);
+  expect(keyboard()).toEqual([true, false, true, false]);
+});
+
+test("a Mac paired just now is offered along with the others, and one Mac alone offers none", async () => {
+  const { app, sessions, order } = await connect("ios");
+  expect(app.shows("role:button[换一台 Mac]")).toBe(false);
+  await app.press(leave);
+  await app.waitFor("添加 Mac");
+  await app.press("添加 Mac");
+  await app.paste("label:Mac 授权码", { text: "12345678" });
+  await app.waitFor(leave);
+  expect(sessions.at(-1).hostId).toBe(studio.hostId);
+  order.length = 0;
+  await switchTo(app, mac.hostName);
+  expect(order).toEqual(["disconnect", `attach ${mac.hostId}`]);
 });
