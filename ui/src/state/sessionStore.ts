@@ -913,6 +913,9 @@ function handleSessionEvent(ev: { event: string; data: unknown }): void {
 let activeSessionGen = 0;
 let retryTarget: HostItem | null = null;
 
+/** The native views of phones and tablets report their first picture. The Mac client reports it as a phase. */
+const reportsPicture = params.platform === "ios" || params.platform === "ipad_os" || params.platform === "android";
+
 /** A session that lost its way to the Mac is tried again by itself for this long. */
 const RECONNECT_FOR_MS = 120_000;
 const RECONNECT_AFTER_MS = [1_000, 2_000, 4_000, 8_000];
@@ -1058,7 +1061,8 @@ export function startControlSession(hostItem: HostItem, retryable = false, resum
   letGo();
   if (imeOpen()) activeSession()?.focusIme(false);
   activeSession()?.disconnect();
-  retryTarget = retryable ? hostItem : null;
+  // Android's screens never ask for this, and what an ended session says there is to press it.
+  retryTarget = retryable || params.platform === "android" ? hostItem : null;
   drawerOpen.set(false);
   remoteClipboard.set("");
   imeOpen.set(false);
@@ -1069,8 +1073,7 @@ export function startControlSession(hostItem: HostItem, retryable = false, resum
   pairOpen.set(false);
   pairReturnToDesktop = false;
   videoSize.set(null);
-  // Only the native views of iPhone and iPad report their first picture. The Mac client reports it as a phase.
-  awaitingPicture.set(handheld);
+  awaitingPicture.set(reportsPicture);
   say("");
   activeHostId.set(hostItem.hostId);
   activeHostName.set(hostItem.hostName);

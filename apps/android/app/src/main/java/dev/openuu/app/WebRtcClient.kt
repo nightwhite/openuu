@@ -29,7 +29,11 @@ import java.nio.charset.StandardCharsets
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
 import kotlin.math.roundToInt
+
+private const val TAKEN_OVER = "另一台已配对设备接管了会话"
+private const val CAPTURE_STOPPED = "对方停止了屏幕共享"
 
 data class FetchedTurnEntry(
     val urls: List<String>,
@@ -71,7 +75,7 @@ class WebRtcClient(
     private var controlChannel: DataChannel? = null
     private var pointerChannel: DataChannel? = null
     private var webSocket: WebSocket? = null
-    private var iceController: AndroidIcePolicyController? = null
+    internal var iceController: AndroidIcePolicyController? = null
     private var fetchedIce: FetchedIceConfig? = null
     private var authRef: KeystoreBiometricAuth? = null
     private var sessionTarget: AndroidSessionTarget? = null
@@ -80,11 +84,21 @@ class WebRtcClient(
     private val activeStreamId: String get() = sessionTarget?.streamId.orEmpty()
     private val activeViewportJson: String get() = sessionTarget?.viewportJson ?: "{}"
     private var activePinnedHostPubkey = ByteArray(0)
-    private var probeTimeoutRunnable: Runnable? = null
+    private var deadline: Runnable? = null
     private var statsRunnable: Runnable? = null
     private var prevVideoBytes = 0L
     private var prevStatsTimestampUs = 0.0
     private var sessionGen = 0L
+    /** What hostd says of the route, once it has. It sees both ends of the path, this side only its own. */
+    private var hostRelayed: Boolean? = null
+    /** hostd has answered the handshake with its windows. */
+    private var handshakeAccepted = false
+    /** Offers hostd has yet to answer. It answers them in the order they were sent. */
+    private var unansweredOffers = AtomicInteger()
+
+    /** Tests put a connection of their own here: the real one needs WebRTC's native library. */
+    internal var createPeerConnection: (PeerConnection.RTCConfiguration, PeerConnection.Observer) -> PeerConnection? =
+        { config, observer -> factory.createPeerConnection(config, observer) }
 
     fun fetchOnlineHosts(signalUrl: String): List<Map<String, Any>> {
         val url = AndroidAuthCore.signalHttpUrl(signalUrl, "/v1/hosts")
@@ -244,16 +258,7 @@ class WebRtcClient(
     ) {
         disconnect()
         val wsUrl = runCatching { AndroidAuthCore.normalizeWsUrl(signalUrl) }.getOrElse {
-            onStatusJson(
-                mapOf(
-                    "phase" to "failed",
-                    "path" to "direct",
-                    "rttMs" to 0,
-                    "fps" to 0,
-                    "bitrateKbps" to 0,
-                    "reason" to "信令地址无效",
-                )
-            )
+            failConnection("信令地址无效")
             return
         }
         val gen = ++sessionGen
@@ -266,17 +271,7 @@ class WebRtcClient(
         val isAccountMode = !deviceCertJson.isNullOrBlank()
 
         if (activePinnedHostPubkey.size != 32) {
-            sessionTarget = null
-            onStatusJson(
-                mapOf(
-                    "phase" to "failed",
-                    "path" to "direct",
-                    "rttMs" to 0,
-                    "fps" to 0,
-                    "bitrateKbps" to 0,
-                    "reason" to "未找到已信任的 Mac 公钥，请先完成配对",
-                )
-            )
+            failConnection("未找到已信任的 Mac 公钥，请先完成配对")
             return
         }
 
@@ -307,16 +302,7 @@ class WebRtcClient(
             }.getOrElse { err ->
                 mainHandler.post {
                     if (gen != sessionGen) return@post
-                    onStatusJson(
-                        mapOf(
-                            "phase" to "failed",
-                            "path" to "direct",
-                            "rttMs" to 0,
-                            "fps" to 0,
-                            "bitrateKbps" to 0,
-                            "reason" to "获取连接节点失败：${err.message}",
-                        )
-                    )
+                    failConnection("获取连接节点失败：${err.message}")
                 }
                 return@execute
             }
@@ -367,17 +353,7 @@ class WebRtcClient(
 
                     override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
                         mainHandler.post {
-                            if (gen != sessionGen) return@post
-                            onStatusJson(
-                                mapOf(
-                                    "phase" to "failed",
-                                    "path" to "direct",
-                                    "rttMs" to 0,
-                                    "fps" to 0,
-                                    "bitrateKbps" to 0,
-                                    "reason" to (t.message ?: "信令连接失败"),
-                                )
-                            )
+                            if (gen == sessionGen) onSignalingLost(t.message ?: "信令连接失败")
                         }
                     }
                 })
@@ -394,8 +370,10 @@ class WebRtcClient(
 
     fun disconnect() {
         sessionGen++
-        probeTimeoutRunnable?.let { mainHandler.removeCallbacks(it) }
-        probeTimeoutRunnable = null
+        cancelDeadline()
+        hostRelayed = null
+        handshakeAccepted = false
+        unansweredOffers = AtomicInteger()
         statsRunnable?.let { mainHandler.removeCallbacks(it) }
         statsRunnable = null
         if (activeStreamId.isNotEmpty()) {
@@ -436,7 +414,7 @@ class WebRtcClient(
         dc.send(DataChannel.Buffer(ByteBuffer.wrap(bytes), false))
     }
 
-    private fun startPeerConnection(gen: Long, config: AndroidIceConfig) {
+    internal fun startPeerConnection(gen: Long, config: AndroidIceConfig) {
         val servers = ArrayList<PeerConnection.IceServer>()
         val ice = fetchedIce
         if (ice != null) {
@@ -461,21 +439,15 @@ class WebRtcClient(
             }
         }
 
-        val pc = factory.createPeerConnection(rtcConfig, object : PeerConnection.Observer {
+        val offers = unansweredOffers
+        var attempt: PeerConnection? = null
+        val pc = createPeerConnection(rtcConfig, object : PeerConnection.Observer {
             override fun onSignalingChange(state: PeerConnection.SignalingState) {}
             override fun onIceConnectionChange(state: PeerConnection.IceConnectionState) {
                 mainHandler.post {
-                    if (gen != sessionGen) return@post
-                    when (state) {
-                        // The direct path works. The control channel may open later than the deadline.
-                        PeerConnection.IceConnectionState.CONNECTED,
-                        PeerConnection.IceConnectionState.COMPLETED -> {
-                            probeTimeoutRunnable?.let { mainHandler.removeCallbacks(it) }
-                            probeTimeoutRunnable = null
-                        }
-                        PeerConnection.IceConnectionState.FAILED -> escalateToRelayIfNeeded(gen)
-                        else -> {}
-                    }
+                    // A state of the direct attempt may still be on its way after the relay has taken over.
+                    if (gen != sessionGen || peerConnection !== attempt) return@post
+                    onIceState(gen, state)
                 }
             }
             override fun onIceConnectionReceivingChange(receiving: Boolean) {}
@@ -514,8 +486,9 @@ class WebRtcClient(
                 registerInboundChannel(gen, channel)
             }
             override fun onRenegotiationNeeded() {}
-        }) ?: return
+        }) ?: return failConnection("无法建立远程连接，请重试")
 
+        attempt = pc
         peerConnection = pc
 
         val recvInit = RtpTransceiver.RtpTransceiverInit(RtpTransceiver.RtpTransceiverDirection.RECV_ONLY)
@@ -532,11 +505,7 @@ class WebRtcClient(
             registerInboundChannel(gen, it)
         }
 
-        if (config.policy == AndroidIcePolicy.ALL) {
-            val timeout = Runnable { escalateToRelayIfNeeded(gen) }
-            probeTimeoutRunnable = timeout
-            mainHandler.postDelayed(timeout, 9_000L)
-        }
+        armProbeTimeout(gen, config.policy)
 
         val offerConstraints = MediaConstraints().apply {
             mandatory.add(MediaConstraints.KeyValuePair("OfferToReceiveVideo", "true"))
@@ -547,6 +516,7 @@ class WebRtcClient(
                 pc.setLocalDescription(object : SdpObserver {
                     override fun onCreateSuccess(p0: SessionDescription?) {}
                     override fun onSetSuccess() {
+                        offers.incrementAndGet()
                         sendSignal(
                             JSONObject()
                                 .put("type", "offer")
@@ -565,27 +535,47 @@ class WebRtcClient(
         }, offerConstraints)
     }
 
-    private fun escalateToRelayIfNeeded(gen: Long) {
+    /** The direct attempt has 9 s to find a path before the relay is tried, the relay 15 s before giving up. */
+    internal fun armProbeTimeout(gen: Long, policy: AndroidIcePolicy) {
+        setDeadline(gen, if (policy == AndroidIcePolicy.ALL) 9_000L else 15_000L) { escalateToRelayIfNeeded(gen) }
+    }
+
+    /** One deadline runs at a time: what is left of the one before must not cut the next one short. */
+    private fun setDeadline(gen: Long, millis: Long, onTimeout: () -> Unit) {
+        cancelDeadline()
+        deadline = Runnable { if (gen == sessionGen) onTimeout() }.also { mainHandler.postDelayed(it, millis) }
+    }
+
+    private fun cancelDeadline() {
+        deadline?.let { mainHandler.removeCallbacks(it) }
+        deadline = null
+    }
+
+    internal fun onIceState(gen: Long, state: PeerConnection.IceConnectionState) {
+        when (state) {
+            // The path works: the attempt's time no longer moves it to the relay. The control channel may open later
+            // than that, but not for ever.
+            PeerConnection.IceConnectionState.CONNECTED,
+            PeerConnection.IceConnectionState.COMPLETED -> if (statsRunnable == null) {
+                setDeadline(gen, 30_000L) { failConnection("控制通道未能打开，请重新连接") }
+            }
+            PeerConnection.IceConnectionState.FAILED -> escalateToRelayIfNeeded(gen)
+            else -> {}
+        }
+    }
+
+    internal fun escalateToRelayIfNeeded(gen: Long) {
         if (gen != sessionGen) return
         val controller = iceController ?: return
-        if (controller.current.policy != AndroidIcePolicy.ALL) return
-        val next = runCatching { controller.escalateToRelayAfterDirectFailure() }.getOrElse {
-            onStatusJson(
-                mapOf(
-                    "phase" to "failed",
-                    "path" to "direct",
-                    "rttMs" to 0,
-                    "fps" to 0,
-                    "bitrateKbps" to 0,
-                    "reason" to "未配置中继服务器，且当前网络无法直连",
-                )
-            )
-            return
-        }
-        statsRunnable?.let { mainHandler.removeCallbacks(it) }
-        statsRunnable = null
+        // Statistics are polled once a session has connected. One that drops after that is over, as on iOS and the
+        // Mac: the host takes a new offer only shortly after the sign-in.
+        if (statsRunnable != null) return failConnection("连接已中断，请重新连接")
+        if (controller.current.policy != AndroidIcePolicy.ALL) return failConnection("中继连接失败，请检查网络后重试")
+        val next = runCatching { controller.escalateToRelayAfterDirectFailure() }
+            .getOrElse { return failConnection("未配置中继服务器，且当前网络无法直连") }
         peerConnection?.close()
         startPeerConnection(gen, next)
+        if (gen != sessionGen) return
         onStatusJson(
             mapOf(
                 "phase" to "switching_relay",
@@ -595,6 +585,21 @@ class WebRtcClient(
                 "bitrateKbps" to 0,
             )
         )
+    }
+
+    /** A connected session goes directly or through the relay, so it outlives the signaling server. */
+    internal fun onSignalingLost(reason: String) {
+        if (statsRunnable == null) failConnection(reason)
+    }
+
+    private fun failConnection(reason: String) {
+        disconnect()
+        onStatusJson(mapOf("phase" to "failed", "path" to "direct", "rttMs" to 0, "fps" to 0, "bitrateKbps" to 0, "reason" to reason))
+    }
+
+    private fun endSession(reason: String) {
+        disconnect()
+        onStatusJson(mapOf("phase" to "ended", "path" to "direct", "rttMs" to 0, "fps" to 0, "bitrateKbps" to 0, "reason" to reason))
     }
 
     private fun startStatsPolling(gen: Long) {
@@ -651,7 +656,7 @@ class WebRtcClient(
                         onStatusJson(
                             mapOf(
                                 "phase" to "connected",
-                                "path" to if (relayed) "relay" else "direct",
+                                "path" to route(relayed),
                                 "rttMs" to rttMs,
                                 "fps" to fps,
                                 "bitrateKbps" to kbps,
@@ -670,35 +675,68 @@ class WebRtcClient(
         channel.registerObserver(object : DataChannel.Observer {
             override fun onBufferedAmountChange(previousAmount: Long) {}
             override fun onStateChange() {
-                if (channel.label() == "control" && channel.state() == DataChannel.State.OPEN) {
+                if (channel.label() != "control") return
+                val state = channel.state()
+                if (state == DataChannel.State.OPEN) {
                     mainHandler.post {
                         if (gen == sessionGen && controlChannel === channel) {
                             sendHandshakeOverControlChannel()
                             reportConnected(gen)
                         }
                     }
+                } else if (state == DataChannel.State.CLOSED) {
+                    // A host that ends the session closes this channel long before ICE notices. A takeover's notice comes
+                    // through the signaling server, and only once the host has set up the other connection, which takes
+                    // it up to 8 s: wait longer than that.
+                    mainHandler.postDelayed({
+                        if (gen == sessionGen && controlChannel === channel && statsRunnable != null) {
+                            failConnection("控制通道已关闭，请重新连接")
+                        }
+                    }, 12_000L)
                 }
             }
             override fun onMessage(buffer: DataChannel.Buffer) {
-                if (buffer.binary) return
-                val data = ByteArray(buffer.data.remaining())
-                buffer.data.get(data)
-                val obj = runCatching { JSONObject(String(data, StandardCharsets.UTF_8)) }.getOrNull() ?: return
+                val obj = controlMessageOf(buffer) ?: return
                 val map = jsonObjectToMap(obj)
                 mainHandler.post {
-                    if (gen == sessionGen && controlChannel === channel) onControlJson(map)
+                    if (gen == sessionGen && controlChannel === channel) onHostMessage(map)
                 }
             }
         })
     }
 
     /** "connected" means the control channel is open: the UI sends its choices right then. */
-    private fun reportConnected(gen: Long) {
-        probeTimeoutRunnable?.let { mainHandler.removeCallbacks(it) }
-        probeTimeoutRunnable = null
+    internal fun reportConnected(gen: Long) {
+        cancelDeadline()
         startStatsPolling(gen)
-        val path = if (iceController?.current?.policy == AndroidIcePolicy.RELAY) "relay" else "direct"
+        val path = route(iceController?.current?.policy == AndroidIcePolicy.RELAY)
         onStatusJson(mapOf("phase" to "connected", "path" to path, "rttMs" to 0, "fps" to 0, "bitrateKbps" to 0))
+    }
+
+    /** hostd's word on the route, or this side's own until it has said. */
+    private fun route(relayedHere: Boolean) = if (hostRelayed ?: relayedHere) "relay" else "direct"
+
+    private fun onHostMessage(message: Map<String, Any>) {
+        val type = message["type"]
+        // Only its view of the route is taken. The rest the UI hears from the statistics polled here: the round trip
+        // hostd reports is always 0.
+        if (type == "path_report") {
+            hostRelayed = message["relayed"] as? Boolean
+            return
+        }
+        // The Mac says why before it ends a session on purpose.
+        if (type == "session_ended") {
+            when (message["reason"]) {
+                "taken_over" -> return endSession(TAKEN_OVER)
+                "capture_stopped" -> return endSession(CAPTURE_STOPPED)
+            }
+        }
+        if (type == "window_list") handshakeAccepted = true
+        // A refused handshake: hostd says nothing when that Mac is unlocked, so end here with the reason.
+        if (type == "session_locked" && message["locked"] == true && !handshakeAccepted) {
+            return failConnection("请先在远端 Mac 上解锁，再重新连接")
+        }
+        onControlJson(message)
     }
 
     private fun sendHandshakeOverControlChannel() {
@@ -715,7 +753,7 @@ class WebRtcClient(
         dc.send(DataChannel.Buffer(ByteBuffer.wrap(payload), false))
     }
 
-    private fun handleInboundSignal(gen: Long, json: JSONObject) {
+    internal fun handleInboundSignal(gen: Long, json: JSONObject) {
         when (json.optString("type")) {
             "connect_challenge" -> {
                 val nonceB64 = json.optString("nonce_b64")
@@ -725,29 +763,11 @@ class WebRtcClient(
                 val presentedPk = runCatching { Base64.decode(hostPkB64, Base64.DEFAULT) }.getOrNull()
                 val hostSig = runCatching { Base64.decode(hostSigB64, Base64.DEFAULT) }.getOrNull()
                 if (nonce == null || presentedPk == null || hostSig == null) {
-                    onStatusJson(
-                        mapOf(
-                            "phase" to "failed",
-                            "path" to "direct",
-                            "rttMs" to 0,
-                            "fps" to 0,
-                            "bitrateKbps" to 0,
-                            "reason" to "被控端握手质询格式无效",
-                        )
-                    )
+                    failConnection("被控端握手质询格式无效")
                     return
                 }
                 if (!AndroidAuthCore.verifyHostHandshake(activePinnedHostPubkey, presentedPk, nonce, activeDeviceId, hostSig)) {
-                    onStatusJson(
-                        mapOf(
-                            "phase" to "failed",
-                            "path" to "direct",
-                            "rttMs" to 0,
-                            "fps" to 0,
-                            "bitrateKbps" to 0,
-                            "reason" to "被控端 Mac 身份公钥校验不匹配",
-                        )
-                    )
+                    failConnection("被控端 Mac 身份公钥校验不匹配")
                     return
                 }
                 val auth = authRef ?: return
@@ -768,22 +788,13 @@ class WebRtcClient(
                         val ctrl = iceController ?: return@signChallenge
                         startPeerConnection(gen, ctrl.current)
                     },
-                    onError = { err ->
-                        if (gen != sessionGen) return@signChallenge
-                        onStatusJson(
-                            mapOf(
-                                "phase" to "failed",
-                                "path" to "direct",
-                                "rttMs" to 0,
-                                "fps" to 0,
-                                "bitrateKbps" to 0,
-                                "reason" to err,
-                            )
-                        )
-                    }
+                    onError = { err -> if (gen == sessionGen) failConnection(err) }
                 )
             }
             "answer" -> {
+                // The direct attempt's answer may arrive after the relay has taken over: applied there, it breaks it.
+                // One that finds no offer waiting is a cancelled session's.
+                if (unansweredOffers.get() == 0 || unansweredOffers.decrementAndGet() > 0) return
                 val sdp = json.optString("sdp")
                 if (sdp.isNotEmpty()) {
                     peerConnection?.setRemoteDescription(
@@ -805,39 +816,18 @@ class WebRtcClient(
                     peerConnection?.addIceCandidate(IceCandidate(mid, idx, candidate))
                 }
             }
-            "takeover_notice" -> {
-                disconnect()
-                onStatusJson(
-                    mapOf(
-                        "phase" to "ended",
-                        "path" to "direct",
-                        "rttMs" to 0,
-                        "fps" to 0,
-                        "bitrateKbps" to 0,
-                        "reason" to "另一台已配对设备接管了会话",
-                    )
-                )
-            }
+            "takeover_notice" -> endSession(TAKEN_OVER)
             "error" -> {
                 // The host turns down a reconnect the app made by itself: it reads as the session end it stands for.
                 val ended = when (json.optString("code")) {
-                    "session_taken_over" -> "另一台已配对设备接管了会话"
-                    "sharing_stopped" -> "对方停止了屏幕共享"
+                    "session_taken_over" -> TAKEN_OVER
+                    "sharing_stopped" -> CAPTURE_STOPPED
                     else -> null
                 }
-                // Nothing of the attempt goes on, or its deadline would later put another reason over this one.
-                if (ended != null) disconnect()
                 val reason = ended ?: json.optString("message").ifEmpty { "连接被拒绝" }
-                onStatusJson(
-                    mapOf(
-                        "phase" to "failed",
-                        "path" to "direct",
-                        "rttMs" to 0,
-                        "fps" to 0,
-                        "bitrateKbps" to 0,
-                        "reason" to reason,
-                    )
-                )
+                // A revocation or a refused reconnect ends a session in any state. Anything else said to a
+                // connected one is about its signaling socket, which it no longer needs.
+                if (ended != null || json.optString("code") == "device_revoked") failConnection(reason) else onSignalingLost(reason)
             }
         }
     }
