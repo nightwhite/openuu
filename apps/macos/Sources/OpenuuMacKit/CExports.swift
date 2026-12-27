@@ -270,6 +270,12 @@ public func openuu_mac_video_view_reset(_ ptr: UnsafeMutableRawPointer?) {
     DispatchQueue.main.async { [weak box] in box?.reset() }
 }
 
+@_cdecl("openuu_mac_video_view_take_keyboard")
+public func openuu_mac_video_view_take_keyboard(_ ptr: UnsafeMutableRawPointer?) {
+    guard let box = NativeBoxRegistry.shared.getVideo(ptr) else { return }
+    DispatchQueue.main.async { [weak box] in box?.view.takeKeyboard() }
+}
+
 @_cdecl("openuu_mac_video_view_state")
 public func openuu_mac_video_view_state(_ ptr: UnsafeMutableRawPointer?) -> UInt32 {
     guard let box = NativeBoxRegistry.shared.getVideo(ptr) else { return 0 }

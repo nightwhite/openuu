@@ -33,6 +33,7 @@ unsafe extern "C" {
         pts_us: i64,
     );
     pub fn openuu_mac_video_view_reset(ptr: *mut c_void);
+    pub fn openuu_mac_video_view_take_keyboard(ptr: *mut c_void);
     pub fn openuu_mac_video_view_state(ptr: *mut c_void) -> u32;
     pub fn openuu_mac_video_view_destroy(ptr: *mut c_void);
     pub fn openuu_mac_video_view_set_input_handler(

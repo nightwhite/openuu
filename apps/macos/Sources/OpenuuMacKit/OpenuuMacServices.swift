@@ -58,6 +58,13 @@ public final class NativeH264DisplayView: NSView {
         if window?.firstResponder === self { window?.makeFirstResponder(nil) }
     }
 
+    /// The window list took the keyboard, search field and all, and does not give it back to a view
+    /// that nsh did not make.
+    func takeKeyboard() {
+        guard capturesInput, let window else { return }
+        window.makeFirstResponder(self)
+    }
+
     private func attachInputIfReady() {
         guard capturesInput, let window else { return }
         // The native view and its callbacks can be installed in either order.
