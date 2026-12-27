@@ -1,4 +1,4 @@
-import { Clipboard, computed, host, lifecycle, safeArea, signal } from "nsh";
+import { Clipboard, computed, effect, host, lifecycle, safeArea, signal } from "nsh";
 import {
   accountBridge,
   deriveFormFactor,
@@ -97,6 +97,7 @@ const params = getHostParams();
 const handheld = params.platform === "ios" || params.platform === "ipad_os";
 
 export const initialFormFactor: FormFactor = deriveFormFactor(params);
+const computer = initialFormFactor === "desktop";
 
 export const screen = signal<AppScreen>(
   params.initialScreen === "auth" ||
@@ -919,6 +920,11 @@ const RECONNECT_AFTER_MS = [1_000, 2_000, 4_000, 8_000];
 let reconnecting: { until: number; tries: number; timer: ReturnType<typeof setTimeout> | null } | null = null;
 /** Whether the session on screen got to its Mac: only then is losing it worth a try of its own. */
 let reached = false;
+/** A computer's session reports every second, so a silence as long as the window means the computer slept. */
+let heardAt = 0;
+let slept = false;
+/** Set while a phone has been in the background and is not yet back in front. */
+let wasAway = false;
 
 function stopReconnecting(): void {
   if (reconnecting?.timer != null) clearTimeout(reconnecting.timer);
@@ -927,39 +933,61 @@ function stopReconnecting(): void {
 
 /** Whether a lost session is taken in hand, to be tried again. */
 function reconnectLater(next: SessionStats): boolean {
-  if (!next.network || !retryTarget || !(reached || reconnecting)) return false;
+  if (!next.network || !retryTarget || slept || !(reached || reconnecting)) return false;
   if (reconnecting?.timer != null) return true;
-  const until = reconnecting?.until ?? Date.now() + RECONNECT_FOR_MS;
+  // An attempt may also fail while a phone is away, and that time does not count either.
+  const until = reconnecting && !wasAway ? reconnecting.until : Date.now() + RECONNECT_FOR_MS;
   const tries = reconnecting?.tries ?? 0;
   if (Date.now() >= until) return false;
   const wait = RECONNECT_AFTER_MS[Math.min(tries, RECONNECT_AFTER_MS.length - 1)];
-  reconnecting = { until, tries: tries + 1, timer: setTimeout(reconnectNow, wait) };
+  reconnecting = { until, tries: tries + 1, timer: setTimeout(() => reconnectNow(next), wait) };
   return true;
 }
 
-function reconnectNow(): void {
+// Only time in the background does not count. A Face ID prompt makes a phone inactive as well, and
+// every try asks for one: counted from there, the tries would never end.
+effect(() => {
+  const state = lifecycle();
+  if (!handheld) return;
+  if (state === "background") wasAway = true;
+  else if (state === "active" && wasAway) {
+    wasAway = false;
+    if (reconnecting) reconnecting.until = Date.now() + RECONNECT_FOR_MS;
+  }
+});
+
+function reconnectNow(lost: SessionStats): void {
   const waiting = reconnecting;
   const target = retryTarget;
   if (!waiting || !target) return;
   // An iPhone or iPad connects nothing from the background, and time spent there does not count. A Mac's
   // window is as often watched while another app is in front, so a Mac does not wait.
   if (handheld && lifecycle() !== "active") {
-    reconnecting = { ...waiting, until: Date.now() + RECONNECT_FOR_MS, timer: setTimeout(reconnectNow, 1_000) };
+    reconnecting = { ...waiting, timer: setTimeout(() => reconnectNow(lost), 1_000) };
     return;
   }
-  again(target);
+  // Not once the window has passed: a computer may have slept through it, and the Mac be in other hands.
+  if (computer && Date.now() >= waiting.until) {
+    stopReconnecting();
+    sessionStats.set(lost);
+    return;
+  }
+  again(target, true);
   reconnecting = { ...waiting, timer: null };
   sessionStats.set({ ...sessionStats(), phase: "reconnecting" });
 }
 
-/** Trying again is the same visit: a muted Mac stays muted, and the shortcuts go where they went. */
-function again(target: HostItem): void {
+/** Trying again is the same visit: a muted Mac stays muted, the shortcuts go where they went, a window comes back. */
+function again(target: HostItem, resume = false): void {
   const sound = audioEnabled();
   const shortcuts = shortcutPassthrough();
+  // Also one that an earlier, failed try still had to bring back.
+  const windowed = selectedDisplay() === "virtual" || firstWindowGen === activeSessionGen;
   // A new stream ID resets the decoder even when the viewer stays mounted.
-  startControlSession(target, true);
+  startControlSession(target, true, resume);
   audioEnabled.set(sound);
   shortcutPassthrough.set(shortcuts);
+  if (windowed) firstWindowGen = activeSessionGen;
 }
 
 // A phone or tablet starts on an empty virtual display, so the first window
@@ -968,6 +996,8 @@ let firstWindowGen = 0;
 
 function openFirstWindow(): void {
   if (!firstWindowGen || firstWindowGen !== activeSessionGen) return;
+  // The Mac client drops a window switch sent before its picture is there.
+  if (computer && sessionStats().phase !== "connected") return;
   firstWindowGen = 0;
   const hostId = activeHostId();
   // The list is front to back. OpenUU's own window on that Mac is never what someone came for.
@@ -989,6 +1019,8 @@ function noteConnection(): void {
 }
 
 function reportConnection(report: SessionStats): void {
+  slept ||= computer && heardAt > 0 && Date.now() - heardAt >= RECONNECT_FOR_MS;
+  heardAt = Date.now();
   let next = report;
   if (report.phase === "failed" && reconnectLater(report)) next = { ...report, phase: "reconnecting", reason: undefined };
   else if (report.phase === "failed" || report.phase === "ended") stopReconnecting();
@@ -1002,6 +1034,8 @@ function reportConnection(report: SessionStats): void {
   if (arrived) activeSession()?.setAudioEnabled(audioEnabled());
   // Its picture mode it does not: each connection starts on auto.
   if (arrived && videoMode() !== "auto") void sendControlMessage({ type: "video_mode", mode: videoMode() });
+  // A computer may have had the window list before the picture.
+  if (arrived && windowsList().length) openFirstWindow();
   noteConnection();
 }
 
@@ -1015,10 +1049,12 @@ export function retryControlSession(): void {
   again(target);
 }
 
-export function startControlSession(hostItem: HostItem, retryable = false): void {
+export function startControlSession(hostItem: HostItem, retryable = false, resume = false): void {
   const gen = ++activeSessionGen;
   stopReconnecting();
   reached = false;
+  heardAt = 0;
+  slept = false;
   letGo();
   if (imeOpen()) activeSession()?.focusIme(false);
   activeSession()?.disconnect();
@@ -1078,6 +1114,7 @@ export function startControlSession(hostItem: HostItem, retryable = false): void
       streamId: s.streamId,
       deviceCertJson: hostItem.deviceCertJson,
       knownRevocationSeq: hostItem.knownRevocationSeq,
+      resume,
     });
   };
 

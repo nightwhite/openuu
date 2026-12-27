@@ -1138,6 +1138,7 @@ public final class MainViewController: UIViewController {
     private func connect(signalURL: URL, hostId: String, streamId: String, viewport: String, input: [String: Any]) throws {
         let suppliedKey = input["hostPubkeyB64"] as? String ?? ""
         let suppliedId = input["deviceId"] as? String ?? ""
+        let resume = input["resume"] as? Bool == true
         if let cert = input["deviceCertJson"] as? String, !cert.isEmpty {
             guard let snap = accountCache.load(), snap.deviceId == suppliedId, snap.deviceCertJson == cert,
                   OpenuuSignalURLMapper.wsURL(from: snap.signalUrl) == signalURL,
@@ -1151,7 +1152,7 @@ public final class MainViewController: UIViewController {
             guard pin == suppliedKey else { throw IOSServiceError.mismatch }
             webRtc.connect(
                 signalURL: signalURL, hostId: hostId, deviceId: snap.deviceId, hostPubkeyB64: pin,
-                streamId: streamId, viewportJson: viewport, keyStore: keyStore,
+                streamId: streamId, viewportJson: viewport, resume: resume, keyStore: keyStore,
                 sessionToken: keyStore.loadSessionToken() ?? snap.sessionToken,
                 deviceCertJson: snap.deviceCertJson, knownRevocationSeq: snap.maxRevocationSeq,
                 refreshSessionToken: { [weak self] in
@@ -1171,7 +1172,7 @@ public final class MainViewController: UIViewController {
             webRtc.connect(
                 signalURL: profile.service.signalURL, hostId: target.hostId, deviceId: profile.deviceId,
                 hostPubkeyB64: target.hostPubkeyB64, streamId: streamId, viewportJson: viewport,
-                keyStore: serviceStore, service: profile.service
+                resume: resume, keyStore: serviceStore, service: profile.service
             )
             return
         }
@@ -1181,7 +1182,7 @@ public final class MainViewController: UIViewController {
         }
         let deviceId = try keyStore.persistentDeviceId()
         webRtc.connect(signalURL: signalURL, hostId: hostId, deviceId: deviceId, hostPubkeyB64: pin,
-                       streamId: streamId, viewportJson: viewport, keyStore: keyStore)
+                       streamId: streamId, viewportJson: viewport, resume: resume, keyStore: keyStore)
     }
 
     private func snapshotToStateDict(_ snap: IOSAccountOfflineSnapshot) -> [String: Any] {

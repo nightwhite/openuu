@@ -89,6 +89,9 @@ public enum IOSSignalRefusal: Equatable, Sendable {
     public static func of(code: String?, message: String?, service: Bool, retried: Int) -> IOSSignalRefusal {
         switch code {
         case "controller_conflict": return retried < 3 ? .retry : .fail("这台设备上一次的连接还没结束，请稍后再试")
+        // A reconnect the app made by itself, turned down because the session was ended on purpose.
+        case "session_taken_over": return .fail(IOSSessionEnd.takenOver)
+        case "sharing_stopped": return .fail(IOSSessionEnd.captureStopped)
         case "host_offline": return .fail(IOSServiceError.offline.rawValue)
         case "host_syncing": return .fail("目标电脑正在同步授权，请稍后重试")
         case "ice_config_failed": return .fail("无法获取连接配置，请检查网络和中继服务")
@@ -104,7 +107,7 @@ public struct IOSSessionLink: Sendable {
     /// The network is gone for now; the session waits for it.
     public private(set) var lost = false
     public var locked = false
-    /// Buttons whose press was dropped. A lone release would move the Mac's pointer, so theirs is dropped too.
+    /// Buttons and keys whose press was dropped. A lone release would still act on the Mac, so theirs is dropped too.
     private var unsent: Set<String> = []
 
     public init() {}
@@ -123,25 +126,32 @@ public struct IOSSessionLink: Sendable {
     public mutating func drops(_ message: [String: Any]) -> Bool {
         let down = message["action"] as? String == "down"
         switch message["type"] as? String {
-        case "mouse_button":
-            guard let button = message["button"] as? String else { return lost && down }
-            if !down { return unsent.remove(button) != nil }
-            if lost { unsent.insert(button) } else { unsent.remove(button) }
-            return lost
-        case "key_event": return lost && down
+        case "mouse_button": return drops(press: message["button"] as? String, down: down)
+        case "key_event": return drops(press: (message["key_code"] as? NSNumber)?.stringValue, down: down)
         case "mouse_move", "wheel", "text_commit", "pair_input": return lost
         default: return false
         }
+    }
+
+    /// `press` names a button or numbers a key.
+    private mutating func drops(press: String?, down: Bool) -> Bool {
+        guard let press else { return lost && down }
+        if !down { return unsent.remove(press) != nil }
+        if lost { unsent.insert(press) } else { unsent.remove(press) }
+        return lost
     }
 }
 
 /// The controlled Mac says why before it ends a session on purpose. Such a session is not tried again by itself.
 public enum IOSSessionEnd {
+    public static let takenOver = "另一台已配对设备接管了会话"
+    public static let captureStopped = "对方停止了屏幕共享"
+
     public static func reason(of message: [String: Any]) -> String? {
         guard message["type"] as? String == "session_ended" else { return nil }
         switch message["reason"] as? String {
-        case "taken_over": return "另一台已配对设备接管了会话"
-        case "capture_stopped": return "对方停止了屏幕共享"
+        case "taken_over": return takenOver
+        case "capture_stopped": return captureStopped
         default: return nil
         }
     }

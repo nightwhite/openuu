@@ -48,6 +48,7 @@ use webrtc::peer_connection::sdp::session_description::RTCSessionDescription;
 struct MockBridge {
     calls: Mutex<Vec<String>>,
     capture_stopped: AtomicBool,
+    capture_lost: AtomicBool,
     windows: Vec<WindowSnapshot>,
     modes: Vec<SavedDisplayModeRecord>,
 }
@@ -57,6 +58,7 @@ impl MockBridge {
         Self {
             calls: Mutex::new(Vec::new()),
             capture_stopped: AtomicBool::new(false),
+            capture_lost: AtomicBool::new(false),
             windows: vec![WindowSnapshot {
                 window_id: 101,
                 pid: 500,
@@ -95,6 +97,10 @@ impl SystemBridge for MockBridge {
     fn check_session_status(&self) -> Result<(BridgePermissions, Option<bool>), DaemonError> {
         let stopped = self.capture_stopped.load(Ordering::SeqCst);
         Ok((self.check_permissions()?, stopped.then_some(false)))
+    }
+
+    fn capture_lost(&self) -> bool {
+        self.capture_lost.load(Ordering::SeqCst)
     }
 
     fn set_keep_awake(&self, enabled: bool) -> Result<(), DaemonError> {
@@ -1445,6 +1451,8 @@ async fn host_preserves_remote_rename_across_local_sharing_toggle() {
 /// A certified phone that has signed in to the service and proven itself to the host.
 struct Phone {
     device_id: &'static str,
+    key: SigningKey,
+    cert: String,
     ws: tokio_tungstenite::WebSocketStream<
         tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
     >,
@@ -1486,31 +1494,71 @@ impl Phone {
         .await
         .unwrap();
         let _snapshot = ws.next().await.unwrap().unwrap();
-        ws.send(signal(SignalMessage::ConnectHello {
-            host_id: "dev_mac_host".into(),
-            device_id: device_id.into(),
-            device_cert_json: Some(serde_json::to_string(&cert).unwrap()),
-            known_revocation_seq: Some(0),
-            resume: false,
-        }))
-        .await
-        .unwrap();
-        let SignalMessage::ConnectChallenge { nonce_b64, .. } =
-            next_non_directory_msg(&mut ws).await
-        else {
-            panic!("expected ConnectChallenge");
+        let cert = serde_json::to_string(&cert).unwrap();
+        let mut phone = Self {
+            device_id,
+            key,
+            cert,
+            ws,
+        };
+        phone.prove(false).await;
+        phone
+    }
+
+    /// The next answer to this phone, past what an earlier connection left on the way.
+    async fn reply(&mut self) -> SignalMessage {
+        loop {
+            match next_non_directory_msg(&mut self.ws).await {
+                SignalMessage::Answer { .. }
+                | SignalMessage::IceCandidate { .. }
+                | SignalMessage::TakeoverNotice { .. } => {}
+                reply => return reply,
+            }
+        }
+    }
+
+    /// Asks for the Mac. `resume` says that the app is reconnecting by itself.
+    async fn hello(&mut self, resume: bool) -> SignalMessage {
+        self.ws
+            .send(signal(SignalMessage::ConnectHello {
+                host_id: "dev_mac_host".into(),
+                device_id: self.device_id.into(),
+                device_cert_json: Some(self.cert.clone()),
+                known_revocation_seq: Some(0),
+                resume,
+            }))
+            .await
+            .unwrap();
+        self.reply().await
+    }
+
+    /// Says hello and proves who it is, as before every new connection.
+    async fn prove(&mut self, resume: bool) {
+        let reply = self.hello(resume).await;
+        let SignalMessage::ConnectChallenge { nonce_b64, .. } = reply else {
+            panic!("expected ConnectChallenge, got {reply:?}");
         };
         let nonce: [u8; 32] = STANDARD.decode(&nonce_b64).unwrap().try_into().unwrap();
-        let proof = key.sign(&device_auth_transcript(device_id, &nonce));
-        ws.send(signal(SignalMessage::ConnectResponse {
-            host_id: "dev_mac_host".into(),
-            device_id: device_id.into(),
-            nonce_b64,
-            device_sig_b64: STANDARD.encode(proof.to_bytes()),
-        }))
-        .await
-        .unwrap();
-        Self { device_id, ws }
+        let proof = self
+            .key
+            .sign(&device_auth_transcript(self.device_id, &nonce));
+        self.ws
+            .send(signal(SignalMessage::ConnectResponse {
+                host_id: "dev_mac_host".into(),
+                device_id: self.device_id.into(),
+                nonce_b64,
+                device_sig_b64: STANDARD.encode(proof.to_bytes()),
+            }))
+            .await
+            .unwrap();
+    }
+
+    /// The code with which the host turns down an automatic reconnect.
+    async fn refusal(&mut self) -> String {
+        match self.hello(true).await {
+            SignalMessage::Error { code, .. } => code,
+            other => panic!("the reconnect was not refused: {other:?}"),
+        }
     }
 
     /// A new peer whose control channel is open. It has not sent its handshake.
@@ -1847,6 +1895,8 @@ async fn a_controller_hears_it_was_taken_over_before_its_channel_closes() {
     wait_for_calls(&rig, "create_virtual_display:", 1).await;
 
     // A device that comes back is not told that it took the session from itself.
+    // With nothing held against it and no one else there, it may also come back by itself.
+    phone.prove(true).await;
     let mut again = phone.connect().await;
     assert_eq!(first.ending().await, None);
     again.handshake().await;
@@ -1864,7 +1914,65 @@ async fn a_controller_hears_it_was_taken_over_before_its_channel_closes() {
         "the new controller did not get the session"
     );
 
-    for pc in [first.pc, again.pc, second.pc] {
+    assert_eq!(phone.refusal().await, "session_taken_over");
+    // Nor once the other device has left: what became of the session is remembered.
+    second.pc.close().await.unwrap();
+    assert!(
+        wait_condition(Duration::from_secs(5), || {
+            matches!(
+                rig.daemon.lock().unwrap().session.state(),
+                SessionState::GracePeriod { .. }
+            )
+        })
+        .await,
+        "the host did not see the second phone leave"
+    );
+    rig.daemon
+        .lock()
+        .unwrap()
+        .end_session_and_restore()
+        .unwrap();
+    assert_eq!(phone.refusal().await, "session_taken_over");
+
+    // Connecting by hand clears that, for the next time it comes back by itself too.
+    phone.prove(false).await;
+    phone.prove(true).await;
+    let back = phone.connect().await;
+    back.handshake().await;
+    assert!(
+        wait_condition(Duration::from_secs(5), || {
+            rig.daemon.lock().unwrap().active_controller_id.as_deref() == Some("dev_first_phone")
+        })
+        .await,
+        "the first phone did not get the session back"
+    );
+
+    for pc in [first.pc, again.pc, back.pc] {
+        pc.close().await.unwrap();
+    }
+    host.abort();
+    rig.signal_task.abort();
+}
+
+#[tokio::test]
+async fn an_offer_that_takes_the_session_back_forgets_that_it_was_lost() {
+    let rig = setup_rig(true).await;
+    let host = run_host(&rig);
+    wait_host_online(&rig).await;
+    let mut first = Phone::sign_in(&rig, &rig.owner, "dev_first_phone").await;
+    let before = first.connect().await;
+    before.handshake().await;
+    let mut second = Phone::sign_in(&rig, &rig.owner, "dev_second_phone").await;
+    let other = second.connect().await;
+    other.handshake().await;
+
+    // A further offer with no hello before it, as a controller's attempt over the relay is.
+    let again = first.connect().await;
+    again.handshake().await;
+    // It holds the session now, so coming back by itself is its right.
+    first.prove(true).await;
+
+    for pc in [before.pc, other.pc, again.pc] {
         pc.close().await.unwrap();
     }
     host.abort();
@@ -1889,6 +1997,165 @@ async fn a_controller_hears_that_capture_stopped_before_its_channel_closes() {
         "the desktop was not put back: {:?}",
         rig.bridge.calls.lock().unwrap()
     );
+
+    // Coming back by itself does not start the capture again.
+    rig.bridge.capture_stopped.store(false, Ordering::SeqCst);
+    assert_eq!(phone.refusal().await, "sharing_stopped");
+    // Another device connecting later does not change why.
+    let mut other = Phone::sign_in(&rig, &rig.owner, "dev_second_phone").await;
+    let second = other.connect().await;
+    assert_eq!(phone.refusal().await, "sharing_stopped");
+    // Connecting by hand clears it, which leaves only that the other device is there.
+    phone.prove(false).await;
+    assert_eq!(phone.refusal().await, "session_taken_over");
+
+    second.pc.close().await.unwrap();
+    connection.pc.close().await.unwrap();
+    host.abort();
+    rig.signal_task.abort();
+}
+
+#[tokio::test]
+async fn capture_stopped_while_the_controller_is_away_is_remembered_too() {
+    let rig = setup_rig(true).await;
+    let host = run_host(&rig);
+    wait_host_online(&rig).await;
+    let mut phone = Phone::sign_in(&rig, &rig.owner, "dev_active_phone").await;
+    let connection = phone.connect().await;
+    connection.handshake().await;
+    wait_for_calls(&rig, "create_virtual_display:", 1).await;
+    connection.pc.close().await.unwrap();
+    assert!(
+        wait_condition(Duration::from_secs(5), || {
+            matches!(
+                rig.daemon.lock().unwrap().session.state(),
+                SessionState::GracePeriod { .. }
+            )
+        })
+        .await,
+        "the host did not see the controller leave"
+    );
+
+    // The person at the Mac stops sharing, well before the grace runs out by itself.
+    rig.bridge.capture_stopped.store(true, Ordering::SeqCst);
+    assert!(
+        wait_condition(Duration::from_secs(5), || session_ended(&rig)).await,
+        "the stop was not seen: {:?}",
+        rig.bridge.calls.lock().unwrap()
+    );
+    rig.bridge.capture_stopped.store(false, Ordering::SeqCst);
+    assert_eq!(phone.refusal().await, "sharing_stopped");
+
+    host.abort();
+    rig.signal_task.abort();
+}
+
+#[tokio::test]
+async fn a_capture_lost_with_its_bridge_is_not_taken_for_a_stop() {
+    let rig = setup_rig(true).await;
+    let host = run_host(&rig);
+    wait_host_online(&rig).await;
+    let mut phone = Phone::sign_in(&rig, &rig.owner, "dev_active_phone").await;
+    let mut connection = phone.connect().await;
+    connection.handshake().await;
+    wait_for_calls(&rig, "create_virtual_display:", 1).await;
+
+    // The bridge crashed. Its successor captures nothing yet.
+    rig.bridge.capture_lost.store(true, Ordering::SeqCst);
+    rig.bridge.capture_stopped.store(true, Ordering::SeqCst);
+    assert_eq!(connection.ending().await, None);
+    assert!(
+        wait_condition(Duration::from_secs(5), || session_ended(&rig)).await,
+        "the desktop was not put back: {:?}",
+        rig.bridge.calls.lock().unwrap()
+    );
+    phone.prove(true).await;
+
+    connection.pc.close().await.unwrap();
+    host.abort();
+    rig.signal_task.abort();
+}
+
+#[tokio::test]
+async fn an_automatic_reconnect_is_checked_again_at_its_offer() {
+    let rig = setup_rig(true).await;
+    let host = run_host(&rig);
+    wait_host_online(&rig).await;
+    // Nothing is recorded and no one holds the session, so this gets as far as its offer.
+    let mut phone = Phone::sign_in(&rig, &rig.owner, "dev_first_phone").await;
+    phone.prove(true).await;
+    // Another device connects in between. Its handshake is still on the way.
+    let mut other = Phone::sign_in(&rig, &rig.owner, "dev_second_phone").await;
+    let mut second = other.connect().await;
+
+    phone
+        .ws
+        .send(signal(SignalMessage::Offer {
+            host_id: "dev_mac_host".into(),
+            device_id: phone.device_id.into(),
+            sdp: String::new(),
+        }))
+        .await
+        .unwrap();
+    let reply = phone.reply().await;
+    assert!(
+        matches!(&reply, SignalMessage::Error { code, .. } if code == "session_taken_over"),
+        "{reply:?}"
+    );
+    assert!(!second.is_closed_by_host(), "the other device was cut off");
+
+    second.pc.close().await.unwrap();
+    host.abort();
+    rig.signal_task.abort();
+}
+
+#[tokio::test]
+async fn sharing_switched_off_says_so_and_a_reconnect_does_not_bring_it_back() {
+    let rig = setup_rig(true).await;
+    let host = run_host(&rig);
+    wait_host_online(&rig).await;
+    let mut phone = Phone::sign_in(&rig, &rig.owner, "dev_active_phone").await;
+    let mut connection = phone.connect().await;
+    connection.handshake().await;
+    wait_for_calls(&rig, "create_virtual_display:", 1).await;
+    // What the control socket does for SetSharingEnabled.
+    let set_sharing = |enabled| {
+        let d = rig.daemon.lock().unwrap();
+        d.ledger
+            .lock()
+            .unwrap()
+            .set_host_sharing_enabled(enabled)
+            .unwrap();
+        if !enabled {
+            d.session_abort_notify.notify_waiters();
+        }
+        d.account_reload_notify.notify_waiters();
+    };
+
+    set_sharing(false);
+    assert_eq!(connection.ending().await, Some(EndReason::CaptureStopped));
+    wait_for_calls(&rig, "keep_awake:false", 1).await;
+    assert!(
+        wait_condition(Duration::from_secs(5), || session_ended(&rig)).await,
+        "the session went on: {:?}",
+        rig.bridge.calls.lock().unwrap()
+    );
+    set_sharing(true);
+    assert_eq!(phone.refusal().await, "sharing_stopped");
+
+    // Switched off with no one connected, it holds for the device that was there last.
+    phone.prove(false).await;
+    // A proof is not answered. This is, so the host is done with it before sharing changes.
+    let reply = phone.hello(true).await;
+    assert!(
+        matches!(reply, SignalMessage::ConnectChallenge { .. }),
+        "{reply:?}"
+    );
+    let told = calls(&rig, "keep_awake:false");
+    set_sharing(false);
+    wait_for_calls(&rig, "keep_awake:false", told + 1).await;
+    set_sharing(true);
+    assert_eq!(phone.refusal().await, "sharing_stopped");
 
     connection.pc.close().await.unwrap();
     host.abort();

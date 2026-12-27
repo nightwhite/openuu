@@ -771,7 +771,8 @@ fn ended(reason: EndReason) -> &'static str {
 
 fn signal_error(code: &str) -> &'static str {
     match code {
-        "connection_replaced" => TAKEN_OVER,
+        "connection_replaced" | "session_taken_over" => TAKEN_OVER,
+        "sharing_stopped" => CAPTURE_STOPPED,
         "host_offline" => "目标电脑已离线，请检查网络后重试",
         "host_syncing" => "目标电脑正在同步授权，请稍后重试",
         "host_locked" => "请先在远端 Mac 上解锁，再重新连接",
@@ -832,7 +833,7 @@ fn controller_signal(
 /// Whether trouble on the signaling socket ends the attempt. Picture and input of an open session
 /// do not run through the service, so then only a decision about this controller does.
 fn signal_ends_session(reason: &str, opened: bool) -> bool {
-    !opened || reason == TAKEN_OVER || reason == REVOKED
+    !opened || [TAKEN_OVER, CAPTURE_STOPPED, REVOKED].contains(&reason)
 }
 
 /// How long to wait to hear why the peer closed. A host without `session_ended` writes its
@@ -1767,6 +1768,8 @@ mod tests {
             ("host_permissions", "请在远端 Mac 开启屏幕录制和辅助功能"),
             ("unauthorized", AUTH_FAILED),
             ("connection_replaced", TAKEN_OVER),
+            ("session_taken_over", TAKEN_OVER),
+            ("sharing_stopped", CAPTURE_STOPPED),
             ("untrusted-code", "信令服务连接失败，请稍后重试"),
         ] {
             let text = json!({"type":"error", "code":code, "message":"untrusted-diagnostic"});
@@ -1926,7 +1929,12 @@ mod tests {
             assert!(signal_ends_session(reason, false), "{reason}");
             assert!(!signal_ends_session(reason, true), "{reason}");
         }
-        for code in ["connection_replaced", "device_revoked"] {
+        for code in [
+            "connection_replaced",
+            "session_taken_over",
+            "sharing_stopped",
+            "device_revoked",
+        ] {
             assert!(signal_ends_session(signal_error(code), true), "{code}");
         }
     }

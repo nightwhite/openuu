@@ -1,4 +1,4 @@
-import { computed, signal, Text, View } from "nsh";
+import { computed, signal, Text, untracked, View } from "nsh";
 import { Button as Pressable } from "nsh/base";
 import { Monitor } from "lucide";
 import type { PairedHost, PairedHostStatus } from "../../state/bridge";
@@ -23,9 +23,11 @@ export function MacList(props: {
   onOpen: (mac: PairedHost) => void;
 }) {
   const query = signal("");
+  // Over a session the order is read once: that session connecting must not move a row.
+  const opened = props.current === undefined ? undefined : untracked(() => prefs().macs);
   // The Mac used last comes first. Status never moves a row, so nothing jumps away from a finger.
   const shown = computed(() => {
-    const used = prefs().macs;
+    const used = opened ?? prefs().macs;
     const text = query().trim().toLowerCase();
     return props.macs.filter((mac) => mac.hostName.toLowerCase().includes(text))
       .sort((a, b) => (used[b.hostId]?.at ?? 0) - (used[a.hostId]?.at ?? 0));

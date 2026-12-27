@@ -32,6 +32,8 @@ const TRICKLE_INTERVAL: Duration = Duration::from_secs(1);
 /// byte because SCTP sends nothing, on either channel, past data that does not fit its window, and
 /// an empty message would read as the channel closing.
 const PROBE: &[u8] = b"0";
+/// Wheel turns that waited this long are given up: sent late, they would scroll on their own.
+const WHEEL_KEPT: Duration = Duration::from_secs(1);
 
 /// A data channel, or a recorder in tests.
 pub(crate) trait Channel: Send + Sync + 'static {
@@ -84,8 +86,8 @@ impl Backlog {
 struct Waiting {
     /// The move the wheel was turned after.
     aimed: Option<PointerMessage>,
-    /// The wheel turns since, added up.
-    wheel: Option<PointerMessage>,
+    /// The wheel turns since, added up, after when the first of them was made.
+    wheel: Option<(Instant, PointerMessage)>,
     newest: Option<PointerMessage>,
 }
 
@@ -94,24 +96,39 @@ impl Waiting {
         self.wheel.is_none() && self.newest.is_none()
     }
 
+    /// Drops turns that have waited too long, but not where the pointer is.
+    fn give_up_old_turns(&mut self) {
+        if matches!(self.wheel, Some((since, _)) if since.elapsed() >= WHEEL_KEPT) {
+            self.wheel = None;
+            self.newest = self.newest.take().or(self.aimed.take());
+        }
+    }
+
     async fn turn(&mut self, mut dx: f64, mut dy: f64, precise: bool, pointer: &impl Channel) {
+        self.give_up_old_turns();
         let add = |a: f64, b: f64| (a + b).clamp(-MAX_WHEEL_DELTA, MAX_WHEEL_DELTA);
+        let mut first = Instant::now();
         match self.wheel {
-            Some(PointerMessage::Wheel {
-                dx: x,
-                dy: y,
-                precise: unit,
-            }) if unit == precise => (dx, dy) = (add(x, dx), add(y, dy)),
+            Some((
+                since,
+                PointerMessage::Wheel {
+                    dx: x,
+                    dy: y,
+                    precise: unit,
+                },
+            )) if unit == precise => (first, dx, dy) = (since, add(x, dx), add(y, dy)),
             // Pixels and lines do not add up.
             Some(_) => self.send(pointer).await,
             None => {}
         }
         self.aimed = self.newest.take().or(self.aimed.take());
-        self.wheel = Some(PointerMessage::Wheel { dx, dy, precise });
+        self.wheel = Some((first, PointerMessage::Wheel { dx, dy, precise }));
     }
 
     async fn send(&mut self, pointer: &impl Channel) {
-        let waiting = [self.aimed.take(), self.wheel.take(), self.newest.take()];
+        self.give_up_old_turns();
+        let wheel = self.wheel.take().map(|(_, turns)| turns);
+        let waiting = [self.aimed.take(), wheel, self.newest.take()];
         for message in waiting.into_iter().flatten() {
             send(pointer, &message).await;
         }
@@ -480,6 +497,36 @@ mod tests {
             *sent.lock().unwrap(),
             ["pointer wheel 0 10000", "pointer wheel 0 -1"]
         );
+    }
+
+    #[tokio::test]
+    async fn wheel_turns_that_waited_out_a_dead_link_are_not_replayed() {
+        let (input, pointer, sent) = writer();
+        let too_long = WHEEL_KEPT + Duration::from_millis(100);
+        // What went over since the last call, probes aside.
+        let went = |sent: &Arc<Mutex<Vec<String>>>| {
+            let mut sent = sent.lock().unwrap();
+            sent.retain(|line| line != "pointer probe");
+            std::mem::take(&mut *sent)
+        };
+        pointer.buffered.store(1 << 20, Ordering::Relaxed);
+        input.pointer(moved(1));
+        input.pointer(wheel(0.0, 30.0, true));
+        tokio::time::sleep(too_long).await;
+        // The link is back: the pointer goes where it was, and nothing scrolls.
+        pointer.buffered.store(0, Ordering::Relaxed);
+        settle().await;
+        assert_eq!(went(&sent), ["pointer mouse_move 1"]);
+
+        // Nor are old turns added to new ones.
+        pointer.buffered.store(1 << 20, Ordering::Relaxed);
+        input.pointer(wheel(0.0, 30.0, true));
+        tokio::time::sleep(too_long).await;
+        input.pointer(wheel(0.0, 4.0, true));
+        settle().await;
+        pointer.buffered.store(0, Ordering::Relaxed);
+        settle().await;
+        assert_eq!(went(&sent), ["pointer wheel 0 4"]);
     }
 
     #[test]

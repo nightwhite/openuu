@@ -4,6 +4,7 @@ mod rate_control;
 pub mod runtime;
 pub mod webrtc_peer;
 
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -15,8 +16,8 @@ use openuu_core::ledger::{
     LedgerError, LedgerStore, PlacedWindowRecord, RecoveryStep, SavedDisplayModeRecord,
 };
 use openuu_core::protocol::{
-    AppSummary, ControlMessage, DevicePlatform, PairAction, PairWindow, PointerMessage, VideoMode,
-    ViewportSpec, WindowSummary,
+    AppSummary, ControlMessage, DevicePlatform, EndReason, PairAction, PairWindow, PointerMessage,
+    VideoMode, ViewportSpec, WindowSummary,
 };
 use openuu_core::session::{SessionDirective, SessionMachine, SessionState};
 use openuu_core::virtual_display::{DisplayModePlan, compute_mode_plan, width_to_fit_window};
@@ -192,6 +193,10 @@ pub trait SystemBridge: Send + Sync {
         height: u32,
     ) -> Result<(), DaemonError>;
     fn stop_media(&self) -> Result<(), DaemonError>;
+    /// The capture ended with the program doing it, which was replaced: nobody stopped it.
+    fn capture_lost(&self) -> bool {
+        false
+    }
     fn request_keyframe(&self) -> Result<(), DaemonError>;
     /// A new controller starts on auto, and what was learnt about the link to the last one is forgotten.
     fn reset_video(&self) -> Result<(), DaemonError> {
@@ -273,6 +278,10 @@ pub struct HostDaemon {
     window_pair: Option<WindowPair>,
     last_viewport: Option<(DevicePlatform, ViewportSpec)>,
     pub active_controller_id: Option<String>,
+    /// The device that had the session last, also once that session is over.
+    last_controller: Option<String>,
+    /// Devices whose session was ended on purpose, so that they do not bring it back by themselves.
+    ended: HashMap<String, EndReason>,
     peer_generation: u64,
     /// The picture mode the capture was last told in this connection.
     video_mode: VideoMode,
@@ -302,6 +311,8 @@ impl HostDaemon {
             window_pair: None,
             last_viewport: None,
             active_controller_id: None,
+            last_controller: None,
+            ended: HashMap::new(),
             peer_generation: 0,
             video_mode: VideoMode::Auto,
             current_pairing: None,
@@ -495,6 +506,7 @@ impl HostDaemon {
         {
             return Ok(SessionDirective::Wait);
         }
+        self.give_session_to(&device_id);
         self.active_controller_id = Some(device_id);
         // A Mac controller draws its own pointer. One in the picture would trail behind it.
         self.bridge
@@ -558,6 +570,41 @@ impl HostDaemon {
         }
         self.last_viewport = Some((platform, viewport));
         Ok(directive)
+    }
+
+    /// The session goes to `device_id`. Another device that had it before has been replaced.
+    pub(crate) fn give_session_to(&mut self, device_id: &str) {
+        // It holds the session now, whatever ended an earlier one.
+        self.ended.remove(device_id);
+        if let Some(previous) = self.last_controller.replace(device_id.into())
+            && previous != device_id
+        {
+            // A session already ended for another reason keeps it.
+            self.ended.entry(previous).or_insert(EndReason::TakenOver);
+        }
+    }
+
+    /// The person at this Mac stopped what the last controller was using.
+    pub(crate) fn remember_sharing_stopped(&mut self) {
+        if let Some(device_id) = &self.last_controller {
+            self.ended
+                .insert(device_id.clone(), EndReason::CaptureStopped);
+        }
+    }
+
+    /// `device_id` is connecting by hand, which starts it afresh.
+    pub(crate) fn forget_ended_session(&mut self, device_id: &str) {
+        self.ended.remove(device_id);
+    }
+
+    /// Why `device_id` may not reconnect by itself. An open peer holds it before any handshake.
+    pub(crate) fn resume_refusal(&self, device_id: &str, peer_open: bool) -> Option<EndReason> {
+        let held = peer_open || self.active_controller_id.is_some();
+        let another = held && self.last_controller.as_deref() != Some(device_id);
+        self.ended
+            .get(device_id)
+            .copied()
+            .or(another.then_some(EndReason::TakenOver))
     }
 
     pub(crate) fn require_current_controller(
@@ -1052,7 +1099,7 @@ impl HostDaemon {
         self.apply_status(status)
     }
 
-    /// Only a grant or an interactive session can change state on an idle tick.
+    /// Only a grant or an unended session can change on an idle tick: capture runs on in grace.
     fn needs_status(&mut self) -> bool {
         if self
             .current_pairing
@@ -1065,7 +1112,9 @@ impl HostDaemon {
         self.current_pairing.is_some()
             || matches!(
                 self.session.state(),
-                SessionState::Active { .. } | SessionState::Locked { .. }
+                SessionState::Active { .. }
+                    | SessionState::Locked { .. }
+                    | SessionState::GracePeriod { .. }
             )
     }
 

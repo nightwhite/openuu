@@ -33,8 +33,8 @@ const ROUND_TRIPS: usize = 60;
 /// How many decisions back the busiest one counts. Reports lag behind what they tell of, and an
 /// encoder short of bits skips pictures, so that it sends in bursts.
 const RECENT: usize = 3;
-/// A keyframe holds further requests no longer than this, however slow the estimate.
-const KEYFRAME_HOLD_MAX: Duration = Duration::from_secs(5);
+/// A keyframe holds further requests no longer than this. A fast link may still be estimated slow.
+const KEYFRAME_HOLD_MAX: Duration = Duration::from_secs(2);
 
 pub struct RateControl {
     bps: u32,
@@ -43,6 +43,9 @@ pub struct RateControl {
     sent_bytes: u64,
     /// What went out per second before each of the last decisions, newest first.
     recent_bps: [f64; RECENT],
+    /// The same for the busiest picture alone. The pictures of a pair share the target evenly, so
+    /// the room to climb is this times their number.
+    recent_busiest_bps: [f64; RECENT],
     streams: Vec<Stream>,
     found_short: bool,
     rtt: Option<Duration>,
@@ -58,6 +61,8 @@ struct Stream {
     packets: usize,
     /// The worst loss reported since then.
     fraction_lost: u8,
+    /// Picture bytes sent since then.
+    bytes: u64,
     sent_at: Option<Instant>,
 }
 
@@ -68,6 +73,7 @@ impl RateControl {
             decided_at: now,
             sent_bytes: 0,
             recent_bps: [0.0; RECENT],
+            recent_busiest_bps: [0.0; RECENT],
             streams: Vec::new(),
             found_short: false,
             rtt: None,
@@ -87,6 +93,7 @@ impl RateControl {
                 ssrc,
                 packets: 0,
                 fraction_lost: 0,
+                bytes: 0,
                 sent_at: None,
             });
             self.streams.len() - 1
@@ -99,6 +106,7 @@ impl RateControl {
         self.sent_bytes += bytes as u64;
         let stream = self.stream(ssrc);
         stream.packets += packets;
+        stream.bytes += bytes as u64;
         stream.sent_at = Some(now);
         if keyframe {
             let on_the_wire = Duration::from_secs_f64(bytes as f64 * 8.0 / f64::from(self.bps));
@@ -150,8 +158,9 @@ impl RateControl {
         if elapsed < DECIDE_EVERY {
             return None;
         }
-        let (mut worst, mut sharing) = (0, 0.0);
+        let (mut worst, mut sharing, mut busiest) = (0, 0.0, 0);
         for stream in &mut self.streams {
+            busiest = busiest.max(std::mem::take(&mut stream.bytes));
             let lost = std::mem::take(&mut stream.fraction_lost);
             if std::mem::take(&mut stream.packets) >= TELLING_PACKETS {
                 worst = worst.max(lost);
@@ -167,6 +176,9 @@ impl RateControl {
         self.recent_bps.rotate_right(1);
         self.recent_bps[0] = sent_bps;
         let peak = self.recent_bps.into_iter().fold(0.0, f64::max);
+        self.recent_busiest_bps.rotate_right(1);
+        self.recent_busiest_bps[0] = busiest as f64 * 8.0 / elapsed.as_secs_f64();
+        let busiest = self.recent_busiest_bps.into_iter().fold(0.0, f64::max);
 
         let (queue, draining) = self.queue();
         let mut next = f64::from(self.bps);
@@ -186,7 +198,7 @@ impl RateControl {
                 self.found_short = true;
             } else if loss < 0.02 && queue < QUEUE_CLEAR {
                 let step = if self.found_short { 1.08 } else { FIRST_CLIMB };
-                next = next.max((next * step).min(peak * BEYOND_SENT * sharing));
+                next = next.max((next * step).min(busiest * BEYOND_SENT * sharing));
             }
         }
         let next = (next as u32).clamp(FLOOR_BPS, CEILING_BPS);
@@ -335,6 +347,18 @@ mod tests {
             run.now += Duration::from_secs(1);
             run.send(SECOND_STREAM, 8_000);
             run.send(STREAM, run.control.bitrate() / 2);
+            assert_eq!(run.report(STREAM, 0, 50), expected);
+        }
+    }
+
+    #[test]
+    fn two_light_windows_leave_no_more_room_than_their_shares() {
+        let mut run = Run::new();
+        // Each sends 400 kbit/s, so 1.3 times that for both is all that was tried.
+        for expected in [1_000_000, 1_040_000, 1_040_000] {
+            run.now += Duration::from_secs(1);
+            run.send(SECOND_STREAM, 400_000);
+            run.send(STREAM, 400_000);
             assert_eq!(run.report(STREAM, 0, 50), expected);
         }
     }
@@ -514,19 +538,21 @@ mod tests {
     fn a_keyframe_is_on_its_way_for_its_size_and_a_round_trip() {
         let now = Instant::now();
         let mut control = RateControl::new(now);
-        // 100_000 bytes take one second at 800 kbit/s. An ordinary picture holds nothing back.
-        control.sent(now, STREAM, 100_000, 85, false);
+        // 40_000 bytes take 0.4 s at 800 kbit/s. An ordinary picture holds nothing back.
+        control.sent(now, STREAM, 40_000, 34, false);
         assert!(!control.keyframe_on_the_way(now));
-        control.sent(now, STREAM, 100_000, 85, true);
-        assert!(control.keyframe_on_the_way(now + MS * 990));
-        assert!(!control.keyframe_on_the_way(now + MS * 1_010));
-        control.sent(now, STREAM, 100_000, 85, true);
-        assert!(control.keyframe_on_the_way(now + MS * 1_990));
+        control.sent(now, STREAM, 40_000, 34, true);
+        assert!(control.keyframe_on_the_way(now + MS * 390));
+        assert!(!control.keyframe_on_the_way(now + MS * 410));
+        control.sent(now, STREAM, 40_000, 34, true);
+        assert!(control.keyframe_on_the_way(now + MS * 790));
         control.report(now, STREAM, 0, Some(MS * 100));
+        assert!(control.keyframe_on_the_way(now + MS * 890));
+        assert!(!control.keyframe_on_the_way(now + MS * 910));
+        // By the estimate this one takes five seconds. It holds for two, and the round trip.
+        control.sent(now, STREAM, 500_000, 424, true);
         assert!(control.keyframe_on_the_way(now + MS * 2_090));
         assert!(!control.keyframe_on_the_way(now + MS * 2_110));
-        control.sent(now, STREAM, 10_000_000, 8_475, true);
-        assert!(!control.keyframe_on_the_way(now + MS * 5_110));
     }
 
     #[test]

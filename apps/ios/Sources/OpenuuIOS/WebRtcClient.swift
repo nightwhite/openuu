@@ -84,6 +84,7 @@ public final class WebRtcClient: NSObject {
         hostPubkeyB64: String,
         streamId: String,
         viewportJson: String,
+        resume: Bool = false,
         keyStore: DeviceKeyStore,
         service: IOSService? = nil,
         sessionToken: String? = nil,
@@ -117,6 +118,7 @@ public final class WebRtcClient: NSObject {
         if let seq = knownRevocationSeq {
             hello["known_revocation_seq"] = seq
         }
+        if resume { hello["resume"] = true }
 
         iceFetch = Task { @MainActor [weak self] in
             guard let self, self.sessionGen == gen else { return }
@@ -715,7 +717,7 @@ public final class WebRtcClient: NSObject {
         } else if type == "takeover_notice" {
             let stream = activeStreamId
             disconnect()
-            report("ended", reason: "另一台已配对设备接管了会话", stream: stream)
+            report("ended", reason: IOSSessionEnd.takenOver, stream: stream)
         } else if type == "error" {
             switch IOSSignalRefusal.of(code: json["code"] as? String, message: json["message"] as? String,
                                        service: usesService, retried: conflicts) {

@@ -2832,7 +2832,7 @@ mod signaling_outage {
     use futures_util::{SinkExt as _, StreamExt as _};
     use openuu_core::auth::{MasterIdentity, device_auth_transcript};
     use openuu_core::ledger::TrustedDeviceRecord;
-    use openuu_core::protocol::SignalMessage;
+    use openuu_core::protocol::{EndReason, SignalMessage};
     use openuu_core::service::{SERVICE_KEY_HEADER, ServiceSettings, private_host_id};
     use openuu_hostd::HostDaemonConfig;
     use openuu_hostd::bridge_ipc::MediaEvent;
@@ -3257,21 +3257,69 @@ mod signaling_outage {
 
     #[tokio::test]
     async fn sharing_switched_off_during_a_signaling_outage_ends_the_session() {
-        let rig = Rig::connected().await;
+        let mut rig = Rig::connected().await;
         rig.cut_signaling().await;
         rig.assert_controlling().await;
-        ServiceSettings::update(&rig.data_dir, |old| {
-            let mut settings = old.unwrap();
-            settings.sharing = false;
-            Ok(settings)
-        })
-        .unwrap();
-        rig.daemon
-            .lock()
-            .unwrap()
-            .account_reload_notify
-            .notify_waiters();
+        let set_sharing = |rig: &Rig, sharing| {
+            ServiceSettings::update(&rig.data_dir, |old| {
+                let mut settings = old.unwrap();
+                settings.sharing = sharing;
+                Ok(settings)
+            })
+            .unwrap();
+            rig.daemon
+                .lock()
+                .unwrap()
+                .account_reload_notify
+                .notify_waiters();
+        };
+        set_sharing(&rig, false);
         rig.assert_session_ended().await;
+        // The controller hears why, so that it does not come back by itself.
+        assert_eq!(
+            rig.next_message().await,
+            ControlMessage::SessionEnded {
+                reason: EndReason::CaptureStopped
+            }
+        );
+
+        // Should it try all the same once sharing is on again, the host still remembers, across
+        // the reload that started its signaling over.
+        rig.link.restore();
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        set_sharing(&rig, true);
+        eventually("the host is back", || {
+            rig.daemon.lock().unwrap().service_online
+        })
+        .await;
+        let mut request = format!("ws://{}/ws", rig.link.addr)
+            .into_client_request()
+            .unwrap();
+        request
+            .headers_mut()
+            .insert(SERVICE_KEY_HEADER, SERVICE_KEY.parse().unwrap());
+        let (mut ws, _) = tokio_tungstenite::connect_async(request).await.unwrap();
+        let identity = rig.daemon.lock().unwrap().identity.public_key_bytes();
+        let hello = SignalMessage::ConnectHello {
+            host_id: private_host_id(&identity),
+            device_id: "iphone-1".into(),
+            device_cert_json: None,
+            known_revocation_seq: None,
+            resume: true,
+        };
+        ws.send(Message::Text(serde_json::to_string(&hello).unwrap().into()))
+            .await
+            .unwrap();
+        let reply = tokio::time::timeout(Duration::from_secs(5), ws.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let reply: SignalMessage = serde_json::from_str(reply.to_text().unwrap()).unwrap();
+        assert!(
+            matches!(&reply, SignalMessage::Error { code, .. } if code == "sharing_stopped"),
+            "{reply:?}"
+        );
         rig.pc.close().await.unwrap();
     }
 }

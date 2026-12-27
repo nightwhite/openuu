@@ -67,6 +67,26 @@ import Testing
     #expect(button("left", "up"))
 }
 
+@Test func theReleaseOfAKeyThatNeverWentDoesNotGoEither() {
+    var link = IOSSessionLink()
+    // The keyboard field's code is a UInt16, the page's arrives as a number.
+    func key(_ code: Any, _ action: String) -> Bool {
+        !link.drops(["type": "key_event", "key_code": code, "action": action])
+    }
+    // Held since before the network went: its release has to arrive.
+    #expect(key(UInt16(0x7b), "down"))
+    _ = link.changed(lost: true)
+    #expect(key(UInt16(0x7b), "up"))
+    // Typed at a frozen picture: a Return must not arrive as a key-up on its own.
+    #expect(!key(UInt16(0x24), "down"))
+    #expect(!key(UInt16(0x24), "up"))
+    #expect(!key(UInt16(0x33), "down"))
+    _ = link.changed(lost: false)
+    #expect(!key(NSNumber(value: 0x33), "up"))
+    #expect(key(UInt16(0x33), "down"))
+    #expect(key(NSNumber(value: 0x33), "up"))
+}
+
 @Test func aLockedMacIsStillLockedAfterTheNetworkComesBack() {
     var link = IOSSessionLink()
     link.locked = true
@@ -99,7 +119,7 @@ import Testing
     for code in ["host_offline", "host_syncing", "ice_config_failed", "controller_conflict"] {
         #expect(IOSSignalRefusal.passes(code: code), "\(code)")
     }
-    for code in ["unauthorized", "host_locked", "device_revoked", nil] {
+    for code in ["unauthorized", "host_locked", "device_revoked", "session_taken_over", "sharing_stopped", nil] {
         #expect(!IOSSignalRefusal.passes(code: code), "\(code ?? "none")")
     }
     for service in [true, false] {
@@ -118,6 +138,11 @@ import Testing
     #expect(refusal("controller_conflict", retried: 3) == .fail("这台设备上一次的连接还没结束，请稍后再试"))
     for service in [true, false] {
         #expect(refusal("host_offline", service: service) == .fail("目标 Mac 当前未在线或已关闭共享"))
+    }
+    // A reconnect of the app's own that is turned down reads as the end it stands for.
+    for service in [true, false] {
+        #expect(refusal("session_taken_over", service: service) == .fail("另一台已配对设备接管了会话"))
+        #expect(refusal("sharing_stopped", service: service) == .fail("对方停止了屏幕共享"))
     }
     #expect(refusal("host_locked") == .fail("请先在远端 Mac 上解锁，再重新连接"))
     #expect(refusal("host_permissions") == .fail("请在远端 Mac 开启屏幕录制和辅助功能"))

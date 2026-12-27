@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -758,6 +758,37 @@ async fn close_with_reason(
     let _ = pc.close().await;
 }
 
+/// Tells the controller that sharing was switched off, so that it does not bring the session back.
+async fn stop_sharing(
+    daemon: &Mutex<HostDaemon>,
+    active_peer_alive: &mut Option<Arc<AtomicBool>>,
+    active_pc: &mut Option<Arc<RTCPeerConnection>>,
+    active_ctrl_dc: &mut Option<Arc<Mutex<Option<Arc<webrtc::data_channel::RTCDataChannel>>>>>,
+) {
+    daemon.lock().unwrap().remember_sharing_stopped();
+    if let Some(alive) = active_peer_alive.take() {
+        alive.store(false, Ordering::SeqCst);
+    }
+    if let Some(pc) = active_pc.take() {
+        // Awaited: a process that is being ended exits as soon as the session is gone.
+        close_with_reason(pc, active_ctrl_dc.take(), EndReason::CaptureStopped).await;
+    }
+}
+
+/// What a controller that reconnects by itself is told when it may not.
+fn resume_refused(host_id: String, device_id: String, reason: EndReason) -> SignalMessage {
+    let (code, message) = match reason {
+        EndReason::TakenOver => ("session_taken_over", "另一个已配对设备已接管控制权"),
+        EndReason::CaptureStopped => ("sharing_stopped", "对方停止了屏幕共享"),
+    };
+    SignalMessage::Error {
+        code: code.into(),
+        message: message.into(),
+        host_id: Some(host_id),
+        device_id: Some(device_id),
+    }
+}
+
 /// Clear acknowledged state on every exit, including connection errors and cancellation.
 struct ServicePresence(Arc<Mutex<HostDaemon>>);
 
@@ -925,6 +956,8 @@ pub async fn run_signaling_loop(
     let mut pending_nonces: HashMap<String, ([u8; 32], i64)> = HashMap::new();
     let mut pending_account_keys: HashMap<String, DeviceSubkeyVerifyingKey> = HashMap::new();
     let mut authenticated_devices: HashMap<String, i64> = HashMap::new();
+    // Devices whose latest hello said they are reconnecting by themselves.
+    let mut resuming: HashSet<String> = HashSet::new();
     let mut last_tick_at = Instant::now();
     let mut prev_frames = 0u64;
     let mut prev_bytes = 0u64;
@@ -953,7 +986,8 @@ pub async fn run_signaling_loop(
             redialing = true;
         }
         tokio::select! {
-            _ = ping.tick(), if socket.is_some() => {
+            // Also while the socket is down: the renewal is what replaces a bridge that ended.
+            _ = ping.tick() => {
                 send_signal(&mut socket, Message::Ping(Vec::new().into())).await;
                 let _ = bridge.renew_keep_awake();
             }
@@ -991,6 +1025,17 @@ pub async fn run_signaling_loop(
                     let ledger = d.ledger.lock().unwrap();
                     ledger.get_host_account_binding().ok().flatten()
                 };
+                // Unbinding the account ends its sharing as well.
+                let sharing_off = match &account_ctx {
+                    Some(_) => !latest.as_ref().is_some_and(|b| b.sharing_enabled),
+                    None => matches!(
+                        ServiceSettings::load(&config.data_dir),
+                        Ok(Some(profile)) if !profile.sharing
+                    ),
+                };
+                if sharing_off {
+                    stop_sharing(&daemon, &mut active_peer_alive, &mut active_pc, &mut active_ctrl_dc).await;
+                }
                 let needs_reconnect = match (&account_ctx, &latest) {
                     (None, Some(_)) | (Some(_), None) => true,
                     (Some(ctx), Some(b)) => {
@@ -1112,7 +1157,7 @@ pub async fn run_signaling_loop(
                 }
             }
             Ok(()) = abort_rx.changed() => {
-                let (revoked_devs, must_abort_active) = {
+                let (revoked_devs, must_abort_active, sharing_off) = {
                     let d = daemon.lock().unwrap();
                     let ledger = d.ledger.lock().unwrap();
                     if account_ctx.is_some() {
@@ -1130,7 +1175,7 @@ pub async fn run_signaling_loop(
                             !sharing_ok
                                 || ledger.is_account_device_revoked(dev).unwrap_or(true)
                         });
-                        (revs, active_bad)
+                        (revs, active_bad, !sharing_ok)
                     } else {
                         let revs: Vec<String> = authenticated_devices
                             .keys()
@@ -1140,13 +1185,16 @@ pub async fn run_signaling_loop(
                         let active_is_revoked = active_device
                             .as_deref()
                             .is_some_and(|dev| ledger.is_device_revoked(&trusted_id(dev)).ok().flatten().unwrap_or(true));
-                        (revs, active_is_revoked)
+                        (revs, active_is_revoked, false)
                     }
                 };
                 for dev in revoked_devs {
                     authenticated_devices.remove(&dev);
                     pending_nonces.remove(&dev);
                     pending_account_keys.remove(&dev);
+                }
+                if sharing_off {
+                    stop_sharing(&daemon, &mut active_peer_alive, &mut active_pc, &mut active_ctrl_dc).await;
                 }
                 if must_abort_active {
                     teardown_active_session(
@@ -1182,12 +1230,16 @@ pub async fn run_signaling_loop(
                 // Respect a system stop even when the data channel is healthy.
                 // Require a fresh connection instead of silently restarting capture.
                 if matches!(lock_state, Err(DaemonError::CaptureStopped)) {
-                    if let Some(alive) = active_peer_alive.take() {
-                        alive.store(false, Ordering::SeqCst);
-                    }
-                    if let Some(pc) = active_pc.take() {
-                        let reason = EndReason::CaptureStopped;
-                        tokio::spawn(close_with_reason(pc, active_ctrl_dc.take(), reason));
+                    // Nobody stopped a replaced bridge: with no reason, the controller comes back.
+                    if !bridge.capture_lost() {
+                        daemon.lock().unwrap().remember_sharing_stopped();
+                        if let Some(alive) = active_peer_alive.take() {
+                            alive.store(false, Ordering::SeqCst);
+                        }
+                        if let Some(pc) = active_pc.take() {
+                            let reason = EndReason::CaptureStopped;
+                            tokio::spawn(close_with_reason(pc, active_ctrl_dc.take(), reason));
+                        }
                     }
                     teardown_active_session(
                         &daemon,
@@ -1532,16 +1584,21 @@ pub async fn run_signaling_loop(
                         device_id,
                         device_cert_json,
                         known_revocation_seq,
-                        ..
+                        resume,
                     } => {
                         if host_id != effective_host_id { continue; }
                         if device_id.starts_with("private:") { continue; }
+                        if resume {
+                            resuming.insert(device_id.clone());
+                        } else {
+                            resuming.remove(&device_id);
+                        }
                         if service.is_some() {
                             // A new control socket must prove its own challenge before sending an offer.
                             authenticated_devices.remove(&device_id);
                             pending_nonces.remove(&device_id);
                         }
-                        let msg = if let Some(ref mut ctx) = account_ctx {
+                        let mut msg = if let Some(ref mut ctx) = account_ctx {
                             if !ctx.snapshot_synced {
                                 SignalMessage::Error {
                                     code: "host_syncing".into(),
@@ -1801,6 +1858,18 @@ pub async fn run_signaling_loop(
                                 },
                             }
                         };
+                        // Only a controller that could connect learns what became of its session.
+                        if let SignalMessage::ConnectChallenge { host_id, device_id, .. } = &msg {
+                            let mut d = daemon.lock().unwrap();
+                            let peer_open = active_peer_alive
+                                .as_ref()
+                                .is_some_and(|alive| alive.load(Ordering::SeqCst));
+                            if !resume {
+                                d.forget_ended_session(device_id);
+                            } else if let Some(reason) = d.resume_refusal(device_id, peer_open) {
+                                msg = resume_refused(host_id.clone(), device_id.clone(), reason);
+                            }
+                        }
                         let _ = out_tx.send(serde_json::to_string(&msg)?).await;
                     }
                     SignalMessage::ConnectResponse { host_id, device_id, nonce_b64, device_sig_b64 } => {
@@ -2052,25 +2121,36 @@ pub async fn run_signaling_loop(
                             let mut d = daemon.lock().unwrap();
                             let is_auth = authenticated_devices.get(&device_id)
                                 .is_some_and(|&exp| now_unix_secs() <= exp);
+                            let peer_open = active_peer_alive
+                                .as_ref()
+                                .is_some_and(|alive| alive.load(Ordering::SeqCst));
                             if !is_auth || controller_is_blocked(&d, &device_id, &trust_prefix, account_ctx.is_some()) {
-                                None
+                                Err(SignalMessage::Error {
+                                    code: "unauthorized".into(),
+                                    message: "device authorization changed during connection".into(),
+                                    host_id: Some(host_id.clone()),
+                                    device_id: Some(device_id.clone()),
+                                })
+                            } else if resuming.contains(&device_id)
+                                && let Some(reason) = d.resume_refusal(&device_id, peer_open)
+                            {
+                                Err(resume_refused(host_id.clone(), device_id.clone(), reason))
                             } else {
                                 if let Some(alive) = active_peer_alive.take() {
                                     alive.store(false, Ordering::SeqCst);
                                 }
-                                Some(d.begin_peer()?)
+                                let generation = d.begin_peer()?;
+                                d.give_session_to(&device_id);
+                                Ok(generation)
                             }
                         };
-                        let Some(peer_generation) = peer_generation else {
-                            authenticated_devices.remove(&device_id);
-                            let err = SignalMessage::Error {
-                                code: "unauthorized".into(),
-                                message: "device authorization changed during connection".into(),
-                                host_id: Some(host_id),
-                                device_id: Some(device_id),
-                            };
-                            let _ = out_tx.send(serde_json::to_string(&err)?).await;
-                            continue;
+                        let peer_generation = match peer_generation {
+                            Ok(generation) => generation,
+                            Err(err) => {
+                                authenticated_devices.remove(&device_id);
+                                let _ = out_tx.send(serde_json::to_string(&err)?).await;
+                                continue;
+                            }
                         };
                         if let Some(prev) = active_pc.take() {
                             if let Some(prev_dev) = active_device.take()
@@ -4511,9 +4591,16 @@ mod tests {
             bridge.renewals.load(Ordering::SeqCst) >= 3
         })
         .await;
+        // The service goes away. A renewal is still what replaces a bridge that ended meanwhile.
+        answering.abort();
+        drop(listener);
+        let renewed = bridge.renewals.load(Ordering::SeqCst);
+        eventually("an outage does not stop the renewals", || {
+            bridge.renewals.load(Ordering::SeqCst) >= renewed + 5
+        })
+        .await;
         serving.abort();
         let _ = serving.await;
-        answering.abort();
         assert_eq!(*bridge.keep_awake.lock().unwrap(), [true]);
 
         // With sharing off the loop only waits to be told of a change.

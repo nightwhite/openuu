@@ -256,6 +256,8 @@ export interface SessionConnectionConfig {
   streamId: string;
   deviceCertJson?: string;
   knownRevocationSeq?: number;
+  /** The app is reconnecting on its own, without the user asking. */
+  resume?: boolean;
 }
 
 export interface SessionBridge {
@@ -528,6 +530,7 @@ export const openuuBridge = {
               viewportJson: currentViewport,
               deviceCertJson: config?.deviceCertJson,
               knownRevocationSeq: config?.knownRevocationSeq,
+              resume: config?.resume,
             })
             .catch(() => {
               if (!config) return; // Viewport update, not an initial connection.
@@ -638,6 +641,7 @@ export const openuuBridge = {
               device_id: config.deviceId,
               device_cert_json: config.deviceCertJson ?? null,
               known_revocation_seq: config.knownRevocationSeq ?? null,
+              resume: config.resume ?? false,
             }),
           );
         }

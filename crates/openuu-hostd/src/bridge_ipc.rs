@@ -82,6 +82,8 @@ pub struct SubprocessSystemBridge {
     next_id: AtomicU64,
     /// What the bridge was last told, to say again to one that replaces it.
     keep_awake: AtomicBool,
+    /// The bridge was replaced, and its successor has not captured the desktop yet.
+    capture_lost: AtomicBool,
     pub media_tx: broadcast::Sender<MediaEvent>,
 }
 
@@ -100,6 +102,7 @@ impl SubprocessSystemBridge {
             checking: Mutex::new(()),
             next_id: AtomicU64::new(1),
             keep_awake: AtomicBool::new(false),
+            capture_lost: AtomicBool::new(false),
             media_tx,
         })
     }
@@ -188,6 +191,7 @@ impl SubprocessSystemBridge {
             &self.pending,
             &self.media_tx,
         )?;
+        self.capture_lost.store(true, Ordering::Relaxed);
         if self.keep_awake.load(Ordering::Relaxed) {
             // A bridge that does not take this has ended, and the next write finds that out.
             let id = self.next_id.fetch_add(1, Ordering::Relaxed);
@@ -288,14 +292,7 @@ fn window_action_request(pid: i32, window_id: u32, action: &InjectedAction) -> V
         InjectedAction::Wheel { dx, dy, precise } => json!({
             "type": "wheel", "dx": dx, "dy": dy, "precise": precise,
         }),
-        // The Windows bridge takes no text with a key. It types the text, and drops the release of
-        // a key it never pressed.
-        InjectedAction::UnicodeText(text)
-        | InjectedAction::Key {
-            down: true,
-            text: Some(text),
-            ..
-        } => json!({"type": "text", "text": text}),
+        // The Windows bridge takes no text with a key. Composed text arrives on its own.
         InjectedAction::Key {
             key_code,
             modifiers,
@@ -304,6 +301,7 @@ fn window_action_request(pid: i32, window_id: u32, action: &InjectedAction) -> V
         } => json!({
             "type": "key", "keyCode": key_code, "modifiers": modifiers, "down": down,
         }),
+        InjectedAction::UnicodeText(text) => json!({"type": "text", "text": text}),
     };
     json!({"op": "inject_window_action", "pid": pid, "windowID": window_id, "action": action})
 }
@@ -642,6 +640,7 @@ impl SystemBridge for SubprocessSystemBridge {
             "encodeWidth": width,
             "encodeHeight": height,
         }))?;
+        self.capture_lost.store(false, Ordering::Relaxed);
         Ok(())
     }
 
@@ -657,12 +656,17 @@ impl SystemBridge for SubprocessSystemBridge {
             "encodeWidth": width,
             "encodeHeight": height,
         }))?;
+        self.capture_lost.store(false, Ordering::Relaxed);
         Ok(())
     }
 
     fn stop_media(&self) -> Result<(), DaemonError> {
         self.call(json!({"op": "stop_media"}))?;
         Ok(())
+    }
+
+    fn capture_lost(&self) -> bool {
+        self.capture_lost.load(Ordering::Relaxed)
     }
 
     fn request_keyframe(&self) -> Result<(), DaemonError> {
@@ -950,6 +954,34 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn a_replaced_bridge_has_lost_the_capture_until_it_captures_again() {
+        let fixture = FakeBridgeFixture::start(|_| {
+            "#!/bin/sh\nwhile IFS= read -r line; do\n  id=$(printf '%s' \"$line\" | sed -n 's/.*\"id\":\\([0-9]*\\).*/\\1/p')\n  printf '{\"id\":%s,\"ok\":true,\"data\":true,\"error\":null}\\n' \"$id\"\ndone\n"
+                .into()
+        });
+        let bridge = fixture.bridge.as_ref().unwrap();
+        let end_bridge = || {
+            let mut process = bridge.process.lock().unwrap();
+            process.child.kill().unwrap();
+            process.child.wait().unwrap();
+        };
+        bridge.start_media(0, 2, 2).unwrap();
+        assert!(!bridge.capture_lost());
+
+        end_bridge();
+        bridge.set_bitrate(750_000).unwrap();
+        assert!(bridge.capture_lost());
+        bridge.reconfigure_media(0, 2, 2).unwrap();
+        assert!(!bridge.capture_lost());
+
+        // The write that finds it gone may be the one that starts the capture.
+        end_bridge();
+        bridge.start_media(0, 2, 2).unwrap();
+        assert!(!bridge.capture_lost());
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn a_desktop_click_reaches_the_bridge_with_its_count() {
         let fixture = FakeBridgeFixture::start(|dir| {
             format!(
@@ -1079,6 +1111,7 @@ mod tests {
             window_action_request(91, 42, &key)["action"],
             json!({"type": "key", "keyCode": 55, "modifiers": 1 << 20, "down": false})
         );
+        // A typing key is pressed like any other, so that it can be held and released.
         let typed = InjectedAction::Key {
             key_code: 16,
             modifiers: 0,
@@ -1087,7 +1120,12 @@ mod tests {
         };
         assert_eq!(
             window_action_request(91, 42, &typed)["action"],
-            json!({"type": "text", "text": "z"})
+            json!({"type": "key", "keyCode": 16, "modifiers": 0, "down": true})
+        );
+        let composed = InjectedAction::UnicodeText("中".into());
+        assert_eq!(
+            window_action_request(91, 42, &composed)["action"],
+            json!({"type": "text", "text": "中"})
         );
     }
 }

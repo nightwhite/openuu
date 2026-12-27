@@ -1205,6 +1205,83 @@ async fn private_service_code_connects_only_the_selected_mac_and_survives_restar
     std::fs::remove_dir_all(base).unwrap();
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_refused_automatic_reconnect_says_why_and_is_not_tried_again() {
+    use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
+    use axum::routing::{any, get};
+
+    let dir = std::env::temp_dir().join(format!("ou-resume-{}", rand::random::<u64>()));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("ws://{}/ws", listener.local_addr().unwrap());
+    let (heard_tx, mut heard) = tokio::sync::mpsc::unbounded_channel();
+    // The host ID in the hello names the code to refuse it with.
+    let refuse = move |mut socket: WebSocket| async move {
+        let Some(Ok(Message::Text(text))) = socket.recv().await else {
+            return;
+        };
+        let hello: serde_json::Value = serde_json::from_str(&text).unwrap();
+        let refusal = serde_json::json!({"type":"error", "code":hello["host_id"], "message":"",
+            "host_id":hello["host_id"], "device_id":hello["device_id"]});
+        heard_tx.send(hello).unwrap();
+        let _ = socket.send(Message::Text(refusal.to_string().into())).await;
+        while socket.recv().await.is_some() {}
+    };
+    let app = axum::Router::new()
+        .route(
+            "/v1/ice-config",
+            get(|| async { axum::Json(serde_json::json!({"stun":[],"turn":[]})) }),
+        )
+        .route(
+            "/ws",
+            any(|upgrade: WebSocketUpgrade| async move { upgrade.on_upgrade(refuse) }),
+        );
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+    for (code, reason) in [
+        ("session_taken_over", "另一个已配对设备已接管控制权"),
+        ("sharing_stopped", "对方停止了屏幕共享"),
+    ] {
+        let mut session = OpenuuSession::new(code.into());
+        session
+            .configure(
+                serde_json::json!({
+                    "signal_url": url,
+                    "host_pubkey_b64": STANDARD.encode([1; 32]),
+                    "device_id": "mac-ctrl-1",
+                    "data_dir": dir.to_string_lossy(),
+                    "resume": true,
+                })
+                .to_string(),
+            )
+            .unwrap();
+        session.connect(
+            serde_json::json!({"width":1280,"height":720,"scale":1.0,"orientation":"landscape","virtual_display":false})
+                .to_string(),
+        );
+        let failed = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            loop {
+                let raw = session.recv_event().await.expect("event stream closed");
+                let event: serde_json::Value = serde_json::from_str(&raw).unwrap();
+                let Some(data) = event["data"].as_str() else {
+                    continue;
+                };
+                let state: serde_json::Value = serde_json::from_str(data).unwrap();
+                if state["phase"] == "failed" {
+                    break state;
+                }
+            }
+        })
+        .await
+        .expect("the refusal never ended the session");
+        assert_eq!(heard.try_recv().unwrap()["resume"], true);
+        assert_eq!(failed["reason"], reason);
+        assert_eq!(failed["network"], false);
+        session.disconnect();
+    }
+    server.abort();
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 async fn wait_for_app_event(session: &OpenuuSession, message_type: &str) -> serde_json::Value {
     tokio::time::timeout(std::time::Duration::from_secs(8), async {
         loop {

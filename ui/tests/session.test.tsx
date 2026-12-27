@@ -982,3 +982,152 @@ test("a Mac paired just now is offered along with the others, and one Mac alone 
   await switchTo(app, mac.hostName);
   expect(order).toEqual(["disconnect", `attach ${mac.hostId}`]);
 });
+
+const dropped = { reason: "连接已断开，请检查网络后重试", network: true };
+
+/** A session on a computer, its phases reported as the Mac client reports them. */
+async function connectMac() {
+  const sessions: any[] = [];
+  const sent: any[] = [];
+  const app = await open("../App.tsx", {
+    platform: "macos", width: 860, height: 620, clock: {},
+    modules: { "openuu/native": {
+      "RemoteApplication.currentTarget": null,
+      "OpenuuAuth.serviceSettings": JSON.stringify(settings),
+      "OpenuuAuth.pairedHostStatus": "online",
+    } },
+    host: {
+      params: { platform: "mac_os" },
+      handlers: {
+        "openuu.account.loadLocalState": { signedIn: false, state: null },
+        "openuu.attachSession": (data: unknown) => { sessions.push(data); return { ok: true }; },
+        "openuu.sendControl": (data: unknown) => { sent.push(data); return { ok: true }; },
+        "openuu.disconnectSession": { ok: true },
+      },
+    },
+  });
+  await app.waitFor(mac.hostName);
+  await app.press(mac.hostName);
+  await app.waitFor(leave);
+  const phase = (phase: string, more: Record<string, unknown> = {}) => app.host.send("sessionStatus", { phase, path: "direct", ...more });
+  return { app, sessions, sent, phase };
+}
+
+test("only a try the app makes by itself says that it resumes", async () => {
+  const { app, sessions, phase } = await connect("ios");
+  await phase("failed", dropped);
+  await app.wait(1_100);
+  await phase("failed", { reason: "另一台已配对设备接管了会话" });
+  await app.press("重新连接");
+  expect(sessions.map((session) => session.resume)).toEqual([false, true, false]);
+});
+
+test("a computer that slept past the window does not take the Mac back by itself", async () => {
+  // A short nap is within it.
+  const napped = await connectMac();
+  await napped.phase("connected");
+  await napped.app.clock!.fastForward(60_000);
+  await napped.phase("failed", dropped);
+  await napped.app.wait(1_100);
+  expect(napped.sessions.length).toBe(2);
+
+  // Asleep while the next try waits.
+  const waiting = await connectMac();
+  await waiting.phase("connected");
+  await waiting.phase("failed", dropped);
+  await waiting.app.clock!.fastForward(3_600_000);
+  await waiting.app.wait(60_000);
+  expect(waiting.sessions.length).toBe(1);
+  expect(waiting.app.shows("role:button[重新连接]")).toBe(true);
+
+  // Asleep while connected: what is heard on waking opens no window.
+  const asleep = await connectMac();
+  await asleep.phase("connected");
+  await asleep.app.clock!.fastForward(3_600_000);
+  // The client may still report what was so before it slept.
+  await asleep.phase("connected");
+  await asleep.phase("failed", dropped);
+  await asleep.app.wait(60_000);
+  expect(asleep.sessions.length).toBe(1);
+  expect(asleep.app.shows("role:button[重新连接]")).toBe(true);
+});
+
+test("time a phone spends away does not count, also with a try on its way", async () => {
+  const { app, sessions, phase } = await connect("ios");
+  await phase("failed", dropped);
+  await app.wait(1_100);
+  expect(sessions.length).toBe(2);
+  // Away longer than the window, and the try is heard to fail once the app is back.
+  await app.setLifecycle("background");
+  await app.clock!.fastForward(180_000);
+  await app.setLifecycle("active");
+  await phase("failed", dropped);
+  await app.wait(2_100);
+  expect(sessions.length).toBe(3);
+  // Or before the app is in front again.
+  await app.setLifecycle("background");
+  await app.clock!.fastForward(180_000);
+  await phase("failed", dropped);
+  await app.setLifecycle("active");
+  await app.wait(4_100);
+  expect(sessions.length).toBe(4);
+});
+
+test("a computer comes back to the window it was showing once its picture is there", async () => {
+  const { app, sessions, sent, phase } = await connectMac();
+  const terminal = { ...editor, window_id: 8, app_name: "终端" };
+  const switches = () => sent.filter((m) => m.type === "switch_window");
+  await phase("connected");
+  await app.host.send("windows", [editor, terminal]);
+  await app.press("role:button[窗口]");
+  await app.press("label:终端");
+  await app.host.send("windows", [{ ...terminal, is_on_virtual_display: true }, editor]);
+  await phase("failed", dropped);
+  await app.wait(1_100);
+  // The first try fails as well.
+  await phase("failed", dropped);
+  await app.wait(2_100);
+  expect(sessions.length).toBe(3);
+  sent.length = 0;
+  // The list may come before the picture, and the Mac client drops a switch sent then.
+  await app.host.send("windows", [editor, terminal]);
+  expect(switches()).toEqual([]);
+  await phase("connected");
+  expect(switches()).toEqual([{ type: "switch_window", window_id: 8, font_delta: 0 }]);
+});
+
+test("a Face ID prompt during a try does not start the reconnect window over", async () => {
+  const { app, phase } = await connect("ios");
+  await phase("failed", dropped);
+  let tries = 0;
+  while (!app.shows("role:button[重新连接]") && tries < 30) {
+    tries += 1;
+    await app.wait(8_100);
+    // The prompt of the try has the app inactive for a moment.
+    await app.setLifecycle("inactive");
+    await app.setLifecycle("active");
+    await phase("failed", dropped);
+  }
+  expect(tries).toBeLessThan(30);
+});
+
+test("the Macs listed over a session stay in their places when that session connects", async () => {
+  const office = { ...mac, hostId: "mac-office", hostName: "办公室 Mac", hostPubkeyB64: "OFFICE_KEY", fingerprint: "11-22-33" };
+  const prefs = { macs: { [studio.hostId]: { at: 2 }, [office.hostId]: { at: 1 } } };
+  const { app, phase } = await connect("ios", { ready: false, macs: [mac, studio, office], prefs });
+  const top = (name: string) => app.layout(`role:button[${name}]`)!.y;
+  const order = () => [mac, studio, office].map((m) => m.hostName).sort((a, b) => top(a) - top(b));
+  await app.press("role:button[换一台 Mac]");
+  await app.waitFor(studio.hostName);
+  await app.clock!.runFor(600);
+  expect(order()).toEqual([studio.hostName, office.hostName, mac.hostName]);
+  await phase("connected");
+  expect(order()).toEqual([studio.hostName, office.hostName, mac.hostName]);
+  // Opened again, the one in use comes first.
+  await app.press("role:button[关闭]");
+  await app.clock!.runFor(600);
+  await app.press("role:button[换一台 Mac]");
+  await app.waitFor(studio.hostName);
+  await app.clock!.runFor(600);
+  expect(order()).toEqual([mac.hostName, studio.hostName, office.hostName]);
+});
