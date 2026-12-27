@@ -425,8 +425,9 @@ let decoder = JSONDecoder()
             )
         }
     case "inject_wheel":
+        let scale = media.scrollScale
         await MainActor.run {
-            injector.scroll(dx: req.dx ?? 0, dy: req.dy ?? 0, precise: req.precise ?? true)
+            injector.scroll(dx: (req.dx ?? 0) * scale, dy: (req.dy ?? 0) * scale, precise: req.precise ?? true)
         }
     case "inject_key":
         await MainActor.run {

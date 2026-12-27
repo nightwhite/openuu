@@ -28,6 +28,6 @@ export function serviceError(cause: unknown, fallback: string): string {
   if (/404|授权码无效|已过期/.test(message)) return "授权码不对或已过期，请在那台 Mac 上重新显示一个";
   if (message.includes("已绑定旧账户")) return "这台 Mac 还绑着旧版账户，请先从旧账户里关闭共享";
   // Said by the app itself when this copy of it cannot share, word for word.
-  const otherCopy = /OpenUU 需要安装到「应用程序」才能共享这台 Mac|请打开 OpenUU 来共享这台 Mac/.exec(message);
+  const otherCopy = /OpenUU 需要安装到「应用程序」才能共享这台 Mac|请打开 OpenUU 来共享这台 Mac|这是 Intel 版 OpenUU，这台 Mac 请用苹果芯片版/.exec(message);
   return otherCopy ? otherCopy[0] : fallback;
 }

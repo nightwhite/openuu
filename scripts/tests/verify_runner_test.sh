@@ -296,29 +296,20 @@ import re
 import sys
 
 root = pathlib.Path(sys.argv[1])
-hardware = set()
+suite = "HardwareEncoderTests"
+suite_found = False
 for path in sorted((root / "bridges/macos-host/Tests").rglob("*.swift")):
     tests = path.read_text()
-    # Test bodies end at the next top-level declaration, so a helper or a
-    # following test cannot accidentally mark this test as hardware-dependent.
-    boundary = re.compile(r"(?m)^(?=@Test\b|@Suite\b|(?:private |internal |public )?func )")
-    starts = list(re.finditer(r"(?m)^@Test[^\n]*\bfunc\s+(\w+)\(", tests))
-    for match in starts:
-        next_boundary = boundary.search(tests, match.end())
-        end = next_boundary.start() if next_boundary else len(tests)
-        body = tests[match.end():end]
-        constructs_encoder = re.search(r"\b(?:VideoToolboxH264Encoder|makeHardwareEncoder)\s*\(", body)
-        starts_media_bridge = "MediaBridge(" in body and re.search(r"\b\w+\.start\s*\(", body)
-        if constructs_encoder or starts_media_bridge:
-            hardware.add(match.group(1))
+    if path.stem == suite:
+        suite_found = f"struct {suite}" in tests
+        assert not re.search(r"(?m)^@Test", tests), f"every test in {path.name} must be inside the {suite} suite"
+        continue
+    assert not re.search(r"\bVideoToolboxH264Encoder\s*\(", tests), f"move the encoder test in {path.name} to {suite}"
+    assert not ("MediaBridge(" in tests and re.search(r"\b\w+\.start\s*\(", tests)), f"{path.name} starts capture"
+assert suite_found, f"ci-macos skips {suite}, so that suite must exist"
 
 script = (root / "scripts/verify-e2e.sh").read_text()
-skip = re.search(r"--skip '([^']+)'", script)
-assert skip, "ci-macos must skip the real-hardware tests that can block in CoreMediaIO"
-assert hardware, "expected at least one real-hardware encoder test"
-assert set(skip.group(1).split("|")) == hardware, (
-    f"ci-macos skip list is stale: skipped={skip.group(1)!r}, hardware={sorted(hardware)!r}"
-)
+assert re.search(rf"--skip {suite}$", script, re.M), "ci-macos must skip the real-hardware tests that can block in CoreMediaIO"
 step = re.search(r"(?ms)^step_swift_macos_unit\(\) \{.*?^\}", script).group()
 branches = re.search(r'if \[\[ "\$PROFILE" == "ci-macos" \]\]; then\n(.*?)\n  else\n(.*?)\n  fi', step, re.S)
 assert branches, "swift-macos-unit must branch on the ci-macos profile"

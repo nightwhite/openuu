@@ -2,7 +2,22 @@
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)"
-OUT_DIR="${OPENUU_MACOS_OUT:-$ROOT_DIR/build/macos}"
+ARCH="${OPENUU_MACOS_ARCH:-arm64}"
+case "$ARCH" in
+  arm64)
+    OUT_DIR="$ROOT_DIR/build/macos"
+    HOSTD_TARGET=aarch64-apple-darwin
+    ;;
+  x86_64)
+    OUT_DIR="$ROOT_DIR/build/macos-x86_64"
+    HOSTD_TARGET=x86_64-apple-darwin
+    ;;
+  *)
+    echo "OPENUU_MACOS_ARCH must be arm64 or x86_64, not '$ARCH'" >&2
+    exit 1
+    ;;
+esac
+OUT_DIR="${OPENUU_MACOS_OUT:-$OUT_DIR}"
 NSH_BIN="${NSH_BIN:-$ROOT_DIR/reference/nsh/target/debug/nsh}"
 SIGN_TOOL="$ROOT_DIR/apps/macos/scripts/sign-macos.py"
 PROFILE="${OPENUU_CARGO_PROFILE:-debug}"
@@ -20,26 +35,26 @@ if [[ ! -x "$NSH_BIN" ]]; then
   cargo build --manifest-path "$ROOT_DIR/reference/nsh/Cargo.toml" --locked -p nsh-cli
 fi
 
-echo "[1/4] Building Rust host daemon (openuu-hostd) [$PROFILE]..."
+echo "[1/4] Building Rust host daemon (openuu-hostd) [$PROFILE, $ARCH]..."
 if [[ "$PROFILE" == "release" ]]; then
-  cargo build --manifest-path "$ROOT_DIR/Cargo.toml" --locked -p openuu-hostd --release
-  HOSTD_BIN="$ROOT_DIR/target/release/openuu-hostd"
+  cargo build --manifest-path "$ROOT_DIR/Cargo.toml" --locked -p openuu-hostd --target "$HOSTD_TARGET" --release
+  HOSTD_BIN="$ROOT_DIR/target/$HOSTD_TARGET/release/openuu-hostd"
 else
-  cargo build --manifest-path "$ROOT_DIR/Cargo.toml" --locked -p openuu-hostd
-  HOSTD_BIN="$ROOT_DIR/target/debug/openuu-hostd"
+  cargo build --manifest-path "$ROOT_DIR/Cargo.toml" --locked -p openuu-hostd --target "$HOSTD_TARGET"
+  HOSTD_BIN="$ROOT_DIR/target/$HOSTD_TARGET/debug/openuu-hostd"
 fi
 
 echo "[2/4] Building macOS Swift bridge binaries (openuu-bridge-host, openuu-helper)..."
-swift build --package-path "$ROOT_DIR/bridges/macos-host" -c "$PROFILE" --product openuu-bridge-host -j "${OPENUU_SWIFT_JOBS:-8}"
-swift build --package-path "$ROOT_DIR/bridges/macos-host" -c "$PROFILE" --product openuu-helper
-SWIFT_BIN_DIR="$(swift build --package-path "$ROOT_DIR/bridges/macos-host" -c "$PROFILE" --show-bin-path)"
+swift build --package-path "$ROOT_DIR/bridges/macos-host" -c "$PROFILE" --arch "$ARCH" --product openuu-bridge-host -j "${OPENUU_SWIFT_JOBS:-8}"
+swift build --package-path "$ROOT_DIR/bridges/macos-host" -c "$PROFILE" --arch "$ARCH" --product openuu-helper
+SWIFT_BIN_DIR="$(swift build --package-path "$ROOT_DIR/bridges/macos-host" -c "$PROFILE" --arch "$ARCH" --show-bin-path)"
 
 echo "[3/4] Packaging NSH macOS app shell (dev.openuu.app)..."
 mkdir -p "$OUT_DIR"
 rm -rf "$OUT_DIR/openuu.app"
 (
   cd "$ROOT_DIR/ui"
-  "$NSH_BIN" package . --target macos --arch arm64 --out "$OUT_DIR" --name openuu --id dev.openuu.app
+  "$NSH_BIN" package . --target macos --arch "$ARCH" --out "$OUT_DIR" --name openuu --id dev.openuu.app
 )
 
 APP_DIR="$OUT_DIR/openuu.app"
@@ -82,6 +97,10 @@ PLIST
 for bin in openuu openuu-hostd openuu-bridge-host openuu-helper; do
   if [[ ! -x "$APP_DIR/Contents/MacOS/$bin" ]]; then
     echo "Expected executable $APP_DIR/Contents/MacOS/$bin to exist before signing" >&2
+    exit 1
+  fi
+  if ! lipo "$APP_DIR/Contents/MacOS/$bin" -verify_arch "$ARCH"; then
+    echo "Expected $bin to be built for $ARCH (OPENUU_MACOS_ARCH), got $(lipo -archs "$APP_DIR/Contents/MacOS/$bin")" >&2
     exit 1
   fi
 done

@@ -1,0 +1,282 @@
+import CoreMedia
+import CoreVideo
+import Foundation
+import os
+import Testing
+@testable import OpenuuSystem
+
+private func blankPicture(width: Int, height: Int) throws -> CVPixelBuffer {
+    var buffer: CVPixelBuffer?
+    CVPixelBufferCreate(
+        nil, width, height, kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
+        [kCVPixelBufferIOSurfacePropertiesKey: [:]] as CFDictionary, &buffer
+    )
+    return try #require(buffer)
+}
+
+/// A picture that the encoder skips goes out a little later.
+private func soon(_ done: () -> Bool) -> Bool {
+    let deadline = Date.now + 1
+    while !done(), Date.now < deadline { usleep(5_000) }
+    return done()
+}
+
+/// One at a time: the first encoder makes macOS load its camera support, which never finishes while
+/// other tests waiting for an encoder occupy every test thread.
+@Suite(.serialized) struct HardwareEncoderTests {
+    @Test func encoderEmitsValidAnnexBWithSPSOnFirstFrame() throws {
+        final class Box: @unchecked Sendable { var frames: [Data] = [] }
+        let box = Box()
+        let encoder = try VideoToolboxH264Encoder(
+            width: 320,
+            height: 240,
+            fps: 60,
+            bitrateBps: 2_000_000,
+            onFrame: { data, _ in box.frames.append(data) },
+            onError: { err in Issue.record("encoder error: \(err)") }
+        )
+
+        var buffer: CVPixelBuffer?
+        CVPixelBufferCreate(
+            nil, 320, 240, kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
+            [kCVPixelBufferIOSurfacePropertiesKey: [:]] as CFDictionary, &buffer
+        )
+        let buf = try #require(buffer)
+        for i in 0..<6 {
+            encoder.encode(pixelBuffer: buf, pts: CMTime(value: CMTimeValue(i + 1) * 16_666, timescale: 1_000_000), forceKeyframe: i == 0)
+            usleep(20_000)
+        }
+        try encoder.flush()
+
+        #expect(box.frames.count >= 1)
+        let first = [UInt8](box.frames[0])
+        #expect(first.count > 30)
+        #expect(Array(first[0..<4]) == [0, 0, 0, 1])
+        #expect(first[4] & 0x1F == 7) // SPS first on keyframe
+    }
+
+    @Test(arguments: [[5120, 2880], [6144, 3840], [2160, 4320]])
+    func largeScreensKeepShowingChanges(screen: [Int]) throws {
+        let media = MediaBridge(onVideoFrame: { _, _ in }, onAudioPcm: { _, _ in }, onError: { _ in })
+        let config = media.makeStreamConfig(width: screen[0], height: screen[1], fps: 60)
+        let sent = DispatchSemaphore(value: 0)
+        let encoder = try VideoToolboxH264Encoder(
+            width: Int32(config.width), height: Int32(config.height), bitrateBps: 8_000_000,
+            onFrame: { _, _ in sent.signal() },
+            onError: { Issue.record("encoder error: \($0)") }
+        )
+        let picture = try blankPicture(width: config.width, height: config.height)
+        for change in 1...3 {
+            encoder.encode(pixelBuffer: picture, pts: CMTime(value: CMTimeValue(change), timescale: 1), forceKeyframe: false)
+            #expect(sent.wait(timeout: .now()) == .timedOut, "capture waited for the encoder")
+            #expect(sent.wait(timeout: .now() + 1) == .success, "change \(change) never went out")
+        }
+    }
+
+    /// Every 1 ms, the encoder is still busy with the first picture. Every 20 ms, it skips some.
+    @Test(arguments: [1_000, 20_000])
+    func theNewestPictureGoesOutLast(everyUs: UInt32) throws {
+        let sent = OSAllocatedUnfairLock(initialState: [Int64]())
+        let encoder = try VideoToolboxH264Encoder(
+            width: 3840, height: 2160, bitrateBps: 8_000_000,
+            onFrame: { _, ptsUs in sent.withLock { $0.append(ptsUs / 1_000_000) } },
+            onError: { Issue.record("encoder error: \($0)") }
+        )
+        let picture = try blankPicture(width: 3840, height: 2160)
+        for second in 1...8 {
+            encoder.encode(pixelBuffer: picture, pts: CMTime(value: CMTimeValue(second), timescale: 1), forceKeyframe: false)
+            usleep(everyUs)
+        }
+        #expect(soon { sent.withLock { $0.last } == 8 }, "\(sent.withLock { $0 })")
+        usleep(100_000)
+        let order = sent.withLock { $0 }
+        #expect(order == order.sorted())
+    }
+
+    @Test func aSkippedPictureStillAnswersAKeyframeRequest() throws {
+        let sent = OSAllocatedUnfairLock(initialState: [Bool]())
+        let encoder = try VideoToolboxH264Encoder(
+            width: 3840, height: 2160, bitrateBps: 8_000_000,
+            onFrame: { data, _ in sent.withLock { $0.append(data[4] & 0x1F == 7) } },
+            onError: { Issue.record("encoder error: \($0)") }
+        )
+        let picture = try blankPicture(width: 3840, height: 2160)
+        for request in 1...3 {
+            encoder.encode(pixelBuffer: picture, pts: CMTime(value: CMTimeValue(request), timescale: 1), forceKeyframe: true)
+            #expect(soon { sent.withLock { $0 } == Array(repeating: true, count: request) }, "\(sent.withLock { $0 })")
+        }
+        #expect(!encoder.hasPendingKeyframeRequest)
+    }
+
+    @Test func encoderUsesLowLatencyRateControlWhenAvailable() throws {
+        let encoder = try VideoToolboxH264Encoder(
+            width: 320, height: 240, fps: 60, bitrateBps: 1_000_000,
+            onFrame: { _, _ in },
+            onError: { _ in }
+        )
+        // On Apple Silicon with the hardware H.264 encoder LLRC is expected
+        // (macOS 11.3+). False would mean the standard-RC fallback engaged.
+        #expect(encoder.usesLowLatencyRateControl == true)
+        try encoder.flush()
+    }
+
+    @Test func keyframeRequestSurvivesBusyDrop() throws {
+        final class Box: @unchecked Sendable { var keyframeFlags: [Bool] = [] }
+        let box = Box()
+        let encoder = try VideoToolboxH264Encoder(
+            width: 320, height: 240, fps: 60, bitrateBps: 1_000_000,
+            onFrame: { data, _ in
+                // Keyframe outputs carry SPS as the first NAL after the start code.
+                let bytes = [UInt8](data)
+                let isKeyframe = bytes.count > 5 && bytes[4] & 0x1F == 7
+                box.keyframeFlags.append(isKeyframe)
+            },
+            onError: { _ in }
+        )
+        var buffer: CVPixelBuffer?
+        CVPixelBufferCreate(
+            nil, 320, 240, kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
+            [kCVPixelBufferIOSurfacePropertiesKey: [:]] as CFDictionary, &buffer
+        )
+        let buf = try #require(buffer)
+
+        // Drain the initial keyframe with a first frame.
+        encoder.encode(pixelBuffer: buf, pts: CMTime(value: 1, timescale: 1_000_000), forceKeyframe: false)
+        try encoder.flush()
+
+        // Request a keyframe and blast submissions; busy-drops are likely. Either
+        // way the first frame actually encoded after the request must be the
+        // keyframe, and there must be exactly one.
+        encoder.requestKeyframe()
+        let beforeCount = box.keyframeFlags.count
+        for i in 0..<10 {
+            encoder.encode(pixelBuffer: buf, pts: CMTime(value: CMTimeValue(100 + i), timescale: 1_000_000), forceKeyframe: false)
+        }
+        try encoder.flush()
+        let after = Array(box.keyframeFlags.dropFirst(beforeCount))
+        #expect(after.count >= 1)
+        #expect(after[0] == true)
+        #expect(after.dropFirst().allSatisfy { $0 == false })
+    }
+
+    @Test func requestKeyframeImmediatelyRefeedsRetainedFrameWhenStatic() throws {
+        final class Box: @unchecked Sendable {
+            let lock = OSAllocatedUnfairLock<[(isKeyframe: Bool, ptsUs: Int64)]>(initialState: [])
+            let sem = DispatchSemaphore(value: 0)
+        }
+        let box = Box()
+        let media = MediaBridge(
+            onVideoFrame: { _, _ in },
+            onAudioPcm: { _, _ in },
+            onError: { err in Issue.record("media error: \(err)") }
+        )
+
+        let encoder = try VideoToolboxH264Encoder(
+            width: 320,
+            height: 240,
+            fps: 60,
+            bitrateBps: 1_000_000,
+            metrics: media.metrics,
+            onFrame: { data, ptsUs in
+                let bytes = [UInt8](data)
+                let isKeyframe = bytes.count > 5 && bytes[4] & 0x1F == 7
+                box.lock.withLock { $0.append((isKeyframe, ptsUs)) }
+                box.sem.signal()
+            },
+            onError: { err in Issue.record("encoder error: \(err)") }
+        )
+        var buffer: CVPixelBuffer?
+        CVPixelBufferCreate(
+            nil, 320, 240, kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
+            [kCVPixelBufferIOSurfacePropertiesKey: [:]] as CFDictionary, &buffer
+        )
+        let buf = try #require(buffer)
+
+        // Drain initial keyframe and one P-frame so the pipeline is in steady state.
+        let initialPtsUs: Int64 = 100_000
+        encoder.encode(pixelBuffer: buf, pts: CMTime(value: initialPtsUs, timescale: 1_000_000), forceKeyframe: false)
+        try encoder.flush()
+        _ = box.sem.wait(timeout: .now() + .seconds(2))
+
+        let secondPtsUs: Int64 = 116_666
+        encoder.encode(pixelBuffer: buf, pts: CMTime(value: secondPtsUs, timescale: 1_000_000), forceKeyframe: false)
+        try encoder.flush()
+        _ = box.sem.wait(timeout: .now() + .seconds(2))
+
+        let beforeCount = box.lock.withLock { $0.count }
+        #expect(beforeCount == 2)
+
+        // Seed lastPtsUs above current host uptime so the refeed must take the
+        // monotonic `lastSubmittedPtsUs + 1` branch rather than raw uptime, and
+        // seed lastEncodeAgeNs past the live-stream threshold so recovery fires
+        // immediately without waiting for any periodic timer (start() is not called).
+        let futurePtsUs = Int64(DispatchTime.now().uptimeNanoseconds / 1_000) + 10_000_000
+        media.seedForKeyframeRefeedTest(
+            encoder: encoder,
+            lastFrame: buf,
+            lastPtsUs: futurePtsUs,
+            lastEncodeAgeNs: 1_000_000_000
+        )
+        media.requestKeyframe()
+
+        let waitResult = box.sem.wait(timeout: .now() + .seconds(2))
+        #expect(waitResult == .success)
+
+        let frames = box.lock.withLock { $0 }
+        let recovered = try #require(frames.dropFirst(beforeCount).first)
+        #expect(recovered.isKeyframe == true)
+        #expect(recovered.ptsUs == futurePtsUs + 1)
+        // PLI keyframe refeeds must not inflate static-screen idleRefeeds telemetry.
+        #expect(media.metrics.snapshot().idleRefeeds == 0)
+    }
+
+    @Test func aReplacedEncoderTakesNoMorePictures() throws {
+        let frames = OSAllocatedUnfairLock(initialState: 0)
+        let encoder = try VideoToolboxH264Encoder(
+            width: 320, height: 240, onFrame: { _, _ in frames.withLock { $0 += 1 } }, onError: { _ in }
+        )
+        let picture = try blankPicture(width: 320, height: 240)
+        encoder.encode(pixelBuffer: picture, pts: .zero, forceKeyframe: true)
+        try encoder.flush()
+        encoder.retire()
+        encoder.encode(pixelBuffer: picture, pts: CMTime(value: 1, timescale: 30), forceKeyframe: true)
+        try encoder.flush()
+        #expect(frames.withLock { $0 } == 1)
+
+        // Retired while a picture is inside it: that one does not go out either.
+        let late = OSAllocatedUnfairLock(initialState: 0)
+        let large = try VideoToolboxH264Encoder(
+            width: 2560, height: 1440, onFrame: { _, _ in late.withLock { $0 += 1 } }, onError: { _ in }
+        )
+        large.encode(pixelBuffer: try blankPicture(width: 2560, height: 1440), pts: .zero, forceKeyframe: true)
+        let deadline = ContinuousClock.now + .seconds(1)
+        while large.framesInFlight == 0, ContinuousClock.now < deadline { usleep(100) }
+        large.retire()
+        try large.flush()
+        #expect(large.metrics.snapshot().encodedFrames == 1)
+        #expect(late.withLock { $0 } == 0)
+    }
+
+    /// An iPad turning or another window replaces the encoder while a picture is still in it.
+    @Test func replacingAnEncoderWithAPictureInItLeavesNothingStuck() throws {
+        nonisolated(unsafe) let pictures = try [blankPicture(width: 1668, height: 2388), blankPicture(width: 2388, height: 1668)]
+        let made = OSAllocatedUnfairLock(initialState: 0), done = DispatchSemaphore(value: 0)
+        // A stuck encoder never goes away, and after about 16 of them no new one can be made.
+        Thread.detachNewThread {
+            for turn in 0..<40 {
+                let picture = pictures[turn % 2]
+                let encoder = try? VideoToolboxH264Encoder(
+                    width: Int32(CVPixelBufferGetWidth(picture)), height: Int32(CVPixelBufferGetHeight(picture)),
+                    onFrame: { _, _ in }, onError: { _ in }
+                )
+                guard let encoder else { break }
+                encoder.encode(pixelBuffer: picture, pts: .zero, forceKeyframe: true)
+                made.withLock { $0 += 1 }
+                usleep(5_000)
+            }
+            done.signal()
+        }
+        #expect(done.wait(timeout: .now() + 30) == .success, "stuck after \(made.withLock { $0 }) encoders")
+        #expect(made.withLock { $0 } == 40)
+    }
+}

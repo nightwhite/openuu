@@ -59,6 +59,14 @@ import Testing
     #expect(PointerMath.clampedWheelDelta(3.6) == 4)
 }
 
+@Test func aSlowWheelNotchStillScrolls() {
+    #expect(PointerMath.wheelLines(0.1) == 1)
+    #expect(PointerMath.wheelLines(-0.1) == -1)
+    #expect(PointerMath.wheelLines(0) == 0)
+    #expect(PointerMath.wheelLines(2.4) == 2)
+    #expect(PointerMath.wheelLines(Double.nan) == 0)
+}
+
 @MainActor
 @Test func permissionRequestRebuildsTheEntryOnlyWithoutAccess() {
     for granted in [true, false, nil] {

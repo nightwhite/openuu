@@ -80,12 +80,13 @@ public final class InputInjector {
 
     public func scroll(dx: Double, dy: Double, precise: Bool) {
         let units: CGScrollEventUnit = precise ? .pixel : .line
+        let whole = precise ? PointerMath.clampedWheelDelta : PointerMath.wheelLines
         let ev = CGEvent(
             scrollWheelEvent2Source: nil,
             units: units,
             wheelCount: 2,
-            wheel1: PointerMath.clampedWheelDelta(dy),
-            wheel2: PointerMath.clampedWheelDelta(dx),
+            wheel1: whole(dy),
+            wheel2: whole(dx),
             wheel3: 0
         )
         ev?.post(tap: .cghidEventTap)

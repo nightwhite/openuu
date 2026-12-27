@@ -6,6 +6,89 @@ import Testing
 @MainActor private final class TestViewerWindow: NSWindow {
     var keyForTest = true
     override var isKeyWindow: Bool { keyForTest }
+    // A key nothing handles would sound the alert.
+    override func keyDown(with event: NSEvent) {}
+}
+
+@MainActor
+@Test func commandShortcutsGoToTheOtherMacAndNothingStaysHeld() throws {
+    _ = NSApplication.shared
+    let window = TestViewerWindow(contentRect: NSRect(x: 0, y: 0, width: 640, height: 400),
+                                  styleMask: [.titled], backing: .buffered, defer: false)
+    window.isReleasedWhenClosed = false
+    defer { window.close() }
+    let view = NativeH264DisplayView(frame: NSRect(x: 0, y: 0, width: 640, height: 400))
+    window.contentView?.addSubview(view)
+    var keys: [String] = []
+    view.onInput = { if case .key(let code, _, let down) = $0 { keys.append("\(code) \(down ? "down" : "up")") } }
+    view.enableInputCapture()
+    #expect(window.firstResponder === view)
+    let shortcuts = ShortcutInterceptor()
+    shortcuts.forwarding = true
+    func key(_ type: NSEvent.EventType, _ code: UInt16, command: Bool) throws -> NSEvent {
+        try #require(NSEvent.keyEvent(with: type, location: .zero, modifierFlags: command ? .command : [],
+                                      timestamp: 1, windowNumber: window.windowNumber, context: nil,
+                                      characters: "", charactersIgnoringModifiers: "", isARepeat: false, keyCode: code))
+    }
+    // ⌘S goes over, past this app's menu, and is released although ⌘ was let go first.
+    #expect(shortcuts.handle(try key(.keyDown, 1, command: true)) == nil)
+    view.keyUp(with: try key(.keyUp, 1, command: false))
+    // Space pressed alone and lifted with ⌘ held: AppKit keeps such a release from the view.
+    view.keyDown(with: try key(.keyDown, 49, command: false))
+    #expect(shortcuts.handle(try key(.keyUp, 49, command: true)) == nil)
+    // Held when another window takes over.
+    _ = shortcuts.handle(try key(.keyDown, 8, command: true))
+    NotificationCenter.default.post(name: NSWindow.didResignKeyNotification, object: window)
+    // Held when the forwarding is turned off: the release still goes over, nothing new does.
+    _ = shortcuts.handle(try key(.keyDown, 13, command: true))
+    shortcuts.forwarding = false
+    let stays = try key(.keyDown, 1, command: true)
+    #expect(shortcuts.handle(stays) === stays)
+    view.keyDown(with: stays)
+    _ = shortcuts.handle(try key(.keyUp, 13, command: true))
+    #expect(keys == ["1 down", "1 up", "49 down", "49 up", "8 down", "8 up", "13 down", "13 up"])
+}
+
+@MainActor
+@Test func thePictureTakesTheKeyboardBackFromASearchField() async throws {
+    _ = NSApplication.shared
+    let window = TestViewerWindow(contentRect: NSRect(x: 0, y: 0, width: 640, height: 400),
+                                  styleMask: [.titled], backing: .buffered, defer: false)
+    window.isReleasedWhenClosed = false
+    let handle = try #require(openuu_mac_video_view_create())
+    let address = try #require(openuu_mac_video_view_get_nsview(handle))
+    let view = Unmanaged<NativeH264DisplayView>.fromOpaque(address).takeUnretainedValue()
+    defer {
+        view.disableInputCapture()
+        window.close()
+        openuu_mac_video_view_destroy(handle)
+    }
+    func settle() async {
+        await withCheckedContinuation { continuation in DispatchQueue.main.async { continuation.resume() } }
+    }
+    window.contentView?.addSubview(view)
+    openuu_mac_video_view_set_input_handler(handle, { _, _, _, _, _, _, _, _, _, _, _ in },
+                                            { _, _, _ in }, nil)
+    await settle()
+    // The window list's search field, as typed into.
+    let search = NSTextField(frame: NSRect(x: 0, y: 0, width: 200, height: 24))
+    window.contentView?.addSubview(search)
+    window.makeFirstResponder(search)
+    #expect(window.firstResponder is NSTextView)
+    openuu_mac_video_view_take_keyboard(handle)
+    await settle()
+    #expect(window.firstResponder === view)
+    search.removeFromSuperview()
+    #expect(window.firstResponder === view)
+
+    // A view that takes no input leaves the keyboard where it is.
+    openuu_mac_video_view_set_input_handler(handle, nil, nil, nil)
+    await settle()
+    window.contentView?.addSubview(search)
+    window.makeFirstResponder(search)
+    openuu_mac_video_view_take_keyboard(handle)
+    await settle()
+    #expect(window.firstResponder is NSTextView)
 }
 
 @MainActor

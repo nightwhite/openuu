@@ -163,6 +163,10 @@ impl NativeComponent for OpenuuVideoView {
     }
 
     fn set_prop(&mut self, name: &str, value: Option<&JsonValue>) {
+        // True again means whatever had the keyboard over the picture is gone.
+        if name == "keyboard" && value.and_then(JsonValue::as_bool) == Some(true) {
+            unsafe { mac_ffi::openuu_mac_video_view_take_keyboard(self.native_handle) };
+        }
         if name == "streamId" {
             let next_id = value
                 .and_then(JsonValue::as_str)

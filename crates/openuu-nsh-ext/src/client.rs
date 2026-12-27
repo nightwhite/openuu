@@ -1,5 +1,5 @@
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -7,7 +7,9 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use futures_util::{FutureExt as _, SinkExt as _, StreamExt as _, future::Shared};
 use openuu_core::auth::{MasterIdentity, PinnedHost, device_auth_transcript};
-use openuu_core::protocol::{ControlMessage, PointerMessage, SignalMessage, ViewportSpec};
+use openuu_core::protocol::{
+    ControlMessage, KeyAction, MouseButtonKind, PointerMessage, SignalMessage, ViewportSpec,
+};
 use openuu_core::service::ServiceSettings;
 use rand::RngCore as _;
 use serde::{Deserialize, Serialize};
@@ -343,17 +345,39 @@ pub enum OutboundPacket {
     Pointer(PointerMessage),
 }
 
+// What the session lets through to the other computer.
+const NOTHING: u8 = 0;
+/// No picture yet or not any more: only what lifts a key or a button, so that nothing stays held.
+const RELEASES: u8 = 1;
+const EVERYTHING: u8 = 2;
+
+fn passes(gate: u8, packet: &OutboundPacket) -> bool {
+    let release = matches!(
+        packet,
+        OutboundPacket::Control(
+            ControlMessage::KeyEvent {
+                action: KeyAction::Up,
+                ..
+            } | ControlMessage::MouseButton {
+                action: KeyAction::Up,
+                ..
+            }
+        )
+    );
+    gate == EVERYTHING || gate == RELEASES && release
+}
+
 // Gate all producers before enqueueing. A click made during authentication
 // must never arrive on the desktop when the control channel opens later.
 #[derive(Clone)]
 pub struct ControllerSender {
     tx: mpsc::UnboundedSender<OutboundPacket>,
-    ready: Arc<AtomicBool>,
+    gate: Arc<AtomicU8>,
 }
 
 impl ControllerSender {
     pub fn send(&self, packet: OutboundPacket) -> Result<(), &'static str> {
-        if !self.ready.load(Ordering::Relaxed) {
+        if !passes(self.gate.load(Ordering::Relaxed), &packet) {
             return Err("session is not ready for input");
         }
         self.tx
@@ -379,13 +403,13 @@ pub fn spawn_controller_session(
     let (tx, outbound_rx) = mpsc::unbounded_channel();
     let outbound_tx = ControllerSender {
         tx,
-        ready: Arc::default(),
+        gate: Arc::default(),
     };
-    let ready = Arc::clone(&outbound_tx.ready);
+    let gate = Arc::clone(&outbound_tx.gate);
     let stop_clone = Arc::clone(&stop_notify);
 
     runtime().spawn(async move {
-        let mut session = ControllerSession::new(&stop_clone, event_tx, state_slot, ready);
+        let mut session = ControllerSession::new(&stop_clone, event_tx, state_slot, gate);
         if let Err(reason) = run_controller_task(
             &host_id,
             &stream_id,
@@ -424,7 +448,9 @@ struct ControllerSession<'a> {
     stop: Shared<Notified<'a>>,
     event_tx: mpsc::UnboundedSender<String>,
     state_slot: Arc<Mutex<String>>,
-    input_ready: Arc<AtomicBool>,
+    gate: Arc<AtomicU8>,
+    /// Mouse buttons that went over and were not lifted yet.
+    held_buttons: Vec<MouseButtonKind>,
     opened: bool,
     locked: bool,
     waiting_video_since: Option<Instant>,
@@ -439,13 +465,14 @@ impl<'a> ControllerSession<'a> {
         stop: &'a Notify,
         event_tx: mpsc::UnboundedSender<String>,
         state_slot: Arc<Mutex<String>>,
-        input_ready: Arc<AtomicBool>,
+        gate: Arc<AtomicU8>,
     ) -> Self {
         Self {
             stop: stop.notified().shared(),
             event_tx,
             state_slot,
-            input_ready,
+            gate,
+            held_buttons: Vec::new(),
             opened: false,
             locked: false,
             waiting_video_since: None,
@@ -472,8 +499,13 @@ impl<'a> ControllerSession<'a> {
     }
 
     fn state(&self, phase: &str, reason: Option<&'static str>) {
-        self.input_ready
-            .store(self.opened && phase == "connected", Ordering::Relaxed);
+        // A locked Mac lets go of everything itself and takes nothing.
+        let gate = match phase {
+            "connected" if self.opened => EVERYTHING,
+            "waiting_video" if self.opened => RELEASES,
+            _ => NOTHING,
+        };
+        self.gate.store(gate, Ordering::Relaxed);
         let mut payload = json!({
             "phase": phase,
             "path": if self.relayed { "relay" } else { "direct" },
@@ -485,6 +517,27 @@ impl<'a> ControllerSession<'a> {
             payload["reason"] = reason.into();
         }
         self.emit("state", payload.to_string());
+    }
+
+    /// The last look before `packet` goes over: a lock or a decoder reset may have arrived while
+    /// it was queued. Without a picture, only a button that did go over is lifted there, as a lone
+    /// mouse-up would move that computer's pointer.
+    fn lets_out(&mut self, packet: &OutboundPacket) -> bool {
+        let gate = self.gate.load(Ordering::Relaxed);
+        if !passes(gate, packet) {
+            return false;
+        }
+        if let OutboundPacket::Control(ControlMessage::MouseButton { button, action, .. }) = packet
+        {
+            let held = self.held_buttons.contains(button);
+            self.held_buttons.retain(|other| other != button);
+            if *action == KeyAction::Down {
+                self.held_buttons.push(*button);
+            } else if gate == RELEASES {
+                return held;
+            }
+        }
+        true
     }
 
     fn report(&self) {
@@ -543,6 +596,9 @@ impl<'a> ControllerSession<'a> {
             }
             ControlMessage::SessionLocked { locked } => {
                 self.locked = locked;
+                if locked {
+                    self.held_buttons.clear();
+                }
                 self.emit("locked", locked);
                 self.report();
             }
@@ -1261,7 +1317,9 @@ async fn run_peer_attempt(
         let sid = stream_video.clone();
         let pc = pc_for_tracks.clone();
         let tx = tx.clone();
-        Box::pin(async move {
+        // WebRTC announces the next track only after this callback finishes, so reading here would
+        // let sound and picture block each other.
+        tokio::spawn(async move {
             if track.kind() == RTPCodecType::Video {
                 run_video_pipeline(track, sid, pc, &tx).await;
                 let _ = tx.send(PeerEvent::Closed);
@@ -1274,7 +1332,8 @@ async fn run_peer_attempt(
                     }
                 }
             }
-        })
+        });
+        Box::pin(async {})
     }));
 
     let tx = peer_tx.clone();
@@ -1354,8 +1413,7 @@ async fn run_peer_attempt(
                 PeerEvent::Control(_) => {}
             },
             Some(pkt) = outbound_rx.recv(), if session.opened => {
-                // A lock or decoder reset may have arrived while this was queued.
-                if session.locked || session.waiting_video_since.is_some() { continue; }
+                if !session.lets_out(&pkt) { continue; }
                 match pkt {
                     OutboundPacket::Control(c) => {
                         if let Ok(bytes) = serde_json::to_vec(&c) {
@@ -1572,10 +1630,10 @@ mod tests {
         let (tx, mut rx) = mpsc::unbounded_channel();
         let sender = ControllerSender {
             tx,
-            ready: Arc::default(),
+            gate: Arc::default(),
         };
         let mut session =
-            ControllerSession::new(&stop, events, Arc::default(), sender.ready.clone());
+            ControllerSession::new(&stop, events, Arc::default(), sender.gate.clone());
         let pointer = || OutboundPacket::Pointer(PointerMessage::MouseMove { x: 0.5, y: 0.5 });
         let text = || {
             OutboundPacket::Control(ControlMessage::TextCommit {
@@ -1608,6 +1666,65 @@ mod tests {
             matches!(rx.try_recv(), Ok(OutboundPacket::Control(ControlMessage::TextCommit { text })) if text == "你好")
         );
         assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn controller_lifts_keys_and_buttons_while_it_waits_for_the_picture() {
+        let stop = Notify::new();
+        let (events, _events_rx) = mpsc::unbounded_channel();
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let sender = ControllerSender {
+            tx,
+            gate: Arc::default(),
+        };
+        let mut session =
+            ControllerSession::new(&stop, events, Arc::default(), sender.gate.clone());
+        let key = |action| {
+            OutboundPacket::Control(ControlMessage::KeyEvent {
+                key_code: 0,
+                modifiers: 0,
+                action,
+            })
+        };
+        let button = |action| {
+            OutboundPacket::Control(ControlMessage::MouseButton {
+                x: 0.5,
+                y: 0.5,
+                button: MouseButtonKind::Left,
+                action,
+            })
+        };
+        let now = Instant::now();
+        session.opened = true;
+        session.video_ready(true, now);
+        assert!(session.lets_out(&button(KeyAction::Down)));
+
+        // The decoder starts over while the button and a key are still down.
+        session.video_ready(false, now);
+        assert!(sender.send(key(KeyAction::Down)).is_err());
+        assert!(sender.send(button(KeyAction::Down)).is_err());
+        for release in [key(KeyAction::Up), button(KeyAction::Up)] {
+            assert!(session.lets_out(&release));
+            sender.send(release).unwrap();
+        }
+        // Nothing is held over there any more, so another mouse-up would only move its pointer.
+        assert!(!session.lets_out(&button(KeyAction::Up)));
+
+        // A press that was still queued when the picture went away never got there.
+        session.video_ready(true, now);
+        sender.send(button(KeyAction::Down)).unwrap();
+        session.video_ready(false, now);
+        assert!(!session.lets_out(&button(KeyAction::Down)));
+        assert!(!session.lets_out(&button(KeyAction::Up)));
+
+        // A locked Mac lets go of everything itself and takes nothing.
+        session.video_ready(true, now);
+        assert!(session.lets_out(&button(KeyAction::Down)));
+        session.control(ControlMessage::SessionLocked { locked: true });
+        assert!(sender.send(key(KeyAction::Up)).is_err());
+        session.control(ControlMessage::SessionLocked { locked: false });
+        session.video_ready(false, now);
+        assert!(!session.lets_out(&button(KeyAction::Up)));
     }
 
     #[test]

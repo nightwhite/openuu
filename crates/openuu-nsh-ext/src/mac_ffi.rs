@@ -2,9 +2,6 @@
 
 use std::ffi::{CStr, CString, c_char, c_void};
 
-pub type ShortcutForwardFn =
-    extern "C" fn(key_code: u16, modifiers: u64, down: bool, user_data: *mut c_void);
-
 /// Callback for one pointer/button/wheel/key event captured by a native video
 /// view. The event kind selects which of the scalar fields carry meaning:
 /// 1 = move, 2 = button, 3 = wheel, 4 = key.
@@ -36,6 +33,7 @@ unsafe extern "C" {
         pts_us: i64,
     );
     pub fn openuu_mac_video_view_reset(ptr: *mut c_void);
+    pub fn openuu_mac_video_view_take_keyboard(ptr: *mut c_void);
     pub fn openuu_mac_video_view_state(ptr: *mut c_void) -> u32;
     pub fn openuu_mac_video_view_destroy(ptr: *mut c_void);
     pub fn openuu_mac_video_view_set_input_handler(
@@ -66,11 +64,7 @@ unsafe extern "C" {
         err_buf: *mut c_char,
         err_cap: usize,
     ) -> bool;
-    pub fn openuu_mac_shortcut_configure(
-        enabled: bool,
-        callback: Option<ShortcutForwardFn>,
-        user_data: *mut c_void,
-    );
+    pub fn openuu_mac_shortcut_configure(enabled: bool);
 
     pub fn openuu_mac_passkey_capability(
         rp_id: *const c_char,
