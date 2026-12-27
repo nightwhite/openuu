@@ -177,15 +177,17 @@ public final class WebRtcClient: NSObject {
                     Task { @MainActor [weak self] in
                         guard let self, self.sessionGen == gen, self.socketTask === socket,
                               self.peerConnection == nil, self.probeTimer != nil else { return }
-                        self.failConnection("远端 Mac 未响应，请确认对方在线并已开启共享")
+                        self.failConnection("远端 Mac 未响应，请确认对方在线并已开启共享", network: true)
                     }
                 }
             } catch {
                 guard self.sessionGen == gen else { return }
                 if service == nil {
-                    self.failConnection("获取连接节点失败：\(error.localizedDescription)")
+                    self.failConnection("获取连接节点失败：\(error.localizedDescription)", network: true)
                 } else {
-                    self.failConnection((error as? IOSServiceError)?.rawValue ?? "获取连接节点失败，请确认 Mac 在线")
+                    let refused = error as? IOSServiceError
+                    self.failConnection(refused?.rawValue ?? "获取连接节点失败，请确认 Mac 在线",
+                                        network: refused == nil || refused == .offline || refused == .unavailable)
                 }
             }
         }
@@ -525,7 +527,7 @@ public final class WebRtcClient: NSObject {
     private func escalateToRelayIfNeeded() {
         guard var controller = iceController else { return }
         guard controller.current.policy == .all else {
-            failConnection("中继连接失败，请检查网络后重试")
+            failConnection("中继连接失败，请检查网络后重试", network: true)
             return
         }
         do {
@@ -538,7 +540,7 @@ public final class WebRtcClient: NSObject {
             guard peerConnection != nil else { return }
             report("switching_relay", relayed: true)
         } catch {
-            failConnection("当前网络无法直连，服务器未配置中继")
+            failConnection("当前网络无法直连，服务器未配置中继", network: true)
         }
     }
 
@@ -603,19 +605,21 @@ public final class WebRtcClient: NSObject {
 
     /// Every report names its session, so that one which arrives after a switch is not taken for the next Mac's.
     private func report(_ phase: String, relayed: Bool = false, rttMs: Int = 0, fps: Int = 0, kbps: Int = 0,
-                        reason: String? = nil, stream: String? = nil) {
+                        reason: String? = nil, network: Bool = false, stream: String? = nil) {
         var status: [String: Any] = [
             "phase": phase, "path": relayed ? "relay" : "direct", "rttMs": rttMs, "fps": fps,
             "bitrateKbps": kbps, "streamId": stream ?? activeStreamId,
         ]
         if let reason { status["reason"] = reason }
+        if network { status["network"] = true }
         delegate?.webRtcClient(self, didUpdateStatus: status)
     }
 
-    private func failConnection(_ reason: String) {
+    /// `network`: trouble on the way to the Mac, which the page may try again by itself.
+    private func failConnection(_ reason: String, network: Bool = false) {
         let stream = activeStreamId
         disconnect()
-        report("failed", reason: reason, stream: stream)
+        report("failed", reason: reason, network: network, stream: stream)
     }
 
     private func receiveSignalLoop() {
@@ -633,7 +637,7 @@ public final class WebRtcClient: NSObject {
                     // When the request for the connection nodes fails as well, it says why more exactly.
                     await self.iceFetch?.value
                     if self.socketTask === socket, self.peerConnection?.remoteDescription == nil {
-                        self.failConnection("信令连接失败，请检查服务设置和网络")
+                        self.failConnection("信令连接失败，请检查服务设置和网络", network: true)
                     }
                     return
                 }
@@ -708,7 +712,9 @@ public final class WebRtcClient: NSObject {
         } else if type == "error" {
             switch IOSSignalRefusal.of(code: json["code"] as? String, message: json["message"] as? String,
                                        service: usesService, retried: conflicts) {
-            case .fail(let reason): failConnection(reason)
+            case .fail(let reason):
+                let passing = ["host_offline", "controller_conflict"].contains(json["code"] as? String ?? "")
+                failConnection(reason, network: passing)
             case .retry:
                 conflicts += 1
                 let generation = sessionGen
@@ -747,7 +753,7 @@ extension WebRtcClient: RTCPeerConnectionDelegate {
         Task { @MainActor [weak self] in
             guard let self, self.peerConnection === peerConnection, newState == .failed else { return }
             if self.statsTimer != nil {
-                self.failConnection("连接已中断，请重新连接")
+                self.failConnection("连接已中断，请重新连接", network: true)
             } else {
                 self.escalateToRelayIfNeeded()
             }

@@ -429,6 +429,43 @@ test("the picture mode chosen for a Mac is said again each time it connects, and
   expect(told()).toEqual(["smooth", "smooth"]);
 });
 
+test("a session lost to the network is brought back by itself, waiting longer each time", async () => {
+  const { app, sessions, phase, show } = await connect("ios");
+  await phase("failed", { reason: "连接已断开，请检查网络后重试", network: true });
+  await app.waitFor("网络中断，正在重连…");
+  await app.wait(1_000);
+  expect(sessions.length).toBe(2);
+  await phase("probing_direct");
+  await app.waitFor("网络中断，正在重连…");
+  // Still no way through.
+  await phase("failed", { reason: "无法连接信令服务，请检查网络后重试", network: true });
+  await app.wait(1_000);
+  expect(sessions.length).toBe(2);
+  await app.wait(1_000);
+  expect(sessions.length).toBe(3);
+  await phase("connected");
+  await show(1600, 1000);
+  await app.waitFor("可以操作");
+  // Refused, not lost: no try of its own.
+  await phase("failed", { reason: "设备授权已撤销，请重新授权" });
+  await app.wait(60_000);
+  expect(sessions.length).toBe(3);
+  await app.waitFor("返回首页");
+});
+
+test("a session that never got through, or that was left, is not tried again by itself", async () => {
+  const first = await connect("ios", { ready: false });
+  await first.phase("failed", { reason: "无法连接信令服务，请检查网络后重试", network: true });
+  await first.app.wait(60_000);
+  expect(first.sessions.length).toBe(1);
+
+  const left = await connect("ipad_os");
+  await left.phase("failed", { reason: "连接已断开，请检查网络后重试", network: true });
+  await left.app.press(leave);
+  await left.app.wait(60_000);
+  expect(left.sessions.length).toBe(1);
+});
+
 test("a Mac that locks just as the session starts hears the sound choice once it is unlocked", async () => {
   const { app, sent, phase } = await connect("ipad_os", { ready: false });
   const locked = (locked: boolean) => app.host.send("remoteControl", { type: "session_locked", locked });

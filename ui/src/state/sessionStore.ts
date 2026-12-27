@@ -1,4 +1,4 @@
-import { Clipboard, computed, host, safeArea, signal } from "nsh";
+import { Clipboard, computed, host, lifecycle, safeArea, signal } from "nsh";
 import {
   accountBridge,
   deriveFormFactor,
@@ -68,6 +68,8 @@ export interface SessionStats {
   fps: number;
   bitrateKbps: number;
   reason?: string;
+  /** A failure on the way to the Mac, which trying again may get past. */
+  network?: boolean;
 }
 
 export interface HostStatus {
@@ -909,6 +911,55 @@ function handleSessionEvent(ev: { event: string; data: unknown }): void {
 let activeSessionGen = 0;
 let retryTarget: HostItem | null = null;
 
+/** A session that lost its way to the Mac is tried again by itself for this long. */
+const RECONNECT_FOR_MS = 120_000;
+const RECONNECT_AFTER_MS = [1_000, 2_000, 4_000, 8_000];
+/** Set while such a session is being brought back. `timer` is set while the next try waits. */
+let reconnecting: { until: number; tries: number; timer: ReturnType<typeof setTimeout> | null } | null = null;
+/** Whether the session on screen got to its Mac: only then is losing it worth a try of its own. */
+let reached = false;
+
+function stopReconnecting(): void {
+  if (reconnecting?.timer != null) clearTimeout(reconnecting.timer);
+  reconnecting = null;
+}
+
+/** Whether a lost session is taken in hand, to be tried again. */
+function reconnectLater(next: SessionStats): boolean {
+  if (!next.network || !retryTarget || !(reached || reconnecting)) return false;
+  if (reconnecting?.timer != null) return true;
+  const until = reconnecting?.until ?? Date.now() + RECONNECT_FOR_MS;
+  const tries = reconnecting?.tries ?? 0;
+  if (Date.now() >= until) return false;
+  const wait = RECONNECT_AFTER_MS[Math.min(tries, RECONNECT_AFTER_MS.length - 1)];
+  reconnecting = { until, tries: tries + 1, timer: setTimeout(reconnectNow, wait) };
+  return true;
+}
+
+function reconnectNow(): void {
+  const waiting = reconnecting;
+  const target = retryTarget;
+  if (!waiting || !target) return;
+  // Nothing connects from the background, and time spent there does not count.
+  if (lifecycle() !== "active") {
+    reconnecting = { ...waiting, until: Date.now() + RECONNECT_FOR_MS, timer: setTimeout(reconnectNow, 1_000) };
+    return;
+  }
+  again(target);
+  reconnecting = { ...waiting, timer: null };
+  sessionStats.set({ ...sessionStats(), phase: "reconnecting" });
+}
+
+/** Trying again is the same visit: a muted Mac stays muted, and the shortcuts go where they went. */
+function again(target: HostItem): void {
+  const sound = audioEnabled();
+  const shortcuts = shortcutPassthrough();
+  // A new stream ID resets the decoder even when the viewer stays mounted.
+  startControlSession(target, true);
+  audioEnabled.set(sound);
+  shortcutPassthrough.set(shortcuts);
+}
+
 /** Only the native views of iPhone and iPad report their first picture. The Mac client reports it as a phase. */
 const reportsPicture = params.platform === "ios" || params.platform === "ipad_os";
 
@@ -938,7 +989,14 @@ function noteConnection(): void {
   rememberMac(hostId, { at: Date.now(), path });
 }
 
-function reportConnection(next: SessionStats): void {
+function reportConnection(report: SessionStats): void {
+  let next = report;
+  if (report.phase === "failed" && reconnectLater(report)) next = { ...report, phase: "reconnecting", reason: undefined };
+  else if (report.phase === "failed" || report.phase === "ended") stopReconnecting();
+  else if (report.phase === "connected" || report.phase === "locked") {
+    reached = true;
+    stopReconnecting();
+  } else if (reconnecting) next = { ...report, phase: "reconnecting" };
   const arrived = next.phase === "connected" && sessionStats().phase !== "connected";
   sessionStats.set(next);
   // The other Mac keeps the choice an earlier session made.
@@ -955,17 +1013,13 @@ export function canRetryControl(): boolean {
 export function retryControlSession(): void {
   const target = retryTarget;
   if (!target || !["failed", "ended"].includes(sessionStats().phase)) return;
-  const sound = audioEnabled();
-  const shortcuts = shortcutPassthrough();
-  // A new stream ID resets the decoder even when the viewer stays mounted.
-  startControlSession(target, true);
-  // Trying again is the same visit: a muted Mac stays muted, and the shortcuts go where they went.
-  audioEnabled.set(sound);
-  shortcutPassthrough.set(shortcuts);
+  again(target);
 }
 
 export function startControlSession(hostItem: HostItem, retryable = false): void {
   const gen = ++activeSessionGen;
+  stopReconnecting();
+  reached = false;
   letGo();
   if (imeOpen()) activeSession()?.focusIme(false);
   activeSession()?.disconnect();
@@ -1071,6 +1125,8 @@ export function startControlSession(hostItem: HostItem, retryable = false): void
 export function endControlSession(): void {
   activeSessionGen += 1;
   retryTarget = null;
+  stopReconnecting();
+  reached = false;
   remoteClipboard.set("");
   selectedDisplay.set("main");
   letGo();
@@ -1132,6 +1188,7 @@ function receiveHostStatus(next: SessionStats): void {
       fps: Number(next.fps ?? 0),
       bitrateKbps: Number(next.bitrateKbps ?? 0),
       reason: next.reason,
+      network: next.network === true,
     });
     if (next.phase === "failed" || next.phase === "ended") {
       abortActiveControlWork();

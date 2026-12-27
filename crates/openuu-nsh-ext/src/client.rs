@@ -445,6 +445,10 @@ const AUTH_FAILED: &str = "设备认证失败，请检查设备授权";
 const HOST_IDENTITY_FAILED: &str = "目标电脑身份验证失败，请重新确认设备授权";
 const TAKEN_OVER: &str = "另一个已配对设备已接管控制权";
 const REVOKED: &str = "设备授权已撤销，请重新授权";
+const AUTH_TIMED_OUT: &str = "连接认证超时，请检查网络和目标电脑状态";
+const SERVICE_UNREACHABLE: &str = "无法连接信令服务，请检查网络后重试";
+const HOST_ABSENT: &str = "远端 Mac 已离线，请确认已开启共享";
+const NO_RELAY: &str = "未配置中继服务器，且当前网络无法直连";
 
 type SignalSocket = WebSocketStream<MaybeTlsStream<tokio::net::TcpStream>>;
 
@@ -524,6 +528,7 @@ impl<'a> ControllerSession<'a> {
         });
         if let Some(reason) = reason {
             payload["reason"] = reason.into();
+            payload["network"] = trying_again_may_help(reason).into();
         } else if self.reconnecting {
             // Only what is shown: what input may go is still decided by the phase underneath.
             payload["phase"] = "reconnecting".into();
@@ -695,6 +700,28 @@ fn signal_error(code: &str) -> &'static str {
     }
 }
 
+/// Trouble on the way to the Mac, which another try may get past: nothing was decided against this
+/// controller.
+fn trying_again_may_help(reason: &str) -> bool {
+    [
+        NETWORK_LOST,
+        RELAY_FAILED,
+        AUTH_TIMED_OUT,
+        SERVICE_UNREACHABLE,
+        HOST_ABSENT,
+        NO_RELAY,
+    ]
+    .contains(&reason)
+        || [
+            "host_offline",
+            "host_syncing",
+            "ice_config_failed",
+            "controller_conflict",
+        ]
+        .iter()
+        .any(|code| signal_error(code) == reason)
+}
+
 fn controller_signal(
     frame: Option<Result<Message, WsError>>,
 ) -> Result<Option<SignalMessage>, &'static str> {
@@ -789,9 +816,7 @@ async fn authenticate(
             .downcast_ref::<reqwest::Error>()
             .and_then(reqwest::Error::status)
         {
-            Some(reqwest::StatusCode::FORBIDDEN) if service.is_some() => {
-                "远端 Mac 已离线，请确认已开启共享"
-            }
+            Some(reqwest::StatusCode::FORBIDDEN) if service.is_some() => HOST_ABSENT,
             Some(reqwest::StatusCode::UNAUTHORIZED) if service.is_some() => {
                 "服务密钥无效，请返回设备页检查服务器设置"
             }
@@ -814,7 +839,7 @@ async fn authenticate(
             WsError::Http(response) if matches!(response.status().as_u16(), 401 | 403) => {
                 AUTH_FAILED
             }
-            _ => "无法连接信令服务，请检查网络后重试",
+            _ => SERVICE_UNREACHABLE,
         })?;
 
     if let Some(ref tok) = bearer_token {
@@ -887,7 +912,7 @@ async fn run_controller_task(
         biased;
         _ = session.stop.clone() => return Ok(()),
         result = timeout(AUTH_TIMEOUT, authenticate(host_id, &config)) =>
-            result.map_err(|_| "连接认证超时，请检查网络和目标电脑状态")??,
+            result.map_err(|_| AUTH_TIMED_OUT)??,
     };
 
     // Keep the authenticated socket for the single TURN retry.
@@ -905,7 +930,7 @@ async fn run_controller_task(
     ] {
         let relay = policy == RTCIceTransportPolicy::Relay;
         if relay && servers.is_empty() {
-            return Err("未配置中继服务器，且当前网络无法直连");
+            return Err(NO_RELAY);
         }
         session.relayed = relay;
         session.state(
@@ -1725,6 +1750,30 @@ mod tests {
         assert!(!session.holds_back(&key(down)));
         assert!(!session.picture_overdue(after(34)));
         assert!(session.picture_overdue(after(35)));
+    }
+
+    #[test]
+    fn only_trouble_on_the_way_is_worth_another_try() {
+        for reason in [
+            NETWORK_LOST,
+            RELAY_FAILED,
+            SERVICE_UNREACHABLE,
+            signal_error("host_offline"),
+            signal_error("controller_conflict"),
+        ] {
+            assert!(trying_again_may_help(reason), "{reason}");
+        }
+        // Decided against this controller, or for the person to fix.
+        for reason in [
+            TAKEN_OVER,
+            REVOKED,
+            AUTH_FAILED,
+            HOST_IDENTITY_FAILED,
+            signal_error("host_locked"),
+            signal_error("sharing_disabled"),
+        ] {
+            assert!(!trying_again_may_help(reason), "{reason}");
+        }
     }
 
     #[test]
