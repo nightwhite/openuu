@@ -68,7 +68,7 @@ import Testing
         await withCheckedContinuation { continuation in DispatchQueue.main.async { continuation.resume() } }
     }
     window.contentView?.addSubview(view)
-    openuu_mac_video_view_set_input_handler(handle, { _, _, _, _, _, _, _, _, _, _, _ in },
+    openuu_mac_video_view_set_input_handler(handle, { _, _, _, _, _, _, _, _, _, _, _, _ in },
                                             { _, _, _ in }, nil)
     await settle()
     // The window list's search field, as typed into.
