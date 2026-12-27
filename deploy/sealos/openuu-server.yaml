@@ -49,10 +49,13 @@ spec:
                 secretKeyRef:
                   name: openuu-server
                   key: OPENUU_TURN_SECRET
+            # The relay runs outside this cluster, on a host with a public IP:
+            # deploy/coturn with the same OPENUU_TURN_SECRET. Macs relay only
+            # over the UDP URL.
             - name: OPENUU_STUN_URLS
-              value: "stun:stun.example.com:3478"
+              value: "stun:turn.example.com:3478"
             - name: OPENUU_TURN_URLS
-              value: "turns:turn.example.com:5349?transport=tcp"
+              value: "turn:turn.example.com:3478?transport=udp,turn:turn.example.com:3478?transport=tcp"
             - name: OPENUU_ALLOW_LEGACY_MODE
               value: "0"
             # 1 behind the Sealos ingress so client IPs survive for rate limiting.

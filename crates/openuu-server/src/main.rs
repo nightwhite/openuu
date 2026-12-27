@@ -4,7 +4,7 @@ use axum::serve::ListenerExt as _;
 use openuu_core::env::{env_flag, env_var, env_var_os, split_csv_env_compat};
 use openuu_core::service::valid_service_key;
 use openuu_server::webauthn::WebAuthnConfig;
-use openuu_server::{AppState, SignalConfig, build_private_router, build_router};
+use openuu_server::{AppState, SignalConfig, build_private_router, build_router, relays_over_udp};
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
@@ -28,6 +28,12 @@ async fn main() -> anyhow::Result<()> {
     let turn_ttl_secs = env_var("OPENUU_TURN_TTL")
         .and_then(|s| s.parse().ok())
         .unwrap_or(3600);
+    if turn_shared_secret.is_none() || !turn_urls.iter().any(|url| relays_over_udp(url)) {
+        eprintln!(
+            "warning: no UDP TURN relay is configured, so Macs that cannot reach each other directly will not connect.\n\
+             Set OPENUU_TURN_SECRET and include turn:<host>:3478?transport=udp in OPENUU_TURN_URLS."
+        );
+    }
 
     let database_url = match env_var("OPENUU_DATABASE_URL") {
         Some(url) if !url.trim().is_empty() => url.trim().to_string(),
