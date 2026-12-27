@@ -49,6 +49,7 @@ struct MockBridge {
     calls: Mutex<Vec<String>>,
     capture_stopped: AtomicBool,
     capture_lost: AtomicBool,
+    fail_start: AtomicBool,
     windows: Vec<WindowSnapshot>,
     modes: Vec<SavedDisplayModeRecord>,
 }
@@ -59,6 +60,7 @@ impl MockBridge {
             calls: Mutex::new(Vec::new()),
             capture_stopped: AtomicBool::new(false),
             capture_lost: AtomicBool::new(false),
+            fail_start: AtomicBool::new(false),
             windows: vec![WindowSnapshot {
                 window_id: 101,
                 pid: 500,
@@ -194,6 +196,11 @@ impl SystemBridge for MockBridge {
     }
 
     fn start_media(&self, _display_id: u32, _width: u32, _height: u32) -> Result<(), DaemonError> {
+        if self.fail_start.load(Ordering::SeqCst) {
+            // A start stops the capture before it, so one that fails leaves none.
+            self.capture_stopped.store(true, Ordering::SeqCst);
+            return Err(DaemonError::Bridge("the capture did not start".into()));
+        }
         Ok(())
     }
 
@@ -1535,9 +1542,16 @@ impl Phone {
     /// Says hello and proves who it is, as before every new connection.
     async fn prove(&mut self, resume: bool) {
         let reply = self.hello(resume).await;
-        let SignalMessage::ConnectChallenge { nonce_b64, .. } = reply else {
+        let SignalMessage::ConnectChallenge {
+            nonce_b64,
+            resume: honoured,
+            ..
+        } = reply
+        else {
             panic!("expected ConnectChallenge, got {reply:?}");
         };
+        // An automatic reconnect goes on only when the host says that it knows about them.
+        assert_eq!(honoured, resume);
         let nonce: [u8; 32] = STANDARD.decode(&nonce_b64).unwrap().try_into().unwrap();
         let proof = self
             .key
@@ -1643,6 +1657,10 @@ struct Connection {
 
 impl Connection {
     async fn handshake(&self) {
+        self.handshake_for(true).await;
+    }
+
+    async fn handshake_for(&self, virtual_display: bool) {
         let handshake = ControlMessage::Handshake {
             device_id: self.device_id.into(),
             platform: DevicePlatform::Ios,
@@ -1651,7 +1669,7 @@ impl Connection {
                 height: 2868,
                 scale: 3.0,
                 orientation: Orientation::Portrait,
-                virtual_display: true,
+                virtual_display,
             },
         };
         self.control
@@ -2092,6 +2110,32 @@ async fn a_capture_lost_with_its_bridge_is_not_taken_for_a_stop() {
     // The bridge crashed. Its successor captures nothing yet.
     rig.bridge.capture_lost.store(true, Ordering::SeqCst);
     rig.bridge.capture_stopped.store(true, Ordering::SeqCst);
+    assert_eq!(connection.ending().await, None);
+    assert!(
+        wait_condition(Duration::from_secs(5), || session_ended(&rig)).await,
+        "the desktop was not put back: {:?}",
+        rig.bridge.calls.lock().unwrap()
+    );
+    phone.prove(true).await;
+
+    connection.pc.close().await.unwrap();
+    host.abort();
+    rig.signal_task.abort();
+}
+
+#[tokio::test]
+async fn a_capture_that_never_started_ends_the_session_without_a_stop() {
+    let rig = setup_rig(true).await;
+    let host = run_host(&rig);
+    wait_host_online(&rig).await;
+    let mut phone = Phone::sign_in(&rig, &rig.owner, "dev_active_phone").await;
+    let mut connection = phone.connect().await;
+    connection.handshake().await;
+    wait_for_calls(&rig, "create_virtual_display:", 1).await;
+
+    // The controller turns to the physical display, and that capture does not start.
+    rig.bridge.fail_start.store(true, Ordering::SeqCst);
+    connection.handshake_for(false).await;
     assert_eq!(connection.ending().await, None);
     assert!(
         wait_condition(Duration::from_secs(5), || session_ended(&rig)).await,

@@ -168,6 +168,11 @@ pub enum SignalMessage {
         nonce_b64: String,
         host_pubkey_b64: String,
         host_sig_b64: String,
+        /// Set in answer to a hello with `resume`: the host knows it and lets this one through. A
+        /// controller reconnecting by itself goes on only then, as an older host would reopen a
+        /// session the person at it had ended.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        resume: bool,
     },
     ConnectResponse {
         host_id: String,
@@ -679,6 +684,7 @@ mod tests {
             nonce_b64: "AAAA".into(),
             host_pubkey_b64: "BBBB".into(),
             host_sig_b64: "CCCC".into(),
+            resume: false,
         };
         let encoded_ch = serde_json::to_vec(&challenge).unwrap();
         assert_eq!(

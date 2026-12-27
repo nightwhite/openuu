@@ -29,6 +29,7 @@ struct MockBridge {
     move_error: Mutex<bool>,
     retire_ok: Mutex<bool>,
     restore_mode_ok: Mutex<bool>,
+    start_ok: Mutex<bool>,
     modes: Vec<SavedDisplayModeRecord>,
     restore_window_ok: Mutex<bool>,
     undo_font_ok: Mutex<bool>,
@@ -70,6 +71,7 @@ impl MockBridge {
             move_error: Mutex::new(false),
             retire_ok: Mutex::new(true),
             restore_mode_ok: Mutex::new(true),
+            start_ok: Mutex::new(true),
             modes: vec![SavedDisplayModeRecord {
                 display_id: 1,
                 mode_json: r#"{"width":2560,"height":1440}"#.into(),
@@ -310,6 +312,9 @@ impl SystemBridge for MockBridge {
 
     fn start_media(&self, display_id: u32, width: u32, height: u32) -> Result<(), DaemonError> {
         self.log(format!("start_media:{display_id}:{width}x{height}"));
+        if !*self.start_ok.lock().unwrap() {
+            return Err(DaemonError::Bridge("the capture did not start".into()));
+        }
         self.capture_pointer();
         Ok(())
     }
@@ -1443,6 +1448,41 @@ fn duplicate_display_requests_do_not_restart_capture_or_bypass_permissions() {
             .count(),
         2
     );
+}
+
+#[test]
+fn a_capture_that_fails_to_start_is_not_taken_for_a_stop() {
+    for virtual_display in [false, true] {
+        let (mut daemon, bridge) = phone_session_with_two_windows();
+        let mut viewport = ViewportSpec {
+            width: 1320,
+            height: 2868,
+            scale: 3.0,
+            orientation: Orientation::Portrait,
+            virtual_display: false,
+        };
+        let handshake = |d: &mut HostDaemon, v: &ViewportSpec| {
+            d.handle_handshake(
+                "iphone-1".into(),
+                DevicePlatform::Ios,
+                v.clone(),
+                2_000,
+                true,
+            )
+        };
+        handshake(&mut daemon, &viewport).unwrap();
+
+        // The next connection's handshake replaces that capture, and its own never starts.
+        daemon.begin_peer().unwrap();
+        viewport.virtual_display = virtual_display;
+        *bridge.start_ok.lock().unwrap() = false;
+        assert!(handshake(&mut daemon, &viewport).is_err());
+        *bridge.desktop_active.lock().unwrap() = Some(false);
+        assert!(
+            daemon.poll_lock_state().is_ok(),
+            "virtual: {virtual_display}"
+        );
+    }
 }
 
 #[test]

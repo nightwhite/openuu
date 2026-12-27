@@ -557,6 +557,8 @@ impl HostDaemon {
                 self.ledger.lock().unwrap().record_virtual_display(did)?;
                 self.virtual_display_plan = Some(plan);
                 let bounds = self.bridge.display_bounds(did)?;
+                // A start that fails has stopped the capture before it: nobody else did.
+                self.capturing_desktop = false;
                 self.bridge.start_media(did, ew, eh)?;
                 self.capturing_desktop = true;
                 self.active_rect = Some(bounds);
@@ -1270,6 +1272,7 @@ impl HostDaemon {
         }
         let width = (bounds.width.round() as u32).max(2) * 2;
         let height = (bounds.height.round() as u32).max(2) * 2;
+        self.capturing_desktop = false;
         self.bridge.start_media(0, width, height)?;
         self.capturing_desktop = true;
         self.active_rect = Some(bounds);
