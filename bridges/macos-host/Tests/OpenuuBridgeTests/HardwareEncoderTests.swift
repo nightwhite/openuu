@@ -249,8 +249,11 @@ private func soon(_ done: () -> Bool) -> Bool {
             width: 2560, height: 1440, onFrame: { _, _ in late.withLock { $0 += 1 } }, onError: { _ in }
         )
         large.encode(pixelBuffer: try blankPicture(width: 2560, height: 1440), pts: .zero, forceKeyframe: true)
+        let deadline = ContinuousClock.now + .seconds(1)
+        while large.framesInFlight == 0, ContinuousClock.now < deadline { usleep(100) }
         large.retire()
         try large.flush()
+        #expect(large.metrics.snapshot().encodedFrames == 1)
         #expect(late.withLock { $0 } == 0)
     }
 
