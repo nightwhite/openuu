@@ -2098,6 +2098,45 @@ async fn capture_stopped_while_the_controller_is_away_is_remembered_too() {
 }
 
 #[tokio::test]
+async fn capture_stopped_as_the_grace_runs_out_is_remembered() {
+    let rig = setup_rig(true).await;
+    let host = run_host(&rig);
+    wait_host_online(&rig).await;
+    let mut phone = Phone::sign_in(&rig, &rig.owner, "dev_active_phone").await;
+    let connection = phone.connect().await;
+    connection.handshake().await;
+    wait_for_calls(&rig, "create_virtual_display:", 1).await;
+    connection.pc.close().await.unwrap();
+    assert!(
+        wait_condition(Duration::from_secs(5), || {
+            matches!(
+                rig.daemon.lock().unwrap().session.state(),
+                SessionState::GracePeriod { .. }
+            )
+        })
+        .await,
+        "the host did not see the controller leave"
+    );
+
+    // The person at the Mac stops sharing, and the tick that sees it finds the grace over.
+    {
+        let mut daemon = rig.daemon.lock().unwrap();
+        rig.bridge.capture_stopped.store(true, Ordering::SeqCst);
+        end_grace_of(&mut daemon, Duration::from_secs(1));
+    }
+    assert!(
+        wait_condition(Duration::from_secs(5), || session_ended(&rig)).await,
+        "the session went on: {:?}",
+        rig.bridge.calls.lock().unwrap()
+    );
+    rig.bridge.capture_stopped.store(false, Ordering::SeqCst);
+    assert_eq!(phone.refusal().await, "sharing_stopped");
+
+    host.abort();
+    rig.signal_task.abort();
+}
+
+#[tokio::test]
 async fn a_capture_lost_with_its_bridge_is_not_taken_for_a_stop() {
     let rig = setup_rig(true).await;
     let host = run_host(&rig);
@@ -2237,11 +2276,14 @@ async fn sharing_switched_off_says_so_and_a_reconnect_does_not_bring_it_back() {
 
 /// Puts the end of the running grace period `ago` in the past.
 fn end_grace(rig: &TestRig, ago: Duration) {
+    end_grace_of(&mut rig.daemon.lock().unwrap(), ago);
+}
+
+fn end_grace_of(daemon: &mut HostDaemon, ago: Duration) {
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap()
         .as_millis() as u64;
-    let mut daemon = rig.daemon.lock().unwrap();
     daemon.session.begin_connect("dev_active_phone".into(), now);
     daemon
         .session
