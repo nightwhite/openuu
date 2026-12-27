@@ -7,8 +7,10 @@ use webrtc::rtcp::packet::Packet;
 use webrtc::rtcp::receiver_report::ReceiverReport;
 use webrtc::rtp::extension::abs_send_time_extension::unix2ntp;
 
-/// Much below this, Apple's low-latency encoder shows a scrolling MacBook-sized screen as a slide show.
+/// A scrolling MacBook screen at full size takes about twice this. A link that has it is soon found.
 const START_BPS: u32 = 2_000_000;
+/// Until the link is first found short its size is anyone's guess, and worth finding quickly.
+const FIRST_CLIMB: f64 = 1.25;
 const FLOOR_BPS: u32 = 200_000;
 /// What the bridge sends at most: one large screen, or two windows.
 const CEILING_BPS: u32 = 8_000_000;
@@ -34,6 +36,7 @@ pub struct RateControl {
     recent_bps: [f64; RECENT],
     /// The worst loss reported since the last decision.
     fraction_lost: u8,
+    found_short: bool,
     rtt: Option<Duration>,
     recent_rtts: VecDeque<Duration>,
     /// When the keyframes sent so far have left this Mac's link.
@@ -48,6 +51,7 @@ impl RateControl {
             sent_bytes: 0,
             recent_bps: [0.0; RECENT],
             fraction_lost: 0,
+            found_short: false,
             rtt: None,
             recent_rtts: VecDeque::new(),
             keyframe_sent_by: None,
@@ -119,8 +123,9 @@ impl RateControl {
             if loss > 0.1 || (queue > QUEUE_LIMIT && !draining) {
                 // The link choked on what went out, which may be far below the target.
                 next = next.min(peak.max(next / 2.0)) * (1.0 - loss / 2.0).min(0.85);
+                self.found_short = true;
             } else if loss < 0.02 && queue < QUEUE_CLEAR {
-                next *= 1.08;
+                next *= if self.found_short { 1.08 } else { FIRST_CLIMB };
             }
         }
         let next = (next as u32).clamp(FLOOR_BPS, CEILING_BPS);
@@ -223,22 +228,24 @@ mod tests {
     }
 
     #[test]
-    fn climbs_slowly_and_only_while_the_link_is_in_use() {
+    fn climbs_only_while_the_link_is_in_use_and_slowly_once_it_was_found_short() {
         let mut run = Run::new();
         assert_eq!(run.second(0, 50, 10_000), 2_000_000);
         assert_eq!(run.second(0, 50, 10_000), 2_000_000);
         // A part of the target is use enough: one window of two, or an encoder that skips pictures.
-        assert_eq!(run.second(0, 50, 600_000), 2_160_000);
-        assert_eq!(run.full(0, 50), 2_332_800);
+        assert_eq!(run.second(0, 50, 600_000), 2_500_000);
+        assert_eq!(run.full(0, 50), 3_125_000);
+        assert_eq!(run.full(20, 50), 2_656_250);
+        assert_eq!(run.full(0, 50), 2_868_750);
     }
 
     #[test]
     fn counts_the_busiest_of_the_last_three_seconds() {
         let mut run = Run::new();
-        assert_eq!(run.full(0, 50), 2_160_000);
-        assert_eq!(run.second(0, 50, 10_000), 2_332_800);
-        assert_eq!(run.second(0, 50, 10_000), 2_519_424);
-        assert_eq!(run.second(0, 50, 10_000), 2_519_424);
+        assert_eq!(run.full(0, 50), 2_500_000);
+        assert_eq!(run.second(0, 50, 10_000), 3_125_000);
+        assert_eq!(run.second(0, 50, 10_000), 3_906_250);
+        assert_eq!(run.second(0, 50, 10_000), 3_906_250);
     }
 
     #[test]
@@ -347,7 +354,7 @@ mod tests {
             control.sent(Instant::now(), 500_000, false);
             control
         };
-        assert_eq!(due().receive(&packets, Some(7)), Some(2_160_000));
+        assert_eq!(due().receive(&packets, Some(7)), Some(2_500_000));
         assert_eq!(due().receive(&packets, Some(8)), Some(1_500_000));
     }
 

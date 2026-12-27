@@ -413,6 +413,22 @@ test("the other Mac hears the sound choice each time the session connects", asyn
   expect(told()).toEqual([true, false, false]);
 });
 
+test("the picture mode chosen for a Mac is said again each time it connects, and auto goes without saying", async () => {
+  const { app, sent, phase, show } = await connect("ios", { ready: false });
+  const told = () => sent.filter((m) => m.type === "video_mode").map((m) => m.mode);
+  await phase("connected");
+  await show(1600, 1000);
+  await app.waitFor("可以操作");
+  expect(told()).toEqual([]);
+  await app.press("role:button[更多]");
+  await app.press("label:流畅");
+  expect(told()).toEqual(["smooth"]);
+  await phase("failed", { reason: "连接已中断，请重新连接" });
+  await app.press("重新连接");
+  await phase("connected");
+  expect(told()).toEqual(["smooth", "smooth"]);
+});
+
 test("a Mac that locks just as the session starts hears the sound choice once it is unlocked", async () => {
   const { app, sent, phase } = await connect("ipad_os", { ready: false });
   const locked = (locked: boolean) => app.host.send("remoteControl", { type: "session_locked", locked });

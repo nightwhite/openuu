@@ -15,7 +15,7 @@ use openuu_core::ledger::{
     LedgerError, LedgerStore, PlacedWindowRecord, RecoveryStep, SavedDisplayModeRecord,
 };
 use openuu_core::protocol::{
-    AppSummary, ControlMessage, DevicePlatform, PairAction, PairWindow, PointerMessage,
+    AppSummary, ControlMessage, DevicePlatform, PairAction, PairWindow, PointerMessage, VideoMode,
     ViewportSpec, WindowSummary,
 };
 use openuu_core::session::{SessionDirective, SessionMachine, SessionState};
@@ -193,6 +193,14 @@ pub trait SystemBridge: Send + Sync {
     ) -> Result<(), DaemonError>;
     fn stop_media(&self) -> Result<(), DaemonError>;
     fn request_keyframe(&self) -> Result<(), DaemonError>;
+    /// A new controller starts on auto, and what was learnt about the link to the last one is forgotten.
+    fn reset_video(&self) -> Result<(), DaemonError> {
+        Ok(())
+    }
+    /// What the person watching wants given up when the link is short.
+    fn set_video_mode(&self, _mode: VideoMode) -> Result<(), DaemonError> {
+        Ok(())
+    }
     /// What the link to the controller carries. The pictures being sent share it.
     fn set_bitrate(&self, _bits_per_second: u32) -> Result<(), DaemonError> {
         Ok(())
@@ -257,6 +265,8 @@ pub struct HostDaemon {
     last_viewport: Option<(DevicePlatform, ViewportSpec)>,
     pub active_controller_id: Option<String>,
     peer_generation: u64,
+    /// The picture mode the capture was last told in this connection.
+    video_mode: VideoMode,
     pub current_pairing: Option<PairingToken>,
     /// Set only after the relay acknowledges the host and the current code.
     pub service_online: bool,
@@ -284,6 +294,7 @@ impl HostDaemon {
             last_viewport: None,
             active_controller_id: None,
             peer_generation: 0,
+            video_mode: VideoMode::Auto,
             current_pairing: None,
             service_online: false,
             pairing_published: false,
@@ -956,7 +967,12 @@ impl HostDaemon {
     }
 
     pub fn handle_control_message(&mut self, msg: &ControlMessage) -> Result<(), DaemonError> {
-        if self.window_pair.is_some() && !matches!(msg, ControlMessage::AudioControl { .. }) {
+        if self.window_pair.is_some()
+            && !matches!(
+                msg,
+                ControlMessage::AudioControl { .. } | ControlMessage::VideoMode { .. }
+            )
+        {
             return Err(DaemonError::Auth("window-specific input required".into()));
         }
         match msg {
@@ -973,6 +989,14 @@ impl HostDaemon {
             }
             ControlMessage::AudioControl { enabled } => {
                 self.audio_enabled.store(*enabled, Ordering::Relaxed);
+                Ok(())
+            }
+            // Controllers say it again whenever they are connected anew. The capture must not start over for that.
+            ControlMessage::VideoMode { mode } => {
+                if *mode != self.video_mode {
+                    self.bridge.set_video_mode(*mode)?;
+                    self.video_mode = *mode;
+                }
                 Ok(())
             }
             ControlMessage::MouseButton { .. }
@@ -1062,6 +1086,8 @@ impl HostDaemon {
         self.peer_generation = self.peer_generation.wrapping_add(1);
         // Even a reconnect from the same device needs a fresh first handshake.
         self.last_viewport = None;
+        // The answer to the new peer tells the capture to start on auto.
+        self.video_mode = VideoMode::Auto;
         // The new peer subscribes to the same broadcast channel. Stop the old
         // pair before subscribing, not when the new handshake eventually arrives.
         if self.window_pair.is_some() {

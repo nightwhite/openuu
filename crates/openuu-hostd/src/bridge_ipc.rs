@@ -10,7 +10,7 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use openuu_core::input::{DisplayRect, InjectedAction};
 use openuu_core::ledger::{PlacedWindowRecord, SavedDisplayModeRecord};
-use openuu_core::protocol::{AppSummary, MouseButtonKind, PairAction, PairWindow};
+use openuu_core::protocol::{AppSummary, MouseButtonKind, PairAction, PairWindow, VideoMode};
 use openuu_core::virtual_display::DisplayModePlan;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -658,6 +658,14 @@ impl SystemBridge for SubprocessSystemBridge {
         .map(|_| ())
     }
 
+    fn reset_video(&self) -> Result<(), DaemonError> {
+        self.send_fire_and_forget(json!({"op": "reset_video"}))
+    }
+
+    fn set_video_mode(&self, mode: VideoMode) -> Result<(), DaemonError> {
+        self.send_fire_and_forget(json!({"op": "set_video_mode", "mode": mode}))
+    }
+
     fn set_bitrate(&self, bits_per_second: u32) -> Result<(), DaemonError> {
         self.send_fire_and_forget(json!({"op": "set_bitrate", "bitrateBps": bits_per_second}))
     }
@@ -846,6 +854,19 @@ mod tests {
         let sent: Value = serde_json::from_str(&line).unwrap();
         assert_eq!(sent["op"], "set_bitrate");
         assert_eq!(sent["bitrateBps"], 750_000);
+
+        bridge.set_video_mode(VideoMode::Smooth).unwrap();
+        let line = loop {
+            let log = std::fs::read_to_string(fixture.dir.join("stdin.log")).unwrap_or_default();
+            if log.lines().count() == 2 && log.ends_with('\n') {
+                break log.lines().nth(1).unwrap().to_owned();
+            }
+            assert!(std::time::Instant::now() < deadline, "no mode was sent");
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        let sent: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(sent["op"], "set_video_mode");
+        assert_eq!(sent["mode"], "smooth");
     }
 
     #[cfg(unix)]

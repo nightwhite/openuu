@@ -39,6 +39,7 @@ private struct BridgeRequest: Decodable {
     let encodeHeight: Int?
     let bitrateBps: Int?
     let visible: Bool?
+    let mode: String?
 }
 
 private struct DisplayRectPayload: Encodable {
@@ -386,6 +387,10 @@ let decoder = JSONDecoder()
         }
     case "show_pointer":
         media.showsPointer = req.visible ?? true
+    case "reset_video":
+        media.resetVideo()
+    case "set_video_mode":
+        media.setVideoMode(req.mode.flatMap(VideoMode.init(rawValue:)) ?? .auto)
     case "set_bitrate":
         if let bitrate = req.bitrateBps { media.setBitrate(bitrate) }
     case "start_media", "reconfigure_media":

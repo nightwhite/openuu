@@ -233,6 +233,17 @@ pub enum PairAction {
     },
 }
 
+/// How the pictures give way when the link is short, as the person watching chose.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VideoMode {
+    #[default]
+    Auto,
+    Sharp,
+    Standard,
+    Smooth,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ControlMessage {
@@ -322,6 +333,9 @@ pub enum ControlMessage {
     },
     AudioControl {
         enabled: bool,
+    },
+    VideoMode {
+        mode: VideoMode,
     },
     SessionLocked {
         locked: bool,
@@ -596,6 +610,14 @@ mod tests {
         let encoded_ctrl = serde_json::to_vec(&ctrl).unwrap();
         let decoded_ctrl = ControlMessage::decode_checked(&encoded_ctrl).unwrap();
         assert_eq!(ctrl, decoded_ctrl);
+
+        // What controllers send when the person picks how pictures give way.
+        assert_eq!(
+            ControlMessage::decode_checked(br#"{"type":"video_mode","mode":"sharp"}"#).unwrap(),
+            ControlMessage::VideoMode {
+                mode: VideoMode::Sharp
+            }
+        );
 
         let list = ControlMessage::WindowList {
             windows: vec![WindowSummary {

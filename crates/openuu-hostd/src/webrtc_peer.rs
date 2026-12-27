@@ -2762,7 +2762,14 @@ async fn accept_webrtc_offer(
 
     let mut gathered = pc.gathering_complete_promise().await;
     pc.set_local_description(answer).await?;
-    // The capture may still hold what the last session ended with.
+    // The capture may still hold what the last session ended with, and what was chosen in it.
+    let fresh = Arc::clone(&bridge);
+    let _ = tokio::task::spawn_blocking(move || {
+        if let Err(err) = fresh.reset_video() {
+            eprintln!("[openuu-hostd] reset_video failed: {err}");
+        }
+    })
+    .await;
     let start = rate.lock().unwrap().bitrate();
     let _ = send_bitrate(&bridge, start).await;
     for sender in std::iter::once(video_sender).chain(secondary_sender) {
@@ -2846,6 +2853,7 @@ mod tests {
         commits: Mutex<Vec<(u32, String)>>,
         injected: Mutex<Vec<InjectedAction>>,
         bitrates: Mutex<Vec<u32>>,
+        resets: AtomicUsize,
         media_tx: Option<broadcast::Sender<MediaEvent>>,
         pts_us: Arc<AtomicI64>,
     }
@@ -2862,6 +2870,7 @@ mod tests {
                 commits: Mutex::new(Vec::new()),
                 injected: Mutex::default(),
                 bitrates: Mutex::new(Vec::new()),
+                resets: AtomicUsize::new(0),
                 media_tx,
                 pts_us,
             }
@@ -3007,6 +3016,10 @@ mod tests {
             Ok(())
         }
         fn release_stuck_inputs_on_recovery(&self) -> Result<(), DaemonError> {
+            Ok(())
+        }
+        fn reset_video(&self) -> Result<(), DaemonError> {
+            self.resets.fetch_add(1, Ordering::SeqCst);
             Ok(())
         }
         fn set_bitrate(&self, bits_per_second: u32) -> Result<(), DaemonError> {
@@ -3655,7 +3668,8 @@ mod tests {
     #[tokio::test]
     async fn a_session_starts_at_its_own_bitrate() -> anyhow::Result<()> {
         let peers = connect_media_peers(false).await?;
-        // Whatever the capture was last told.
+        // Whatever the capture was last told, and whatever the last controller chose.
+        assert_eq!(peers.bridge.resets.load(Ordering::SeqCst), 1);
         assert_eq!(*peers.bridge.bitrates.lock().unwrap(), [2_000_000]);
         peers.peer_alive.store(false, Ordering::SeqCst);
         peers.host_pc.close().await?;
@@ -3694,7 +3708,7 @@ mod tests {
             .await?;
         // Half of the packets lost takes a quarter off, from the start or from one step above it.
         timeout(Duration::from_secs(5), async {
-            let lower = |bps: &u32| *bps < 1_700_000;
+            let lower = |bps: &u32| *bps < 2_000_000;
             while !peers.bridge.bitrates.lock().unwrap().iter().any(lower) {
                 tokio::time::sleep(Duration::from_millis(20)).await;
             }

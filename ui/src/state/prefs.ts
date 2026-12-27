@@ -1,7 +1,7 @@
 import { Storage } from "nsh";
 import { createPrefsStore, type Prefs, type RecentMac } from "./prefsStore";
 
-export type { Prefs, RecentMac, PointerMode } from "./prefsStore";
+export type { Prefs, RecentMac, PointerMode, VideoMode } from "./prefsStore";
 
 const store = createPrefsStore(Storage, "openuu.prefs");
 

@@ -2,6 +2,9 @@ import { signal, type Signal } from "nsh";
 
 export type PointerMode = "trackpad" | "direct";
 
+/** What gives way when the network to a Mac is slow. */
+export type VideoMode = "auto" | "sharp" | "standard" | "smooth";
+
 /** What this device remembers about a Mac it has connected to. */
 export interface RecentMac {
   at: number;
@@ -11,6 +14,7 @@ export interface RecentMac {
   desktop?: boolean;
   /** The window this Mac last showed, remembered across launches while that window stays open. */
   window?: number;
+  video?: VideoMode;
 }
 
 /** Conveniences only: never a service key, a pairing code or a server address. */

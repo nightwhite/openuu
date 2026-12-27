@@ -1,5 +1,6 @@
-import { effect, nativeComponent, View, windowSize } from "nsh";
+import { effect, nativeComponent, signal, View, windowSize } from "nsh";
 import { AppWindow, Command, Volume2, VolumeX, X } from "lucide";
+import { VideoModeMenu } from "../components/session/MoreMenu";
 import { BarButton, SessionBar } from "../components/session/SessionBar";
 import { SessionOverlay } from "../components/session/SessionOverlay";
 import { WindowPicker } from "../components/session/WindowPicker";
@@ -23,6 +24,7 @@ export function DesktopViewer() {
   const ready = () => sessionView() === "ready";
   /** A window for one remote app can be small: the icons alone then leave room for the status. */
   const named = () => windowSize().width >= 640;
+  const choosingPicture = signal(false);
   effect(() => {
     const session = activeSession();
     if (!session || !ready() || !shortcutPassthrough()) return;
@@ -35,11 +37,13 @@ export function DesktopViewer() {
         <BarButton icon={AppWindow} label="窗口" named={named()} on={drawerOpen()} disabled={!ready()} onPress={() => drawerOpen.set(true)} />
         <BarButton icon={audioEnabled() ? Volume2 : VolumeX} label={audioEnabled() ? "关掉对方声音" : "播放对方声音"}
           disabled={!ready()} onPress={toggleRemoteAudio} />
+        <VideoModeMenu disabled={!ready()} onOpen={(open) => choosingPicture.set(open)}
+          trigger={(icon, label) => <BarButton icon={icon} label={label} named={named()} disabled={!ready()} />} />
         <BarButton icon={Command} label={ready() && shortcutPassthrough() ? "快捷键发给对方" : "快捷键留在本机"} named={named()}
           on={ready() && shortcutPassthrough()} disabled={!ready()} onPress={() => shortcutPassthrough.set(!shortcutPassthrough())} />
       </SessionBar>
       <View style={{ flex: 1 }} class="bg-media">
-        {() => <OpenuuVideo streamId={activeSession()?.streamId ?? "stream-local"} keyboard={!drawerOpen()} style={{ flex: 1 }} />}
+        {() => <OpenuuVideo streamId={activeSession()?.streamId ?? "stream-local"} keyboard={!drawerOpen() && !choosingPicture()} style={{ flex: 1 }} />}
         <SessionOverlay />
       </View>
       <WindowPicker />

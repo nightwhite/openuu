@@ -7,7 +7,7 @@ use openuu_core::input::DisplayRect;
 use openuu_core::ledger::{LedgerStore, PlacedWindowRecord, SavedDisplayModeRecord};
 use openuu_core::protocol::{
     AppSummary, ControlMessage, DevicePlatform, KeyAction, MouseButtonKind, Orientation,
-    PairAction, PairWindow, PointerMessage, ViewportSpec,
+    PairAction, PairWindow, PointerMessage, VideoMode, ViewportSpec,
 };
 use openuu_core::session::{ConnectionPath, SessionDirective, SessionState};
 use openuu_core::virtual_display::DisplayModePlan;
@@ -316,6 +316,11 @@ impl SystemBridge for MockBridge {
 
     fn show_pointer(&self, visible: bool) -> Result<(), DaemonError> {
         *self.pointer.lock().unwrap() = visible;
+        Ok(())
+    }
+
+    fn set_video_mode(&self, mode: VideoMode) -> Result<(), DaemonError> {
+        self.log(format!("video_mode:{mode:?}"));
         Ok(())
     }
 
@@ -628,6 +633,43 @@ fn authenticated_takeover_keeps_virtual_display_and_clears_old_input() {
             .iter()
             .any(|c| c.contains("pressed: false"))
     );
+}
+
+#[test]
+fn a_picture_mode_said_again_does_not_start_the_capture_over() {
+    let bridge = Arc::new(MockBridge::new(BridgePermissions {
+        screen_recording: true,
+        accessibility: true,
+        screen_locked: false,
+    }));
+    let store = LedgerStore::open_in_memory().unwrap();
+    let mut daemon = HostDaemon::new(store, HostIdentity::generate(), bridge.clone());
+    let told = || {
+        bridge
+            .calls
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|c| c.starts_with("video_mode:"))
+            .cloned()
+            .collect::<Vec<_>>()
+    };
+    let choose = |daemon: &mut HostDaemon, mode| {
+        daemon
+            .handle_control_message(&ControlMessage::VideoMode { mode })
+            .unwrap();
+    };
+    daemon.begin_peer().unwrap();
+    // Every connection starts on auto.
+    choose(&mut daemon, VideoMode::Auto);
+    choose(&mut daemon, VideoMode::Sharp);
+    choose(&mut daemon, VideoMode::Sharp);
+    assert_eq!(told(), ["video_mode:Sharp"]);
+
+    // The next connection starts on auto again, so the same choice is news to it.
+    daemon.begin_peer().unwrap();
+    choose(&mut daemon, VideoMode::Sharp);
+    assert_eq!(told(), ["video_mode:Sharp", "video_mode:Sharp"]);
 }
 
 #[test]

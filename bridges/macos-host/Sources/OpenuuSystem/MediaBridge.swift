@@ -439,6 +439,14 @@ public final class VideoToolboxH264Encoder: @unchecked Sendable {
         }
     }
 
+    /// Tells the encoder how many pictures a second to budget for.
+    func setFrameRate(_ fps: Int32) {
+        submitQueue.async { [weak self] in
+            guard let self else { return }
+            _ = VTSessionSetProperty(session, key: kVTCompressionPropertyKey_ExpectedFrameRate, value: NSNumber(value: fps))
+        }
+    }
+
     /// Another encoder takes over the stream. A late picture of the old size from this one would break it.
     func retire() {
         line.withLock {
@@ -658,6 +666,7 @@ enum KeyframeRefeedPolicy {
 public final class MediaBridge: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked Sendable {
     private struct MutableState {
         var stream: SCStream?
+        var config: SCStreamConfiguration?
         var encoder: VideoToolboxH264Encoder?
         var windowOnly = false
         var sound: OpusEncoder?
@@ -710,6 +719,24 @@ public final class MediaBridge: NSObject, SCStreamOutput, SCStreamDelegate, @unc
 
     public func setBitrate(_ bps: Int) {
         state.withLock { $0.encoder }?.setBitrate(bps)
+    }
+
+    /// The size of the pictures now sent.
+    var pictureSize: (width: Int, height: Int)? {
+        state.withLock { current in current.config.map { ($0.width, $0.height) } }
+    }
+
+    /// Sends more or fewer pictures a second. The size stays, so no keyframe is due.
+    func setFrameRate(_ fps: Int32) async throws {
+        let running = state.withLock { current -> (SCStream, SCStreamConfiguration, VideoToolboxH264Encoder?)? in
+            guard let stream = current.stream, let config = current.config else { return nil }
+            return (stream, config, current.encoder)
+        }
+        guard let (stream, config, encoder) = running, fps != targetFPS else { return }
+        config.minimumFrameInterval = Self.frameInterval(fps)
+        try await stream.updateConfiguration(config)
+        targetFPS = fps
+        encoder?.setFrameRate(fps)
     }
 
     public func requestKeyframe() {
@@ -805,7 +832,8 @@ public final class MediaBridge: NSObject, SCStreamOutput, SCStreamDelegate, @unc
         try await startCapture(filter: filter, config: config, bitrateBps: bitrateBps)
     }
 
-    func startWindow(_ window: SCWindow, bitrateBps: Int) async throws {
+    func startWindow(_ window: SCWindow, bitrateBps: Int, fps: Int32 = 60) async throws {
+        targetFPS = fps
         let filter = SCContentFilter(desktopIndependentWindow: window)
         let size = try WindowPair.pixels(for: window.frame, scale: CGFloat(filter.pointPixelScale))
         let config = makeStreamConfig(width: size.width, height: size.height, fps: targetFPS)
@@ -826,7 +854,7 @@ public final class MediaBridge: NSObject, SCStreamOutput, SCStreamDelegate, @unc
         )
         let stream = SCStream(filter: filter, configuration: config, delegate: self)
         try stream.addStreamOutput(self, type: .screen, sampleHandlerQueue: videoQueue)
-        var next = MutableState(stream: stream, encoder: encoder, windowOnly: filter.style == .window)
+        var next = MutableState(stream: stream, config: config, encoder: encoder, windowOnly: filter.style == .window)
         if config.capturesAudio {
             next.sound = OpusEncoder()
             try stream.addStreamOutput(self, type: .audio, sampleHandlerQueue: audioQueue)
@@ -897,6 +925,7 @@ public final class MediaBridge: NSObject, SCStreamOutput, SCStreamDelegate, @unc
             guard current.stream === existing else { throw MediaBridgeError.captureStopped }
             current.encoder?.retire()
             current.encoder = nextEncoder
+            current.config = config
         }
         nextEncoder.requestKeyframe()
         // Drop the retained buffer promptly; encoder identity tagging on
@@ -932,6 +961,12 @@ public final class MediaBridge: NSObject, SCStreamOutput, SCStreamDelegate, @unc
         if let active = detachStream() { try? await active.stopCapture() }
     }
 
+    /// Slightly below the exact interval: an interval of exactly 1/fps beats against WindowServer's
+    /// delivery clock and suppresses frames that arrive marginally early (Sunshine sc_capture.mm:269-272).
+    static func frameInterval(_ fps: Int32) -> CMTime {
+        CMTime(value: 9, timescale: fps * 10)
+    }
+
     func makeStreamConfig(width: Int, height: Int, fps: Int32) -> SCStreamConfiguration {
         let config = SCStreamConfiguration()
         let size = VideoToolboxH264Encoder.encodableSize(width: width, height: height)
@@ -941,10 +976,7 @@ public final class MediaBridge: NSObject, SCStreamOutput, SCStreamDelegate, @unc
         // NV12 video-range: what VideoToolbox encodes natively — capture hands
         // the buffer straight to the encoder with no format conversion.
         config.pixelFormat = kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
-        // Slightly below the exact interval: an interval of exactly 1/fps
-        // beats against WindowServer's delivery clock and suppresses frames
-        // that arrive marginally early (Sunshine sc_capture.mm:269-272).
-        config.minimumFrameInterval = CMTime(value: 9, timescale: fps * 10)
+        config.minimumFrameInterval = Self.frameInterval(fps)
         config.showsCursor = showsPointer
         config.capturesAudio = true
         config.sampleRate = 48_000

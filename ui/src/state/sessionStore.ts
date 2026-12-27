@@ -7,7 +7,7 @@ import {
   openuuBridge,
   type SessionBridge,
 } from "./bridge";
-import { type PointerMode, prefs, rememberMac } from "./prefs";
+import { type PointerMode, prefs, rememberMac, type VideoMode } from "./prefs";
 
 export type AppScreen = "auth" | "devices" | "pairing" | "control" | "host" | "trusted" | "account_security";
 export type { FormFactor };
@@ -302,6 +302,14 @@ export async function sendDeviceClipboard(): Promise<void> {
   if (!text) return say("没有读到文字。先拷贝一段文字，系统询问时允许粘贴。");
   const sent = await session.sendClipboard(text);
   say(sent && session === activeSession() ? "已发到对方的剪贴板，在那边粘贴就行" : "没能发到对方的剪贴板，请确认连接正常后再试");
+}
+
+/** How this Mac's pictures give way when the network is slow. */
+export const videoMode = computed<VideoMode>(() => prefs().macs[activeHostId()]?.video ?? "auto");
+
+export function chooseVideoMode(mode: VideoMode): void {
+  rememberMac(activeHostId(), { video: mode });
+  void sendControlMessage({ type: "video_mode", mode });
 }
 
 export function toggleRemoteAudio(): void {
@@ -935,6 +943,8 @@ function reportConnection(next: SessionStats): void {
   sessionStats.set(next);
   // The other Mac keeps the choice an earlier session made.
   if (arrived) activeSession()?.setAudioEnabled(audioEnabled());
+  // Its picture mode it does not: each connection starts on auto.
+  if (arrived && videoMode() !== "auto") void sendControlMessage({ type: "video_mode", mode: videoMode() });
   noteConnection();
 }
 
