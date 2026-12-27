@@ -42,6 +42,18 @@ android {
     }
 }
 
+// Robolectric's Android jar comes through Gradle, which caches it. Left to itself, Robolectric downloads it while the
+// tests run, and Maven Central answered that with HTTP 429 on CI.
+val robolectricAndroid: Configuration by configurations.creating { isTransitive = false }
+
+tasks.withType<Test>().configureEach {
+    inputs.files(robolectricAndroid)
+    doFirst {
+        systemProperty("robolectric.offline", "true")
+        systemProperty("robolectric.dependency.dir", robolectricAndroid.singleFile.parentFile)
+    }
+}
+
 dependencies {
     // Built by `cargo xtask android` / `nsh component` as libs/nsh.aar
     implementation(fileTree(mapOf("dir" to "libs", "include" to listOf("*.aar"))))
@@ -56,4 +68,6 @@ dependencies {
 
     testImplementation("junit:junit:4.13.2")
     testImplementation("org.robolectric:robolectric:4.14.1")
+    // The jar Robolectric 4.14.1 runs SDK 35, the target SDK, on.
+    robolectricAndroid("org.robolectric:android-all-instrumented:15-robolectric-12650502-i7")
 }
