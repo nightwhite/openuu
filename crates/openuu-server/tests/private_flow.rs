@@ -13,7 +13,7 @@ use openuu_core::service::{SERVICE_KEY_HEADER, private_host_id};
 use openuu_mesh::model::RouteKey;
 use openuu_server::account_api::now_unix;
 use openuu_server::testsupport::TestDatabase;
-use openuu_server::{AppState, HostPresence, SignalConfig, build_private_router};
+use openuu_server::{AppState, HostPresence, Liveness, SignalConfig, build_private_router};
 use p256::pkcs8::EncodePublicKey as _;
 use reqwest::{Client, StatusCode};
 use serde_json::json;
@@ -36,10 +36,14 @@ struct Service {
 
 impl Service {
     async fn start(allow_legacy_mode: bool, proxy: bool) -> Self {
+        Self::start_with(allow_legacy_mode, proxy, Liveness::default()).await
+    }
+
+    async fn start_with(allow_legacy_mode: bool, proxy: bool, liveness: Liveness) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let db = TestDatabase::new().await;
-        let state = AppState::new(SignalConfig {
+        let mut state = AppState::new(SignalConfig {
             bind_addr: if proxy {
                 "0.0.0.0:8443".parse().unwrap()
             } else {
@@ -56,6 +60,7 @@ impl Service {
         })
         .await
         .unwrap();
+        state.liveness = liveness;
         let key = Uuid::new_v4().simple().to_string();
         let router = build_private_router(state, key.clone());
         tokio::spawn(async move {
@@ -174,12 +179,24 @@ async fn send(ws: &mut Socket, signal: &Signal) {
 }
 
 async fn receive(ws: &mut Socket) -> Signal {
-    let msg = timeout(Duration::from_secs(3), ws.next())
-        .await
-        .unwrap()
-        .unwrap()
-        .unwrap();
-    serde_json::from_str(msg.to_text().unwrap()).unwrap()
+    loop {
+        let msg = timeout(Duration::from_secs(3), ws.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        if !msg.is_ping() {
+            return serde_json::from_str(msg.to_text().unwrap()).unwrap();
+        }
+    }
+}
+
+/// Run `test` while `ws` is read, which is what answers the server's pings.
+async fn while_reading(ws: &mut Socket, test: impl std::future::Future<Output = ()>) {
+    tokio::select! {
+        () = test => {}
+        () = async { while ws.next().await.is_some() {} } => panic!("a live socket was closed"),
+    }
 }
 
 async fn echo_signal(ws: &mut Socket, signal: Signal) {
@@ -321,7 +338,8 @@ async fn publication_is_bound_to_one_host_socket_and_limited_to_five_minutes() {
     let expires = now_unix() + 300;
     let original = publish(&first, "00001111", expires);
     rejected(&mut stranger, original.clone(), "unauthorized").await;
-    rejected(&mut stranger, registration(&first), "host_conflict").await;
+    let taken = rejected(&mut stranger, registration(&first), "host_conflict");
+    while_reading(&mut a, taken).await;
     let mut mismatch = second.clone();
     mismatch.host_id = first.host_id.clone();
     rejected(&mut stranger, registration(&mismatch), "invalid_host").await;
@@ -512,6 +530,7 @@ async fn fresh_control_socket_must_complete_the_same_host_and_device_challenge()
         device_id: device_id.clone(),
         device_cert_json: None,
         known_revocation_seq: None,
+        resume: false,
     };
     relayed(&mut control, &mut host, hello.clone()).await;
     rejected(&mut pairing, hello, "controller_conflict").await;
@@ -580,6 +599,100 @@ async fn direct_pair_requests_and_http_lookups_share_a_limit_across_sockets() {
     .await;
     // Ordering barrier: no failed attempt was enqueued to the host.
     echo_signal(&mut host, publish(&presence, "87654321", now_unix() + 120)).await;
+}
+
+/// Short waits for a probed socket, without periodic pings in between.
+fn quick_probes() -> Liveness {
+    Liveness {
+        controller_probe: Duration::from_millis(500),
+        host_probe: Duration::from_millis(500),
+        ..Liveness::default()
+    }
+}
+
+#[tokio::test]
+async fn the_server_pings_and_closes_a_socket_that_stays_silent() {
+    let liveness = Liveness {
+        ping_every: Duration::from_millis(200),
+        silent: Duration::from_secs(1),
+        ..Liveness::default()
+    };
+    let service = Service::start_with(true, false, liveness).await;
+    let (_dead, dead) = service.host(&HostIdentity::generate(), "Dead").await;
+    let (mut live, alive) = service.host(&HostIdentity::generate(), "Live").await;
+    while_reading(&mut live, tokio::time::sleep(liveness.silent * 2)).await;
+    for (host, status) in [(dead, 403), (alive, 200)] {
+        let path = format!("/v1/ice-config?host_id={}", host.host_id);
+        assert_eq!(
+            service.get(&path).await.status(),
+            status,
+            "{}",
+            host.host_name
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_reconnecting_mac_takes_over_its_dead_socket_and_never_a_live_one() {
+    let service = Service::start_with(true, false, quick_probes()).await;
+    let identity = HostIdentity::generate();
+    let (mut old, presence) = service.host(&identity, "Mac").await;
+    let mut other = service.socket().await;
+    // A registration that would be refused anyway does not even ping the Mac.
+    let mut forged = presence.clone();
+    forged.host_pubkey_b64 = STANDARD.encode(HostIdentity::generate().public_key_bytes());
+    rejected(&mut other, registration(&forged), "invalid_host").await;
+    assert!(
+        timeout(Duration::from_millis(200), old.next())
+            .await
+            .is_err()
+    );
+    // Knowing the service key is not enough to push out a Mac that answers.
+    let taken = rejected(&mut other, registration(&presence), "host_conflict");
+    while_reading(&mut old, taken).await;
+    // Nobody reads the old socket any more, like after a change of network.
+    service.host(&identity, "Mac").await;
+}
+
+#[tokio::test]
+async fn a_reconnecting_controller_takes_over_its_dead_socket_and_never_a_live_one() {
+    let service = Service::start_with(true, false, quick_probes()).await;
+    let (mut host, presence) = service.host(&HostIdentity::generate(), "Mac").await;
+    let host_id = presence.host_id.clone();
+    let device_id = "controller".to_string();
+    let hello = Signal::ConnectHello {
+        host_id: host_id.clone(),
+        device_id: device_id.clone(),
+        device_cert_json: None,
+        known_revocation_seq: None,
+        resume: false,
+    };
+    let mut old = service.socket().await;
+    let mut new = service.socket().await;
+    relayed(&mut old, &mut host, hello.clone()).await;
+    // A pending hello keeps its place even when silent: the reply to it has no
+    // request ID and must not reach another socket.
+    rejected(&mut new, hello.clone(), "controller_conflict").await;
+    let challenge = Signal::ConnectChallenge {
+        host_id: host_id.clone(),
+        device_id: device_id.clone(),
+        nonce_b64: "nonce".into(),
+        host_pubkey_b64: presence.host_pubkey_b64,
+        host_sig_b64: "signature".into(),
+    };
+    relayed(&mut host, &mut old, challenge).await;
+    let response = Signal::ConnectResponse {
+        host_id,
+        device_id,
+        nonce_b64: "nonce".into(),
+        device_sig_b64: "signature".into(),
+    };
+    relayed(&mut old, &mut host, response).await;
+    // Knowing the service key is not enough to end a session that answers.
+    let taken = rejected(&mut new, hello.clone(), "controller_conflict");
+    while_reading(&mut old, taken).await;
+    // The same request once nobody reads the old socket any more.
+    relayed(&mut new, &mut host, hello).await;
 }
 
 /// A device on the trusted network, driven message by message.
@@ -724,8 +837,12 @@ async fn trusted_devices_exchange_ciphertext_only_while_both_allow_it() {
     assert!(network_peers(&mut to_a).await.is_empty());
     assert!(network_peers(&mut to_b).await.is_empty());
     to_b.send(a.frame(b"late")).await.unwrap();
+    // The service takes what one device sends in order, so this answer shows that the frame was
+    // taken while A did not allow B. Nothing orders two connections against each other.
+    b.allow(&mut to_b, &[&a]).await;
+    assert!(network_peers(&mut to_b).await.is_empty());
     a.allow(&mut to_a, &[&b]).await;
-    // The late frame would have arrived before this list.
+    // Had the frame gone through, it would have arrived before this list.
     assert_eq!(network_peers(&mut to_a).await, ["Mac 2"]);
     assert_eq!(network_peers(&mut to_b).await, ["Mac 1"]);
 

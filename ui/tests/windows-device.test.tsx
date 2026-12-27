@@ -114,3 +114,13 @@ test("a failed window listing shows the host reason instead of an empty list", a
   await app.waitFor("Editor");
   expect(app.shows("无法获取窗口列表")).toBe(false);
 });
+
+test("only a Mac is offered the picture choice it can follow", async () => {
+  for (const [hostPlatform, offered] of [["mac_os", true], ["windows", false]] as const) {
+    const app = await open("../App.tsx", {
+      host: { params: { formFactor: "desktop", initialScreen: "control", hostPlatform } },
+    });
+    await app.waitFor("role:button[断开]");
+    expect(app.shows("role:button[画面]")).toBe(offered);
+  }
+});

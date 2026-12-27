@@ -12,7 +12,7 @@ use openuu_hostd::{
 };
 use openuu_nsh_ext::{HostControl, OpenuuAuth, OpenuuSession, VirtualScreenPresets};
 use openuu_server::{AppState, SignalConfig, build_router};
-use tokio::sync::broadcast;
+use tokio::sync::{Notify, broadcast};
 
 #[test]
 fn declarations_include_openuu_exports_and_exclude_video_buffers() {
@@ -108,8 +108,8 @@ fn auth_and_session_validation_enforce_wallet_and_text_limits() {
 
     let session = OpenuuSession::new("mac-studio".into());
     assert!(session.send_text_commit("你好".into()).is_ok());
-    let too_long = "字".repeat(171); // 513 bytes > 512
-    assert!(session.send_text_commit(too_long).is_err());
+    // More than one message holds is split, never refused: the field was already cleared.
+    assert!(session.send_text_commit("字".repeat(171)).is_ok());
     assert!(
         session
             .send_app_control(
@@ -282,6 +282,27 @@ impl SystemBridge for LoopbackBridge {
     }
 }
 
+/// A way to the service of the controller's own, which `notify_waiters` cuts.
+async fn cuttable_link(service: std::net::SocketAddr) -> (std::net::SocketAddr, Arc<Notify>) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let cut = Arc::new(Notify::new());
+    let on_cut = Arc::clone(&cut);
+    tokio::spawn(async move {
+        while let Ok((mut client, _)) = listener.accept().await {
+            let mut server = tokio::net::TcpStream::connect(service).await.unwrap();
+            let cut = Arc::clone(&on_cut);
+            tokio::spawn(async move {
+                tokio::select! {
+                    _ = tokio::io::copy_bidirectional(&mut client, &mut server) => {}
+                    _ = cut.notified() => {}
+                }
+            });
+        }
+    });
+    (address, cut)
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
 async fn mac_controller_pairs_authenticates_and_connects_over_webrtc() {
     let dir = std::env::temp_dir().join(format!("openuu-nsh-e2e-{}", std::process::id()));
@@ -361,11 +382,12 @@ async fn mac_controller_pairs_authenticates_and_connects_over_webrtc() {
     .unwrap();
     assert!(pair_json.contains("fingerprint"), "{pair_json}");
 
+    let (link, cut_link) = cuttable_link(addr).await;
     let mut session = OpenuuSession::new("mac-local".into());
     session
         .configure(
             serde_json::json!({
-                "signal_url": ws_url,
+                "signal_url": format!("ws://{link}/ws"),
                 "host_pubkey_b64": host_pub_b64,
                 "device_id": "mac-ctrl-1",
                 "data_dir": dir.to_string_lossy(),
@@ -412,6 +434,13 @@ async fn mac_controller_pairs_authenticates_and_connects_over_webrtc() {
     assert_eq!(launch["request_id"], 42);
     assert_eq!(launch["pid"], 900);
 
+    // The picture and input do not run through the service: losing it must not end the session.
+    // Everything below happens without it.
+    cut_link.notify_waiters();
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    let st = session.state_json();
+    assert!(st.contains("\"connected\""), "{st}");
+
     // Sound that arrives first must not keep the picture from being received. The controller asks
     // for a keyframe as soon as it reads a picture it cannot decode.
     let asked = || bridge.keyframes.load(std::sync::atomic::Ordering::Relaxed);
@@ -447,6 +476,7 @@ async fn mac_controller_pairs_authenticates_and_connects_over_webrtc() {
                 y: 0.5,
                 button: "left".into(),
                 down,
+                clicks: Some(2),
             },
         );
     }
@@ -457,6 +487,7 @@ async fn mac_controller_pairs_authenticates_and_connects_over_webrtc() {
                 key_code: 0,
                 modifiers: 0,
                 down,
+                text: down.then(|| "q".into()),
             },
         );
     }
@@ -490,12 +521,61 @@ async fn mac_controller_pairs_authenticates_and_connects_over_webrtc() {
         .unwrap();
     actions.remove(pointer);
     assert!(matches!(actions.as_slice(), [
-        InjectedAction::Button { x: 480.0, y: 540.0, pressed: true, .. },
-        InjectedAction::Button { pressed: false, .. },
-        InjectedAction::Key { key_code: 0, down: true, .. },
-        InjectedAction::Key { key_code: 0, down: false, .. },
+        InjectedAction::Button { x: 480.0, y: 540.0, pressed: true, clicks: Some(2), .. },
+        InjectedAction::Button { pressed: false, clicks: Some(2), .. },
+        InjectedAction::Key { key_code: 0, down: true, text: Some(typed), .. },
+        InjectedAction::Key { key_code: 0, down: false, text: None, .. },
         InjectedAction::UnicodeText(text),
-    ] if text == "你好"));
+    ] if typed == "q" && text == "你好"));
+
+    // Only the newest mouse move waits, so a burst is not replayed on the Mac move by move.
+    let moves = || {
+        let actions = bridge.actions.lock().unwrap();
+        let moved = actions.iter().filter_map(|action| match action {
+            InjectedAction::Move { x, .. } => Some(*x),
+            _ => None,
+        });
+        moved.collect::<Vec<_>>()
+    };
+    let before = moves().len();
+    for step in 1..=200 {
+        let x = f64::from(step) / 400.0;
+        publish(&stream, ViewInputEvent::PointerMove { x, y: 0.5 });
+    }
+    tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        while moves().last() != Some(&960.0) {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the newest mouse position never arrived");
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    let burst = moves().len() - before;
+    assert!(
+        burst <= 20,
+        "{burst} of 200 moves made in one go reached the Mac"
+    );
+
+    // Far more moves than may be unacknowledged at once (about 10): each acknowledgement makes
+    // room again.
+    let before = moves().len();
+    for step in 1..=200 {
+        let x = 0.5 - f64::from(step) / 800.0;
+        publish(&stream, ViewInputEvent::PointerMove { x, y: 0.5 });
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        while moves().last() != Some(&480.0) {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the pointer stopped following");
+    let followed = moves().len() - before;
+    assert!(
+        followed > 100,
+        "only {followed} of 200 steady moves arrived"
+    );
 
     // macOS can take a second to answer the permission check that repeats during a session. Clicks
     // must not wait for it.
@@ -512,6 +592,7 @@ async fn mac_controller_pairs_authenticates_and_connects_over_webrtc() {
                 y: 0.5,
                 button: "left".into(),
                 down: click % 2 == 0,
+                clicks: None,
             },
         );
         while bridge.actions.lock().unwrap().len() == before {
@@ -526,6 +607,34 @@ async fn mac_controller_pairs_authenticates_and_connects_over_webrtc() {
         slowest.as_millis() < 500,
         "a click waited {slowest:?} for a permission check"
     );
+
+    // A long commit, from the native view or from a text field, arrives whole in pieces the host accepts.
+    for from_view in [true, false] {
+        let long = "长文本👋".repeat(100); // 1,600 bytes
+        let before = bridge.actions.lock().unwrap().len();
+        if from_view {
+            publish(&stream, ViewInputEvent::Text { text: long.clone() });
+        } else {
+            session.send_text_commit(long.clone()).unwrap();
+        }
+        let typed = || {
+            bridge.actions.lock().unwrap()[before..]
+                .iter()
+                .filter_map(|action| match action {
+                    InjectedAction::UnicodeText(piece) => Some(piece.as_str()),
+                    _ => None,
+                })
+                .collect::<String>()
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            while typed().len() < long.len() {
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("a long commit never arrived whole");
+        assert_eq!(typed(), long);
+    }
 
     // A second session with the same Mac, this one waiting for a picture that never comes: its
     // viewer is aimed at a Mac, and no native view draws here. The release of a key must still go
@@ -575,6 +684,7 @@ async fn mac_controller_pairs_authenticates_and_connects_over_webrtc() {
                     y: 0.5,
                     button: "left".into(),
                     down,
+                    clicks: None,
                 },
             );
         }
@@ -585,6 +695,7 @@ async fn mac_controller_pairs_authenticates_and_connects_over_webrtc() {
                     key_code: 7,
                     modifiers: 0,
                     down,
+                    text: None,
                 },
             );
         }
@@ -1017,6 +1128,59 @@ async fn private_service_code_connects_only_the_selected_mac_and_survives_restar
     })
     .await
     .expect("the second Mac must accept its own code");
+
+    // Another device takes that Mac over. The one that had it is told so and stays away, although
+    // the Mac closes its connection before it says why.
+    let other = base.join("other");
+    service::configure(&other, &origin, &key).await.unwrap();
+    let dir = base.join("first");
+    assert_eq!(
+        ipc(&dir, serde_json::json!({"op":"new_service_code"})).await["ok"],
+        true
+    );
+    let code = tokio::time::timeout(Duration::from_secs(8), async {
+        loop {
+            let status = ipc(&dir, serde_json::json!({"op":"service_status"})).await;
+            if let Some(code) = status["code"].as_str() {
+                break code.to_string();
+            }
+            tokio::time::sleep(Duration::from_millis(40)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let second = service::pair_by_code(&other, &code).await.unwrap();
+    let second: serde_json::Value = serde_json::from_str(&second).unwrap();
+    let mut taker = OpenuuSession::new(id.clone());
+    taker.configure(serde_json::json!({"signal_url":second["signalUrl"],"host_pubkey_b64":second["hostPubkeyB64"],"device_id":second["deviceId"],"data_dir":other}).to_string()).unwrap();
+    taker.connect(serde_json::json!({"width":1280,"height":720,"scale":1.0,"orientation":"landscape","virtual_display":false}).to_string());
+    let ended = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let raw = session.recv_event().await.expect("event stream closed");
+            let event: serde_json::Value = serde_json::from_str(&raw).unwrap();
+            if event["event"] == "state" {
+                let data = event["data"].as_str().unwrap();
+                let state: serde_json::Value = serde_json::from_str(data).unwrap();
+                if state["phase"] == "failed" {
+                    break state;
+                }
+            }
+        }
+    })
+    .await
+    .expect("the controller that was taken over never heard of it");
+    assert_eq!(ended["reason"], "另一个已配对设备已接管控制权");
+    assert_eq!(ended["network"], false);
+    session.disconnect();
+    let mut session = taker;
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while host.lock().unwrap().active_controller_id.as_deref() != second["deviceId"].as_str() {
+            tokio::time::sleep(Duration::from_millis(40)).await;
+        }
+    })
+    .await
+    .expect("the other device must have the Mac");
+
     openuu_hostd::runtime::settle_before_exit(host).await;
     assert!(host.lock().unwrap().active_controller_id.is_none());
     tokio::time::timeout(Duration::from_secs(3), async {
@@ -1039,6 +1203,83 @@ async fn private_service_code_connects_only_the_selected_mac_and_survives_restar
     }
     server.abort();
     std::fs::remove_dir_all(base).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_refused_automatic_reconnect_says_why_and_is_not_tried_again() {
+    use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
+    use axum::routing::{any, get};
+
+    let dir = std::env::temp_dir().join(format!("ou-resume-{}", rand::random::<u64>()));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("ws://{}/ws", listener.local_addr().unwrap());
+    let (heard_tx, mut heard) = tokio::sync::mpsc::unbounded_channel();
+    // The host ID in the hello names the code to refuse it with.
+    let refuse = move |mut socket: WebSocket| async move {
+        let Some(Ok(Message::Text(text))) = socket.recv().await else {
+            return;
+        };
+        let hello: serde_json::Value = serde_json::from_str(&text).unwrap();
+        let refusal = serde_json::json!({"type":"error", "code":hello["host_id"], "message":"",
+            "host_id":hello["host_id"], "device_id":hello["device_id"]});
+        heard_tx.send(hello).unwrap();
+        let _ = socket.send(Message::Text(refusal.to_string().into())).await;
+        while socket.recv().await.is_some() {}
+    };
+    let app = axum::Router::new()
+        .route(
+            "/v1/ice-config",
+            get(|| async { axum::Json(serde_json::json!({"stun":[],"turn":[]})) }),
+        )
+        .route(
+            "/ws",
+            any(|upgrade: WebSocketUpgrade| async move { upgrade.on_upgrade(refuse) }),
+        );
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+    for (code, reason) in [
+        ("session_taken_over", "另一个已配对设备已接管控制权"),
+        ("sharing_stopped", "对方停止了屏幕共享"),
+    ] {
+        let mut session = OpenuuSession::new(code.into());
+        session
+            .configure(
+                serde_json::json!({
+                    "signal_url": url,
+                    "host_pubkey_b64": STANDARD.encode([1; 32]),
+                    "device_id": "mac-ctrl-1",
+                    "data_dir": dir.to_string_lossy(),
+                    "resume": true,
+                })
+                .to_string(),
+            )
+            .unwrap();
+        session.connect(
+            serde_json::json!({"width":1280,"height":720,"scale":1.0,"orientation":"landscape","virtual_display":false})
+                .to_string(),
+        );
+        let failed = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            loop {
+                let raw = session.recv_event().await.expect("event stream closed");
+                let event: serde_json::Value = serde_json::from_str(&raw).unwrap();
+                let Some(data) = event["data"].as_str() else {
+                    continue;
+                };
+                let state: serde_json::Value = serde_json::from_str(data).unwrap();
+                if state["phase"] == "failed" {
+                    break state;
+                }
+            }
+        })
+        .await
+        .expect("the refusal never ended the session");
+        assert_eq!(heard.try_recv().unwrap()["resume"], true);
+        assert_eq!(failed["reason"], reason);
+        assert_eq!(failed["network"], false);
+        session.disconnect();
+    }
+    server.abort();
+    std::fs::remove_dir_all(dir).unwrap();
 }
 
 async fn wait_for_app_event(session: &OpenuuSession, message_type: &str) -> serde_json::Value {

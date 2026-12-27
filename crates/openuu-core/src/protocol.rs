@@ -2,6 +2,8 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 pub const MAX_TEXT_COMMIT_BYTES: usize = 512;
+/// What one keystroke types.
+pub const MAX_KEY_TEXT_BYTES: usize = 32;
 pub const MAX_CONTROL_FRAME_BYTES: usize = 65_536;
 pub const MAX_POINTER_FRAME_BYTES: usize = 256;
 pub const MAX_WHEEL_DELTA: f64 = 10_000.0;
@@ -155,6 +157,10 @@ pub enum SignalMessage {
         device_cert_json: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         known_revocation_seq: Option<u64>,
+        /// The controller is reconnecting by itself. The host refuses it once that session was
+        /// ended on purpose, so a computer that comes back cannot take the screen from another.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        resume: bool,
     },
     ConnectChallenge {
         host_id: String,
@@ -233,6 +239,25 @@ pub enum PairAction {
     },
 }
 
+/// Why the controlled Mac ended a session on purpose. A controller does not try such a session again by itself.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EndReason {
+    TakenOver,
+    CaptureStopped,
+}
+
+/// How the pictures give way when the link is short, as the person watching chose.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VideoMode {
+    #[default]
+    Auto,
+    Sharp,
+    Standard,
+    Smooth,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ControlMessage {
@@ -305,11 +330,17 @@ pub enum ControlMessage {
         y: f64,
         button: MouseButtonKind,
         action: KeyAction,
+        /// The controller's click count, so a double click does not depend on when the two arrive.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        clicks: Option<u8>,
     },
     KeyEvent {
         key_code: u16,
         modifiers: u64,
         action: KeyAction,
+        /// What the controller's keyboard layout types for this key, when it is typing.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        text: Option<String>,
     },
     TextCommit {
         text: String,
@@ -320,8 +351,14 @@ pub enum ControlMessage {
     AudioControl {
         enabled: bool,
     },
+    VideoMode {
+        mode: VideoMode,
+    },
     SessionLocked {
         locked: bool,
+    },
+    SessionEnded {
+        reason: EndReason,
     },
     PathReport {
         relayed: bool,
@@ -360,6 +397,18 @@ pub enum ProtocolError {
 
 fn is_valid_unit_coord(v: f64) -> bool {
     v.is_finite() && (0.0..=1.0).contains(&v)
+}
+
+/// Cuts `text` between characters into pieces that each fit one `text_commit`.
+pub fn text_commit_chunks(mut text: &str) -> impl Iterator<Item = &str> {
+    std::iter::from_fn(move || {
+        if text.is_empty() {
+            return None;
+        }
+        let (piece, rest) = text.split_at(text.floor_char_boundary(MAX_TEXT_COMMIT_BYTES));
+        text = rest;
+        Some(piece)
+    })
 }
 
 pub fn is_valid_app_id(app_id: &str) -> bool {
@@ -431,6 +480,14 @@ impl ControlMessage {
                 ..
             } if *key_code > MAX_MAC_KEY_CODE => {
                 return Err(ProtocolError::InvalidKeyCode);
+            }
+            Self::KeyEvent {
+                text: Some(text), ..
+            } if text.len() > MAX_KEY_TEXT_BYTES => {
+                return Err(ProtocolError::TextCommitTooLarge {
+                    len: text.len(),
+                    max: MAX_KEY_TEXT_BYTES,
+                });
             }
             Self::LaunchApp { app_id, .. } if !is_valid_app_id(app_id) => {
                 return Err(ProtocolError::InvalidAppId);
@@ -582,6 +639,14 @@ mod tests {
         let decoded_ctrl = ControlMessage::decode_checked(&encoded_ctrl).unwrap();
         assert_eq!(ctrl, decoded_ctrl);
 
+        // What controllers send when the person picks how pictures give way.
+        assert_eq!(
+            ControlMessage::decode_checked(br#"{"type":"video_mode","mode":"sharp"}"#).unwrap(),
+            ControlMessage::VideoMode {
+                mode: VideoMode::Sharp
+            }
+        );
+
         let list = ControlMessage::WindowList {
             windows: vec![WindowSummary {
                 window_id: 42,
@@ -600,6 +665,7 @@ mod tests {
             device_id: "iphone-17".into(),
             device_cert_json: None,
             known_revocation_seq: None,
+            resume: false,
         };
         let encoded_hello = serde_json::to_vec(&hello).unwrap();
         assert_eq!(
@@ -653,6 +719,50 @@ mod tests {
         })
         .unwrap();
         assert!(!success.contains("error"));
+    }
+
+    #[test]
+    fn a_long_commit_splits_between_characters_into_pieces_the_host_accepts() {
+        // 600 Chinese characters are 1,800 bytes; the emoji sits across the 512-byte mark.
+        for text in ["字".repeat(600), "a".repeat(510) + "👋" + &"好".repeat(400)] {
+            let pieces: Vec<&str> = text_commit_chunks(&text).collect();
+            assert_eq!(pieces.concat(), text);
+            for piece in &pieces {
+                let frame = serde_json::to_vec(&ControlMessage::TextCommit {
+                    text: (*piece).into(),
+                })
+                .unwrap();
+                ControlMessage::decode_checked(&frame).unwrap();
+            }
+        }
+        let lengths: Vec<usize> = text_commit_chunks(&"字".repeat(600))
+            .map(|piece| piece.chars().count())
+            .collect();
+        assert_eq!(lengths, [170, 170, 170, 90]);
+        assert_eq!(text_commit_chunks("").count(), 0);
+    }
+
+    #[test]
+    fn a_mouse_button_carries_an_optional_click_count() {
+        let older = br#"{"type":"mouse_button","x":0.5,"y":0.5,"button":"left","action":"down"}"#;
+        let decoded = ControlMessage::decode_checked(older).unwrap();
+        assert!(matches!(
+            decoded,
+            ControlMessage::MouseButton { clicks: None, .. }
+        ));
+        // Without a count nothing changes on the wire, and a host that predates it ignores it.
+        assert_eq!(
+            serde_json::to_string(&decoded).unwrap().as_bytes(),
+            older.as_slice()
+        );
+        let counted = br#"{"type":"mouse_button","x":0.5,"y":0.5,"button":"left","action":"down","clicks":2,"later":1}"#;
+        assert!(matches!(
+            ControlMessage::decode_checked(counted).unwrap(),
+            ControlMessage::MouseButton {
+                clicks: Some(2),
+                ..
+            }
+        ));
     }
 
     #[test]
@@ -715,10 +825,20 @@ mod tests {
             Err(ProtocolError::InvalidWheelDelta)
         );
 
+        let long_key_text = serde_json::to_vec(&ControlMessage::KeyEvent {
+            key_code: 0,
+            modifiers: 0,
+            action: KeyAction::Down,
+            text: Some("a".repeat(MAX_KEY_TEXT_BYTES + 1)),
+        })
+        .unwrap();
+        assert!(ControlMessage::decode_checked(&long_key_text).is_err());
+
         let bad_key = serde_json::to_vec(&ControlMessage::KeyEvent {
             key_code: 0x1FFF,
             modifiers: 0,
             action: KeyAction::Down,
+            text: None,
         })
         .unwrap();
         assert_eq!(
@@ -738,6 +858,7 @@ mod tests {
                 device_id: "dev-1".into(),
                 device_cert_json: None,
                 known_revocation_seq: None,
+                resume: false,
             }
         );
 

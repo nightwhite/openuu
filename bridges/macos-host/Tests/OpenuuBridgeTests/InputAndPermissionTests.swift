@@ -67,6 +67,149 @@ import Testing
     #expect(PointerMath.wheelLines(Double.nan) == 0)
 }
 
+/// An injector that collects its events. Nothing is posted to the system.
+@MainActor private final class Recorder {
+    var events: [CGEvent] = []
+    var plainLayout = true
+    lazy var injector = InputInjector(emit: { [unowned self] in events.append($0) },
+                                      plainLayout: { [unowned self] in plainLayout })
+
+    func take() -> [CGEvent] {
+        defer { events = [] }
+        return events
+    }
+}
+
+private let modifierMask: CGEventFlags = [.maskShift, .maskControl, .maskAlternate, .maskCommand]
+
+private func typed(_ event: CGEvent) -> String {
+    var length = 0
+    var units = [UniChar](repeating: 0, count: 64)
+    event.keyboardGetUnicodeString(maxStringLength: units.count, actualStringLength: &length, unicodeString: &units)
+    return String(utf16CodeUnits: units, count: length)
+}
+
+@MainActor
+@Test func typedTextRidesOnSpaceWithNoModifiers() {
+    let recorder = Recorder()
+    recorder.injector.key(keyCode: 0x37, modifiers: CGEventFlags.maskCommand.rawValue, down: true)
+    _ = recorder.take()
+    let text = "openuu 远程桌面👋 a long commit that needs several events"
+    recorder.injector.commitUnicodeText(text)
+    let events = recorder.take()
+    #expect(events.count > 2)
+    #expect(events.allSatisfy { $0.getIntegerValueField(.keyboardEventKeycode) == 0x31 && $0.flags == [] })
+    for type in [CGEventType.keyDown, .keyUp] {
+        #expect(events.filter { $0.type == type }.map(typed).joined() == text)
+    }
+}
+
+private func codes(_ events: [CGEvent]) -> [Int64] {
+    events.map { $0.getIntegerValueField(.keyboardEventKeycode) }
+}
+
+@MainActor
+@Test func aTypingKeyStaysThatKeyOnAPlainLayout() {
+    let recorder = Recorder()
+    let shift = CGEventFlags.maskShift.rawValue
+    // A German controller's Z, on the key a US layout calls Y.
+    recorder.injector.key(keyCode: 0x10, modifiers: shift, down: true, text: "Z")
+    recorder.injector.key(keyCode: 0x10, modifiers: shift, down: false)
+    let events = recorder.take()
+    #expect(codes(events) == [0x10, 0x10])
+    #expect(events.map(\.type) == [.keyDown, .keyUp])
+    #expect(events.first.map(typed) == "Z")
+    #expect(events.allSatisfy { $0.flags.contains(.maskShift) })
+}
+
+@MainActor
+@Test func anInputMethodGetsOnlyTheTextOfATypingKey() {
+    let recorder = Recorder()
+    recorder.plainLayout = false
+    let injector = recorder.injector
+    injector.key(keyCode: 0x2D, modifiers: 0, down: true, text: "n")
+    injector.key(keyCode: 0x2D, modifiers: 0, down: true, text: "n") // Held: it repeats.
+    injector.key(keyCode: 0x2D, modifiers: 0, down: false)
+    let events = recorder.take()
+    #expect(codes(events) == [0x31, 0x31, 0x31, 0x31])
+    #expect(events.map(typed) == ["n", "n", "n", "n"])
+    injector.releaseAll()
+    #expect(recorder.take().isEmpty)
+
+    // A key without text is no typing, or comes from an older controller: it goes as it is.
+    injector.key(keyCode: 0x2D, modifiers: 0, down: true)
+    injector.key(keyCode: 0x2D, modifiers: 0, down: false)
+    #expect(codes(recorder.take()) == [0x2D, 0x2D])
+}
+
+@MainActor
+@Test func aHeldKeyIsReleasedAlthoughAnInputMethodTookOver() {
+    let recorder = Recorder()
+    recorder.injector.key(keyCode: 0x0D, modifiers: 0, down: true, text: "w")
+    recorder.plainLayout = false
+    recorder.injector.key(keyCode: 0x0D, modifiers: 0, down: true, text: "w")
+    _ = recorder.take()
+    recorder.injector.key(keyCode: 0x0D, modifiers: 0, down: false)
+    let released = recorder.take()
+    #expect(codes(released) == [0x0D])
+    #expect(released.map(\.type) == [.keyUp])
+}
+
+@MainActor
+@Test func pointerEventsCarryTheModifiersTheControllerHolds() {
+    let recorder = Recorder()
+    let injector = recorder.injector
+    let start = CGPoint(x: 10, y: 10), end = CGPoint(x: 90, y: 40)
+    injector.key(keyCode: 0x38, modifiers: CGEventFlags.maskShift.rawValue, down: true)
+    injector.key(keyCode: 0x3A, modifiers: CGEventFlags([.maskShift, .maskAlternate]).rawValue, down: true)
+    _ = recorder.take()
+    injector.mouseButton(.left, down: true, at: start)
+    injector.move(to: end)
+    injector.scroll(dx: 0, dy: 5, precise: true)
+    #expect(recorder.take().map { $0.flags.intersection(modifierMask) }
+        == Array(repeating: [.maskShift, .maskAlternate], count: 3))
+
+    injector.releaseAll()
+    let released = recorder.take()
+    #expect(released.first?.type == .leftMouseUp)
+    #expect(released.first?.flags.intersection(modifierMask) == [.maskShift, .maskAlternate])
+    #expect(released.dropFirst().count == 2)
+    #expect(released.dropFirst().allSatisfy { $0.flags.intersection(modifierMask) == [] })
+
+    injector.mouseButton(.middle, down: true, at: end)
+    #expect(recorder.take().first?.flags.intersection(modifierMask) == [])
+}
+
+@MainActor
+@Test func theControllersClickCountBeatsArrivalTimes() {
+    let recorder = Recorder()
+    let point = CGPoint(x: 10, y: 10)
+    func click(_ clicks: Int64?) -> [Int64] {
+        recorder.injector.mouseButton(.left, down: true, at: point, clicks: clicks)
+        recorder.injector.mouseButton(.left, down: false, at: point, clicks: nil)
+        return recorder.take().map { $0.getIntegerValueField(.mouseEventClickState) }
+    }
+    #expect(click(1) == [1, 1])
+    #expect(click(1) == [1, 1], "two single clicks stay single however close they arrive")
+    #expect(click(2) == [2, 2])
+    #expect(click(nil) == [3, 3], "a controller that sends no count is counted here")
+}
+
+@MainActor
+@Test func slowScrollingIsNotRoundedAway() {
+    let recorder = Recorder()
+    for _ in 0..<10 {
+        recorder.injector.scroll(dx: -0.3, dy: 0.3, precise: true)
+    }
+    let events = recorder.take()
+    #expect(events.map { $0.getIntegerValueField(.scrollWheelEventPointDeltaAxis1) }.reduce(0, +) == 3)
+    #expect(events.map { $0.getIntegerValueField(.scrollWheelEventPointDeltaAxis2) }.reduce(0, +) == -3)
+
+    // A wheel notch still moves a whole line at once.
+    recorder.injector.scroll(dx: 0, dy: -0.1, precise: false)
+    #expect(recorder.take().map { $0.getIntegerValueField(.scrollWheelEventDeltaAxis1) } == [-1])
+}
+
 @MainActor
 @Test func permissionRequestRebuildsTheEntryOnlyWithoutAccess() {
     for granted in [true, false, nil] {

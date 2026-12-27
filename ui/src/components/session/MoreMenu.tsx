@@ -1,8 +1,8 @@
 import { type JSX, Text, View } from "nsh";
 import { Menu, MenuItem, MenuSeparator } from "nsh/base";
-import { Check, ClipboardCopy, Ellipsis, type IconNode } from "lucide";
-import { type PointerMode, prefs, savePrefs } from "../../state/prefs";
-import { audioEnabled, formFactor, hardwareKeyboard, pointerMode, sendDeviceClipboard, setImeOpen, toggleRemoteAudio } from "../../state/sessionStore";
+import { Check, ClipboardCopy, Ellipsis, Gauge, type IconNode } from "lucide";
+import { type PointerMode, prefs, savePrefs, type VideoMode } from "../../state/prefs";
+import { activeHostPlatform, audioEnabled, chooseVideoMode, formFactor, hardwareKeyboard, pointerMode, sendDeviceClipboard, setImeOpen, toggleRemoteAudio, videoMode } from "../../state/sessionStore";
 import { Icon } from "../Icon";
 
 const row = "flex-row items-center gap-3 rounded-(--radius-control) px-3 py-2.5 min-h-11 hover:bg-hover focus:bg-hover active:bg-track disabled:opacity-40";
@@ -43,6 +43,35 @@ const modes: Array<{ mode: PointerMode; title: string; detail: string }> = [
   { mode: "trackpad", title: "当触控板用", detail: "单指滑动移动指针，轻点是点击" },
 ];
 
+const videoModes: Array<{ mode: VideoMode; title: string; detail: string }> = [
+  { mode: "auto", title: "自动", detail: "网速慢时缩小画面保持流畅，好转后恢复" },
+  { mode: "sharp", title: "高清", detail: "画面不缩小，网速慢时帧数会变少" },
+  { mode: "standard", title: "标准", detail: "画面缩到四分之三，更省流量" },
+  { mode: "smooth", title: "流畅", detail: "画面缩小一半，优先跟手" },
+];
+
+/** What gives way when the network is slow. */
+function VideoModes(props: { disabled: boolean }) {
+  return (
+    <>
+      <Text class="text-muted-foreground" style={{ fontSize: 13, fontWeight: "600", paddingHorizontal: 12, paddingVertical: 6 }}>画面</Text>
+      {videoModes.map(({ mode, title, detail }) => (
+        <Option title={title} detail={detail} choice checked={videoMode() === mode} disabled={props.disabled} onSelect={() => chooseVideoMode(mode)} />
+      ))}
+    </>
+  );
+}
+
+/** The picture choice alone, for a toolbar with room for a button of its own. */
+export function VideoModeMenu(props: { disabled: boolean; trigger: (icon: IconNode, label: string) => JSX.Element; onOpen: (open: boolean) => void }) {
+  return (
+    <Menu align="end" offset={6} trigger={props.trigger(Gauge, "画面")} onOpenChange={({ open }) => props.onOpen(open)}
+      popupClass="rounded-(--radius-container) border border-border bg-popover p-1.5 shadow-lg" popupStyle={{ width: 320 }}>
+      <VideoModes disabled={props.disabled} />
+    </Menu>
+  );
+}
+
 /** Everything about a session that is set now and then, so the toolbar can stay short. */
 export function MoreMenu(props: { disabled: boolean; trigger: (icon: IconNode, label: string) => JSX.Element }) {
   const line = "my-1.5 h-px bg-border";
@@ -64,6 +93,10 @@ export function MoreMenu(props: { disabled: boolean; trigger: (icon: IconNode, l
       <Option title="显示鼠标按钮和快捷键" checked={prefs().keyBar === true} onSelect={() => savePrefs({ keyBar: !prefs().keyBar })} />
       <Option title="播放对方的声音" checked={audioEnabled()} disabled={props.disabled} onSelect={toggleRemoteAudio} />
       <MenuSeparator class={line} />
+      <If when={activeHostPlatform() !== "windows"}>
+        <VideoModes disabled={props.disabled} />
+        <MenuSeparator class={line} />
+      </If>
       <Action icon={ClipboardCopy} title="把剪贴板发给对方" disabled={props.disabled} onSelect={() => void sendDeviceClipboard()} />
     </Menu>
   );

@@ -1,7 +1,7 @@
-import { cleanup, type JSX, keyboardFrame, safeArea, signal, Text, View } from "nsh";
+import { effect, type JSX, keyboardFrame, safeArea, signal, Text, View } from "nsh";
 import { Eye, LoaderCircle } from "lucide";
 import { prefs, savePrefs } from "../../state/prefs";
-import { activeHostName, canRetryControl, endControlSession, pointerMode, retryControlSession, sessionNote, sessionStats } from "../../state/sessionStore";
+import { activeHostName, activeSession, canRetryControl, endControlSession, pointerMode, retryControlSession, sessionNote, sessionStats } from "../../state/sessionStore";
 import { connectingText, ending, openingText, sessionView } from "../../state/sessionView";
 import { Icon } from "../Icon";
 import { Button } from "../UiPrimitives";
@@ -21,12 +21,18 @@ function Panel(props: { children?: JSX.Element }) {
 
 function Connecting() {
   const slow = signal(false);
-  const timer = setTimeout(() => slow.set(true), SLOW_MS);
-  cleanup(() => clearTimeout(timer));
+  // Each attempt has a wait of its own, also when another Mac is chosen during one.
+  effect(() => {
+    activeSession();
+    slow.set(false);
+    const timer = setTimeout(() => slow.set(true), SLOW_MS);
+    return () => clearTimeout(timer);
+  });
   const detail = () => {
     if (slow()) return "等得有点久。确认那台 Mac 没有睡眠，也可以取消，过一会儿再试。";
     switch (sessionStats().phase) {
       case "switching_relay": return "两边不能直连，改走中转，可能要多等几秒。";
+      case "reconnecting": return "等网络恢复。一直恢复不了会提示重新连接。";
       case "waiting_video": case "connected": return "已经连上，画面马上就到。";
       default: return `正在找「${activeHostName()}」。`;
     }

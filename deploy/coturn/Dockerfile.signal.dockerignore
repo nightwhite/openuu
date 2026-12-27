@@ -2,5 +2,7 @@
 !Cargo.toml
 !Cargo.lock
 !crates/
+!third_party/
 crates/openuu-nsh-ext
 crates/*/target
+third_party/*/target

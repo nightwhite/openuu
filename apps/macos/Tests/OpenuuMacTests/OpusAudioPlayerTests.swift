@@ -61,3 +61,32 @@ private func tonePackets(_ count: Int) throws -> [Data] {
         engine.stop()
     }
 }
+
+/// The host sends nothing while nothing plays on it, so packets stop and start again.
+@Test func soundAfterASilenceOfNoPacketsPlaysAtOnce() throws {
+    let format = try #require(AVAudioFormat(standardFormatWithSampleRate: 48_000, channels: 2))
+    let engine = AVAudioEngine()
+    try engine.enableManualRenderingMode(.offline, format: format, maximumFrameCount: 4_800)
+    let player = try #require(OpusAudioPlayer(engine: engine))
+    let packets = try tonePackets(8)
+
+    /// When the first audible sample of the next stretch comes, in seconds.
+    func firstSound(rendering seconds: Double) throws -> Double? {
+        let buffer = try #require(AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 4_800))
+        var samples: [Float] = []
+        while Double(samples.count) < seconds * 48_000 {
+            #expect(try engine.renderOffline(4_800, to: buffer) == .success)
+            samples += UnsafeBufferPointer(start: buffer.floatChannelData![0], count: Int(buffer.frameLength))
+        }
+        return samples.firstIndex { abs($0) > 0.05 }.map { Double($0) / 48_000 }
+    }
+
+    packets[..<4].forEach(player.feed)
+    player.queue.sync {}
+    #expect(try firstSound(rendering: 1) != nil)
+    #expect(try firstSound(rendering: 2) == nil)
+    packets[4...].forEach(player.feed)
+    player.queue.sync {}
+    let after = try #require(try firstSound(rendering: 1))
+    #expect(after < 0.05, "\(after)")
+}

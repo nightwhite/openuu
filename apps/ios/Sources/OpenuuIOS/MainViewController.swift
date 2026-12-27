@@ -29,6 +29,13 @@ public final class MainViewController: UIViewController {
     private let imeField = RemoteKeyboardField()
     private var windowPair: WindowPairController?
     private var pendingQrReply: NshHostReply?
+    /// The windows with a session: the screen stays on while there is one, as locking it ends the session.
+    private static var awake: Set<ObjectIdentifier> = []
+
+    private func keepAwake(_ on: Bool) {
+        if on { Self.awake.insert(ObjectIdentifier(self)) } else { Self.awake.remove(ObjectIdentifier(self)) }
+        UIApplication.shared.isIdleTimerDisabled = !Self.awake.isEmpty
+    }
 
     deinit {
         NotificationCenter.default.removeObserver(self)
@@ -1106,6 +1113,11 @@ public final class MainViewController: UIViewController {
             reply.resolve(["ok": true])
         }
 
+        // The page knows when a session is up or on its way, also between two tries.
+        app.handle("openuu.keepAwake") { [weak self] data, _ in
+            self?.keepAwake((data as? [String: Any])?["on"] as? Bool == true)
+        }
+
         app.handle("openuu.focusIme") { [weak self] data, reply in
             let focused = (data as? [String: Any])?["focused"] as? Bool ?? true
             if let self, focused, self.windowPair == nil {
@@ -1126,6 +1138,7 @@ public final class MainViewController: UIViewController {
     private func connect(signalURL: URL, hostId: String, streamId: String, viewport: String, input: [String: Any]) throws {
         let suppliedKey = input["hostPubkeyB64"] as? String ?? ""
         let suppliedId = input["deviceId"] as? String ?? ""
+        let resume = input["resume"] as? Bool == true
         if let cert = input["deviceCertJson"] as? String, !cert.isEmpty {
             guard let snap = accountCache.load(), snap.deviceId == suppliedId, snap.deviceCertJson == cert,
                   OpenuuSignalURLMapper.wsURL(from: snap.signalUrl) == signalURL,
@@ -1139,7 +1152,7 @@ public final class MainViewController: UIViewController {
             guard pin == suppliedKey else { throw IOSServiceError.mismatch }
             webRtc.connect(
                 signalURL: signalURL, hostId: hostId, deviceId: snap.deviceId, hostPubkeyB64: pin,
-                streamId: streamId, viewportJson: viewport, keyStore: keyStore,
+                streamId: streamId, viewportJson: viewport, resume: resume, keyStore: keyStore,
                 sessionToken: keyStore.loadSessionToken() ?? snap.sessionToken,
                 deviceCertJson: snap.deviceCertJson, knownRevocationSeq: snap.maxRevocationSeq,
                 refreshSessionToken: { [weak self] in
@@ -1159,7 +1172,7 @@ public final class MainViewController: UIViewController {
             webRtc.connect(
                 signalURL: profile.service.signalURL, hostId: target.hostId, deviceId: profile.deviceId,
                 hostPubkeyB64: target.hostPubkeyB64, streamId: streamId, viewportJson: viewport,
-                keyStore: serviceStore, service: profile.service
+                resume: resume, keyStore: serviceStore, service: profile.service
             )
             return
         }
@@ -1169,7 +1182,7 @@ public final class MainViewController: UIViewController {
         }
         let deviceId = try keyStore.persistentDeviceId()
         webRtc.connect(signalURL: signalURL, hostId: hostId, deviceId: deviceId, hostPubkeyB64: pin,
-                       streamId: streamId, viewportJson: viewport, keyStore: keyStore)
+                       streamId: streamId, viewportJson: viewport, resume: resume, keyStore: keyStore)
     }
 
     private func snapshotToStateDict(_ snap: IOSAccountOfflineSnapshot) -> [String: Any] {
@@ -1560,21 +1573,16 @@ public final class MainViewController: UIViewController {
                         deviceId: snap.deviceId
                     )
                 } catch {
-                    if case DeviceKeyStoreError.authenticationCanceled = error {
+                    switch error {
+                    case DeviceKeyStoreError.authenticationCanceled, DeviceKeyStoreError.authenticationInterrupted,
+                         DeviceKeyStoreError.authenticationFailed:
                         self.directoryNeedsAuthResume = true
                         self.app.send("accountEvent", [
                             "type": "connection_state",
                             "state": "auth_required",
                         ])
                         return
-                    }
-                    if case DeviceKeyStoreError.authenticationFailed = error {
-                        self.directoryNeedsAuthResume = true
-                        self.app.send("accountEvent", [
-                            "type": "connection_state",
-                            "state": "auth_required",
-                        ])
-                        return
+                    default: break
                     }
                     if self.directoryGeneration == generation, self.accountCache.load() != nil {
                         self.scheduleAccountDirectoryReconnect(generation: generation, forceRefreshToken: true)
@@ -1876,6 +1884,8 @@ extension MainViewController {
     func endRemoteSession() {
         resignRemoteInput()
         webRtc.disconnect()
+        // The page of a closed window says nothing more.
+        keepAwake(false)
     }
 }
 

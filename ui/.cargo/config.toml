@@ -1,0 +1,4 @@
+# nsh writes the workspace it builds the app from in ui/.nsh/rust, so the [patch] in
+# crates/openuu-nsh-ext/Cargo.toml does not reach it. Cargo reads this file when nsh runs from ui/.
+[patch.crates-io]
+webrtc-sctp = { path = "../third_party/webrtc-sctp" }

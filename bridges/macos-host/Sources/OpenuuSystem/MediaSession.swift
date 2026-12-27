@@ -70,6 +70,7 @@ public final class MediaSession {
     private let displays: VirtualDisplayManager
     private let windows: AXWindowManager
     private let injector: InputInjector
+    private let power: PowerAssertions
     private let onVideoFrame: @Sendable (String, Data, Int64) -> Void
     private let onAudioPcm: @Sendable (Data, Int64) -> Void
     private let onError: @Sendable (Error) -> Void
@@ -81,23 +82,48 @@ public final class MediaSession {
     public private(set) var metrics = MediaPipelineMetrics()
     /// Off when the controller draws the pointer itself.
     public var showsPointer = true
+    /// What the link to the controller carries, as hostd last measured it.
+    private var linkBitrate: Int?
+    /// What one picture of the current size may use on a fast link.
+    private var pictureBitrate = 4_000_000
     /// What the wheel distances of a touch controller are multiplied by on this Mac.
     public private(set) var scrollScale = 1.0
+    private var ladder = VideoLadder()
+    /// The desktop hostd last asked for.
+    private var desktop: (displayID: UInt32, width: Int, height: Int)?
+    private var pacer: Task<Void, Never>?
+    /// One change of the running capture at a time: each suspends while ScreenCaptureKit works.
+    private var changing = false
+    private var queued: [CheckedContinuation<Void, Never>] = []
+    /// Tests put a fake here: they do not record the screen.
+    var startStream: @MainActor (MediaBridge, CGDirectDisplayID, Int, Int, Int, Int32) async throws -> Void = {
+        try await $0.start(displayID: $1, encodeWidth: $2, encodeHeight: $3, bitrateBps: $4, fps: $5)
+    }
 
     /// A touch controller takes two picture pixels for one point of this Mac. A shrunk picture has fewer.
-    static func scrollScale(width: Int, height: Int, showsPointer: Bool) -> Double {
+    static func scrollScale(width: Int, height: Int, showsPointer: Bool, scale: Double = 1) -> Double {
         // A Mac controller sends its own trackpad's distances.
         guard showsPointer else { return 1 }
-        return Double(width) / Double(VideoToolboxH264Encoder.encodableSize(width: width, height: height).width)
+        return Double(width) / Double(scaled(width: width, height: height, by: scale).width)
+    }
+
+    /// The picture at a mode's scale of the largest size up to the asked one that hardware encodes.
+    static func scaled(width: Int, height: Int, by scale: Double) -> (width: Int, height: Int) {
+        let full = VideoToolboxH264Encoder.encodableSize(width: width, height: height)
+        guard scale < 1 else { return full }
+        return VideoToolboxH264Encoder.encodableSize(width: Int(Double(full.width) * scale),
+                                                     height: Int(Double(full.height) * scale))
     }
 
     public init(displays: VirtualDisplayManager, windows: AXWindowManager, injector: InputInjector,
+                power: PowerAssertions = PowerAssertions(),
                 onVideoFrame: @escaping @Sendable (String, Data, Int64) -> Void,
                 onAudioPcm: @escaping @Sendable (Data, Int64) -> Void,
                 onError: @escaping @Sendable (Error) -> Void) {
         self.displays = displays
         self.windows = windows
         self.injector = injector
+        self.power = power
         self.onVideoFrame = onVideoFrame
         self.onAudioPcm = onAudioPcm
         self.onError = onError
@@ -126,33 +152,153 @@ public final class MediaSession {
         min(8_000_000, max(4_000_000, width * height * 3 / 2))
     }
 
+    /// All pictures share the link.
+    static func share(of preferred: Int, link: Int?, among pictures: Int) -> Int {
+        link.map { min(preferred, $0 / pictures) } ?? preferred
+    }
+
+    public func setBitrate(_ link: Int) {
+        linkBitrate = link
+        ladder.measured(link)
+        setBitrates()
+        stepLadder()
+    }
+
+    public func setVideoMode(_ mode: VideoMode) {
+        ladder.choose(mode)
+        stepLadder()
+        applySoon()
+    }
+
+    /// A new controller: it starts on auto, and nothing is known about the link to it.
+    public func resetVideo() {
+        ladder = VideoLadder()
+        ladder.resizes = pair == nil
+        applySoon()
+    }
+
+    private var pictureShare: Int {
+        let preferred = ladder.ceiling.map { min(pictureBitrate, $0) } ?? pictureBitrate
+        return Self.share(of: preferred, link: linkBitrate, among: max(1, streams.count))
+    }
+
+    private func setBitrates() {
+        for bridge in streams { bridge.setBitrate(pictureShare) }
+    }
+
+    /// All pictures at full size.
+    private var fullPixels: Int {
+        if pair == nil, let desktop {
+            let full = Self.scaled(width: desktop.width, height: desktop.height, by: 1)
+            return full.width * full.height
+        }
+        return streams.reduce(0) { total, bridge in total + (bridge.pictureSize.map { $0.width * $0.height } ?? 0) }
+    }
+
+    private func stepLadder() {
+        guard !streams.isEmpty, ladder.advance(pixels: fullPixels, now: .now) else { return }
+        applySoon()
+    }
+
+    /// Moves the ladder on while the link estimate stands still, and tells it what the pictures take.
+    private func startPacer() {
+        pacer?.cancel()
+        pacer = Task { [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .seconds(1))
+                guard !Task.isCancelled, let self else { return }
+                ladder.encoded(total: streams.reduce(0) { $0 + $1.metrics.snapshot().encodedBytes }, now: .now)
+                stepLadder()
+            }
+        }
+    }
+
+    private func applySoon() {
+        Task { await self.exclusively { await self.apply() } }
+    }
+
+    /// Shows the ladder's current step on the running capture. A window keeps its size.
+    private func apply() async {
+        let profile = ladder.profile
+        do {
+            if pair == nil, let desktop, let stream = streams.first {
+                let size = Self.scaled(width: desktop.width, height: desktop.height, by: profile.scale)
+                if let current = stream.pictureSize, current == size {
+                    try await stream.setFrameRate(profile.fps)
+                } else {
+                    try await stream.reconfigure(displayID: desktop.displayID, encodeWidth: size.width,
+                                                 encodeHeight: size.height, bitrateBps: pictureShare, fps: profile.fps)
+                }
+                scrollScale = Self.scrollScale(width: desktop.width, height: desktop.height,
+                                               showsPointer: showsPointer, scale: profile.scale)
+            } else {
+                for stream in streams { try await stream.setFrameRate(profile.fps) }
+            }
+        } catch {
+            // The capture reports its own end. Until then it goes on as it was.
+            FileHandle.standardError.write(Data("[openuu-bridge] picture not changed: \(error)\n".utf8))
+        }
+        setBitrates()
+    }
+
+    private func exclusively<T>(_ work: @MainActor () async throws -> T) async rethrows -> T {
+        if changing {
+            await withCheckedContinuation { queued.append($0) }
+        } else {
+            changing = true
+        }
+        defer {
+            // Only between changes, so that a restart of the capture never lets the display go.
+            power.keepDisplayAwake(!streams.isEmpty)
+            if queued.isEmpty { changing = false } else { queued.removeFirst().resume() }
+        }
+        return try await work()
+    }
+
     public func startDesktop(reconfigure: Bool, displayID: UInt32, encodeWidth: Int,
                              encodeHeight: Int, bitrateBps: Int) async throws {
-        scrollScale = Self.scrollScale(width: encodeWidth, height: encodeHeight, showsPointer: showsPointer)
-        if reconfigure, pair == nil, let desktop = streams.first {
-            desktop.showsPointer = showsPointer
-            try await desktop.reconfigure(displayID: displayID, encodeWidth: encodeWidth,
-                                          encodeHeight: encodeHeight, bitrateBps: bitrateBps)
-            return
-        }
-        await stop()
-        let output = MediaDelivery(pair: false)
-        let desktop = makeBridge(.primary, output: output, paired: false)
-        desktop.showsPointer = showsPointer
-        delivery = output
-        streams = [desktop]
-        metrics = desktop.metrics
-        do {
-            try await desktop.start(displayID: displayID, encodeWidth: encodeWidth,
-                                    encodeHeight: encodeHeight, bitrateBps: bitrateBps)
-        } catch {
-            await stop()
-            throw error
+        try await exclusively {
+            let profile = ladder.profile
+            let size = Self.scaled(width: encodeWidth, height: encodeHeight, by: profile.scale)
+            let scrolls = Self.scrollScale(width: encodeWidth, height: encodeHeight,
+                                           showsPointer: showsPointer, scale: profile.scale)
+            pictureBitrate = bitrateBps
+            if reconfigure, pair == nil, let stream = streams.first {
+                stream.showsPointer = showsPointer
+                try await stream.reconfigure(displayID: displayID, encodeWidth: size.width,
+                                             encodeHeight: size.height, bitrateBps: pictureShare, fps: profile.fps)
+                desktop = (displayID, encodeWidth, encodeHeight)
+                scrollScale = scrolls
+                return
+            }
+            await stopStreams()
+            ladder.resizes = true
+            let output = MediaDelivery(pair: false)
+            let stream = makeBridge(.primary, output: output, paired: false)
+            stream.showsPointer = showsPointer
+            delivery = output
+            streams = [stream]
+            metrics = stream.metrics
+            desktop = (displayID, encodeWidth, encodeHeight)
+            scrollScale = scrolls
+            do {
+                try await startStream(stream, displayID, size.width, size.height, pictureShare, profile.fps)
+            } catch {
+                await stopStreams()
+                throw error
+            }
+            startPacer()
         }
     }
 
     public func startWindowPair(displayID: UInt32?, windows specs: [PairWindowSpec]?) async throws {
-        await stop()
+        try await exclusively {
+            try await openWindowPair(displayID: displayID, windows: specs)
+        }
+    }
+
+    private func openWindowPair(displayID: UInt32?, windows specs: [PairWindowSpec]?) async throws {
+        await stopStreams()
         let requested = try WindowPair(displayID: displayID, windows: specs)
         let workspace = try displays.pairWorkspace(requested.displayID)
         try windows.positionPair(requested, in: workspace)
@@ -169,9 +315,11 @@ public final class MediaSession {
         delivery = output
         streams = MediaDelivery.Track.allCases.map { makeBridge($0, output: output, paired: true) }
         metrics = streams[0].metrics
+        pictureBitrate = 4_000_000
+        ladder.resizes = false
         do {
             for (bridge, window) in zip(streams, targets) {
-                try await bridge.startWindow(window, bitrateBps: 4_000_000)
+                try await bridge.startWindow(window, bitrateBps: pictureShare, fps: ladder.profile.fps)
             }
             let deadline = ContinuousClock.now + .seconds(3)
             while try !output.activateIfReady() {
@@ -180,8 +328,9 @@ public final class MediaSession {
             }
             pair = requested
             requestKeyframe()
+            startPacer()
         } catch {
-            await stop()
+            await stopStreams()
             throw error
         }
     }
@@ -199,6 +348,13 @@ public final class MediaSession {
     }
 
     public func stop() async {
+        await exclusively { await stopStreams() }
+    }
+
+    private func stopStreams() async {
+        pacer?.cancel()
+        pacer = nil
+        desktop = nil
         delivery?.close()
         delivery = nil
         pair = nil

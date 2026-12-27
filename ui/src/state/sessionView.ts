@@ -16,6 +16,7 @@ export const sessionView = computed<SessionView>(() => {
 export const connectingText = computed(() => {
   switch (sessionStats().phase) {
     case "switching_relay": return "正在改走中转…";
+    case "reconnecting": return "网络中断，正在重连…";
     case "waiting_video": case "connected": return "正在等画面…";
     default: return "正在连接…";
   }
@@ -45,7 +46,10 @@ const endings: Array<[pattern: RegExp, advice: string, retry?: false]> = [
   [/暂停远程共享/, "那台 Mac 关掉了共享。在那台 Mac 上打开「共享这台 Mac」，再重新连接。"],
   [/屏幕录制|辅助功能/, "那台 Mac 还没给够系统权限。在那台 Mac 的「共享这台 Mac」里按提示开好，再重新连接。"],
   [/接管/, "另一台设备正在控制那台 Mac。要换回这台，点「重新连接」。"],
+  [/停止了屏幕共享/, "那台 Mac 上的屏幕共享停止了。需要继续时，点「重新连接」。"],
   [/撤销|未获.*授权/, "那台 Mac 不再允许这台设备控制它。在那台 Mac 上显示一个新的授权码，回首页点「添加 Mac」。", false],
+  [/未在线或已关闭/, "那台 Mac 现在不在线。确认它开着、没有睡眠，并且打开了「共享这台 Mac」，再重新连接。"],
+  [/连接还没结束/, "服务器还留着这台设备上一次的连接。过一会儿，再重新连接。"],
   [/拒绝连接|设备认证失败/, "那台 Mac 拒绝了连接。确认它打开了「共享这台 Mac」，再重新连接。还是不行，就在那台 Mac 上显示新的授权码，重新添加。"],
   [/服务密钥/, "服务密钥已经失效。回首页打开「设置」，点「更改服务器」重新填写。", false],
   [/身份公钥|身份不一致|身份已改变|目标电脑身份|配对记录不符/, "那台 Mac 的身份和配对时不一样，为了安全没有连接。在那台 Mac 上显示一个新的授权码，回首页点「添加 Mac」。", false],

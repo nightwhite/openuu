@@ -5,10 +5,11 @@ use std::time::{Duration, Instant};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
-use futures_util::{FutureExt as _, SinkExt as _, StreamExt as _, future::Shared};
+use futures_util::{FutureExt as _, SinkExt as _, Stream, StreamExt as _, future::Shared};
 use openuu_core::auth::{MasterIdentity, PinnedHost, device_auth_transcript};
 use openuu_core::protocol::{
-    ControlMessage, KeyAction, MouseButtonKind, PointerMessage, SignalMessage, ViewportSpec,
+    ControlMessage, EndReason, KeyAction, MouseButtonKind, PairAction, PointerMessage,
+    SignalMessage, ViewportSpec,
 };
 use openuu_core::service::ServiceSettings;
 use rand::RngCore as _;
@@ -19,9 +20,10 @@ use tokio::sync::{Notify, futures::Notified, mpsc, oneshot};
 use tokio::time::{interval, timeout};
 use tokio_tungstenite::tungstenite::{Error as WsError, Message};
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
-use webrtc::api::APIBuilder;
-use webrtc::api::interceptor_registry::register_default_interceptors;
+use webrtc::api::interceptor_registry::{configure_rtcp_reports, configure_twcc_receiver_only};
 use webrtc::api::media_engine::MediaEngine;
+use webrtc::api::setting_engine::SettingEngine;
+use webrtc::api::{API, APIBuilder};
 use webrtc::data_channel::data_channel_init::RTCDataChannelInit;
 use webrtc::ice_transport::ice_candidate::RTCIceCandidateInit;
 use webrtc::ice_transport::ice_connection_state::RTCIceConnectionState;
@@ -41,6 +43,8 @@ use webrtc::rtp_transceiver::rtp_codec::{
 };
 use webrtc::rtp_transceiver::rtp_transceiver_direction::RTCRtpTransceiverDirection;
 use webrtc::stats::StatsReportType;
+
+use crate::input_writer::InputWriter;
 
 fn runtime() -> &'static Runtime {
     static RT: OnceLock<Runtime> = OnceLock::new();
@@ -337,6 +341,9 @@ pub struct ClientConnectConfig {
     pub device_cert_json: Option<String>,
     #[serde(default)]
     pub known_revocation_seq: Option<u64>,
+    /// The app is reconnecting on its own, without the user asking.
+    #[serde(default)]
+    pub resume: bool,
 }
 
 #[derive(Debug)]
@@ -433,12 +440,22 @@ pub fn spawn_controller_session(
 const AUTH_TIMEOUT: Duration = Duration::from_secs(15);
 const DIRECT_TIMEOUT: Duration = Duration::from_secs(9);
 const RELAY_TIMEOUT: Duration = Duration::from_secs(15);
-const ICE_GRACE: Duration = Duration::from_secs(5);
+/// How long an open session waits for its network to come back.
+const ICE_GRACE: Duration = Duration::from_secs(25);
+const PICTURE_TIMEOUT: Duration = Duration::from_secs(15);
+/// An open session's Mac reports on the control channel twice a second.
+const QUIET_AFTER: Duration = Duration::from_secs(1);
 const NETWORK_LOST: &str = "连接已断开，请检查网络后重试";
 const RELAY_FAILED: &str = "中继连接失败，请检查网络和中继服务后重试";
 const AUTH_FAILED: &str = "设备认证失败，请检查设备授权";
 const HOST_IDENTITY_FAILED: &str = "目标电脑身份验证失败，请重新确认设备授权";
 const TAKEN_OVER: &str = "另一个已配对设备已接管控制权";
+const REVOKED: &str = "设备授权已撤销，请重新授权";
+const AUTH_TIMED_OUT: &str = "连接认证超时，请检查网络和目标电脑状态";
+const SERVICE_UNREACHABLE: &str = "无法连接信令服务，请检查网络后重试";
+const HOST_ABSENT: &str = "远端 Mac 已离线，请确认已开启共享";
+const NO_RELAY: &str = "未配置中继服务器，且当前网络无法直连";
+const CAPTURE_STOPPED: &str = "对方停止了屏幕共享";
 
 type SignalSocket = WebSocketStream<MaybeTlsStream<tokio::net::TcpStream>>;
 
@@ -451,6 +468,9 @@ struct ControllerSession<'a> {
     gate: Arc<AtomicU8>,
     /// Mouse buttons that went over and were not lifted yet.
     held_buttons: Vec<MouseButtonKind>,
+    /// The same for keys, and the keys whose press was dropped as made blind.
+    held_keys: Vec<u16>,
+    blind_keys: Vec<u16>,
     opened: bool,
     locked: bool,
     waiting_video_since: Option<Instant>,
@@ -458,6 +478,14 @@ struct ControllerSession<'a> {
     rtt_ms: u32,
     fps: u32,
     bitrate_kbps: u32,
+    /// The network is gone for now; the session waits for it.
+    reconnecting: bool,
+    /// When the Mac was last heard on the control channel.
+    heard: Instant,
+    /// The control channel has had no answer for a while, and has brought nothing from the Mac.
+    stalled: bool,
+    /// A press was dropped since the link last answered.
+    press_dropped: bool,
 }
 
 impl<'a> ControllerSession<'a> {
@@ -473,6 +501,8 @@ impl<'a> ControllerSession<'a> {
             state_slot,
             gate,
             held_buttons: Vec::new(),
+            held_keys: Vec::new(),
+            blind_keys: Vec::new(),
             opened: false,
             locked: false,
             waiting_video_since: None,
@@ -480,6 +510,10 @@ impl<'a> ControllerSession<'a> {
             rtt_ms: 0,
             fps: 0,
             bitrate_kbps: 0,
+            reconnecting: false,
+            heard: Instant::now(),
+            stalled: false,
+            press_dropped: false,
         }
     }
 
@@ -515,27 +549,64 @@ impl<'a> ControllerSession<'a> {
         });
         if let Some(reason) = reason {
             payload["reason"] = reason.into();
+            payload["network"] = trying_again_may_help(reason).into();
+        } else if self.reconnecting {
+            // Only what is shown: what input may go is still decided by the phase underneath.
+            payload["phase"] = "reconnecting".into();
         }
         self.emit("state", payload.to_string());
     }
 
     /// The last look before `packet` goes over: a lock or a decoder reset may have arrived while
-    /// it was queued. Without a picture, only a button that did go over is lifted there, as a lone
-    /// mouse-up would move that computer's pointer.
+    /// it was queued. Only a button that did go over is lifted there, as a lone mouse-up would move
+    /// that computer's pointer. Nor is a key lifted whose press was dropped as made blind: the
+    /// release would sit in the ordered channel and delay what follows it.
     fn lets_out(&mut self, packet: &OutboundPacket) -> bool {
         let gate = self.gate.load(Ordering::Relaxed);
         if !passes(gate, packet) {
             return false;
         }
-        if let OutboundPacket::Control(ControlMessage::MouseButton { button, action, .. }) = packet
-        {
-            let held = self.held_buttons.contains(button);
-            self.held_buttons.retain(|other| other != button);
-            if *action == KeyAction::Down {
-                self.held_buttons.push(*button);
-            } else if gate == RELEASES {
-                return held;
+        if self.holds_back(packet) {
+            match packet {
+                OutboundPacket::Control(ControlMessage::KeyEvent { key_code, .. })
+                    if !self.held_keys.contains(key_code) =>
+                {
+                    self.blind_keys.push(*key_code);
+                }
+                OutboundPacket::Control(
+                    ControlMessage::MouseButton { .. }
+                    | ControlMessage::PairInput {
+                        action: PairAction::Tap { .. },
+                        ..
+                    },
+                ) => self.press_dropped = true,
+                _ => {}
             }
+            return false;
+        }
+        match packet {
+            OutboundPacket::Control(ControlMessage::MouseButton { button, action, .. }) => {
+                let held = self.held_buttons.contains(button);
+                self.held_buttons.retain(|other| other != button);
+                if *action == KeyAction::Down {
+                    self.held_buttons.push(*button);
+                } else {
+                    return held;
+                }
+            }
+            OutboundPacket::Control(ControlMessage::KeyEvent {
+                key_code, action, ..
+            }) => {
+                let blind = self.blind_keys.contains(key_code);
+                self.blind_keys.retain(|other| other != key_code);
+                self.held_keys.retain(|other| other != key_code);
+                if *action == KeyAction::Down {
+                    self.held_keys.push(*key_code);
+                } else {
+                    return !blind;
+                }
+            }
+            _ => {}
         }
         true
     }
@@ -562,14 +633,85 @@ impl<'a> ControllerSession<'a> {
         }
     }
 
+    /// An ICE state change of this attempt: what ends it, else whether the network is gone.
+    fn ice(
+        &mut self,
+        state: RTCIceConnectionState,
+        recover_by: &mut Option<Instant>,
+        now: Instant,
+    ) -> Option<AttemptOutcome> {
+        let outcome = ice_changed(state, self.opened, recover_by, now);
+        if outcome.is_none() && self.reconnecting != recover_by.is_some() {
+            self.reconnecting = recover_by.is_some();
+            self.report();
+        }
+        outcome
+    }
+
+    /// Input made blind is dropped, not replayed when the link is back: all of it while the network
+    /// is gone. While the link only does not answer, what goes where the pointer is goes too, but
+    /// typing is kept, as the ordered channel delivers it once the link answers. Not after a dropped
+    /// press: it may have been meant for what that press would have picked. Releases still wait, so
+    /// that nothing stays held, as do requests and settings.
+    fn holds_back(&self, packet: &OutboundPacket) -> bool {
+        use openuu_core::protocol::KeyAction::Down;
+        let pointed = matches!(
+            packet,
+            OutboundPacket::Pointer(_)
+                | OutboundPacket::Control(
+                    ControlMessage::MouseButton { action: Down, .. }
+                        | ControlMessage::PairInput {
+                            action: PairAction::Tap { .. } | PairAction::Scroll { .. },
+                            ..
+                        }
+                )
+        );
+        let typed = matches!(
+            packet,
+            OutboundPacket::Control(
+                ControlMessage::KeyEvent { action: Down, .. }
+                    | ControlMessage::TextCommit { .. }
+                    | ControlMessage::PairInput {
+                        action: PairAction::Key { .. } | PairAction::Text { .. },
+                        ..
+                    }
+            )
+        );
+        (self.reconnecting && (pointed || typed))
+            || (self.stalled && (pointed || (typed && self.press_dropped)))
+    }
+
+    /// An acknowledgement comes back behind the Mac's pictures, so a full uplink there delays it
+    /// although input still gets through. While the Mac's reports keep coming, the link is not blind.
+    fn note_stall(&mut self, unanswered: bool, now: Instant) {
+        self.stalled = unanswered && now.saturating_duration_since(self.heard) >= QUIET_AFTER;
+        self.press_dropped &= self.stalled || self.reconnecting;
+    }
+
+    /// Whether the picture has been missing for too long. Time spent locked or cut off is not
+    /// counted.
+    fn picture_overdue(&mut self, now: Instant) -> bool {
+        let Some(since) = self.waiting_video_since.as_mut() else {
+            return false;
+        };
+        if self.locked || self.reconnecting {
+            *since = now;
+        }
+        now.saturating_duration_since(*since) >= PICTURE_TIMEOUT
+    }
+
     fn update_path(&mut self, relayed: bool, rtt_ms: u32) {
         self.relayed = relayed;
         self.rtt_ms = rtt_ms;
         self.report();
     }
 
-    fn control(&mut self, ctrl: ControlMessage) {
+    /// What the Mac says on the control channel: the end of the attempt, if that is what it says.
+    fn control(&mut self, ctrl: ControlMessage) -> Option<AttemptOutcome> {
         match ctrl {
+            ControlMessage::SessionEnded { reason } => {
+                return Some(AttemptOutcome::Failed(ended(reason)));
+            }
             ControlMessage::WindowList { windows, error } => {
                 // The list clears the UI error, so it must be delivered first.
                 if let Ok(data) = serde_json::to_string(&windows) {
@@ -598,6 +740,7 @@ impl<'a> ControllerSession<'a> {
                 self.locked = locked;
                 if locked {
                     self.held_buttons.clear();
+                    self.held_keys.clear();
                 }
                 self.emit("locked", locked);
                 self.report();
@@ -615,18 +758,27 @@ impl<'a> ControllerSession<'a> {
             ControlMessage::ClipboardText { text } => self.emit("clipboard", text),
             _ => {}
         }
+        None
+    }
+}
+
+fn ended(reason: EndReason) -> &'static str {
+    match reason {
+        EndReason::TakenOver => TAKEN_OVER,
+        EndReason::CaptureStopped => CAPTURE_STOPPED,
     }
 }
 
 fn signal_error(code: &str) -> &'static str {
     match code {
-        "connection_replaced" => TAKEN_OVER,
+        "connection_replaced" | "session_taken_over" => TAKEN_OVER,
+        "sharing_stopped" => CAPTURE_STOPPED,
         "host_offline" => "目标电脑已离线，请检查网络后重试",
         "host_syncing" => "目标电脑正在同步授权，请稍后重试",
         "host_locked" => "请先在远端 Mac 上解锁，再重新连接",
         "host_permissions" => "请在远端 Mac 开启屏幕录制和辅助功能",
         "sharing_disabled" => "目标电脑已暂停远程共享",
-        "device_revoked" => "设备授权已撤销，请重新授权",
+        "device_revoked" => REVOKED,
         "unauthorized"
         | "auth_failed"
         | "auth_required"
@@ -637,6 +789,28 @@ fn signal_error(code: &str) -> &'static str {
         "ice_config_failed" => "无法获取连接配置，请检查网络和中继服务",
         _ => "信令服务连接失败，请稍后重试",
     }
+}
+
+/// Trouble on the way to the Mac, which another try may get past: nothing was decided against this
+/// controller.
+fn trying_again_may_help(reason: &str) -> bool {
+    [
+        NETWORK_LOST,
+        RELAY_FAILED,
+        AUTH_TIMED_OUT,
+        SERVICE_UNREACHABLE,
+        HOST_ABSENT,
+        NO_RELAY,
+    ]
+    .contains(&reason)
+        || [
+            "host_offline",
+            "host_syncing",
+            "ice_config_failed",
+            "controller_conflict",
+        ]
+        .iter()
+        .any(|code| signal_error(code) == reason)
 }
 
 fn controller_signal(
@@ -654,6 +828,50 @@ fn controller_signal(
         Some(SignalMessage::Error { code, .. }) => Err(signal_error(&code)),
         signal => Ok(signal),
     }
+}
+
+/// Whether trouble on the signaling socket ends the attempt. Picture and input of an open session
+/// do not run through the service, so then only a decision about this controller does.
+fn signal_ends_session(reason: &str, opened: bool) -> bool {
+    !opened || [TAKEN_OVER, CAPTURE_STOPPED, REVOKED].contains(&reason)
+}
+
+/// How long to wait to hear why the peer closed. A host without `session_ended` writes its
+/// takeover notice only after answering the new viewer, so the close arrives first. It answers
+/// that one about as fast as it answered this controller, after at most 3 s of gathering.
+fn close_wait(answered_after: Duration) -> Duration {
+    answered_after
+        .saturating_add(Duration::from_secs(1))
+        .clamp(Duration::from_secs(2), Duration::from_secs(4))
+}
+
+/// Why the peer closed an open session: a lost network, unless the Mac or the service says within
+/// `wait` that it was meant.
+async fn close_reason(
+    mut signals: impl Stream<Item = Result<Message, WsError>> + Unpin,
+    events: &mut mpsc::UnboundedReceiver<PeerEvent>,
+    wait: Duration,
+) -> &'static str {
+    let told = async {
+        loop {
+            tokio::select! {
+                // What the Mac itself said may be queued behind the close.
+                biased;
+                Some(event) = events.recv() => {
+                    if let PeerEvent::Control(ControlMessage::SessionEnded { reason }) = event {
+                        break ended(reason);
+                    }
+                }
+                frame = signals.next() => match controller_signal(frame) {
+                    Err(reason) if signal_ends_session(reason, true) => break reason,
+                    // The socket is gone, and with it anything it could still say.
+                    Err(NETWORK_LOST) => break NETWORK_LOST,
+                    _ => {}
+                }
+            }
+        }
+    };
+    timeout(wait, told).await.unwrap_or(NETWORK_LOST)
 }
 
 async fn send_signal(ws: &mut SignalSocket, signal: SignalMessage) -> Result<(), &'static str> {
@@ -727,9 +945,7 @@ async fn authenticate(
             .downcast_ref::<reqwest::Error>()
             .and_then(reqwest::Error::status)
         {
-            Some(reqwest::StatusCode::FORBIDDEN) if service.is_some() => {
-                "远端 Mac 已离线，请确认已开启共享"
-            }
+            Some(reqwest::StatusCode::FORBIDDEN) if service.is_some() => HOST_ABSENT,
             Some(reqwest::StatusCode::UNAUTHORIZED) if service.is_some() => {
                 "服务密钥无效，请返回设备页检查服务器设置"
             }
@@ -752,7 +968,7 @@ async fn authenticate(
             WsError::Http(response) if matches!(response.status().as_u16(), 401 | 403) => {
                 AUTH_FAILED
             }
-            _ => "无法连接信令服务，请检查网络后重试",
+            _ => SERVICE_UNREACHABLE,
         })?;
 
     if let Some(ref tok) = bearer_token {
@@ -770,6 +986,7 @@ async fn authenticate(
         device_id: config.device_id.clone(),
         device_cert_json: config.device_cert_json.clone(),
         known_revocation_seq: config.known_revocation_seq,
+        resume: config.resume,
     };
     send_signal(&mut ws, hello).await?;
 
@@ -825,7 +1042,7 @@ async fn run_controller_task(
         biased;
         _ = session.stop.clone() => return Ok(()),
         result = timeout(AUTH_TIMEOUT, authenticate(host_id, &config)) =>
-            result.map_err(|_| "连接认证超时，请检查网络和目标电脑状态")??,
+            result.map_err(|_| AUTH_TIMED_OUT)??,
     };
 
     // Keep the authenticated socket for the single TURN retry.
@@ -843,7 +1060,7 @@ async fn run_controller_task(
     ] {
         let relay = policy == RTCIceTransportPolicy::Relay;
         if relay && servers.is_empty() {
-            return Err("未配置中继服务器，且当前网络无法直连");
+            return Err(NO_RELAY);
         }
         session.relayed = relay;
         session.state(
@@ -980,7 +1197,7 @@ async fn run_video_pipeline(
     peer_tx: &mpsc::UnboundedSender<PeerEvent>,
 ) {
     use crate::jbuf::{JitterConfig, RtpIn};
-    use crate::video_receiver::{RtpClock, VideoEvent, VideoReceiver, send_pli};
+    use crate::video_receiver::{RtpClock, VideoEvent, VideoReceiver, send_nack, send_pli};
 
     let mut config = JitterConfig::default();
     // This is local receiver configuration, not part of the IPC schema.
@@ -1001,9 +1218,8 @@ async fn run_video_pipeline(
     let mut visible = false;
     let mut check_at = None;
     let mut decoding_since = None;
-    if render && receiver.decoder_lost(Instant::now()) {
-        let Some(pc) = pc.upgrade() else { return };
-        let _ = send_pli(&pc, sender_ssrc, media_ssrc).await;
+    if render {
+        receiver.await_parameters();
     }
     loop {
         let deadline = receiver
@@ -1043,6 +1259,10 @@ async fn run_video_pipeline(
                     receiver.recycle_frame(annex_b);
                 }
                 VideoEvent::RequestKeyframe => request = true,
+                VideoEvent::Nack(sequence_numbers) => {
+                    let Some(pc) = pc.upgrade() else { return };
+                    let _ = send_nack(&pc, sender_ssrc, media_ssrc, &sequence_numbers).await;
+                }
             }
         }
         if !missed && check_at.is_some_and(|t| now >= t) {
@@ -1168,20 +1388,8 @@ fn ice_changed(
     None
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn run_peer_attempt(
-    host_id: &str,
-    stream_id: &str,
-    config: &ClientConnectConfig,
-    viewport: &ViewportSpec,
-    ice_servers: Vec<RTCIceServer>,
-    ice_policy: RTCIceTransportPolicy,
-    ws: &mut SignalSocket,
-    outbound_rx: &mut mpsc::UnboundedReceiver<OutboundPacket>,
-    session: &mut ControllerSession<'_>,
-    peer: &mut Option<Arc<RTCPeerConnection>>,
-    ready_tx: oneshot::Sender<()>,
-) -> anyhow::Result<AttemptOutcome> {
+/// The media stack of one connection attempt: what the controller can receive.
+fn controller_api() -> webrtc::error::Result<API> {
     let mut engine = MediaEngine::default();
     let h264_codec = RTCRtpCodecCapability {
         mime_type: "video/H264".into(),
@@ -1224,11 +1432,35 @@ async fn run_peer_attempt(
         RTPCodecType::Audio,
     )?;
 
-    let registry = register_default_interceptors(Registry::new(), &mut engine)?;
-    let api = APIBuilder::new()
+    // Without webrtc-rs's NACK generator, which also asks for frames that were given up on: the
+    // video pipeline asks from what its jitter buffer is still waiting for.
+    let registry = configure_rtcp_reports(Registry::new());
+    let registry = configure_twcc_receiver_only(registry, &mut engine)?;
+    // The default, 64 packets, throws away a repair that arrives behind 150 ms of video.
+    let mut settings = SettingEngine::default();
+    settings.set_srtp_replay_protection_window(1024);
+    Ok(APIBuilder::new()
+        .with_setting_engine(settings)
         .with_media_engine(engine)
         .with_interceptor_registry(registry)
-        .build();
+        .build())
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_peer_attempt(
+    host_id: &str,
+    stream_id: &str,
+    config: &ClientConnectConfig,
+    viewport: &ViewportSpec,
+    ice_servers: Vec<RTCIceServer>,
+    ice_policy: RTCIceTransportPolicy,
+    ws: &mut SignalSocket,
+    outbound_rx: &mut mpsc::UnboundedReceiver<OutboundPacket>,
+    session: &mut ControllerSession<'_>,
+    peer: &mut Option<Arc<RTCPeerConnection>>,
+    ready_tx: oneshot::Sender<()>,
+) -> anyhow::Result<AttemptOutcome> {
+    let api = controller_api()?;
     let pc = Arc::new(
         api.new_peer_connection(RTCConfiguration {
             ice_servers,
@@ -1313,7 +1545,7 @@ async fn run_peer_attempt(
     let stream_video = stream_id.to_string();
     let pc_for_tracks = Arc::downgrade(&pc);
     let tx = peer_tx.clone();
-    pc.on_track(Box::new(move |track, _, _| {
+    pc.on_track(Box::new(move |track, receiver, _| {
         let sid = stream_video.clone();
         let pc = pc_for_tracks.clone();
         let tx = tx.clone();
@@ -1321,6 +1553,7 @@ async fn run_peer_attempt(
         // let sound and picture block each other.
         tokio::spawn(async move {
             if track.kind() == RTPCodecType::Video {
+                crate::video_receiver::read_sender_reports(receiver);
                 run_video_pipeline(track, sid, pc, &tx).await;
                 let _ = tx.send(PeerEvent::Closed);
             } else if track.kind() == RTPCodecType::Audio {
@@ -1351,6 +1584,10 @@ async fn run_peer_attempt(
         let _ = tx.send(PeerEvent::Closed);
         Box::pin(async {})
     }));
+    let tx = peer_tx.clone();
+    let input = InputWriter::spawn(Arc::clone(&ctrl_dc), Arc::clone(&ptr_dc), move || {
+        let _ = tx.send(PeerEvent::Closed);
+    });
     ctrl_dc.on_message(Box::new(move |msg| {
         if let Ok(ctrl) = ControlMessage::decode_checked(&msg.data) {
             let _ = peer_tx.send(PeerEvent::Control(ctrl));
@@ -1369,6 +1606,8 @@ async fn run_peer_attempt(
     if let Err(reason) = send_signal(ws, offer).await {
         return Ok(AttemptOutcome::Failed(reason));
     }
+    let offered = Instant::now();
+    let mut answered_after = Duration::MAX;
 
     let mut ready_tx = Some(ready_tx);
     // Window-only hosts need an app selection before they can send video.
@@ -1376,6 +1615,7 @@ async fn run_peer_attempt(
         && config.target_platform == Some(openuu_core::protocol::DevicePlatform::MacOs);
     let mut picture_ready = !wait_for_desktop;
     let mut recover_by: Option<Instant> = None;
+    let mut signaling = true;
     let mut stats_tick = interval(Duration::from_secs(1));
     loop {
         tokio::select! {
@@ -1384,11 +1624,16 @@ async fn run_peer_attempt(
             }
             Some(event) = peer_rx.recv() => match event {
                 PeerEvent::Ice(state) => {
-                    if let Some(outcome) = ice_changed(state, session.opened, &mut recover_by, Instant::now()) {
+                    if let Some(outcome) = session.ice(state, &mut recover_by, Instant::now()) {
                         return Ok(outcome);
                     }
                 }
-                PeerEvent::Closed => return Ok(AttemptOutcome::NegotiationFailed),
+                PeerEvent::Closed if !session.opened => return Ok(AttemptOutcome::NegotiationFailed),
+                PeerEvent::Closed => {
+                    let wait = close_wait(answered_after);
+                    let reason = close_reason(&mut *ws, &mut peer_rx, wait).await;
+                    return Ok(AttemptOutcome::Failed(reason));
+                }
                 PeerEvent::Open => {
                     let Some(ready) = ready_tx.take() else { continue };
                     let hs = ControlMessage::Handshake {
@@ -1409,36 +1654,33 @@ async fn run_peer_attempt(
                         if session.opened { session.video_ready(ready, Instant::now()); }
                     }
                 }
-                PeerEvent::Control(ctrl) if session.opened => session.control(ctrl),
+                PeerEvent::Control(ctrl) if session.opened => {
+                    session.heard = Instant::now();
+                    if let Some(outcome) = session.control(ctrl) {
+                        return Ok(outcome);
+                    }
+                }
                 PeerEvent::Control(_) => {}
             },
             Some(pkt) = outbound_rx.recv(), if session.opened => {
+                session.note_stall(input.stalled(), Instant::now());
                 if !session.lets_out(&pkt) { continue; }
                 match pkt {
-                    OutboundPacket::Control(c) => {
-                        if let Ok(bytes) = serde_json::to_vec(&c) {
-                            ctrl_dc.send(&bytes.into()).await?;
-                        }
-                    }
-                    OutboundPacket::Pointer(p) => {
-                        if let Ok(bytes) = serde_json::to_vec(&p) {
-                            let _ = ptr_dc.send(&bytes.into()).await;
-                        }
-                    }
+                    OutboundPacket::Control(c) => input.control(c),
+                    OutboundPacket::Pointer(p) => input.pointer(p),
                 }
             }
-            Some(out_sig) = sig_out_rx.recv() => {
+            Some(out_sig) = sig_out_rx.recv(), if signaling => {
                 if ws.send(Message::Text(out_sig.into())).await.is_err() {
-                    return Ok(AttemptOutcome::Failed(NETWORK_LOST));
+                    if signal_ends_session(NETWORK_LOST, session.opened) {
+                        return Ok(AttemptOutcome::Failed(NETWORK_LOST));
+                    }
+                    signaling = false;
                 }
             }
             _ = stats_tick.tick(), if session.opened => {
-                if let Some(since) = session.waiting_video_since.as_mut() {
-                    if session.locked {
-                        *since = Instant::now();
-                    } else if since.elapsed() >= Duration::from_secs(15) {
-                        return Ok(AttemptOutcome::Failed("未能显示远程画面，请重新连接"));
-                    }
+                if session.picture_overdue(Instant::now()) {
+                    return Ok(AttemptOutcome::Failed("未能显示远程画面，请重新连接"));
                 }
                 let stats = pc.get_stats().await;
                 for report in stats.reports.values() {
@@ -1465,9 +1707,14 @@ async fn run_peer_attempt(
                     }
                 }
             }
-            inbound = ws.next() => match controller_signal(inbound) {
-                Err(reason) => return Ok(AttemptOutcome::Failed(reason)),
+            inbound = ws.next(), if signaling => match controller_signal(inbound) {
+                Err(reason) if signal_ends_session(reason, session.opened) => {
+                    return Ok(AttemptOutcome::Failed(reason));
+                }
+                // Stop reading a socket that is gone; other complaints are passing.
+                Err(reason) => signaling = reason != NETWORK_LOST,
                 Ok(Some(SignalMessage::Answer { sdp, .. })) => {
+                    answered_after = offered.elapsed();
                     pc.set_remote_description(RTCSessionDescription::answer(sdp)?).await?;
                 }
                 Ok(Some(SignalMessage::IceCandidate { candidate, sdp_mid, sdp_mline_index, .. })) => {
@@ -1521,6 +1768,8 @@ mod tests {
             ("host_permissions", "请在远端 Mac 开启屏幕录制和辅助功能"),
             ("unauthorized", AUTH_FAILED),
             ("connection_replaced", TAKEN_OVER),
+            ("session_taken_over", TAKEN_OVER),
+            ("sharing_stopped", CAPTURE_STOPPED),
             ("untrusted-code", "信令服务连接失败，请稍后重试"),
         ] {
             let text = json!({"type":"error", "code":code, "message":"untrusted-diagnostic"});
@@ -1596,6 +1845,291 @@ mod tests {
             ice_changed(Failed, true, &mut deadline, now),
             Some(AttemptOutcome::Failed(NETWORK_LOST))
         );
+    }
+
+    #[test]
+    fn controller_waits_for_the_network_and_says_so() {
+        use RTCIceConnectionState::{Connected, Disconnected};
+        let stop = Notify::new();
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let slot = Arc::new(Mutex::new(String::new()));
+        let mut session = ControllerSession::new(&stop, tx, slot.clone(), Arc::default());
+        let phase = || {
+            let state: serde_json::Value = serde_json::from_str(&slot.lock().unwrap()).unwrap();
+            state["phase"].as_str().unwrap().to_owned()
+        };
+        let now = Instant::now();
+        let after = |seconds| now + Duration::from_secs(seconds);
+        let mut recover_by = None;
+        session.opened = true;
+        session.video_ready(false, now);
+
+        assert_eq!(session.ice(Disconnected, &mut recover_by, now), None);
+        assert_eq!(recover_by, Some(after(25)));
+        assert_eq!(phase(), "reconnecting");
+        let key = |action| {
+            OutboundPacket::Control(ControlMessage::KeyEvent {
+                key_code: 0,
+                modifiers: 0,
+                action,
+                text: None,
+            })
+        };
+        let down = openuu_core::protocol::KeyAction::Down;
+        assert!(session.holds_back(&key(down)));
+        assert!(!session.holds_back(&key(openuu_core::protocol::KeyAction::Up)));
+        let pointer = PointerMessage::MouseMove { x: 0.5, y: 0.5 };
+        assert!(session.holds_back(&OutboundPacket::Pointer(pointer)));
+        let restore = ControlMessage::RestorePhysicalDisplay { display_id: None };
+        assert!(!session.holds_back(&OutboundPacket::Control(restore)));
+        // Neither telemetry nor the picture paints over it.
+        session.video_ready(true, now);
+        session.update_path(false, 40);
+        session.video_ready(false, now);
+        assert_eq!(phase(), "reconnecting");
+        // The wait for a picture does not run while there is no network.
+        assert!(!session.picture_overdue(after(20)));
+
+        assert_eq!(session.ice(Connected, &mut recover_by, after(21)), None);
+        assert_eq!(recover_by, None);
+        assert_eq!(phase(), "waiting_video");
+        assert!(!session.holds_back(&key(down)));
+        assert!(!session.picture_overdue(after(34)));
+        assert!(session.picture_overdue(after(35)));
+    }
+
+    #[test]
+    fn only_trouble_on_the_way_is_worth_another_try() {
+        for reason in [
+            NETWORK_LOST,
+            RELAY_FAILED,
+            SERVICE_UNREACHABLE,
+            signal_error("host_offline"),
+            signal_error("controller_conflict"),
+        ] {
+            assert!(trying_again_may_help(reason), "{reason}");
+        }
+        // Decided against this controller, or for the person to fix.
+        for reason in [
+            TAKEN_OVER,
+            REVOKED,
+            AUTH_FAILED,
+            HOST_IDENTITY_FAILED,
+            signal_error("host_locked"),
+            signal_error("sharing_disabled"),
+            CAPTURE_STOPPED,
+        ] {
+            assert!(!trying_again_may_help(reason), "{reason}");
+        }
+    }
+
+    #[test]
+    fn controller_keeps_an_open_session_without_the_signaling_service() {
+        for reason in [NETWORK_LOST, signal_error("host_offline"), AUTH_FAILED] {
+            assert!(signal_ends_session(reason, false), "{reason}");
+            assert!(!signal_ends_session(reason, true), "{reason}");
+        }
+        for code in [
+            "connection_replaced",
+            "session_taken_over",
+            "sharing_stopped",
+            "device_revoked",
+        ] {
+            assert!(signal_ends_session(signal_error(code), true), "{code}");
+        }
+    }
+
+    /// The controller's media stack receiving from a sender set up like the host's.
+    struct Loopback {
+        host: RTCPeerConnection,
+        viewer: RTCPeerConnection,
+        track: Arc<webrtc::track::track_local::track_local_static_rtp::TrackLocalStaticRTP>,
+        /// Sequence numbers asked for again, as the sender hears them.
+        asked: mpsc::UnboundedReceiver<Vec<u16>>,
+        /// Sequence numbers that reach the controller.
+        received: mpsc::UnboundedReceiver<u16>,
+        ssrc: u32,
+    }
+
+    impl Loopback {
+        async fn open() -> Self {
+            use webrtc::api::interceptor_registry::register_default_interceptors;
+            use webrtc::rtcp::transport_feedbacks::transport_layer_nack::TransportLayerNack;
+            use webrtc::track::track_local::TrackLocal;
+            use webrtc::track::track_local::track_local_static_rtp::TrackLocalStaticRTP;
+
+            let feedback = |parameter: &str| RTCPFeedback {
+                typ: "nack".into(),
+                parameter: parameter.into(),
+            };
+            let h264 = RTCRtpCodecCapability {
+                mime_type: "video/H264".into(),
+                clock_rate: 90_000,
+                sdp_fmtp_line:
+                    "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e01f".into(),
+                rtcp_feedback: vec![feedback(""), feedback("pli")],
+                ..Default::default()
+            };
+            let mut engine = MediaEngine::default();
+            let codec = RTCRtpCodecParameters {
+                capability: h264.clone(),
+                payload_type: 102,
+                ..Default::default()
+            };
+            engine.register_codec(codec, RTPCodecType::Video).unwrap();
+            let registry = register_default_interceptors(Registry::new(), &mut engine).unwrap();
+            let host = APIBuilder::new()
+                .with_media_engine(engine)
+                .with_interceptor_registry(registry)
+                .build()
+                .new_peer_connection(RTCConfiguration::default())
+                .await
+                .unwrap();
+            let viewer = controller_api()
+                .unwrap()
+                .new_peer_connection(RTCConfiguration::default())
+                .await
+                .unwrap();
+            let receive_only = RTCRtpTransceiverInit {
+                direction: RTCRtpTransceiverDirection::Recvonly,
+                send_encodings: Vec::new(),
+            };
+            viewer
+                .add_transceiver_from_kind(RTPCodecType::Video, Some(receive_only))
+                .await
+                .unwrap();
+            let (track_tx, mut track_rx) = mpsc::unbounded_channel();
+            viewer.on_track(Box::new(move |remote, _, _| {
+                let _ = track_tx.send(remote);
+                Box::pin(async {})
+            }));
+            let track = Arc::new(TrackLocalStaticRTP::new(
+                h264,
+                "video".into(),
+                "test".into(),
+            ));
+            let sender = host
+                .add_track(Arc::clone(&track) as Arc<dyn TrackLocal + Send + Sync>)
+                .await
+                .unwrap();
+
+            let offer = viewer.create_offer(None).await.unwrap();
+            let mut gathered = viewer.gathering_complete_promise().await;
+            viewer.set_local_description(offer).await.unwrap();
+            gathered.recv().await;
+            host.set_remote_description(viewer.local_description().await.unwrap())
+                .await
+                .unwrap();
+            let answer = host.create_answer(None).await.unwrap();
+            let mut gathered = host.gathering_complete_promise().await;
+            host.set_local_description(answer).await.unwrap();
+            gathered.recv().await;
+            viewer
+                .set_remote_description(host.local_description().await.unwrap())
+                .await
+                .unwrap();
+
+            // Reading is what lets the sender's NACK responder see the requests.
+            let (asked_tx, asked) = mpsc::unbounded_channel();
+            tokio::spawn(async move {
+                while let Ok((packets, _)) = sender.read_rtcp().await {
+                    for packet in packets {
+                        if let Some(nack) = packet.as_any().downcast_ref::<TransportLayerNack>() {
+                            let pairs = nack.nacks.iter();
+                            let _ = asked_tx.send(pairs.flat_map(|p| p.packet_list()).collect());
+                        }
+                    }
+                }
+            });
+            let mut sequence_number = 0;
+            let remote = timeout(Duration::from_secs(15), async {
+                loop {
+                    write(&track, sequence_number).await;
+                    sequence_number += 1;
+                    tokio::select! {
+                        Some(remote) = track_rx.recv() => break remote,
+                        _ = tokio::time::sleep(Duration::from_millis(50)) => {}
+                    }
+                }
+            })
+            .await;
+            let Ok(remote) = remote else {
+                let (near, far) = (viewer.connection_state(), host.connection_state());
+                panic!("no video track: viewer {near}, host {far}");
+            };
+            let ssrc = remote.ssrc();
+            let (received_tx, received) = mpsc::unbounded_channel();
+            tokio::spawn(async move {
+                while let Ok((packet, _)) = remote.read_rtp().await {
+                    let _ = received_tx.send(packet.header.sequence_number);
+                }
+            });
+            Self {
+                host,
+                viewer,
+                track,
+                asked,
+                received,
+                ssrc,
+            }
+        }
+
+        async fn close(self) {
+            self.viewer.close().await.unwrap();
+            self.host.close().await.unwrap();
+        }
+    }
+
+    async fn write(
+        track: &webrtc::track::track_local::track_local_static_rtp::TrackLocalStaticRTP,
+        sequence_number: u16,
+    ) {
+        use webrtc::track::track_local::TrackLocalWriter as _;
+        let packet = webrtc::rtp::packet::Packet {
+            header: webrtc::rtp::header::Header {
+                version: 2,
+                sequence_number,
+                timestamp: 100,
+                marker: true,
+                ..Default::default()
+            },
+            payload: bytes::Bytes::from_static(&[0x65, 1, 2, 3]),
+        };
+        track.write_rtp(&packet).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn controller_asks_for_lost_packets_only_when_the_pipeline_says_so() {
+        let mut link = Loopback::open().await;
+        // A gap alone asks for nothing: the video pipeline decides what is still worth it.
+        write(&link.track, 100).await;
+        write(&link.track, 102).await;
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        assert!(link.asked.try_recv().is_err(), "the stack asked on its own");
+
+        crate::video_receiver::send_nack(&link.viewer, 1, link.ssrc, &[101])
+            .await
+            .unwrap();
+        let asked = timeout(Duration::from_secs(5), link.asked.recv()).await;
+        assert_eq!(asked.unwrap(), Some(vec![101]));
+        link.close().await;
+    }
+
+    #[tokio::test]
+    async fn controller_takes_a_repair_that_arrives_behind_many_packets() {
+        let mut link = Loopback::open().await;
+        for sequence_number in (100..200).filter(|&n| n != 101) {
+            write(&link.track, sequence_number).await;
+            // Leave the receiver room to take them off its socket.
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        write(&link.track, 101).await;
+        timeout(Duration::from_secs(5), async {
+            while link.received.recv().await != Some(101) {}
+        })
+        .await
+        .expect("the late packet was thrown away");
+        link.close().await;
     }
 
     #[test]
@@ -1684,6 +2218,7 @@ mod tests {
                 key_code: 0,
                 modifiers: 0,
                 action,
+                text: None,
             })
         };
         let button = |action| {
@@ -1692,6 +2227,7 @@ mod tests {
                 y: 0.5,
                 button: MouseButtonKind::Left,
                 action,
+                clicks: None,
             })
         };
         let now = Instant::now();
@@ -1725,6 +2261,170 @@ mod tests {
         session.control(ControlMessage::SessionLocked { locked: false });
         session.video_ready(false, now);
         assert!(!session.lets_out(&button(KeyAction::Up)));
+    }
+
+    #[test]
+    fn controller_drops_blind_input_and_lifts_only_what_went_over() {
+        use MouseButtonKind::{Left, Right};
+        use RTCIceConnectionState::{Connected, Disconnected};
+        let stop = Notify::new();
+        let (events, _events_rx) = mpsc::unbounded_channel();
+        let mut session = ControllerSession::new(&stop, events, Arc::default(), Arc::default());
+        let button = |button, action| {
+            OutboundPacket::Control(ControlMessage::MouseButton {
+                x: 0.5,
+                y: 0.5,
+                button,
+                action,
+                clicks: None,
+            })
+        };
+        let now = Instant::now();
+        let mut recover_by = None;
+        session.opened = true;
+        session.video_ready(true, now);
+        // A drag under way, then the network goes.
+        assert!(session.lets_out(&button(Left, KeyAction::Down)));
+        session.ice(Disconnected, &mut recover_by, now);
+        // A click made blind: neither half of it may go, now or later.
+        assert!(!session.lets_out(&button(Right, KeyAction::Down)));
+        assert!(!session.lets_out(&button(Right, KeyAction::Up)));
+        assert!(session.lets_out(&button(Left, KeyAction::Up)));
+        session.ice(Connected, &mut recover_by, now);
+        // Answering again.
+        session.note_stall(false, now);
+        assert!(!session.lets_out(&button(Right, KeyAction::Up)));
+
+        // While the control channel only does not answer, typing still goes and what goes where
+        // the pointer is does not, until a press has been dropped.
+        let text = OutboundPacket::Control(ControlMessage::TextCommit { text: "a".into() });
+        let pointer = OutboundPacket::Pointer(PointerMessage::MouseMove { x: 0.5, y: 0.5 });
+        let request = OutboundPacket::Control(ControlMessage::RequestWindows);
+        let pair = |action| {
+            OutboundPacket::Control(ControlMessage::PairInput {
+                request_id: 1,
+                window_id: 2,
+                action,
+            })
+        };
+        session.stalled = true;
+        assert!(session.lets_out(&text));
+        assert!(session.lets_out(&pair(PairAction::Text { text: "a".into() })));
+        assert!(!session.lets_out(&pointer));
+        assert!(!session.lets_out(&pair(PairAction::Scroll { dx: 0.0, dy: 1.0 })));
+        assert!(!session.lets_out(&button(Left, KeyAction::Down)));
+        assert!(!session.lets_out(&button(Left, KeyAction::Up)));
+        assert!(!session.lets_out(&text));
+        assert!(!session.lets_out(&pair(PairAction::Text { text: "a".into() })));
+        assert!(session.lets_out(&request));
+        session.note_stall(false, now);
+        assert!(session.lets_out(&text));
+
+        // A key pressed blind is not lifted either, but one already held is, even after it repeated.
+        let key = |key_code, action| {
+            OutboundPacket::Control(ControlMessage::KeyEvent {
+                key_code,
+                modifiers: 0,
+                action,
+                text: None,
+            })
+        };
+        assert!(session.lets_out(&key(1, KeyAction::Down)));
+        session.reconnecting = true;
+        assert!(!session.lets_out(&key(1, KeyAction::Down)));
+        assert!(!session.lets_out(&key(2, KeyAction::Down)));
+        assert!(session.lets_out(&key(1, KeyAction::Up)));
+        assert!(!session.lets_out(&key(2, KeyAction::Up)));
+        session.reconnecting = false;
+        assert!(session.lets_out(&key(2, KeyAction::Down)));
+        assert!(session.lets_out(&key(2, KeyAction::Up)));
+
+        // An acknowledgement alone may only be late, while the Mac is still heard.
+        session.heard = now;
+        for (unanswered, at, held) in [(true, 500, false), (true, 1000, true), (false, 1000, false)]
+        {
+            session.note_stall(unanswered, now + Duration::from_millis(at));
+            assert_eq!(
+                !session.lets_out(&pointer),
+                held,
+                "{unanswered} after {at} ms"
+            );
+        }
+
+        // A lock lifts everything on the Mac, so a press made blind after it is a new one.
+        session.stalled = false;
+        assert!(session.lets_out(&key(3, KeyAction::Down)));
+        session.control(ControlMessage::SessionLocked { locked: true });
+        session.control(ControlMessage::SessionLocked { locked: false });
+        session.reconnecting = true;
+        assert!(!session.lets_out(&key(3, KeyAction::Down)));
+        assert!(!session.lets_out(&key(3, KeyAction::Up)));
+    }
+
+    #[test]
+    fn controller_ends_for_good_when_the_mac_says_why() {
+        let stop = Notify::new();
+        let (events, _events_rx) = mpsc::unbounded_channel();
+        let mut session = ControllerSession::new(&stop, events, Arc::default(), Arc::default());
+        session.opened = true;
+        for (said, reason) in [
+            (EndReason::TakenOver, TAKEN_OVER),
+            (EndReason::CaptureStopped, CAPTURE_STOPPED),
+        ] {
+            assert_eq!(
+                session.control(ControlMessage::SessionEnded { reason: said }),
+                Some(AttemptOutcome::Failed(reason))
+            );
+        }
+        assert_eq!(
+            session.control(ControlMessage::SessionLocked { locked: true }),
+            None
+        );
+    }
+
+    #[test]
+    fn controller_waits_longer_for_the_reason_from_a_host_that_answers_slowly() {
+        for (answered_after, wait) in [(100, 2000), (2000, 3000), (3200, 4000), (9000, 4000)] {
+            let answered_after = Duration::from_millis(answered_after);
+            assert_eq!(close_wait(answered_after), Duration::from_millis(wait));
+        }
+    }
+
+    #[tokio::test]
+    async fn controller_hears_why_the_peer_closed_before_it_calls_the_network_lost() {
+        use futures_util::stream;
+        let text = |value: serde_json::Value| Ok(Message::Text(value.to_string().into()));
+        let (events_tx, mut events) = mpsc::unbounded_channel();
+        let soon = Duration::from_millis(50);
+        let never = Duration::from_secs(3600);
+        // A host without `session_ended` writes its notice only after it has closed the peer.
+        let takeover = json!({"type":"takeover_notice", "host_id":"h", "new_device_id":"d"});
+        let revoked = json!({"type":"error", "code":"device_revoked", "message":""});
+        let offline = json!({"type":"error", "code":"host_offline", "message":""});
+        for (said, wait, reason) in [
+            (
+                vec![Ok(Message::Ping(Default::default())), text(takeover)],
+                never,
+                TAKEN_OVER,
+            ),
+            (vec![text(revoked)], never, REVOKED),
+            (vec![Ok(Message::Close(None))], never, NETWORK_LOST),
+            (vec![text(offline)], soon, NETWORK_LOST),
+        ] {
+            let signals = stream::iter(said).chain(stream::pending());
+            assert_eq!(close_reason(signals, &mut events, wait).await, reason);
+        }
+
+        // The Mac's own word, read only after the close was noticed.
+        let stopped = ControlMessage::SessionEnded {
+            reason: EndReason::CaptureStopped,
+        };
+        events_tx.send(PeerEvent::Closed).unwrap();
+        events_tx.send(PeerEvent::Control(stopped)).unwrap();
+        assert_eq!(
+            close_reason(stream::pending(), &mut events, never).await,
+            CAPTURE_STOPPED
+        );
     }
 
     #[test]

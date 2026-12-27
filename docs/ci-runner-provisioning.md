@@ -136,6 +136,7 @@ Two rules:
   | `apps/ios/` | the iOS job (`ios-app`) |
   | `bridges/windows-host/` | the Windows catalog job |
   | `crates/openuu-nsh-ext/`, `reference/nsh` | the native extension and the NSH runtime |
+  | `third_party/`, `ui/.cargo/` | the patched crates the macOS app is built with |
   | `ui/nsh.json`, `scripts/verify-e2e.sh`, `scripts/lib/`, `scripts/start-test-postgres-macos.sh` | the CI scripts the platform jobs run |
 
   The shared Rust workspace and the UI sources are not in the list: the hosted

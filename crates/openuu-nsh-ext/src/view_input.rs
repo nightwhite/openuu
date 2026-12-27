@@ -28,6 +28,8 @@ pub enum ViewInputEvent {
         y: f64,
         button: String,
         down: bool,
+        /// How many clicks in a row this is, when the view knows.
+        clicks: Option<u8>,
     },
     Wheel {
         dx: f64,
@@ -38,10 +40,30 @@ pub enum ViewInputEvent {
         key_code: u16,
         modifiers: u64,
         down: bool,
+        /// What the controller's keyboard layout types for this key, when it is typing.
+        text: Option<String>,
     },
     Text {
         text: String,
     },
+}
+
+impl ViewInputEvent {
+    /// A button as the native view reports it: 0, 1, 2 are left, right, middle; a count of 0 is none.
+    pub fn native_button(x: f64, y: f64, button: u32, down: u32, clicks: u32) -> Self {
+        let button = match button {
+            1 => "right",
+            2 => "middle",
+            _ => "left",
+        };
+        Self::Button {
+            x,
+            y,
+            button: button.into(),
+            down: down != 0,
+            clicks: (clicks > 0).then(|| clicks.min(u8::MAX.into()) as u8),
+        }
+    }
 }
 
 /// Sink that consumes the input events of one stream.
@@ -152,6 +174,26 @@ mod tests {
             1,
             "a cleared sink receives nothing"
         );
+    }
+
+    #[test]
+    fn a_native_button_keeps_its_name_and_click_count() {
+        for (code, name, count, clicks) in [
+            (0, "left", 2, Some(2)),
+            (1, "right", 0, None),
+            (2, "middle", 300, Some(255)),
+        ] {
+            assert_eq!(
+                ViewInputEvent::native_button(0.5, 0.25, code, 1, count),
+                ViewInputEvent::Button {
+                    x: 0.5,
+                    y: 0.25,
+                    button: name.into(),
+                    down: true,
+                    clicks,
+                }
+            );
+        }
     }
 
     #[test]

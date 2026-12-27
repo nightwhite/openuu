@@ -114,6 +114,18 @@ fn head_prefix(bytes: &[u8]) -> Vec<u8> {
     bytes[..bytes.len().min(HEAD_PREFIX_LEN)].to_vec()
 }
 
+/// Whether an RTP payload carries part of a keyframe: an IDR slice or the parameter sets sent
+/// with it.
+pub(crate) fn is_keyframe_packet(payload: &[u8]) -> bool {
+    let kind = |byte: Option<&u8>| byte.map_or(0, |byte| byte & NALU_TYPE_BITMASK);
+    let nal_type = match kind(payload.first()) {
+        FUA_NALU_TYPE => kind(payload.get(1)),
+        STAPA_NALU_TYPE => kind(payload.get(3)),
+        single => single,
+    };
+    matches!(nal_type, IDR_NALU_TYPE | SPS_NALU_TYPE | PPS_NALU_TYPE)
+}
+
 /// A complete access unit whose RTP payload structure has been validated.
 pub(crate) struct ValidatedAccessUnit<'a> {
     packets: &'a [Bytes],

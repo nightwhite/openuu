@@ -426,6 +426,7 @@ class MainActivity : FragmentActivity() {
                 streamId = streamId,
                 viewportJson = viewportJson,
                 auth = auth,
+                resume = map?.get("resume") as? Boolean == true,
                 sessionToken = sessionToken,
                 deviceCertJson = deviceCertJson,
                 knownRevocationSeq = knownSeq,

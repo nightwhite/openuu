@@ -4,7 +4,8 @@ use std::ffi::{CStr, CString, c_char, c_void};
 
 /// Callback for one pointer/button/wheel/key event captured by a native video
 /// view. The event kind selects which of the scalar fields carry meaning:
-/// 1 = move, 2 = button, 3 = wheel, 4 = key.
+/// 1 = move, 2 = button, 3 = wheel, 4 = key. A key that types also carries
+/// its text, UTF-8 and not NUL terminated.
 pub type ViewInputFn = extern "C" fn(
     kind: u32,
     x: f64,
@@ -16,6 +17,9 @@ pub type ViewInputFn = extern "C" fn(
     precise: u32,
     key_code: u16,
     modifiers: u64,
+    clicks: u32,
+    text: *const c_char,
+    text_len: usize,
     user_data: *mut c_void,
 );
 

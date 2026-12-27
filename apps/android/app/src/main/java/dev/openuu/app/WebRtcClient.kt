@@ -33,6 +33,7 @@ import java.util.concurrent.atomic.AtomicInteger
 import kotlin.math.roundToInt
 
 private const val TAKEN_OVER = "另一台已配对设备接管了会话"
+private const val CAPTURE_STOPPED = "对方停止了屏幕共享"
 
 data class FetchedTurnEntry(
     val urls: List<String>,
@@ -249,6 +250,7 @@ class WebRtcClient(
         streamId: String,
         viewportJson: String,
         auth: KeystoreBiometricAuth,
+        resume: Boolean = false,
         sessionToken: String? = null,
         deviceCertJson: String? = null,
         knownRevocationSeq: Long? = null,
@@ -337,6 +339,7 @@ class WebRtcClient(
                         if (knownRevocationSeq != null) {
                             hello.put("known_revocation_seq", knownRevocationSeq)
                         }
+                        if (resume) hello.put("resume", true)
                         webSocket.send(hello.toString())
                     }
 
@@ -725,7 +728,7 @@ class WebRtcClient(
         if (type == "session_ended") {
             when (message["reason"]) {
                 "taken_over" -> return endSession(TAKEN_OVER)
-                "capture_stopped" -> return endSession("对方停止了屏幕共享")
+                "capture_stopped" -> return endSession(CAPTURE_STOPPED)
             }
         }
         if (type == "window_list") handshakeAccepted = true
@@ -815,10 +818,16 @@ class WebRtcClient(
             }
             "takeover_notice" -> endSession(TAKEN_OVER)
             "error" -> {
-                val reason = json.optString("message").ifEmpty { "连接被拒绝" }
-                // A revocation ends a session in any state. Anything else said to a connected one is about its
-                // signaling socket, which it no longer needs.
-                if (json.optString("code") == "device_revoked") failConnection(reason) else onSignalingLost(reason)
+                // The host turns down a reconnect the app made by itself: it reads as the session end it stands for.
+                val ended = when (json.optString("code")) {
+                    "session_taken_over" -> TAKEN_OVER
+                    "sharing_stopped" -> CAPTURE_STOPPED
+                    else -> null
+                }
+                val reason = ended ?: json.optString("message").ifEmpty { "连接被拒绝" }
+                // A revocation or a refused reconnect ends a session in any state. Anything else said to a
+                // connected one is about its signaling socket, which it no longer needs.
+                if (ended != null || json.optString("code") == "device_revoked") failConnection(reason) else onSignalingLost(reason)
             }
         }
     }
