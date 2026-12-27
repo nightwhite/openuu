@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::io::{BufRead as _, BufReader, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::Duration;
 
@@ -10,7 +10,7 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use openuu_core::input::{DisplayRect, InjectedAction};
 use openuu_core::ledger::{PlacedWindowRecord, SavedDisplayModeRecord};
-use openuu_core::protocol::{AppSummary, MouseButtonKind, PairAction, PairWindow};
+use openuu_core::protocol::{AppSummary, MouseButtonKind, PairAction, PairWindow, VideoMode};
 use openuu_core::virtual_display::DisplayModePlan;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -80,6 +80,11 @@ pub struct SubprocessSystemBridge {
     /// Held during a status check. One can restart the bridge, which would leave another unanswered.
     checking: Mutex<()>,
     next_id: AtomicU64,
+    /// What the bridge was last told, to say again to one that replaces it.
+    keep_awake: AtomicBool,
+    /// The desktop capture ended without anyone stopping it: the bridge was replaced, or the
+    /// system ended the capture. Cleared once it captures again.
+    capture_lost: AtomicBool,
     pub media_tx: broadcast::Sender<MediaEvent>,
 }
 
@@ -97,6 +102,8 @@ impl SubprocessSystemBridge {
             pending,
             checking: Mutex::new(()),
             next_id: AtomicU64::new(1),
+            keep_awake: AtomicBool::new(false),
+            capture_lost: AtomicBool::new(false),
             media_tx,
         })
     }
@@ -185,6 +192,13 @@ impl SubprocessSystemBridge {
             &self.pending,
             &self.media_tx,
         )?;
+        self.capture_lost.store(true, Ordering::Relaxed);
+        if self.keep_awake.load(Ordering::Relaxed) {
+            // A bridge that does not take this has ended, and the next write finds that out.
+            let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+            let line = json!({"op": "keep_awake", "enabled": true, "id": id});
+            let _ = writeln!(process.stdin, "{line}").and_then(|()| process.stdin.flush());
+        }
         let stopped = MediaEvent::Error("the capture program restarted".into());
         let _ = self.media_tx.send(stopped);
         Ok(())
@@ -266,6 +280,7 @@ fn window_action_request(pid: i32, window_id: u32, action: &InjectedAction) -> V
             y,
             button,
             pressed,
+            ..
         } => json!({
             "type": "button", "x": normalized(*x), "y": normalized(*y),
             "button": match button {
@@ -278,10 +293,12 @@ fn window_action_request(pid: i32, window_id: u32, action: &InjectedAction) -> V
         InjectedAction::Wheel { dx, dy, precise } => json!({
             "type": "wheel", "dx": dx, "dy": dy, "precise": precise,
         }),
+        // The Windows bridge takes no text with a key. Composed text arrives on its own.
         InjectedAction::Key {
             key_code,
             modifiers,
             down,
+            ..
         } => json!({
             "type": "key", "keyCode": key_code, "modifiers": modifiers, "down": down,
         }),
@@ -328,6 +345,9 @@ impl SystemBridge for SubprocessSystemBridge {
             .call(json!({"op": "check_permissions"}))?
             .ok_or_else(|| DaemonError::Bridge("missing check_permissions data".into()))?;
         let active = val["desktopCaptureActive"].as_bool();
+        if val["captureEndedBySystem"].as_bool() == Some(true) {
+            self.capture_lost.store(true, Ordering::Relaxed);
+        }
         let permissions: BridgePermissions =
             serde_json::from_value(val).map_err(|e| DaemonError::Bridge(e.to_string()))?;
         let mut process = self.process.lock().unwrap();
@@ -518,6 +538,7 @@ impl SystemBridge for SubprocessSystemBridge {
                 y,
                 button,
                 pressed,
+                clicks,
             } => {
                 let b = match button {
                     MouseButtonKind::Left => "left",
@@ -530,6 +551,7 @@ impl SystemBridge for SubprocessSystemBridge {
                     "y": y,
                     "button": b,
                     "down": pressed,
+                    "clicks": clicks,
                 }))
             }
             InjectedAction::Wheel { dx, dy, precise } => self.send_fire_and_forget(json!({
@@ -542,11 +564,13 @@ impl SystemBridge for SubprocessSystemBridge {
                 key_code,
                 modifiers,
                 down,
+                text,
             } => self.send_fire_and_forget(json!({
                 "op": "inject_key",
                 "keyCode": key_code,
                 "modifiers": modifiers,
                 "down": down,
+                "text": text,
             })),
             InjectedAction::UnicodeText(text) => {
                 self.send_fire_and_forget(json!({"op": "inject_text", "text": text}))
@@ -620,6 +644,7 @@ impl SystemBridge for SubprocessSystemBridge {
             "encodeWidth": width,
             "encodeHeight": height,
         }))?;
+        self.capture_lost.store(false, Ordering::Relaxed);
         Ok(())
     }
 
@@ -635,12 +660,17 @@ impl SystemBridge for SubprocessSystemBridge {
             "encodeWidth": width,
             "encodeHeight": height,
         }))?;
+        self.capture_lost.store(false, Ordering::Relaxed);
         Ok(())
     }
 
     fn stop_media(&self) -> Result<(), DaemonError> {
         self.call(json!({"op": "stop_media"}))?;
         Ok(())
+    }
+
+    fn capture_lost(&self) -> bool {
+        self.capture_lost.load(Ordering::Relaxed)
     }
 
     fn request_keyframe(&self) -> Result<(), DaemonError> {
@@ -655,8 +685,32 @@ impl SystemBridge for SubprocessSystemBridge {
         .map(|_| ())
     }
 
+    fn reset_video(&self) -> Result<(), DaemonError> {
+        self.send_fire_and_forget(json!({"op": "reset_video"}))
+    }
+
+    fn set_video_mode(&self, mode: VideoMode) -> Result<(), DaemonError> {
+        self.send_fire_and_forget(json!({"op": "set_video_mode", "mode": mode}))
+    }
+
+    fn set_bitrate(&self, bits_per_second: u32) -> Result<(), DaemonError> {
+        self.send_fire_and_forget(json!({"op": "set_bitrate", "bitrateBps": bits_per_second}))
+    }
+
     fn show_pointer(&self, visible: bool) -> Result<(), DaemonError> {
         self.send_fire_and_forget(json!({"op": "show_pointer", "visible": visible}))
+    }
+
+    fn set_keep_awake(&self, enabled: bool) -> Result<(), DaemonError> {
+        self.keep_awake.store(enabled, Ordering::Relaxed);
+        self.send_fire_and_forget(json!({"op": "keep_awake", "enabled": enabled}))
+    }
+
+    fn renew_keep_awake(&self) -> Result<(), DaemonError> {
+        if !self.keep_awake.load(Ordering::Relaxed) {
+            return Ok(());
+        }
+        self.send_fire_and_forget(json!({"op": "keep_awake", "enabled": true}))
     }
 
     fn set_clipboard(&self, text: &str) -> Result<(), DaemonError> {
@@ -736,6 +790,7 @@ mod tests {
                 y: WINDOW_INPUT_EXTENT / 4.0,
                 button: MouseButtonKind::Left,
                 pressed: true,
+                clicks: Some(2),
             },
             InjectedAction::Wheel {
                 dx: 0.0,
@@ -746,6 +801,7 @@ mod tests {
                 key_code: 55,
                 modifiers: 1 << 20,
                 down: true,
+                text: None,
             },
             InjectedAction::UnicodeText("hello".into()),
         ];
@@ -819,6 +875,198 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn a_new_bitrate_reaches_the_bridge() {
+        let fixture = FakeBridgeFixture::start(|dir| {
+            format!("#!/bin/sh\ncat >> '{}'\n", dir.join("stdin.log").display())
+        });
+        let bridge = fixture.bridge.as_ref().unwrap();
+        bridge.set_bitrate(750_000).unwrap();
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let line = loop {
+            let log = std::fs::read_to_string(fixture.dir.join("stdin.log")).unwrap_or_default();
+            if log.ends_with('\n') {
+                break log;
+            }
+            assert!(std::time::Instant::now() < deadline, "nothing was sent");
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        let sent: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(sent["op"], "set_bitrate");
+        assert_eq!(sent["bitrateBps"], 750_000);
+
+        bridge.set_video_mode(VideoMode::Smooth).unwrap();
+        let line = loop {
+            let log = std::fs::read_to_string(fixture.dir.join("stdin.log")).unwrap_or_default();
+            if log.lines().count() == 2 && log.ends_with('\n') {
+                break log.lines().nth(1).unwrap().to_owned();
+            }
+            assert!(std::time::Instant::now() < deadline, "no mode was sent");
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        let sent: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(sent["op"], "set_video_mode");
+        assert_eq!(sent["mode"], "smooth");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_bridge_that_replaces_another_is_told_again_to_keep_awake() {
+        let fixture = FakeBridgeFixture::start(|dir| {
+            format!(
+                "#!/bin/sh\nwhile IFS= read -r line; do\n  printf '%s\\n' \"$line\" >> '{}'\ndone\n",
+                dir.join("stdin.log").display()
+            )
+        });
+        let bridge = fixture.bridge.as_ref().unwrap();
+        let sent = |count: usize| {
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            loop {
+                let log =
+                    std::fs::read_to_string(fixture.dir.join("stdin.log")).unwrap_or_default();
+                if log.lines().count() >= count && log.ends_with('\n') {
+                    let told = |line| {
+                        let line: Value = serde_json::from_str(line).unwrap();
+                        format!("{} {}", line["op"].as_str().unwrap(), line["enabled"])
+                    };
+                    break log.lines().map(told).collect::<Vec<_>>();
+                }
+                assert!(std::time::Instant::now() < deadline, "{log}");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        };
+        let end_bridge = || {
+            let mut process = bridge.process.lock().unwrap();
+            process.child.kill().unwrap();
+            process.child.wait().unwrap();
+        };
+
+        bridge.set_keep_awake(true).unwrap();
+        sent(1);
+        end_bridge();
+        // The new one is told on starting, then by the renewal that started it.
+        bridge.renew_keep_awake().unwrap();
+        assert_eq!(sent(3), ["keep_awake true"; 3]);
+
+        bridge.set_keep_awake(false).unwrap();
+        sent(4);
+        end_bridge();
+        bridge.renew_keep_awake().unwrap();
+        bridge.set_bitrate(750_000).unwrap();
+        assert_eq!(sent(5)[3..], ["keep_awake false", "set_bitrate null"]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_capture_the_system_ended_was_not_stopped_by_anyone() {
+        let fixture = FakeBridgeFixture::start(|_| {
+            "#!/bin/sh\nwhile IFS= read -r line; do\n  id=$(printf '%s' \"$line\" | sed -n 's/.*\"id\":\\([0-9]*\\).*/\\1/p')\n  printf '{\"id\":%s,\"ok\":true,\"data\":{\"screenRecording\":true,\"accessibility\":true,\"screenLocked\":false,\"desktopCaptureActive\":false,\"captureEndedBySystem\":true},\"error\":null}\\n' \"$id\"\ndone\n"
+                .into()
+        });
+        let bridge = fixture.bridge.as_ref().unwrap();
+        assert!(!bridge.capture_lost());
+        assert_eq!(bridge.check_session_status().unwrap().1, Some(false));
+        assert!(bridge.capture_lost());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_replaced_bridge_has_lost_the_capture_until_it_captures_again() {
+        let fixture = FakeBridgeFixture::start(|_| {
+            "#!/bin/sh\nwhile IFS= read -r line; do\n  id=$(printf '%s' \"$line\" | sed -n 's/.*\"id\":\\([0-9]*\\).*/\\1/p')\n  printf '{\"id\":%s,\"ok\":true,\"data\":true,\"error\":null}\\n' \"$id\"\ndone\n"
+                .into()
+        });
+        let bridge = fixture.bridge.as_ref().unwrap();
+        let end_bridge = || {
+            let mut process = bridge.process.lock().unwrap();
+            process.child.kill().unwrap();
+            process.child.wait().unwrap();
+        };
+        bridge.start_media(0, 2, 2).unwrap();
+        assert!(!bridge.capture_lost());
+
+        end_bridge();
+        bridge.set_bitrate(750_000).unwrap();
+        assert!(bridge.capture_lost());
+        bridge.reconfigure_media(0, 2, 2).unwrap();
+        assert!(!bridge.capture_lost());
+
+        // The write that finds it gone may be the one that starts the capture.
+        end_bridge();
+        bridge.start_media(0, 2, 2).unwrap();
+        assert!(!bridge.capture_lost());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_desktop_click_reaches_the_bridge_with_its_count() {
+        let fixture = FakeBridgeFixture::start(|dir| {
+            format!(
+                "#!/bin/sh\nwhile IFS= read -r line; do\n  printf '%s\\n' \"$line\" >> '{}'\ndone\n",
+                dir.join("stdin.log").display()
+            )
+        });
+        fixture
+            .bridge
+            .as_ref()
+            .unwrap()
+            .inject_action(&InjectedAction::Button {
+                x: 12.0,
+                y: 34.0,
+                button: MouseButtonKind::Left,
+                pressed: true,
+                clicks: Some(2),
+            })
+            .unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(1);
+        let line = loop {
+            if let Ok(recorded) = std::fs::read_to_string(fixture.dir.join("stdin.log"))
+                && recorded.ends_with('\n')
+            {
+                break recorded;
+            }
+            assert!(std::time::Instant::now() < deadline, "no line arrived");
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        let line: Value = serde_json::from_str(line.trim()).unwrap();
+        assert_eq!(line["op"], "inject_button");
+        assert_eq!(line["clicks"], 2);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_typing_key_reaches_the_bridge_with_its_text() {
+        let fixture = FakeBridgeFixture::start(|dir| {
+            format!("#!/bin/sh\ncat >> '{}'\n", dir.join("stdin.log").display())
+        });
+        fixture
+            .bridge
+            .as_ref()
+            .unwrap()
+            .inject_action(&InjectedAction::Key {
+                key_code: 16,
+                modifiers: 0,
+                down: true,
+                text: Some("z".into()),
+            })
+            .unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let line = loop {
+            let log = std::fs::read_to_string(fixture.dir.join("stdin.log")).unwrap_or_default();
+            if log.ends_with('\n') {
+                break log;
+            }
+            assert!(std::time::Instant::now() < deadline, "no line arrived");
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        let line: Value = serde_json::from_str(line.trim()).unwrap();
+        assert_eq!(line["op"], "inject_key");
+        assert_eq!(line["keyCode"], 16);
+        assert_eq!(line["text"], "z");
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn newly_granted_screen_recording_restarts_the_bridge_once() {
         let fixture = FakeBridgeFixture::start(|dir| {
             format!(
@@ -860,6 +1108,7 @@ mod tests {
             y: WINDOW_INPUT_EXTENT - 1.0,
             button: MouseButtonKind::Right,
             pressed: true,
+            clicks: None,
         };
         assert_eq!(
             window_action_request(91, 42, &button),
@@ -873,10 +1122,27 @@ mod tests {
             key_code: 55,
             modifiers: 1 << 20,
             down: false,
+            text: None,
         };
         assert_eq!(
             window_action_request(91, 42, &key)["action"],
             json!({"type": "key", "keyCode": 55, "modifiers": 1 << 20, "down": false})
+        );
+        // A typing key is pressed like any other, so that it can be held and released.
+        let typed = InjectedAction::Key {
+            key_code: 16,
+            modifiers: 0,
+            down: true,
+            text: Some("z".into()),
+        };
+        assert_eq!(
+            window_action_request(91, 42, &typed)["action"],
+            json!({"type": "key", "keyCode": 16, "modifiers": 0, "down": true})
+        );
+        let composed = InjectedAction::UnicodeText("中".into());
+        assert_eq!(
+            window_action_request(91, 42, &composed)["action"],
+            json!({"type": "text", "text": "中"})
         );
     }
 }

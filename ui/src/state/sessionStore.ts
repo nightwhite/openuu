@@ -1,4 +1,4 @@
-import { Clipboard, computed, host, safeArea, signal } from "nsh";
+import { Clipboard, computed, effect, host, lifecycle, safeArea, signal } from "nsh";
 import {
   accountBridge,
   deriveFormFactor,
@@ -7,7 +7,7 @@ import {
   openuuBridge,
   type SessionBridge,
 } from "./bridge";
-import { type PointerMode, prefs, rememberMac } from "./prefs";
+import { type PointerMode, prefs, rememberMac, type VideoMode } from "./prefs";
 
 export type AppScreen = "auth" | "devices" | "pairing" | "control" | "host" | "trusted" | "account_security";
 export type { FormFactor };
@@ -62,12 +62,14 @@ export interface AppLaunchStatus {
 }
 
 export interface SessionStats {
-  phase: "idle" | "probing_direct" | "switching_relay" | "waiting_video" | "connected" | "locked" | "ended" | "failed";
+  phase: "idle" | "probing_direct" | "switching_relay" | "waiting_video" | "connected" | "reconnecting" | "locked" | "ended" | "failed";
   path: "direct" | "relay";
   rttMs: number;
   fps: number;
   bitrateKbps: number;
   reason?: string;
+  /** A failure on the way to the Mac, which trying again may get past. */
+  network?: boolean;
 }
 
 export interface HostStatus {
@@ -92,8 +94,10 @@ export interface TrustedDevice {
 }
 
 const params = getHostParams();
+const handheld = params.platform === "ios" || params.platform === "ipad_os";
 
 export const initialFormFactor: FormFactor = deriveFormFactor(params);
+const computer = initialFormFactor === "desktop";
 
 export const screen = signal<AppScreen>(
   params.initialScreen === "auth" ||
@@ -170,6 +174,8 @@ function startingDisplay(): "main" | "virtual" {
 export const pointerMode = computed<PointerMode>(() => prefs().pointer ?? (initialFormFactor === "tablet" ? "direct" : "trackpad"));
 export const dragLocked = signal<boolean>(false);
 export const drawerOpen = signal<boolean>(false);
+/** The list of paired Macs is open over the session. */
+export const macListOpen = signal(false);
 export const imeOpen = signal<boolean>(false);
 export const remoteClipboard = signal<string>("");
 export const audioEnabled = signal<boolean>(true);
@@ -263,6 +269,8 @@ export function toggleDragLock(): void {
 
 /** Leaves no button down on a Mac that is about to be out of reach. */
 function letGo(): void {
+  // Also after a mouse click of the other button, which leaves 「按住左键」 as the only record of that one.
+  if (dragLocked()) clickMouseButton("left", false);
   if (holding) clickMouseButton(holding, false);
 }
 
@@ -300,6 +308,14 @@ export async function sendDeviceClipboard(): Promise<void> {
   say(sent && session === activeSession() ? "已发到对方的剪贴板，在那边粘贴就行" : "没能发到对方的剪贴板，请确认连接正常后再试");
 }
 
+/** How this Mac's pictures give way when the network is slow. */
+export const videoMode = computed<VideoMode>(() => prefs().macs[activeHostId()]?.video ?? "auto");
+
+export function chooseVideoMode(mode: VideoMode): void {
+  rememberMac(activeHostId(), { video: mode });
+  void sendControlMessage({ type: "video_mode", mode });
+}
+
 export function toggleRemoteAudio(): void {
   const next = !audioEnabled();
   audioEnabled.set(next);
@@ -307,7 +323,7 @@ export function toggleRemoteAudio(): void {
 }
 
 export function usesNativeKeyboard(): boolean {
-  return (params.platform === "ios" || params.platform === "ipad_os") && activeHostPlatform() === "mac_os";
+  return handheld && activeHostPlatform() === "mac_os";
 }
 
 host.on("imeDismissed", () => {
@@ -897,8 +913,82 @@ function handleSessionEvent(ev: { event: string; data: unknown }): void {
 let activeSessionGen = 0;
 let retryTarget: HostItem | null = null;
 
-/** Only the native views of iPhone and iPad report their first picture. The Mac client reports it as a phase. */
-const reportsPicture = params.platform === "ios" || params.platform === "ipad_os";
+/** A session that lost its way to the Mac is tried again by itself for this long. */
+const RECONNECT_FOR_MS = 120_000;
+const RECONNECT_AFTER_MS = [1_000, 2_000, 4_000, 8_000];
+/** Set while such a session is being brought back. `timer` is set while the next try waits. */
+let reconnecting: { until: number; tries: number; timer: ReturnType<typeof setTimeout> | null } | null = null;
+/** Whether the session on screen got to its Mac: only then is losing it worth a try of its own. */
+let reached = false;
+/** A computer's session reports every second, so a silence as long as the window means the computer slept. */
+let heardAt = 0;
+let slept = false;
+/** Set while a phone has been in the background and is not yet back in front. */
+let wasAway = false;
+
+function stopReconnecting(): void {
+  if (reconnecting?.timer != null) clearTimeout(reconnecting.timer);
+  reconnecting = null;
+}
+
+/** Whether a lost session is taken in hand, to be tried again. */
+function reconnectLater(next: SessionStats): boolean {
+  if (!next.network || !retryTarget || slept || !(reached || reconnecting)) return false;
+  if (reconnecting?.timer != null) return true;
+  // An attempt may also fail while a phone is away, and that time does not count either.
+  const until = reconnecting && !wasAway ? reconnecting.until : Date.now() + RECONNECT_FOR_MS;
+  const tries = reconnecting?.tries ?? 0;
+  if (Date.now() >= until) return false;
+  const wait = RECONNECT_AFTER_MS[Math.min(tries, RECONNECT_AFTER_MS.length - 1)];
+  reconnecting = { until, tries: tries + 1, timer: setTimeout(() => reconnectNow(next), wait) };
+  return true;
+}
+
+// Only time in the background does not count. A Face ID prompt makes a phone inactive as well, and
+// every try asks for one: counted from there, the tries would never end.
+effect(() => {
+  const state = lifecycle();
+  if (!handheld) return;
+  if (state === "background") wasAway = true;
+  else if (state === "active" && wasAway) {
+    wasAway = false;
+    if (reconnecting) reconnecting.until = Date.now() + RECONNECT_FOR_MS;
+  }
+});
+
+function reconnectNow(lost: SessionStats): void {
+  const waiting = reconnecting;
+  const target = retryTarget;
+  if (!waiting || !target) return;
+  // An iPhone or iPad connects nothing from the background, and time spent there does not count. A Mac's
+  // window is as often watched while another app is in front, so a Mac does not wait.
+  if (handheld && lifecycle() !== "active") {
+    reconnecting = { ...waiting, timer: setTimeout(() => reconnectNow(lost), 1_000) };
+    return;
+  }
+  // Not once the window has passed: a computer may have slept through it, and the Mac be in other hands.
+  if (computer && Date.now() >= waiting.until) {
+    stopReconnecting();
+    sessionStats.set(lost);
+    return;
+  }
+  again(target, true);
+  reconnecting = { ...waiting, timer: null };
+  sessionStats.set({ ...sessionStats(), phase: "reconnecting" });
+}
+
+/** Trying again is the same visit: a muted Mac stays muted, the shortcuts go where they went, a window comes back. */
+function again(target: HostItem, resume = false): void {
+  const sound = audioEnabled();
+  const shortcuts = shortcutPassthrough();
+  // Also one that an earlier, failed try still had to bring back.
+  const windowed = selectedDisplay() === "virtual" || firstWindowGen === activeSessionGen;
+  // A new stream ID resets the decoder even when the viewer stays mounted.
+  startControlSession(target, true, resume);
+  audioEnabled.set(sound);
+  shortcutPassthrough.set(shortcuts);
+  if (windowed) firstWindowGen = activeSessionGen;
+}
 
 // A phone or tablet starts on an empty virtual display, so the first window
 // list of a session also picks what to show on it.
@@ -906,6 +996,8 @@ let firstWindowGen = 0;
 
 function openFirstWindow(): void {
   if (!firstWindowGen || firstWindowGen !== activeSessionGen) return;
+  // The Mac client drops a window switch sent before its picture is there.
+  if (computer && sessionStats().phase !== "connected") return;
   firstWindowGen = 0;
   const hostId = activeHostId();
   // The list is front to back. OpenUU's own window on that Mac is never what someone came for.
@@ -926,11 +1018,24 @@ function noteConnection(): void {
   rememberMac(hostId, { at: Date.now(), path });
 }
 
-function reportConnection(next: SessionStats): void {
+function reportConnection(report: SessionStats): void {
+  slept ||= computer && heardAt > 0 && Date.now() - heardAt >= RECONNECT_FOR_MS;
+  heardAt = Date.now();
+  let next = report;
+  if (report.phase === "failed" && reconnectLater(report)) next = { ...report, phase: "reconnecting", reason: undefined };
+  else if (report.phase === "failed" || report.phase === "ended") stopReconnecting();
+  else if (report.phase === "connected" || report.phase === "locked") {
+    reached = true;
+    stopReconnecting();
+  } else if (reconnecting) next = { ...report, phase: "reconnecting" };
   const arrived = next.phase === "connected" && sessionStats().phase !== "connected";
   sessionStats.set(next);
   // The other Mac keeps the choice an earlier session made.
   if (arrived) activeSession()?.setAudioEnabled(audioEnabled());
+  // Its picture mode it does not: each connection starts on auto.
+  if (arrived && videoMode() !== "auto") void sendControlMessage({ type: "video_mode", mode: videoMode() });
+  // A computer may have had the window list before the picture.
+  if (arrived && windowsList().length) openFirstWindow();
   noteConnection();
 }
 
@@ -941,17 +1046,15 @@ export function canRetryControl(): boolean {
 export function retryControlSession(): void {
   const target = retryTarget;
   if (!target || !["failed", "ended"].includes(sessionStats().phase)) return;
-  const sound = audioEnabled();
-  const shortcuts = shortcutPassthrough();
-  // A new stream ID resets the decoder even when the viewer stays mounted.
-  startControlSession(target, true);
-  // Trying again is the same visit: a muted Mac stays muted, and the shortcuts go where they went.
-  audioEnabled.set(sound);
-  shortcutPassthrough.set(shortcuts);
+  again(target);
 }
 
-export function startControlSession(hostItem: HostItem, retryable = false): void {
+export function startControlSession(hostItem: HostItem, retryable = false, resume = false): void {
   const gen = ++activeSessionGen;
+  stopReconnecting();
+  reached = false;
+  heardAt = 0;
+  slept = false;
   letGo();
   if (imeOpen()) activeSession()?.focusIme(false);
   activeSession()?.disconnect();
@@ -966,7 +1069,8 @@ export function startControlSession(hostItem: HostItem, retryable = false): void
   pairOpen.set(false);
   pairReturnToDesktop = false;
   videoSize.set(null);
-  awaitingPicture.set(reportsPicture);
+  // Only the native views of iPhone and iPad report their first picture. The Mac client reports it as a phase.
+  awaitingPicture.set(handheld);
   say("");
   activeHostId.set(hostItem.hostId);
   activeHostName.set(hostItem.hostName);
@@ -977,7 +1081,8 @@ export function startControlSession(hostItem: HostItem, retryable = false): void
     if (activeSessionGen === gen && activeSession() === s) handleSessionEvent(event);
   });
 
-  selectedDisplay.set(startingDisplay());
+  // A Mac last used as a whole desktop starts there: no virtual display is made only to be taken away again.
+  selectedDisplay.set(prefs().macs[hostItem.hostId]?.desktop ? "main" : startingDisplay());
   // A fresh (or replaced) session must not inherit any in-flight control work
   // or stale window cache from the previous one.
   cancelAppsRequest();
@@ -1009,6 +1114,7 @@ export function startControlSession(hostItem: HostItem, retryable = false): void
       streamId: s.streamId,
       deviceCertJson: hostItem.deviceCertJson,
       knownRevocationSeq: hostItem.knownRevocationSeq,
+      resume,
     });
   };
 
@@ -1056,6 +1162,8 @@ export function startControlSession(hostItem: HostItem, retryable = false): void
 export function endControlSession(): void {
   activeSessionGen += 1;
   retryTarget = null;
+  stopReconnecting();
+  reached = false;
   remoteClipboard.set("");
   selectedDisplay.set("main");
   letGo();
@@ -1070,6 +1178,7 @@ export function endControlSession(): void {
   appListState.set({ phase: "idle", message: null });
   setWindowsList([]);
   drawerOpen.set(false);
+  macListOpen.set(false);
   imeOpen.set(false);
   videoSize.set(null);
   awaitingPicture.set(false);
@@ -1099,8 +1208,14 @@ host.on<{ streamId: string; width: number; height: number }>("videoSize", (size)
   awaitingPicture.set(false);
 });
 
+/** iPhone and iPad name the session a report is about. One that was left says nothing about the next Mac. */
+const stale = (report: unknown): boolean => {
+  const { streamId } = report as { streamId?: string };
+  return !!streamId && streamId !== activeSession()?.streamId;
+};
+
 function receiveHostStatus(next: SessionStats): void {
-  if (activeSession() && next && typeof next.phase === "string") {
+  if (activeSession() && next && typeof next.phase === "string" && !stale(next)) {
     const current = sessionStats().phase;
     if ((current === "failed" || current === "ended") && next.phase !== "failed" && next.phase !== "ended") return;
     reportConnection({
@@ -1110,6 +1225,7 @@ function receiveHostStatus(next: SessionStats): void {
       fps: Number(next.fps ?? 0),
       bitrateKbps: Number(next.bitrateKbps ?? 0),
       reason: next.reason,
+      network: next.network === true,
     });
     if (next.phase === "failed" || next.phase === "ended") {
       abortActiveControlWork();
@@ -1121,7 +1237,7 @@ host.on<SessionStats>("stats", receiveHostStatus);
 host.on<SessionStats>("sessionStatus", receiveHostStatus);
 
 host.on<Record<string, unknown>>("remoteControl", (msg) => {
-  if (!activeSession() || !msg || typeof msg.type !== "string") return;
+  if (!activeSession() || !msg || typeof msg.type !== "string" || stale(msg)) return;
   if (msg.type === "window_list" && Array.isArray(msg.windows)) {
     receiveWindows(msg.windows);
     if (typeof msg.error === "string" && msg.error.length > 0) {
@@ -1140,7 +1256,8 @@ host.on<Record<string, unknown>>("remoteControl", (msg) => {
     if (prev.phase === "failed" || prev.phase === "ended") return;
     reportConnection({
       ...prev,
-      phase: prev.phase === "locked" || prev.phase === "waiting_video" ? prev.phase : "connected",
+      // A report that still gets through does not say that the way back to the Mac works.
+      phase: ["locked", "waiting_video", "reconnecting"].includes(prev.phase) ? prev.phase : "connected",
       path: msg.relayed ? "relay" : "direct",
       rttMs: Number(msg.rtt_ms ?? prev.rttMs),
       fps: Math.round(Number(msg.fps ?? prev.fps)),

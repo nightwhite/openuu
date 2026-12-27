@@ -93,3 +93,11 @@ import Testing
     let right = RemoteVideoLayout.normalizedPoint(CGPoint(x: 750, y: 250), in: video)
     #expect(abs((right?.x ?? -1) - 1.0) < 0.0001)
 }
+
+@Test func clampedPointHoldsADragAtThePictureEdge() {
+    let picture = CGRect(x: 0, y: 100, width: 640, height: 200)
+    #expect(RemoteVideoLayout.clampedPoint(CGPoint(x: 700, y: 390), in: picture) == CGPoint(x: 1, y: 0))
+    #expect(RemoteVideoLayout.clampedPoint(CGPoint(x: -5, y: 0), in: picture) == CGPoint(x: 0, y: 1))
+    #expect(RemoteVideoLayout.clampedPoint(CGPoint(x: 160, y: 150), in: picture) == CGPoint(x: 0.25, y: 0.75))
+    #expect(RemoteVideoLayout.clampedPoint(.zero, in: .zero) == nil)
+}

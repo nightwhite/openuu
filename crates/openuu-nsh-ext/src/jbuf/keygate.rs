@@ -29,6 +29,8 @@ pub struct KeyframeGate {
     synced: bool,
     pli_interval: Duration,
     last_request: Option<Instant>,
+    /// Asking for another keyframe while one is being assembled only queues a second behind it.
+    keyframe_arriving: bool,
 }
 
 /// What the caller should do after feeding one verdict through the gate.
@@ -62,7 +64,20 @@ impl KeyframeGate {
             synced: false,
             pli_interval,
             last_request: None,
+            keyframe_arriving: false,
         }
+    }
+
+    pub fn set_interval(&mut self, pli_interval: Duration) {
+        self.pli_interval = pli_interval;
+    }
+
+    pub fn set_keyframe_arriving(&mut self, arriving: bool) {
+        self.keyframe_arriving = arriving;
+    }
+
+    pub fn is_keyframe_arriving(&self) -> bool {
+        self.keyframe_arriving
     }
 
     pub fn is_synced(&self) -> bool {
@@ -108,7 +123,7 @@ impl KeyframeGate {
     }
 
     pub fn next_deadline(&self, now: Instant) -> Option<Instant> {
-        if self.synced {
+        if self.synced || self.keyframe_arriving {
             None
         } else {
             match self.last_request {
@@ -120,8 +135,11 @@ impl KeyframeGate {
         }
     }
 
-    /// True at most once per `pli_interval`.
+    /// True at most once per `pli_interval`, and never while a keyframe is arriving.
     fn rate_limited_request(&mut self, now: Instant) -> bool {
+        if self.keyframe_arriving {
+            return false;
+        }
         match self.last_request {
             Some(t) if now.duration_since(t) < self.pli_interval => false,
             _ => {

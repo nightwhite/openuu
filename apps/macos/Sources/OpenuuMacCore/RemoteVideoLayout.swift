@@ -7,7 +7,7 @@ import Foundation
 /// rendered rectangle can be smaller than the view. A click is expressed
 /// relative to that rectangle, because the host maps `0...1` back onto the
 /// remote window; a click in the letterbox bars has no remote position and
-/// is dropped.
+/// is dropped, while a drag into them stays on the picture's edge.
 ///
 /// The normalized point uses the host's convention: `y = 0` is the top of
 /// the picture and `y = 1` the bottom, matching every host's top-left-origin
@@ -49,5 +49,13 @@ public enum RemoteVideoLayout {
         let bottomUpY = (point.y - videoRect.minY) / videoRect.height
         guard x >= 0, x <= 1, bottomUpY >= 0, bottomUpY <= 1 else { return nil }
         return CGPoint(x: x, y: 1 - bottomUpY)
+    }
+
+    /// Like `normalizedPoint`, but a point outside the picture maps to its nearest edge.
+    public static func clampedPoint(_ point: CGPoint, in videoRect: CGRect) -> CGPoint? {
+        guard videoRect.width > 0, videoRect.height > 0 else { return nil }
+        let x = (point.x - videoRect.minX) / videoRect.width
+        let bottomUpY = (point.y - videoRect.minY) / videoRect.height
+        return CGPoint(x: min(max(x, 0), 1), y: 1 - min(max(bottomUpY, 0), 1))
     }
 }

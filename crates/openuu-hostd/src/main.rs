@@ -137,6 +137,8 @@ async fn main() -> anyhow::Result<()> {
                     .exists()
             {
                 // Account was unbound or self-revoked: pause signaling until user re-binds.
+                let bridge = Arc::clone(&daemon_sig.lock().unwrap().bridge);
+                let _ = bridge.set_keep_awake(false);
                 if reload_rx.changed().await.is_err() {
                     break;
                 }

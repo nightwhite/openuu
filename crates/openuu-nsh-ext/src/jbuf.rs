@@ -16,10 +16,10 @@
 //! guessing would allow a partial H.264 access unit to poison decoder state.
 //!
 //! The application reads `OPENUU_JITTER_BUFFER_MS` to override the 150 ms
-//! timeout, clamped to 1–5000 ms. The window is an inactivity timeout: each
+//! window, clamped to 1–5000 ms. The window is an inactivity timeout: each
 //! accepted packet extends it, so large frames spread over slow links are not
-//! dropped, and NACK retransmissions (100 ms interceptor tick plus RTT) can
-//! still land before a frame resolves.
+//! dropped. The receiver widens it on long round trips, so that a packet it
+//! asks for again can still land before its frame resolves.
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::time::{Duration, Instant};
@@ -28,15 +28,18 @@ use bytes::Bytes;
 
 const RESTART_SILENCE: Duration = Duration::from_secs(5);
 const RESTART_PROBATION_PACKETS: usize = 3;
+/// A longer hole is an outage: a keyframe is cheaper than replaying it.
+const LONGEST_HOLE: i64 = 256;
 
 pub mod h264;
 pub mod keygate;
+pub(crate) mod nack;
 
 #[derive(Debug, Clone)]
 pub struct JitterConfig {
-    /// Inactivity window for reordering and playout. The default is above
-    /// the NACK interceptor's 100 ms reporting tick so retransmissions can
-    /// still repair a frame; playout latency follows the newest packet.
+    /// Inactivity window for reordering and playout. The default leaves a
+    /// retransmission on a short path time to repair a frame; playout latency
+    /// follows the newest packet.
     pub frame_timeout: Duration,
     pub max_frames: usize,
     pub max_bytes: usize,
@@ -47,7 +50,8 @@ impl Default for JitterConfig {
     fn default() -> Self {
         Self {
             frame_timeout: Duration::from_millis(150),
-            max_frames: 64,
+            // Four seconds at 60 fps can wait behind a frame under repair.
+            max_frames: 256,
             max_bytes: 16 * 1024 * 1024,
             max_packets: 8192,
         }
@@ -213,6 +217,34 @@ impl JitterBuffer {
         }
     }
 
+    pub(crate) fn set_frame_timeout(&mut self, frame_timeout: Duration) {
+        self.config.frame_timeout = frame_timeout;
+    }
+
+    /// Whether packets of this frame are waiting here for the rest of it.
+    pub(crate) fn holds(&self, timestamp: u32) -> bool {
+        self.frames.contains_key(&timestamp)
+    }
+
+    /// Sequence numbers missing between the last resolved packet and the newest one, oldest
+    /// first.
+    pub(crate) fn missing(&self) -> impl Iterator<Item = u16> + '_ {
+        let mut next = match self.consumed {
+            Some(resolved) => resolved + 1,
+            None => self.packets.keys().next().copied().unwrap_or(0),
+        };
+        self.packets.keys().flat_map(move |&seq| {
+            let start = next;
+            next = next.max(seq + 1);
+            let hole = if seq - start > LONGEST_HOLE {
+                seq..seq
+            } else {
+                start..seq
+            };
+            hole.map(|missing| missing as u16)
+        })
+    }
+
     pub(crate) fn last_progress(&self) -> Option<Instant> {
         self.last_progress
     }
@@ -235,14 +267,17 @@ impl JitterBuffer {
             return result;
         }
         if self.closed_timestamps.contains(&packet.timestamp) {
-            // The sequence number is newer than everything consumed, so this
-            // cannot be a retransmission of the closed frame. A reused
-            // timestamp within the deduplication window is ambiguous: it may
-            // be genuine forward content (an IDR!) that must not vanish
-            // silently, since predictive frames after it would poison the
-            // reference chain. Drop it as loss and let the keyframe gate
-            // request recovery; the codec layer cannot validate it because
-            // its continuity is unprovable either way.
+            // Newer than everything consumed: either the rest of a frame that
+            // was given up on, answering a request, or a reused timestamp
+            // within the deduplication window. The latter may be genuine
+            // forward content (an IDR!) that must not vanish silently, since
+            // predictive frames after it would poison the reference chain.
+            // Drop it as loss and let the keyframe gate request recovery; the
+            // codec layer cannot validate it because its continuity is
+            // unprovable either way. It counts as seen, or it would be asked
+            // for again until the next frame resolves.
+            self.consumed = Some(seq);
+            self.cursor = None;
             result.push(FrameVerdict::Dropped {
                 timestamp: packet.timestamp,
                 reason: DropReason::Incomplete,
@@ -317,7 +352,7 @@ impl JitterBuffer {
         // of known-resolved content, not evidence of anything: skip recording
         // them or every repaired frame in a lossy network would evict
         // genuine splice evidence and poison the unanchored list. Once the
-        // ring evicts the timestamp (64 frames), the distinction is lost —
+        // ring evicts the timestamp (`max_frames`), the distinction is lost —
         // accepted: such extreme-delay packets are indistinguishable from
         // restart evidence anyway.
         let retransmission_of_closed = self.closed_timestamps.contains(&packet.timestamp);

@@ -1,4 +1,5 @@
 use std::net::SocketAddr;
+use std::time::Duration;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
@@ -7,7 +8,7 @@ use hmac::{Hmac, Mac as _};
 use openuu_core::protocol::SignalMessage;
 use openuu_server::testsupport::TestDatabase;
 use openuu_server::{
-    AppState, IceConfigResponse, SignalConfig, build_router, mint_turn_credentials,
+    AppState, IceConfigResponse, Liveness, SignalConfig, build_router, mint_turn_credentials,
 };
 use sha1::Sha1;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
@@ -29,14 +30,18 @@ fn test_config(database_url: String) -> SignalConfig {
 }
 
 async fn spawn_server() -> (SocketAddr, TestDatabase) {
+    spawn_server_with(Liveness::default()).await
+}
+
+async fn spawn_server_with(liveness: Liveness) -> (SocketAddr, TestDatabase) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let test_db = TestDatabase::new().await;
-    let router = build_router(
-        AppState::new(test_config(test_db.database_url().to_string()))
-            .await
-            .unwrap(),
-    );
+    let mut state = AppState::new(test_config(test_db.database_url().to_string()))
+        .await
+        .unwrap();
+    state.liveness = liveness;
+    let router = build_router(state);
     tokio::spawn(async move {
         axum::serve(listener, router).await.unwrap();
     });
@@ -235,8 +240,13 @@ async fn rejects_controller_spoofing_host_responses_and_duplicate_host_hijack() 
         ))
         .await
         .unwrap();
+    // The real host answers the server's ping because it keeps reading.
+    let reply = tokio::select! {
+        reply = rogue_ws.next() => reply,
+        () = async { while host_ws.next().await.is_some() {} } => panic!("a live host was closed"),
+    };
     let rogue_err: SignalMessage =
-        serde_json::from_str(rogue_ws.next().await.unwrap().unwrap().to_text().unwrap()).unwrap();
+        serde_json::from_str(reply.unwrap().unwrap().to_text().unwrap()).unwrap();
     assert!(matches!(rogue_err, SignalMessage::Error { code, .. } if code == "host_conflict"));
 
     // Controller attempting to send PairApprove / Answer must be rejected as unauthorized.
@@ -247,6 +257,7 @@ async fn rejects_controller_spoofing_host_responses_and_duplicate_host_hijack() 
                 device_id: "iphone-17".into(),
                 device_cert_json: None,
                 known_revocation_seq: None,
+                resume: false,
             })
             .unwrap()
             .into(),
@@ -274,4 +285,58 @@ async fn rejects_controller_spoofing_host_responses_and_duplicate_host_hijack() 
     let ctrl_err: SignalMessage =
         serde_json::from_str(ctrl_ws.next().await.unwrap().unwrap().to_text().unwrap()).unwrap();
     assert!(matches!(ctrl_err, SignalMessage::Error { code, .. } if code == "unauthorized"));
+}
+
+#[tokio::test]
+async fn a_reconnecting_legacy_host_takes_over_its_dead_socket() {
+    let (addr, _db) = spawn_server_with(Liveness {
+        host_probe: Duration::from_millis(500),
+        ..Liveness::default()
+    })
+    .await;
+    let url = format!("ws://{addr}/ws");
+    let registration = serde_json::to_string(&SignalMessage::RegisterHost {
+        host_id: "mac-studio".into(),
+        host_name: "Mac Studio".into(),
+        host_pubkey_b64: "AAAA".into(),
+    })
+    .unwrap();
+    let mut sockets = Vec::new();
+    // Nobody reads the first socket again, like after a change of network.
+    for _ in 0..2 {
+        let (mut ws, _) = tokio_tungstenite::connect_async(&url).await.unwrap();
+        ws.send(Message::Text(registration.clone().into()))
+            .await
+            .unwrap();
+        let reply = tokio::time::timeout(Duration::from_secs(3), ws.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(reply.to_text().unwrap(), registration);
+        sockets.push(ws);
+    }
+}
+
+#[test]
+fn a_start_without_a_udp_turn_relay_is_warned_about() {
+    let warned = |secret: &str, urls: &str| {
+        // The unusable database URL stops the server right after its settings.
+        let output = std::process::Command::new(env!("CARGO_BIN_EXE_openuu-server"))
+            .env_clear()
+            .env("OPENUU_DATABASE_URL", "invalid")
+            .env("OPENUU_TURN_SECRET", secret)
+            .env("OPENUU_TURN_URLS", urls)
+            .output()
+            .unwrap();
+        String::from_utf8_lossy(&output.stderr).contains("no UDP TURN relay")
+    };
+    let udp = "turn:relay.openuu.test:3478?transport=udp";
+    let tcp_only =
+        "turns:relay.openuu.test:5349?transport=tcp,turn:relay.openuu.test?transport=tcp";
+    assert!(warned("secret", ""));
+    assert!(warned("secret", tcp_only));
+    assert!(warned("", udp));
+    assert!(!warned("secret", udp));
+    assert!(!warned("secret", "turn:relay.openuu.test"));
 }

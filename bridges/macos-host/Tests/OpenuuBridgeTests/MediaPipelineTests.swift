@@ -2,6 +2,7 @@ import CoreMedia
 import CoreVideo
 import Foundation
 import os
+import ScreenCaptureKit
 import Testing
 @testable import OpenuuSystem
 
@@ -53,6 +54,18 @@ import Testing
     }
 }
 
+@Test func onlySystemTroubleEndsACaptureWithoutSomeoneMeaningTo() {
+    let error = { (code: Int) in NSError(domain: SCStreamErrorDomain, code: code) }
+    for code in [-3804, -3805, -3811, -3814, -3815, -3821] {
+        #expect(MediaBridge.endedBySystem(error(code)), "\(code)")
+    }
+    // The person's own stop, a declined permission and a code unknown here count as meant.
+    for code in [-3817, -3801, -3899] {
+        #expect(!MediaBridge.endedBySystem(error(code)), "\(code)")
+    }
+    #expect(!MediaBridge.endedBySystem(NSError(domain: NSCocoaErrorDomain, code: -3805)))
+}
+
 @Test func thePictureLeavesOutAPointerTheControllerDraws() {
     let media = MediaBridge(onVideoFrame: { _, _ in }, onAudioPcm: { _, _ in }, onError: { _ in })
     #expect(media.makeStreamConfig(width: 640, height: 480, fps: 60).showsCursor)
@@ -91,6 +104,15 @@ import Testing
     #expect(MediaSession.scrollScale(width: 3600, height: 2338, showsPointer: true) == 1)
     // A Mac controller draws the pointer itself and sends its own trackpad's distances.
     #expect(MediaSession.scrollScale(width: 5120, height: 2880, showsPointer: false) == 1)
+}
+
+@Test @MainActor func picturesShareWhatTheLinkCarries() {
+    #expect(MediaSession.share(of: 8_000_000, link: nil, among: 1) == 8_000_000)
+    #expect(MediaSession.share(of: 8_000_000, link: 1_500_000, among: 1) == 1_500_000)
+    // A fast link gives no picture more than its size calls for.
+    #expect(MediaSession.share(of: 4_000_000, link: 12_000_000, among: 2) == 4_000_000)
+    // Two windows split it.
+    #expect(MediaSession.share(of: 4_000_000, link: 1_500_000, among: 2) == 750_000)
 }
 
 @Test @MainActor func largerDesktopsGetMoreBitrateWithinLimits() {

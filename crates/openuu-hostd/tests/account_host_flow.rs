@@ -1,7 +1,10 @@
+mod common;
+
 use std::net::SocketAddr;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
@@ -18,9 +21,10 @@ use openuu_core::ledger::{
     HostAccountBinding, LedgerStore, PlacedWindowRecord, SavedDisplayModeRecord,
 };
 use openuu_core::protocol::{
-    AppSummary, ControlMessage, DeviceActor, DevicePlatform, Orientation, SignalMessage,
+    AppSummary, ControlMessage, DeviceActor, DevicePlatform, EndReason, Orientation, SignalMessage,
     ViewportSpec,
 };
+use openuu_core::session::{RECONNECT_GRACE_MS, SessionState};
 use openuu_core::virtual_display::DisplayModePlan;
 use openuu_hostd::bridge_ipc::MediaEvent;
 use openuu_hostd::webrtc_peer::run_signaling_loop;
@@ -35,12 +39,19 @@ use tokio::net::TcpListener;
 use tokio::sync::broadcast;
 use tokio_tungstenite::tungstenite::Message;
 use webrtc::api::APIBuilder;
+use webrtc::data_channel::RTCDataChannel;
 use webrtc::ice_transport::ice_candidate::RTCIceCandidateInit;
+use webrtc::peer_connection::RTCPeerConnection;
 use webrtc::peer_connection::configuration::RTCConfiguration;
 use webrtc::peer_connection::sdp::session_description::RTCSessionDescription;
 
 struct MockBridge {
     calls: Mutex<Vec<String>>,
+    capture_stopped: AtomicBool,
+    capture_lost: AtomicBool,
+    fail_start: AtomicBool,
+    status_queries: AtomicUsize,
+    status_delay_ms: AtomicU64,
     windows: Vec<WindowSnapshot>,
     modes: Vec<SavedDisplayModeRecord>,
 }
@@ -49,6 +60,11 @@ impl MockBridge {
     fn new() -> Self {
         Self {
             calls: Mutex::new(Vec::new()),
+            capture_stopped: AtomicBool::new(false),
+            capture_lost: AtomicBool::new(false),
+            fail_start: AtomicBool::new(false),
+            status_queries: AtomicUsize::new(0),
+            status_delay_ms: AtomicU64::new(0),
             windows: vec![WindowSnapshot {
                 window_id: 101,
                 pid: 500,
@@ -82,6 +98,25 @@ impl SystemBridge for MockBridge {
             accessibility: true,
             screen_locked: false,
         })
+    }
+
+    fn check_session_status(&self) -> Result<(BridgePermissions, Option<bool>), DaemonError> {
+        let stopped = self.capture_stopped.load(Ordering::SeqCst);
+        self.status_queries.fetch_add(1, Ordering::SeqCst);
+        // The answer can be on its way for a while after the bridge has looked.
+        std::thread::sleep(Duration::from_millis(
+            self.status_delay_ms.load(Ordering::SeqCst),
+        ));
+        Ok((self.check_permissions()?, stopped.then_some(false)))
+    }
+
+    fn capture_lost(&self) -> bool {
+        self.capture_lost.load(Ordering::SeqCst)
+    }
+
+    fn set_keep_awake(&self, enabled: bool) -> Result<(), DaemonError> {
+        self.log(format!("keep_awake:{enabled}"));
+        Ok(())
     }
 
     fn list_display_modes(&self) -> Result<Vec<SavedDisplayModeRecord>, DaemonError> {
@@ -170,6 +205,11 @@ impl SystemBridge for MockBridge {
     }
 
     fn start_media(&self, _display_id: u32, _width: u32, _height: u32) -> Result<(), DaemonError> {
+        if self.fail_start.load(Ordering::SeqCst) {
+            // A start stops the capture before it, so one that fails leaves none.
+            self.capture_stopped.store(true, Ordering::SeqCst);
+            return Err(DaemonError::Bridge("the capture did not start".into()));
+        }
         Ok(())
     }
 
@@ -555,6 +595,7 @@ async fn account_bound_host_authenticates_autonomously_and_accepts_certified_con
                 device_id: "dev_iphone_new".into(),
                 device_cert_json: Some(serde_json::to_string(&ctrl_cert).unwrap()),
                 known_revocation_seq: Some(0),
+                resume: false,
             })
             .unwrap()
             .into(),
@@ -680,6 +721,7 @@ async fn account_bound_host_rejects_uncertified_legacy_connect_and_forged_cert()
                 device_id: "dev_ctrl_bad".into(),
                 device_cert_json: None,
                 known_revocation_seq: None,
+                resume: false,
             })
             .unwrap()
             .into(),
@@ -716,6 +758,7 @@ async fn account_bound_host_rejects_uncertified_legacy_connect_and_forged_cert()
                 device_id: "dev_ctrl_bad".into(),
                 device_cert_json: Some(serde_json::to_string(&forged).unwrap()),
                 known_revocation_seq: Some(0),
+                resume: false,
             })
             .unwrap()
             .into(),
@@ -766,6 +809,7 @@ async fn host_respects_sharing_disabled_toggle_and_rejects_with_sharing_disabled
                 device_id: "dev_ctrl_blocked".into(),
                 device_cert_json: Some(serde_json::to_string(&cert).unwrap()),
                 known_revocation_seq: Some(0),
+                resume: false,
             })
             .unwrap()
             .into(),
@@ -816,6 +860,7 @@ async fn live_revocation_sync_aborts_active_session_and_restores_windows() {
                 device_id: "dev_active_phone".into(),
                 device_cert_json: Some(serde_json::to_string(&ctrl_cert).unwrap()),
                 known_revocation_seq: Some(0),
+                resume: false,
             })
             .unwrap()
             .into(),
@@ -1063,6 +1108,7 @@ async fn offline_host_reconnect_applies_missed_revocation_before_accepting_conne
                 device_id: "dev_valid_phone".into(),
                 device_cert_json: Some(serde_json::to_string(&rev_cert).unwrap()),
                 known_revocation_seq: Some(1),
+                resume: false,
             })
             .unwrap()
             .into(),
@@ -1083,6 +1129,7 @@ async fn offline_host_reconnect_applies_missed_revocation_before_accepting_conne
                 device_id: "dev_valid_phone".into(),
                 device_cert_json: Some(serde_json::to_string(&ok_cert).unwrap()),
                 known_revocation_seq: Some(1),
+                resume: false,
             })
             .unwrap()
             .into(),
@@ -1182,6 +1229,7 @@ async fn host_catches_up_revocations_when_connect_hello_has_higher_known_revocat
                 device_id: "dev_ahead_phone".into(),
                 device_cert_json: Some(serde_json::to_string(&ok_cert).unwrap()),
                 known_revocation_seq: Some(5),
+                resume: false,
             })
             .unwrap()
             .into(),
@@ -1249,6 +1297,7 @@ async fn host_catches_up_via_v2_revocations_even_after_host_token_expires() {
                 device_id: "dev_ahead_phone".into(),
                 device_cert_json: Some(serde_json::to_string(&ok_cert).unwrap()),
                 known_revocation_seq: Some(1),
+                resume: false,
             })
             .unwrap()
             .into(),
@@ -1412,5 +1461,966 @@ async fn host_preserves_remote_rename_across_local_sharing_toggle() {
     );
 
     loop_task.abort();
+    rig.signal_task.abort();
+}
+
+/// A certified phone that has signed in to the service and proven itself to the host.
+struct Phone {
+    device_id: &'static str,
+    key: SigningKey,
+    cert: String,
+    ws: tokio_tungstenite::WebSocketStream<
+        tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+    >,
+}
+
+fn signal(signal: SignalMessage) -> Message {
+    Message::Text(serde_json::to_string(&signal).unwrap().into())
+}
+
+impl Phone {
+    async fn sign_in(
+        rig: &TestRig,
+        trusted_owner: &MasterIdentity,
+        device_id: &'static str,
+    ) -> Self {
+        let (key, _, token) = enroll_controller(rig, device_id).await;
+        let cert = DeviceCertificate::sign(
+            trusted_owner,
+            DeviceCertParams {
+                cert_version: 1,
+                device_id: device_id.into(),
+                device_pubkey: DeviceSubkeyVerifyingKey::Ed25519(key.verifying_key().to_bytes()),
+                host_pubkey_b64: None,
+                platform: DevicePlatform::Ios,
+                capabilities: DeviceCapabilities {
+                    can_be_controlled: false,
+                    can_control: true,
+                },
+                issued_at_unix: 1_733_280_001,
+            },
+        );
+        let (mut ws, _) = tokio_tungstenite::connect_async(&rig.ws_url).await.unwrap();
+        ws.send(signal(SignalMessage::AuthSession {
+            session_token: token,
+            device_id: device_id.into(),
+            actor: DeviceActor::Controller,
+            last_revocation_seq: 0,
+        }))
+        .await
+        .unwrap();
+        let _snapshot = ws.next().await.unwrap().unwrap();
+        let cert = serde_json::to_string(&cert).unwrap();
+        let mut phone = Self {
+            device_id,
+            key,
+            cert,
+            ws,
+        };
+        phone.prove(false).await;
+        phone
+    }
+
+    /// The next answer to this phone, past what an earlier connection left on the way.
+    async fn reply(&mut self) -> SignalMessage {
+        loop {
+            match next_non_directory_msg(&mut self.ws).await {
+                SignalMessage::Answer { .. }
+                | SignalMessage::IceCandidate { .. }
+                | SignalMessage::TakeoverNotice { .. } => {}
+                reply => return reply,
+            }
+        }
+    }
+
+    /// Asks for the Mac. `resume` says that the app is reconnecting by itself.
+    async fn hello(&mut self, resume: bool) -> SignalMessage {
+        self.ws
+            .send(signal(SignalMessage::ConnectHello {
+                host_id: "dev_mac_host".into(),
+                device_id: self.device_id.into(),
+                device_cert_json: Some(self.cert.clone()),
+                known_revocation_seq: Some(0),
+                resume,
+            }))
+            .await
+            .unwrap();
+        self.reply().await
+    }
+
+    /// Says hello and proves who it is, as before every new connection.
+    async fn prove(&mut self, resume: bool) {
+        let reply = self.hello(resume).await;
+        let SignalMessage::ConnectChallenge {
+            nonce_b64,
+            resume: honoured,
+            ..
+        } = reply
+        else {
+            panic!("expected ConnectChallenge, got {reply:?}");
+        };
+        // An automatic reconnect goes on only when the host says that it knows about them.
+        assert_eq!(honoured, resume);
+        let nonce: [u8; 32] = STANDARD.decode(&nonce_b64).unwrap().try_into().unwrap();
+        let proof = self
+            .key
+            .sign(&device_auth_transcript(self.device_id, &nonce));
+        self.ws
+            .send(signal(SignalMessage::ConnectResponse {
+                host_id: "dev_mac_host".into(),
+                device_id: self.device_id.into(),
+                nonce_b64,
+                device_sig_b64: STANDARD.encode(proof.to_bytes()),
+            }))
+            .await
+            .unwrap();
+    }
+
+    /// The code with which the host turns down an automatic reconnect.
+    async fn refusal(&mut self) -> String {
+        match self.hello(true).await {
+            SignalMessage::Error { code, .. } => code,
+            other => panic!("the reconnect was not refused: {other:?}"),
+        }
+    }
+
+    /// A new peer whose control channel is open. It has not sent its handshake.
+    async fn connect(&mut self) -> Connection {
+        let pc = Arc::new(
+            APIBuilder::new()
+                .build()
+                .new_peer_connection(RTCConfiguration::default())
+                .await
+                .unwrap(),
+        );
+        let control = pc.create_data_channel("control", None).await.unwrap();
+        let (open_tx, mut opened) = tokio::sync::mpsc::channel::<()>(2);
+        control.on_open(Box::new(move || {
+            let _ = open_tx.try_send(());
+            Box::pin(async {})
+        }));
+        let (heard_tx, heard) = tokio::sync::mpsc::unbounded_channel();
+        let closed_tx = heard_tx.clone();
+        control.on_message(Box::new(move |message| {
+            let _ = heard_tx.send(Some(ControlMessage::decode_checked(&message.data).unwrap()));
+            Box::pin(async {})
+        }));
+        control.on_close(Box::new(move || {
+            let _ = closed_tx.send(None);
+            Box::pin(async {})
+        }));
+        let offer = pc.create_offer(None).await.unwrap();
+        let mut gathered = pc.gathering_complete_promise().await;
+        pc.set_local_description(offer).await.unwrap();
+        let _ = tokio::time::timeout(Duration::from_secs(8), gathered.recv()).await;
+        self.ws
+            .send(signal(SignalMessage::Offer {
+                host_id: "dev_mac_host".into(),
+                device_id: self.device_id.into(),
+                sdp: pc.local_description().await.unwrap().sdp,
+            }))
+            .await
+            .unwrap();
+        // The answer comes first; anything the host trickles after it is added too.
+        let deadline = tokio::time::sleep(Duration::from_secs(10));
+        tokio::pin!(deadline);
+        loop {
+            tokio::select! {
+                _ = &mut deadline => panic!("the control channel did not open"),
+                _ = opened.recv() => break,
+                Some(Ok(Message::Text(text))) = self.ws.next() => match serde_json::from_str(&text).unwrap() {
+                    SignalMessage::Answer { sdp, .. } => pc
+                        .set_remote_description(RTCSessionDescription::answer(sdp).unwrap())
+                        .await
+                        .unwrap(),
+                    SignalMessage::IceCandidate { candidate, sdp_mid, sdp_mline_index, .. } => {
+                        let _ = pc
+                            .add_ice_candidate(RTCIceCandidateInit {
+                                candidate,
+                                sdp_mid,
+                                sdp_mline_index,
+                                username_fragment: None,
+                            })
+                            .await;
+                    }
+                    _ => {}
+                },
+            }
+        }
+        Connection {
+            device_id: self.device_id,
+            pc,
+            control,
+            heard,
+        }
+    }
+}
+
+struct Connection {
+    device_id: &'static str,
+    pc: Arc<RTCPeerConnection>,
+    control: Arc<RTCDataChannel>,
+    /// What the control channel hears, and `None` when the host has closed it.
+    heard: tokio::sync::mpsc::UnboundedReceiver<Option<ControlMessage>>,
+}
+
+impl Connection {
+    async fn handshake(&self) {
+        self.handshake_for(true).await;
+    }
+
+    async fn handshake_for(&self, virtual_display: bool) {
+        let handshake = ControlMessage::Handshake {
+            device_id: self.device_id.into(),
+            platform: DevicePlatform::Ios,
+            viewport: ViewportSpec {
+                width: 1320,
+                height: 2868,
+                scale: 3.0,
+                orientation: Orientation::Portrait,
+                virtual_display,
+            },
+        };
+        self.control
+            .send(&serde_json::to_vec(&handshake).unwrap().into())
+            .await
+            .unwrap();
+    }
+
+    /// Waits for the host to close the control channel, and returns the reason it gave first.
+    async fn ending(&mut self) -> Option<EndReason> {
+        let mut reason = None;
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while let Some(Some(message)) = self.heard.recv().await {
+                if let ControlMessage::SessionEnded { reason: given } = message {
+                    reason = Some(given);
+                }
+            }
+        })
+        .await
+        .expect("the control channel was not closed");
+        reason
+    }
+
+    fn is_closed_by_host(&mut self) -> bool {
+        std::iter::from_fn(|| self.heard.try_recv().ok()).any(|message| message.is_none())
+    }
+}
+
+/// How often the bridge was asked for something whose name starts so.
+fn calls(rig: &TestRig, start: &str) -> usize {
+    let calls = rig.bridge.calls.lock().unwrap();
+    calls.iter().filter(|call| call.starts_with(start)).count()
+}
+
+async fn wait_for_calls(rig: &TestRig, start: &str, count: usize) {
+    assert!(
+        wait_condition(Duration::from_secs(5), || calls(rig, start) >= count).await,
+        "no {start}: {:?}",
+        rig.bridge.calls.lock().unwrap()
+    );
+}
+
+/// A certified phone in a session with a host that reaches signaling only through the returned link.
+/// `trusted_owner` is the owner key the host checks certificates and revocations against.
+async fn session_behind_a_cuttable_link(
+    rig: &TestRig,
+    trusted_owner: &MasterIdentity,
+) -> (common::CuttableLink, Arc<RTCPeerConnection>) {
+    let link =
+        common::CuttableLink::to(rig.base.trim_start_matches("http://").parse().unwrap()).await;
+    {
+        let d = rig.daemon.lock().unwrap();
+        let mut ledger = d.ledger.lock().unwrap();
+        let mut binding = ledger.get_host_account_binding().unwrap().unwrap();
+        binding.signal_url = format!("ws://{}/ws", link.addr);
+        binding.owner_pubkey_b64 = STANDARD.encode(trusted_owner.public_key_bytes());
+        ledger.bind_host_account_clearing_legacy(&binding).unwrap();
+    }
+    run_host(rig);
+    wait_host_online(rig).await;
+
+    let mut phone = Phone::sign_in(rig, trusted_owner, "dev_active_phone").await;
+    let connection = phone.connect().await;
+    connection.handshake().await;
+    wait_for_calls(rig, "create_virtual_display:", 1).await;
+    (link, connection.pc)
+}
+
+/// Runs the signaling loop as hostd does: it starts over whenever the loop returns.
+fn run_host(rig: &TestRig) -> tokio::task::JoinHandle<()> {
+    let (daemon, config, media) = (
+        Arc::clone(&rig.daemon),
+        rig.host_cfg.clone(),
+        rig.media_tx.clone(),
+    );
+    tokio::spawn(async move {
+        loop {
+            let _ = run_signaling_loop(daemon.clone(), config.clone(), media.clone()).await;
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+}
+
+async fn wait_host_offline(rig: &TestRig) {
+    let offline = wait_until(Duration::from_secs(5), || async move {
+        let directory: Value = rig
+            .http
+            .get(format!("{}/v2/devices", rig.base))
+            .bearer_auth(&rig.owner_tok)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        (directory["devices"].as_array().unwrap().iter())
+            .any(|d| d["device_id"] == "dev_mac_host" && d["online"] == false)
+    })
+    .await;
+    assert!(offline, "the server did not see the host leave");
+}
+
+async fn revoke(rig: &TestRig, device_id: &str) {
+    let event = RevocationEvent::sign(&rig.owner, 1, device_id.into(), 1_733_280_700);
+    rig.http
+        .post(format!("{}/v2/devices/{device_id}/revoke/finish", rig.base))
+        .bearer_auth(&rig.owner_tok)
+        .json(&json!({ "event": event }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+}
+
+fn session_ended(rig: &TestRig) -> bool {
+    rig.daemon.lock().unwrap().active_controller_id.is_none()
+        && (rig.bridge.calls.lock().unwrap().iter()).any(|c| c == "retire_virtual_display:99")
+}
+
+#[tokio::test]
+async fn a_revocation_issued_during_a_signaling_outage_ends_the_session_when_the_host_is_back() {
+    let rig = setup_rig(true).await;
+    let (link, pc) = session_behind_a_cuttable_link(&rig, &rig.owner).await;
+    link.cut();
+    wait_host_offline(&rig).await;
+
+    revoke(&rig, "dev_active_phone").await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(!session_ended(&rig), "the outage itself ended the session");
+
+    // As after a server restart, the host has to sign in again.
+    rig.signal_state.sessions.write().await.clear();
+    link.restore();
+    assert!(
+        wait_condition(Duration::from_secs(10), || session_ended(&rig)).await,
+        "a revoked controller kept its session: {:?}",
+        rig.bridge.calls.lock().unwrap()
+    );
+    pc.close().await.unwrap();
+    rig.signal_task.abort();
+}
+
+#[tokio::test]
+async fn sharing_switched_off_during_an_account_signaling_outage_ends_the_session() {
+    let rig = setup_rig(true).await;
+    let (link, pc) = session_behind_a_cuttable_link(&rig, &rig.owner).await;
+    link.cut();
+    wait_host_offline(&rig).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(!session_ended(&rig), "the outage itself ended the session");
+
+    // What the control socket does for SetSharingEnabled.
+    {
+        let d = rig.daemon.lock().unwrap();
+        d.ledger
+            .lock()
+            .unwrap()
+            .set_host_sharing_enabled(false)
+            .unwrap();
+        d.session_abort_notify.notify_waiters();
+        d.account_reload_notify.notify_waiters();
+    }
+    assert!(
+        wait_condition(Duration::from_secs(5), || session_ended(&rig)).await,
+        "sharing was switched off but the session went on: {:?}",
+        rig.bridge.calls.lock().unwrap()
+    );
+    pc.close().await.unwrap();
+    rig.signal_task.abort();
+}
+
+#[tokio::test]
+async fn a_host_revoked_during_a_signaling_outage_ends_the_session_and_unbinds() {
+    let rig = setup_rig(true).await;
+    let (link, pc) = session_behind_a_cuttable_link(&rig, &rig.owner).await;
+    link.cut();
+    wait_host_offline(&rig).await;
+
+    revoke(&rig, "dev_mac_host").await;
+    link.restore();
+    assert!(
+        wait_condition(Duration::from_secs(10), || {
+            let unbound = rig
+                .daemon
+                .lock()
+                .unwrap()
+                .ledger
+                .lock()
+                .unwrap()
+                .get_host_account_binding()
+                .unwrap()
+                .is_none();
+            unbound && session_ended(&rig)
+        })
+        .await,
+        "a revoked host kept its session or its binding"
+    );
+    pc.close().await.unwrap();
+    rig.signal_task.abort();
+}
+
+/// The host trusts another key than the one that signs this account's revocations.
+async fn unverifiable_revocations_end_the_session(during_outage: bool) {
+    let rig = setup_rig(true).await;
+    let (link, pc) = session_behind_a_cuttable_link(&rig, &MasterIdentity::generate()).await;
+    enroll_controller(&rig, "dev_other").await;
+    if during_outage {
+        link.cut();
+        wait_host_offline(&rig).await;
+    }
+    revoke(&rig, "dev_other").await;
+    link.restore();
+    assert!(
+        wait_condition(Duration::from_secs(10), || session_ended(&rig)).await,
+        "an unverifiable revocation list left the session running: {:?}",
+        rig.bridge.calls.lock().unwrap()
+    );
+    pc.close().await.unwrap();
+    rig.signal_task.abort();
+}
+
+#[tokio::test]
+async fn a_revocation_that_cannot_be_checked_ends_the_session() {
+    unverifiable_revocations_end_the_session(false).await;
+}
+
+#[tokio::test]
+async fn a_missed_revocation_that_cannot_be_checked_ends_the_session() {
+    unverifiable_revocations_end_the_session(true).await;
+}
+
+#[tokio::test]
+async fn a_controller_hears_it_was_taken_over_before_its_channel_closes() {
+    let rig = setup_rig(true).await;
+    let host = run_host(&rig);
+    wait_host_online(&rig).await;
+    let mut phone = Phone::sign_in(&rig, &rig.owner, "dev_first_phone").await;
+    let mut first = phone.connect().await;
+    first.handshake().await;
+    wait_for_calls(&rig, "create_virtual_display:", 1).await;
+
+    // A device that comes back is not told that it took the session from itself.
+    // With nothing held against it and no one else there, it may also come back by itself.
+    phone.prove(true).await;
+    let mut again = phone.connect().await;
+    assert_eq!(first.ending().await, None);
+    again.handshake().await;
+    wait_for_calls(&rig, "reshape:", 1).await;
+
+    let mut other = Phone::sign_in(&rig, &rig.owner, "dev_second_phone").await;
+    let second = other.connect().await;
+    assert_eq!(again.ending().await, Some(EndReason::TakenOver));
+    second.handshake().await;
+    assert!(
+        wait_condition(Duration::from_secs(5), || {
+            rig.daemon.lock().unwrap().active_controller_id.as_deref() == Some("dev_second_phone")
+        })
+        .await,
+        "the new controller did not get the session"
+    );
+
+    assert_eq!(phone.refusal().await, "session_taken_over");
+    // Nor once the other device has left: what became of the session is remembered.
+    second.pc.close().await.unwrap();
+    assert!(
+        wait_condition(Duration::from_secs(5), || {
+            matches!(
+                rig.daemon.lock().unwrap().session.state(),
+                SessionState::GracePeriod { .. }
+            )
+        })
+        .await,
+        "the host did not see the second phone leave"
+    );
+    rig.daemon
+        .lock()
+        .unwrap()
+        .end_session_and_restore()
+        .unwrap();
+    assert_eq!(phone.refusal().await, "session_taken_over");
+
+    // Connecting by hand clears that, for the next time it comes back by itself too.
+    phone.prove(false).await;
+    phone.prove(true).await;
+    let back = phone.connect().await;
+    back.handshake().await;
+    assert!(
+        wait_condition(Duration::from_secs(5), || {
+            rig.daemon.lock().unwrap().active_controller_id.as_deref() == Some("dev_first_phone")
+        })
+        .await,
+        "the first phone did not get the session back"
+    );
+
+    for pc in [first.pc, again.pc, back.pc] {
+        pc.close().await.unwrap();
+    }
+    host.abort();
+    rig.signal_task.abort();
+}
+
+#[tokio::test]
+async fn an_offer_that_takes_the_session_back_forgets_that_it_was_lost() {
+    let rig = setup_rig(true).await;
+    let host = run_host(&rig);
+    wait_host_online(&rig).await;
+    let mut first = Phone::sign_in(&rig, &rig.owner, "dev_first_phone").await;
+    let before = first.connect().await;
+    before.handshake().await;
+    let mut second = Phone::sign_in(&rig, &rig.owner, "dev_second_phone").await;
+    let other = second.connect().await;
+    other.handshake().await;
+
+    // A further offer with no hello before it, as a controller's attempt over the relay is.
+    let again = first.connect().await;
+    again.handshake().await;
+    // It holds the session now, so coming back by itself is its right.
+    first.prove(true).await;
+
+    for pc in [before.pc, other.pc, again.pc] {
+        pc.close().await.unwrap();
+    }
+    host.abort();
+    rig.signal_task.abort();
+}
+
+#[tokio::test]
+async fn a_controller_hears_that_capture_stopped_before_its_channel_closes() {
+    let rig = setup_rig(true).await;
+    let host = run_host(&rig);
+    wait_host_online(&rig).await;
+    let mut phone = Phone::sign_in(&rig, &rig.owner, "dev_active_phone").await;
+    let mut connection = phone.connect().await;
+    connection.handshake().await;
+    wait_for_calls(&rig, "create_virtual_display:", 1).await;
+
+    // The person at the Mac stops sharing the screen.
+    rig.bridge.capture_stopped.store(true, Ordering::SeqCst);
+    assert_eq!(connection.ending().await, Some(EndReason::CaptureStopped));
+    assert!(
+        wait_condition(Duration::from_secs(5), || session_ended(&rig)).await,
+        "the desktop was not put back: {:?}",
+        rig.bridge.calls.lock().unwrap()
+    );
+
+    // Coming back by itself does not start the capture again.
+    rig.bridge.capture_stopped.store(false, Ordering::SeqCst);
+    assert_eq!(phone.refusal().await, "sharing_stopped");
+    // Another device connecting later does not change why.
+    let mut other = Phone::sign_in(&rig, &rig.owner, "dev_second_phone").await;
+    let second = other.connect().await;
+    assert_eq!(phone.refusal().await, "sharing_stopped");
+    // Connecting by hand clears it, which leaves only that the other device is there.
+    phone.prove(false).await;
+    assert_eq!(phone.refusal().await, "session_taken_over");
+
+    second.pc.close().await.unwrap();
+    connection.pc.close().await.unwrap();
+    host.abort();
+    rig.signal_task.abort();
+}
+
+#[tokio::test]
+async fn capture_stopped_while_a_reconnect_is_on_its_way_is_remembered() {
+    let rig = setup_rig(true).await;
+    let host = run_host(&rig);
+    wait_host_online(&rig).await;
+    let mut phone = Phone::sign_in(&rig, &rig.owner, "dev_active_phone").await;
+    let first = phone.connect().await;
+    first.handshake().await;
+    wait_for_calls(&rig, "create_virtual_display:", 1).await;
+    // A reconnect gets as far as its offer. The capture of the first connection still runs.
+    phone.prove(true).await;
+    let second = phone.connect().await;
+
+    rig.bridge.capture_stopped.store(true, Ordering::SeqCst);
+    assert!(
+        wait_condition(Duration::from_secs(5), || session_ended(&rig)).await,
+        "the stop went unnoticed: {:?}",
+        rig.bridge.calls.lock().unwrap()
+    );
+    rig.bridge.capture_stopped.store(false, Ordering::SeqCst);
+    assert_eq!(phone.refusal().await, "sharing_stopped");
+
+    for pc in [first.pc, second.pc] {
+        pc.close().await.unwrap();
+    }
+    host.abort();
+    rig.signal_task.abort();
+}
+
+#[tokio::test]
+async fn capture_stopped_while_the_controller_is_away_is_remembered_too() {
+    let rig = setup_rig(true).await;
+    let host = run_host(&rig);
+    wait_host_online(&rig).await;
+    let mut phone = Phone::sign_in(&rig, &rig.owner, "dev_active_phone").await;
+    let connection = phone.connect().await;
+    connection.handshake().await;
+    wait_for_calls(&rig, "create_virtual_display:", 1).await;
+    connection.pc.close().await.unwrap();
+    assert!(
+        wait_condition(Duration::from_secs(5), || {
+            matches!(
+                rig.daemon.lock().unwrap().session.state(),
+                SessionState::GracePeriod { .. }
+            )
+        })
+        .await,
+        "the host did not see the controller leave"
+    );
+
+    // The person at the Mac stops sharing, well before the grace runs out by itself.
+    rig.bridge.capture_stopped.store(true, Ordering::SeqCst);
+    assert!(
+        wait_condition(Duration::from_secs(5), || session_ended(&rig)).await,
+        "the stop was not seen: {:?}",
+        rig.bridge.calls.lock().unwrap()
+    );
+    rig.bridge.capture_stopped.store(false, Ordering::SeqCst);
+    assert_eq!(phone.refusal().await, "sharing_stopped");
+
+    host.abort();
+    rig.signal_task.abort();
+}
+
+#[tokio::test]
+async fn capture_stopped_as_the_grace_runs_out_is_remembered() {
+    let rig = setup_rig(true).await;
+    let host = run_host(&rig);
+    wait_host_online(&rig).await;
+    let mut phone = Phone::sign_in(&rig, &rig.owner, "dev_active_phone").await;
+    let connection = phone.connect().await;
+    connection.handshake().await;
+    wait_for_calls(&rig, "create_virtual_display:", 1).await;
+    connection.pc.close().await.unwrap();
+    assert!(
+        wait_condition(Duration::from_secs(5), || {
+            matches!(
+                rig.daemon.lock().unwrap().session.state(),
+                SessionState::GracePeriod { .. }
+            )
+        })
+        .await,
+        "the host did not see the controller leave"
+    );
+
+    // The person at the Mac stops sharing, and the tick that sees it finds the grace over.
+    {
+        let mut daemon = rig.daemon.lock().unwrap();
+        rig.bridge.capture_stopped.store(true, Ordering::SeqCst);
+        end_grace_of(&mut daemon, Duration::ZERO);
+    }
+    assert!(
+        wait_condition(Duration::from_secs(5), || session_ended(&rig)).await,
+        "the session went on: {:?}",
+        rig.bridge.calls.lock().unwrap()
+    );
+    rig.bridge.capture_stopped.store(false, Ordering::SeqCst);
+    assert_eq!(phone.refusal().await, "sharing_stopped");
+
+    host.abort();
+    rig.signal_task.abort();
+}
+
+#[tokio::test]
+async fn capture_stopped_while_the_last_status_query_of_the_grace_is_out_is_remembered() {
+    let rig = setup_rig(true).await;
+    let host = run_host(&rig);
+    wait_host_online(&rig).await;
+    let mut phone = Phone::sign_in(&rig, &rig.owner, "dev_active_phone").await;
+    let connection = phone.connect().await;
+    connection.handshake().await;
+    wait_for_calls(&rig, "create_virtual_display:", 1).await;
+    connection.pc.close().await.unwrap();
+    assert!(
+        wait_condition(Duration::from_secs(5), || {
+            matches!(
+                rig.daemon.lock().unwrap().session.state(),
+                SessionState::GracePeriod { .. }
+            )
+        })
+        .await,
+        "the host did not see the controller leave"
+    );
+
+    rig.bridge.status_delay_ms.store(500, Ordering::SeqCst);
+    let asked = rig.bridge.status_queries.load(Ordering::SeqCst);
+    assert!(
+        wait_condition(Duration::from_secs(5), || {
+            rig.bridge.status_queries.load(Ordering::SeqCst) > asked
+        })
+        .await,
+        "the host did not ask for the status"
+    );
+    // That query has looked already. Now the person stops sharing, and the grace runs out before
+    // the answer arrives.
+    {
+        let mut daemon = rig.daemon.lock().unwrap();
+        rig.bridge.capture_stopped.store(true, Ordering::SeqCst);
+        grace_ends_at(&mut daemon, unix_millis() + 100);
+    }
+    assert!(
+        wait_condition(Duration::from_secs(5), || session_ended(&rig)).await,
+        "the session went on: {:?}",
+        rig.bridge.calls.lock().unwrap()
+    );
+    rig.bridge.status_delay_ms.store(0, Ordering::SeqCst);
+    rig.bridge.capture_stopped.store(false, Ordering::SeqCst);
+    assert_eq!(phone.refusal().await, "sharing_stopped");
+
+    host.abort();
+    rig.signal_task.abort();
+}
+
+#[tokio::test]
+async fn a_capture_lost_with_its_bridge_is_not_taken_for_a_stop() {
+    let rig = setup_rig(true).await;
+    let host = run_host(&rig);
+    wait_host_online(&rig).await;
+    let mut phone = Phone::sign_in(&rig, &rig.owner, "dev_active_phone").await;
+    let mut connection = phone.connect().await;
+    connection.handshake().await;
+    wait_for_calls(&rig, "create_virtual_display:", 1).await;
+
+    // The bridge crashed. Its successor captures nothing yet.
+    rig.bridge.capture_lost.store(true, Ordering::SeqCst);
+    rig.bridge.capture_stopped.store(true, Ordering::SeqCst);
+    assert_eq!(connection.ending().await, None);
+    assert!(
+        wait_condition(Duration::from_secs(5), || session_ended(&rig)).await,
+        "the desktop was not put back: {:?}",
+        rig.bridge.calls.lock().unwrap()
+    );
+    phone.prove(true).await;
+
+    connection.pc.close().await.unwrap();
+    host.abort();
+    rig.signal_task.abort();
+}
+
+#[tokio::test]
+async fn a_capture_that_never_started_ends_the_session_without_a_stop() {
+    let rig = setup_rig(true).await;
+    let host = run_host(&rig);
+    wait_host_online(&rig).await;
+    let mut phone = Phone::sign_in(&rig, &rig.owner, "dev_active_phone").await;
+    let mut connection = phone.connect().await;
+    connection.handshake().await;
+    wait_for_calls(&rig, "create_virtual_display:", 1).await;
+
+    // The controller turns to the physical display, and that capture does not start.
+    rig.bridge.fail_start.store(true, Ordering::SeqCst);
+    connection.handshake_for(false).await;
+    assert_eq!(connection.ending().await, None);
+    assert!(
+        wait_condition(Duration::from_secs(5), || session_ended(&rig)).await,
+        "the desktop was not put back: {:?}",
+        rig.bridge.calls.lock().unwrap()
+    );
+    phone.prove(true).await;
+
+    connection.pc.close().await.unwrap();
+    host.abort();
+    rig.signal_task.abort();
+}
+
+#[tokio::test]
+async fn an_automatic_reconnect_is_checked_again_at_its_offer() {
+    let rig = setup_rig(true).await;
+    let host = run_host(&rig);
+    wait_host_online(&rig).await;
+    // Nothing is recorded and no one holds the session, so this gets as far as its offer.
+    let mut phone = Phone::sign_in(&rig, &rig.owner, "dev_first_phone").await;
+    phone.prove(true).await;
+    // Another device connects in between. Its handshake is still on the way.
+    let mut other = Phone::sign_in(&rig, &rig.owner, "dev_second_phone").await;
+    let mut second = other.connect().await;
+
+    phone
+        .ws
+        .send(signal(SignalMessage::Offer {
+            host_id: "dev_mac_host".into(),
+            device_id: phone.device_id.into(),
+            sdp: String::new(),
+        }))
+        .await
+        .unwrap();
+    let reply = phone.reply().await;
+    assert!(
+        matches!(&reply, SignalMessage::Error { code, .. } if code == "session_taken_over"),
+        "{reply:?}"
+    );
+    assert!(!second.is_closed_by_host(), "the other device was cut off");
+
+    second.pc.close().await.unwrap();
+    host.abort();
+    rig.signal_task.abort();
+}
+
+#[tokio::test]
+async fn sharing_switched_off_says_so_and_a_reconnect_does_not_bring_it_back() {
+    let rig = setup_rig(true).await;
+    let host = run_host(&rig);
+    wait_host_online(&rig).await;
+    let mut phone = Phone::sign_in(&rig, &rig.owner, "dev_active_phone").await;
+    let mut connection = phone.connect().await;
+    connection.handshake().await;
+    wait_for_calls(&rig, "create_virtual_display:", 1).await;
+    // What the control socket does for SetSharingEnabled.
+    let set_sharing = |enabled| {
+        let d = rig.daemon.lock().unwrap();
+        d.ledger
+            .lock()
+            .unwrap()
+            .set_host_sharing_enabled(enabled)
+            .unwrap();
+        if !enabled {
+            d.session_abort_notify.notify_waiters();
+        }
+        d.account_reload_notify.notify_waiters();
+    };
+
+    set_sharing(false);
+    assert_eq!(connection.ending().await, Some(EndReason::CaptureStopped));
+    wait_for_calls(&rig, "keep_awake:false", 1).await;
+    assert!(
+        wait_condition(Duration::from_secs(5), || session_ended(&rig)).await,
+        "the session went on: {:?}",
+        rig.bridge.calls.lock().unwrap()
+    );
+    set_sharing(true);
+    assert_eq!(phone.refusal().await, "sharing_stopped");
+
+    // Switched off with no one connected, it holds for the device that was there last.
+    phone.prove(false).await;
+    // A proof is not answered. This is, so the host is done with it before sharing changes.
+    let reply = phone.hello(true).await;
+    assert!(
+        matches!(reply, SignalMessage::ConnectChallenge { .. }),
+        "{reply:?}"
+    );
+    let told = calls(&rig, "keep_awake:false");
+    set_sharing(false);
+    wait_for_calls(&rig, "keep_awake:false", told + 1).await;
+    set_sharing(true);
+    assert_eq!(phone.refusal().await, "sharing_stopped");
+
+    connection.pc.close().await.unwrap();
+    host.abort();
+    rig.signal_task.abort();
+}
+
+/// Puts the end of the running grace period `ago` in the past.
+fn end_grace(rig: &TestRig, ago: Duration) {
+    end_grace_of(&mut rig.daemon.lock().unwrap(), ago);
+}
+
+fn end_grace_of(daemon: &mut HostDaemon, ago: Duration) {
+    grace_ends_at(daemon, unix_millis() - ago.as_millis() as u64);
+}
+
+fn grace_ends_at(daemon: &mut HostDaemon, end_ms: u64) {
+    daemon
+        .session
+        .begin_connect("dev_active_phone".into(), end_ms);
+    daemon.session.on_disconnect(end_ms - RECONNECT_GRACE_MS);
+}
+
+fn unix_millis() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64
+}
+
+#[tokio::test]
+async fn a_peer_begun_before_the_grace_runs_out_is_not_closed_by_it() {
+    let rig = setup_rig(true).await;
+    let host = run_host(&rig);
+    wait_host_online(&rig).await;
+    let mut phone = Phone::sign_in(&rig, &rig.owner, "dev_active_phone").await;
+    let first = phone.connect().await;
+    first.handshake().await;
+    wait_for_calls(&rig, "create_virtual_display:", 1).await;
+    first.pc.close().await.unwrap();
+    assert!(
+        wait_condition(Duration::from_secs(5), || {
+            matches!(
+                rig.daemon.lock().unwrap().session.state(),
+                SessionState::GracePeriod { .. }
+            )
+        })
+        .await,
+        "the host did not see the controller leave"
+    );
+
+    // The grace runs out with the new peer connected and its handshake still on the way.
+    let mut second = phone.connect().await;
+    end_grace(&rig, Duration::ZERO);
+    tokio::time::sleep(Duration::from_millis(1_500)).await;
+    assert!(!second.is_closed_by_host(), "the new peer was closed");
+    assert_eq!(
+        calls(&rig, "retire_virtual_display:"),
+        0,
+        "the session was not held"
+    );
+
+    // A handshake that never comes does not keep the desktop away for ever.
+    end_grace(&rig, Duration::from_millis(RECONNECT_GRACE_MS));
+    wait_for_calls(&rig, "retire_virtual_display:", 1).await;
+    tokio::time::sleep(Duration::from_millis(700)).await;
+    assert!(!second.is_closed_by_host(), "the new peer was closed");
+    second.handshake().await;
+    wait_for_calls(&rig, "create_virtual_display:", 2).await;
+
+    second.pc.close().await.unwrap();
+    host.abort();
+    rig.signal_task.abort();
+}
+
+#[tokio::test]
+async fn an_account_mac_is_kept_awake_while_it_is_shared() {
+    let rig = setup_rig(true).await;
+    let host = run_host(&rig);
+    wait_host_online(&rig).await;
+    wait_for_calls(&rig, "keep_awake:true", 1).await;
+    assert_eq!(calls(&rig, "keep_awake:false"), 0);
+
+    // What the control socket does for SetSharingEnabled.
+    {
+        let d = rig.daemon.lock().unwrap();
+        d.ledger
+            .lock()
+            .unwrap()
+            .set_host_sharing_enabled(false)
+            .unwrap();
+        d.account_reload_notify.notify_waiters();
+    }
+    wait_for_calls(&rig, "keep_awake:false", 1).await;
+
+    host.abort();
     rig.signal_task.abort();
 }

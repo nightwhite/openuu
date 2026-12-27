@@ -1,7 +1,7 @@
-import { cleanup, signal, type GestureResponderEvent, type Signal, type TouchPoint } from "nsh";
+import { cleanup, effect, signal, untracked, type GestureResponderEvent, type Signal, type TouchPoint } from "nsh";
 import { Haptics } from "nsh/mobile";
 import type { PointerMode } from "../../state/prefs";
-import { clickMouseButton, cursor, moveCursor, sendWheelDelta } from "../../state/sessionStore";
+import { activeSession, clickMouseButton, cursor, moveCursor, sendWheelDelta } from "../../state/sessionStore";
 
 /** How far a finger may wander and still be a tap or a hold. */
 const SLOP = 8;
@@ -105,6 +105,18 @@ function releaseGesture(g: GestureEngine): void {
   clearTimeout(g.holdTimer);
   if (g.phase === "drag") clickMouseButton("left", false);
   if (g.phase !== "idle" && !g.precise) showPointer(g, "shown");
+}
+
+/** A finger or button still down, a hold, a glide: all belong to the Mac they began on. */
+function forget(g: GestureEngine): void {
+  clearTimeout(g.holdTimer);
+  clearTimeout(g.glideTimer);
+  clearTimeout(g.pointerTimer);
+  // A finger that stays down counts for nothing until it lifts. A mouse button has no such finger.
+  g.phase = g.phase === "idle" || g.phase === "mouse" ? "idle" : "done";
+  g.tapped = null;
+  g.mouseButtons.clear();
+  g.pointer.set("hidden");
 }
 
 function holdGesture(g: GestureEngine): void {
@@ -293,6 +305,10 @@ export function createGestures(options: {
     pointer: signal<"hidden" | "shown" | "held">("hidden"),
     mouseButtons: new Set(),
   };
+  effect(() => {
+    activeSession();
+    untracked(() => forget(g));
+  });
   cleanup(() => {
     releaseGesture(g);
     clearTimeout(g.glideTimer);

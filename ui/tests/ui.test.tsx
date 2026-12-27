@@ -846,6 +846,53 @@ test("Android to Mac and iPhone to Windows keep manual text entry", async () => 
   }
 });
 
+test("manual text waits in its box while the network is gone", async () => {
+  const texts: string[] = [];
+  const app = await open("../App.tsx", {
+    host: {
+      params: { platform: "ios", hostPlatform: "windows", initialScreen: "control" },
+      handlers: {
+        "openuu.focusIme": () => ({ focused: true }),
+        "openuu.sendControl": (data: any) => { if (data.type === "text_commit") texts.push(data.text); return { ok: true }; },
+      },
+    },
+  });
+  const field = "label:要输入的文字";
+  await app.press("键盘");
+  await app.type(field, "你好");
+  await app.host.send("sessionStatus", { phase: "reconnecting", path: "direct" });
+  await app.submit(field);
+  expect(app.value(field)).toBe("你好");
+  expect(app.enabled("role:button[发送]")).toBe(false);
+  expect(texts).toEqual([]);
+
+  await app.host.send("sessionStatus", { phase: "connected", path: "direct" });
+  await app.press("发送");
+  expect(texts).toEqual(["你好"]);
+  expect(app.value(field)).toBe("");
+});
+
+test("long manual text reaches the Mac whole, in pieces it accepts", async () => {
+  const sent: any[] = [];
+  const app = await open("../App.tsx", {
+    host: {
+      params: { platform: "android", hostPlatform: "mac_os", initialScreen: "control" },
+      handlers: {
+        "openuu.focusIme": () => ({ focused: true }),
+        "openuu.sendControl": (data: unknown) => { sent.push(data); return { ok: true }; },
+      },
+    },
+  });
+  await app.press("键盘");
+  const text = "长文本👋".repeat(100); // 1,300 bytes
+  await app.paste("label:要输入的文字", { text });
+  await app.press("发送");
+  const pieces: string[] = sent.filter((message) => message.type === "text_commit").map((message) => message.text);
+  expect(pieces.join("")).toBe(text);
+  expect(pieces.length).toBeGreaterThan(1);
+  for (const piece of pieces) expect(encodeURIComponent(piece).replace(/%../g, "x").length).toBeLessThanOrEqual(512);
+});
+
 test("iPad uses the native keyboard and opens two different windows in one session", async () => {
   const pairs: any[] = [];
   const keyboard: boolean[] = [];

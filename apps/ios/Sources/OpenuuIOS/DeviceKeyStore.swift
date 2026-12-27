@@ -9,6 +9,8 @@ import Security
 public enum DeviceKeyStoreError: Error, LocalizedError {
     case secureEnclaveUnavailable
     case authenticationCanceled
+    /// The system took the prompt down, as when the screen locks.
+    case authenticationInterrupted
     case authenticationFailed
     case invalidNonce
     case keychainAccessControlUnavailable
@@ -18,7 +20,7 @@ public enum DeviceKeyStoreError: Error, LocalizedError {
         switch self {
         case .secureEnclaveUnavailable:
             return "当前设备不支持硬件安全区密钥（Secure Enclave）"
-        case .authenticationCanceled:
+        case .authenticationCanceled, .authenticationInterrupted:
             return "已取消身份验证"
         case .authenticationFailed:
             return "身份验证未通过，无法使用本机设备密钥"
@@ -150,16 +152,11 @@ public final class DeviceKeyStore {
                     cont.resume(returning: .success(()))
                     return
                 }
-                if let laErr = err as? LAError {
-                    switch laErr.code {
-                    case .userCancel, .appCancel, .systemCancel:
-                        cont.resume(returning: .failure(.authenticationCanceled))
-                        return
-                    default:
-                        break
-                    }
+                switch IOSPromptFailure.of(err) {
+                case .interrupted: cont.resume(returning: .failure(.authenticationInterrupted))
+                case .canceled: cont.resume(returning: .failure(.authenticationCanceled))
+                case .refused: cont.resume(returning: .failure(.authenticationFailed))
                 }
-                cont.resume(returning: .failure(.authenticationFailed))
             }
         }
         if case .failure(let authFailure) = evalResult {

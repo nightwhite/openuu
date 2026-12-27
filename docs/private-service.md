@@ -79,4 +79,32 @@ macOS 用代码签名识别获得隐私授权的应用。临时签名随构建�
 
 代理必须保留请求路径、请求体、WebSocket Upgrade 和 `X-OpenUU-Service-Key`，用真实客户端地址覆盖 `X-Forwarded-For`、`X-Real-IP`，并将 `X-Forwarded-Proto` 设为 `https`。不要记录请求头或配对请求体。对外始终使用 HTTPS 和 WSS。重新启动后，无密钥请求 `GET /healthz` 返回 `200`，`GET /v1/service`、`GET /v2/server-info` 和 `/ws` 握手均应返回 `401`。有效密钥下 `GET /v1/service` 返回 `pairing_version` 为 `1`，`/ws` 升级为 `101`。私有模式不提供主机枚举接口。
 
-密钥只决定谁可用信令服务。接入具体 Mac 还需一次性授权码或此前配对的设备身份。更换服务地址或密钥前先关闭共享，更新两端配置后重新配对。Mac 的服务配置保存在当前用户应用支持目录下的 `openuu/service.json`，权限为 `0600`，iOS 使用钥匙串。不要分享此文件。网络限制导致 WebRTC 无法直连时，需要另行配置 TURN 中继。
+密钥只决定谁可用信令服务。接入具体 Mac 还需一次性授权码或此前配对的设备身份。更换服务地址或密钥前先关闭共享，更新两端配置后重新配对。Mac 的服务配置保存在当前用户应用支持目录下的 `openuu/service.json`，权限为 `0600`，iOS 使用钥匙串。不要分享此文件。网络限制导致 WebRTC 无法直连时，需要按下一节安装中继。
+
+## 中继服务器
+
+openuu-server 只发放中继凭据，不提供 STUN 和 TURN。两台设备无法直连时（对称 NAT、蜂窝网络、部分公司网络），要靠 `deploy/coturn` 里的 coturn 转发。它可以和 openuu-server 装在同一台机器，也可以单独装。
+
+准备一台有公网 IPv4 的 Linux 主机，在防火墙和云安全组放行 UDP 3478、TCP 3478 和 UDP 49152–65535。coturn 使用主机网络，不支持 Docker Desktop。在 `deploy/coturn/.env` 中填写：
+
+| 变量 | 设置 |
+| --- | --- |
+| `OPENUU_TURN_SECRET` | 安全随机密钥，例如 `openssl rand -hex 32` 的输出。openuu-server 使用同一个值 |
+| `OPENUU_TURN_EXTERNAL_IP` | 主机的公网 IP |
+| `OPENUU_TURN_RELAY_IP` | 网卡上的地址，即 `ip route get 1.1.1.1` 输出里 `src` 后面的值。公网 IP 直接配在网卡上时与上一项相同 |
+
+在 `deploy/coturn` 目录运行 `docker compose up -d coturn`。这里只启动中继，openuu-server 仍按上一节部署。不要把密钥写进 `turnserver.conf`，coturn 会接受它拿到的每一个密钥。
+
+然后给 openuu-server 添加以下环境变量并重启。
+
+| 变量 | 设置 |
+| --- | --- |
+| `OPENUU_TURN_SECRET` | 与中继相同 |
+| `OPENUU_STUN_URLS` | `stun:<公网 IP>:3478` |
+| `OPENUU_TURN_URLS` | `turn:<公网 IP>:3478?transport=udp,turn:<公网 IP>:3478?transport=tcp` |
+
+UDP 地址不能省略。控制端和被控端的 Mac 只走 UDP 中继，会跳过 TCP 和 `turns:` 地址，iPhone、iPad 和 Android 三种都能用。缺少密钥或 UDP 地址时，openuu-server 启动日志会提示 `no UDP TURN relay`。
+
+TLS 可选，用于只放行 TLS 的网络。准备一个指向这台主机的域名和证书，把 `fullchain.pem`、`privkey.pem` 复制到 `deploy/coturn/certs`（容器内的 nobody 用户要能读取，不要放符号链接），放行 TCP 5349 并重启 coturn，再在 `OPENUU_TURN_URLS` 末尾追加 `turns:<域名>:5349?transport=tcp`。没有证书时 coturn 照常启动，只是不提供 TLS。
+
+中继流量占用这台主机的带宽。拿到中继凭据的人还能向主机自身的地址发送 UDP，不要在这台主机上运行只靠防火墙保护的 UDP 服务。

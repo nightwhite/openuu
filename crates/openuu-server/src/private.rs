@@ -23,7 +23,7 @@ use tokio::sync::mpsc;
 
 use crate::account_api::{MaybeClientIp, is_trusted_proxy_peer, now_unix};
 use crate::network::{self, NetworkService};
-use crate::{AppState, HostEntry, HostPresence, PeerRole, WsOut, common_routes};
+use crate::{AppState, HostEntry, HostPresence, Liveness, PeerRole, WsOut, common_routes};
 
 struct Admission {
     key: String,
@@ -210,6 +210,15 @@ fn ed25519_key(bytes: &[u8]) -> Option<[u8; 32]> {
     (!VerifyingKey::from_bytes(&key).ok()?.is_weak()).then_some(key)
 }
 
+/// A private host ID is derived from the key the host registers with.
+fn names_its_key(host_id: &str, pubkey_b64: &str) -> bool {
+    STANDARD
+        .decode(pubkey_b64)
+        .ok()
+        .and_then(|v| ed25519_key(&v))
+        .is_some_and(|key| private_host_id(&key) == host_id)
+}
+
 fn valid_controller_key(encoded: &str) -> bool {
     encoded.len() <= 256
         && STANDARD.decode(encoded).is_ok_and(|bytes| {
@@ -223,6 +232,38 @@ impl Registry {
         self.hosts
             .get(host_id)
             .is_some_and(|host| !host.entry.tx.is_closed())
+    }
+
+    /// The socket that has the place this signal asks for, and how long it has
+    /// to show that it is still there.
+    pub(super) fn holder(
+        &self,
+        signal: &SignalMessage,
+        liveness: &Liveness,
+    ) -> Option<(Tx, Duration)> {
+        match signal {
+            SignalMessage::RegisterHost {
+                host_id,
+                host_pubkey_b64,
+                ..
+            } if names_its_key(host_id, host_pubkey_b64) => {
+                let host = self.hosts.get(host_id)?;
+                Some((host.entry.tx.clone(), liveness.host_probe))
+            }
+            SignalMessage::PairRequest {
+                host_id, device_id, ..
+            }
+            | SignalMessage::ConnectHello {
+                host_id, device_id, ..
+            } => {
+                let ctrl = self.hosts.get(host_id)?.controllers.get(device_id)?;
+                // The reply to a pending request has no request ID, so it must
+                // never reach another socket: that place stays taken.
+                (!matches!(ctrl.phase, Phase::Pairing | Phase::Hello))
+                    .then(|| (ctrl.tx.clone(), liveness.controller_probe))
+            }
+            _ => None,
+        }
     }
 
     fn find(&self, code: &str) -> Option<&HostEntry> {
@@ -302,11 +343,7 @@ impl Registry {
                 if *role != PeerRole::Unbound {
                     return Err("unauthorized");
                 }
-                let key = STANDARD
-                    .decode(host_pubkey_b64)
-                    .ok()
-                    .and_then(|v| ed25519_key(&v));
-                if key.is_none_or(|key| private_host_id(&key) != *host_id) {
+                if !names_its_key(host_id, host_pubkey_b64) {
                     return Err("invalid_host");
                 }
                 if self.hosts.contains_key(host_id) {

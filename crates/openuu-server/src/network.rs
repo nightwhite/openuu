@@ -24,9 +24,9 @@ use tokio::sync::{Notify, mpsc};
 use tokio::time::{Instant, interval, sleep, timeout};
 
 const JOIN_TIMEOUT: Duration = Duration::from_secs(10);
-const PING_INTERVAL: Duration = Duration::from_secs(20);
+pub(crate) const PING_INTERVAL: Duration = Duration::from_secs(20);
 /// A device that has not even answered two pings is gone.
-const SILENT: Duration = Duration::from_secs(50);
+pub(crate) const SILENT: Duration = Duration::from_secs(50);
 /// Fits a card with four identities and a full roster.
 const MAX_MESSAGE: usize = 16 * 1024;
 /// More than any datagram of a tunnel that carries 1280-byte packets.

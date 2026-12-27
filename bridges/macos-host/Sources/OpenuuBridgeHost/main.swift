@@ -31,6 +31,7 @@ private struct BridgeRequest: Decodable {
     let precise: Bool?
     let button: BridgeMouseButton?
     let down: Bool?
+    let clicks: Int64?
     let keyCode: UInt16?
     let modifiers: UInt64?
     let text: String?
@@ -38,6 +39,8 @@ private struct BridgeRequest: Decodable {
     let encodeHeight: Int?
     let bitrateBps: Int?
     let visible: Bool?
+    let mode: String?
+    let enabled: Bool?
 }
 
 private struct DisplayRectPayload: Encodable {
@@ -223,8 +226,9 @@ let vdm = VirtualDisplayManager(helperURL: helperURL)
 let axm = AXWindowManager()
 let appCatalog = ApplicationCatalog()
 let injector = InputInjector()
+let power = PowerAssertions()
 let media = MediaSession(
-    displays: vdm, windows: axm, injector: injector,
+    displays: vdm, windows: axm, injector: injector, power: power,
     onVideoFrame: { event, data, ptsMicros in
         let payload: [String: String] = [
             "event": event,
@@ -276,7 +280,7 @@ let decoder = JSONDecoder()
     switch req.op {
     case "check_permissions":
         // macOS can take a second to answer. Input that arrives meanwhile must not wait behind it.
-        let id = req.id, capturing = media.desktopCaptureActive
+        let id = req.id, capturing = media.desktopCaptureActive, ended = media.desktopCaptureEndedBySystem
         DispatchQueue.global().async {
             let status = SecurityAndPermissions.checkStatus()
             let snapshot = [
@@ -284,6 +288,7 @@ let decoder = JSONDecoder()
                 "accessibility": status.accessibility,
                 "screenLocked": status.screenLocked,
                 "desktopCaptureActive": capturing,
+                "captureEndedBySystem": ended,
             ]
             writeJsonLine(BridgeResponse(id: id, ok: true, data: snapshot, error: nil))
         }
@@ -383,8 +388,16 @@ let decoder = JSONDecoder()
         } catch {
             writeJsonLine(BridgeResponse<Bool>(id: req.id, ok: false, data: nil, error: "\(error)"))
         }
+    case "keep_awake":
+        power.keepSystemAwake(req.enabled ?? false)
     case "show_pointer":
         media.showsPointer = req.visible ?? true
+    case "reset_video":
+        media.resetVideo()
+    case "set_video_mode":
+        media.setVideoMode(req.mode.flatMap(VideoMode.init(rawValue:)) ?? .auto)
+    case "set_bitrate":
+        if let bitrate = req.bitrateBps { media.setBitrate(bitrate) }
     case "start_media", "reconfigure_media":
         let width = req.encodeWidth ?? 960, height = req.encodeHeight ?? 540
         do {
@@ -421,7 +434,8 @@ let decoder = JSONDecoder()
             injector.mouseButton(
                 req.button ?? .left,
                 down: req.down ?? true,
-                at: CGPoint(x: req.x ?? 0, y: req.y ?? 0)
+                at: CGPoint(x: req.x ?? 0, y: req.y ?? 0),
+                clicks: req.clicks
             )
         }
     case "inject_wheel":
@@ -431,7 +445,8 @@ let decoder = JSONDecoder()
         }
     case "inject_key":
         await MainActor.run {
-            injector.key(keyCode: req.keyCode ?? 0, modifiers: req.modifiers ?? 0, down: req.down ?? false)
+            injector.key(keyCode: req.keyCode ?? 0, modifiers: req.modifiers ?? 0, down: req.down ?? false,
+                         text: req.text)
         }
     case "inject_text":
         await MainActor.run { injector.commitUnicodeText(req.text ?? "") }
@@ -461,9 +476,11 @@ Task { @MainActor in
             await handleRequest(line)
         }
         await media.stop()
+        power.releaseAll()
         exit(EXIT_SUCCESS)
     } catch {
         await media.stop()
+        power.releaseAll()
         exit(EXIT_FAILURE)
     }
 }

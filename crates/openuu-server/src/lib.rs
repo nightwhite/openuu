@@ -14,6 +14,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::Result;
+use axum::body::Bytes;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{DefaultBodyLimit, Query, State};
 use axum::http::{HeaderMap, StatusCode};
@@ -30,7 +31,8 @@ use openuu_core::protocol::{
 };
 use serde::{Deserialize, Serialize};
 use sha1::Sha1;
-use tokio::sync::{RwLock, mpsc, watch};
+use tokio::sync::{Notify, RwLock, mpsc, watch};
+use tokio::time::{Instant, interval_at, sleep, sleep_until, timeout};
 
 use crate::account_api::{
     authenticate_bearer, device_record_to_summary, extract_bearer_token, now_unix,
@@ -89,6 +91,31 @@ pub struct HostEntry {
 pub enum WsOut {
     Text(String),
     CloseWithText(String),
+    /// Close this socket unless it sends something in time, else notify.
+    Probe(Duration, Arc<Notify>),
+}
+
+/// How long `/ws` waits before it gives up on a socket.
+#[derive(Debug, Clone, Copy)]
+pub struct Liveness {
+    pub ping_every: Duration,
+    /// A socket that sends nothing for this long is closed.
+    pub silent: Duration,
+    /// Time to answer a ping before a new socket takes a controller's place.
+    pub controller_probe: Duration,
+    /// Longer: a Mac reads nothing for 8 s or more while it answers an offer.
+    pub host_probe: Duration,
+}
+
+impl Default for Liveness {
+    fn default() -> Self {
+        Self {
+            ping_every: network::PING_INTERVAL,
+            silent: network::SILENT,
+            controller_probe: Duration::from_secs(3),
+            host_probe: Duration::from_secs(12),
+        }
+    }
 }
 
 const MAX_CONTROLLER_CONNS_PER_DEVICE: usize = 4;
@@ -192,6 +219,7 @@ pub struct AccountPeerEntry {
 #[derive(Clone)]
 pub struct AppState {
     pub config: Arc<SignalConfig>,
+    pub liveness: Liveness,
     pub storage: SignalStorage,
     pub webauthn: Arc<WebAuthnVerifier>,
     pub sessions: Arc<RwLock<HashMap<String, SessionInfo>>>,
@@ -226,6 +254,7 @@ impl AppState {
         let webauthn = Arc::new(WebAuthnVerifier::new(config.webauthn.clone()));
         Ok(Self {
             config: Arc::new(config),
+            liveness: Liveness::default(),
             storage,
             webauthn,
             sessions: Arc::new(RwLock::new(HashMap::new())),
@@ -415,6 +444,15 @@ fn device_online_in_peers(peers: &[AccountPeerEntry], rec: &DeviceRecord) -> boo
     }
 }
 
+/// webrtc-rs, which every Mac uses, relays only over `turn:` URLs with UDP and
+/// skips all others.
+pub fn relays_over_udp(url: &str) -> bool {
+    url.strip_prefix("turn:").is_some_and(|rest| {
+        rest.split_once('?')
+            .is_none_or(|(_, query)| query == "transport=udp")
+    })
+}
+
 pub fn mint_turn_credentials(
     secret: &str,
     user_id: &str,
@@ -574,6 +612,29 @@ async fn close_socket_with_error(socket: &mut WebSocket, code: &str, message: &s
         .await;
     }
     let _ = tokio::time::timeout(Duration::from_secs(2), socket.send(Message::Close(None))).await;
+}
+
+/// Writing to a dead socket can stall for minutes, so it has a limit too.
+async fn send_within(socket: &mut WebSocket, message: Message, limit: Duration) -> bool {
+    matches!(timeout(limit, socket.send(message)).await, Ok(Ok(())))
+}
+
+/// Ping the socket that holds a slot and close it if it does not answer. The
+/// slot of a closed socket is free again when this returns.
+async fn evict_if_silent(holder: &mpsc::Sender<WsOut>, within: Duration) {
+    let answered = Arc::new(Notify::new());
+    if holder
+        .try_send(WsOut::Probe(within, Arc::clone(&answered)))
+        .is_err()
+    {
+        return;
+    }
+    tokio::select! {
+        () = answered.notified() => {}
+        () = holder.closed() => {}
+        // Its task is stuck elsewhere. The silence limit ends it later.
+        () = sleep(within * 2) => {}
+    }
 }
 
 async fn forward_to_legacy_host(
@@ -755,6 +816,10 @@ async fn handle_ws_socket(
     let (force_close_tx, mut force_close_rx) = watch::channel::<Option<Vec<String>>>(None);
     let mut role = PeerRole::Unbound;
     let mut active_control_host: Option<String> = None;
+    let liveness = state.liveness;
+    let mut ping = interval_at(Instant::now() + liveness.ping_every, liveness.ping_every);
+    let mut silent_at = Instant::now() + liveness.silent;
+    let mut probes: Vec<Arc<Notify>> = Vec::new();
 
     loop {
         tokio::select! {
@@ -780,7 +845,7 @@ async fn handle_ws_socket(
             Some(outbound) = rx.recv() => {
                 match outbound {
                     WsOut::Text(t) => {
-                        if socket.send(Message::Text(t.into())).await.is_err() {
+                        if !send_within(&mut socket, Message::Text(t.into()), liveness.silent).await {
                             break;
                         }
                     }
@@ -789,13 +854,31 @@ async fn handle_ws_socket(
                         let _ = socket.send(Message::Close(None)).await;
                         break;
                     }
+                    WsOut::Probe(within, answered) => {
+                        probes.push(answered);
+                        silent_at = silent_at.min(Instant::now() + within);
+                        if !send_within(&mut socket, Message::Ping(Bytes::new()), within).await {
+                            break;
+                        }
+                    }
+                }
+            }
+            _ = ping.tick() => {
+                if !send_within(&mut socket, Message::Ping(Bytes::new()), liveness.silent).await {
+                    break;
                 }
             }
             inbound = socket.recv() => {
                 let Some(Ok(msg)) = inbound else { break };
+                if matches!(msg, Message::Close(_)) {
+                    break;
+                }
+                silent_at = Instant::now() + liveness.silent;
+                for answered in probes.drain(..) {
+                    answered.notify_one();
+                }
                 let text = match msg {
                     Message::Text(t) => t.to_string(),
-                    Message::Close(_) => break,
                     Message::Ping(p) => {
                         let _ = socket.send(Message::Pong(p)).await;
                         continue;
@@ -811,6 +894,13 @@ async fn handle_ws_socket(
                     && !matches!(role, PeerRole::AccountPeer { .. })
                     && !(role == PeerRole::Unbound && matches!(signal, SignalMessage::AuthSession { .. }))
                 {
+                    // A new socket may ask for the place of one that died with its network.
+                    if role == PeerRole::Unbound {
+                        let holder = registry.lock().await.holder(&signal, &liveness);
+                        if let Some((holder, within)) = holder {
+                            evict_if_silent(&holder, within).await;
+                        }
+                    }
                     let result = registry.lock().await.route(&mut role, &tx, client_ip, &signal, text);
                     if let Err(code) = result {
                         send_error(&tx, code, code).await;
@@ -1071,6 +1161,12 @@ async fn handle_ws_socket(
                             send_error(&tx, "unauthorized", "cannot register legacy host on this socket").await;
                             continue;
                         }
+                        let holder = state.hosts.read().await.get(host_id).map(|h| h.tx.clone());
+                        if let Some(holder) = holder
+                            && !holder.same_channel(&tx)
+                        {
+                            evict_if_silent(&holder, liveness.host_probe).await;
+                        }
                         let host_conflict = {
                             let mut hosts = state.hosts.write().await;
                             if let Some(existing) = hosts.get(host_id)
@@ -1297,6 +1393,8 @@ async fn handle_ws_socket(
                     | SignalMessage::RevocationSync { .. } => {}
                 }
             }
+            // Last, so that frames already waiting are read before the verdict.
+            () = sleep_until(silent_at) => break,
         }
     }
 

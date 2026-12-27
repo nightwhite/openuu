@@ -35,6 +35,7 @@ pub enum InjectedAction {
         y: f64,
         button: MouseButtonKind,
         pressed: bool,
+        clicks: Option<u8>,
     },
     Wheel {
         dx: f64,
@@ -45,6 +46,8 @@ pub enum InjectedAction {
         key_code: u16,
         modifiers: u64,
         down: bool,
+        /// What the controller's keyboard layout types for this key, when it is typing.
+        text: Option<String>,
     },
     UnicodeText(String),
 }
@@ -120,6 +123,7 @@ impl InputStateTracker {
                 y,
                 button,
                 action,
+                clicks,
             } => {
                 let (cx, cy) = map_to_display(*x, *y, target)?;
                 self.last_x = cx;
@@ -137,12 +141,14 @@ impl InputStateTracker {
                     y: cy,
                     button: *button,
                     pressed,
+                    clicks: *clicks,
                 }))
             }
             ControlMessage::KeyEvent {
                 key_code,
                 modifiers,
                 action,
+                text,
             } => {
                 let down = *action == KeyAction::Down;
                 if down {
@@ -156,6 +162,7 @@ impl InputStateTracker {
                     key_code: *key_code,
                     modifiers: *modifiers,
                     down,
+                    text: text.clone(),
                 }))
             }
             ControlMessage::TextCommit { text } => {
@@ -176,6 +183,7 @@ impl InputStateTracker {
                 y: self.last_y,
                 button,
                 pressed: false,
+                clicks: None,
             });
         }
         while let Some((key_code, modifiers)) = self.pressed_keys.pop() {
@@ -183,6 +191,7 @@ impl InputStateTracker {
                 key_code,
                 modifiers,
                 down: false,
+                text: None,
             });
         }
         actions
@@ -245,6 +254,7 @@ mod tests {
                     y: 0.5,
                     button: MouseButtonKind::Left,
                     action: KeyAction::Down,
+                    clicks: None,
                 },
                 &target,
             )
@@ -255,6 +265,7 @@ mod tests {
                     key_code: 0x37,
                     modifiers: 0x10_0000,
                     action: KeyAction::Down,
+                    text: None,
                 },
                 &target,
             )
@@ -272,6 +283,26 @@ mod tests {
             }
         );
 
+        let double = tracker
+            .apply_control(
+                &ControlMessage::MouseButton {
+                    x: 0.6,
+                    y: 0.6,
+                    button: MouseButtonKind::Left,
+                    action: KeyAction::Down,
+                    clicks: Some(2),
+                },
+                &target,
+            )
+            .unwrap();
+        assert!(matches!(
+            double,
+            Some(InjectedAction::Button {
+                clicks: Some(2),
+                ..
+            })
+        ));
+
         let released = tracker.release_all();
         assert_eq!(
             released,
@@ -281,14 +312,45 @@ mod tests {
                     y: 480.0,
                     button: MouseButtonKind::Left,
                     pressed: false,
+                    clicks: None,
                 },
                 InjectedAction::Key {
                     key_code: 0x37,
                     modifiers: 0x10_0000,
                     down: false,
+                    text: None,
                 },
             ]
         );
         assert!(tracker.release_all().is_empty());
+    }
+
+    #[test]
+    fn a_typing_key_takes_its_text_to_the_injector() {
+        let mut tracker = InputStateTracker::new();
+        let target = DisplayRect {
+            x: 0.0,
+            y: 0.0,
+            width: 100.0,
+            height: 100.0,
+        };
+        let press = ControlMessage::KeyEvent {
+            key_code: 0x10,
+            modifiers: 0,
+            action: KeyAction::Down,
+            text: Some("z".into()),
+        };
+        let key = |down, text: Option<&str>| InjectedAction::Key {
+            key_code: 0x10,
+            modifiers: 0,
+            down,
+            text: text.map(str::to_owned),
+        };
+        assert_eq!(
+            tracker.apply_control(&press, &target).unwrap(),
+            Some(key(true, Some("z")))
+        );
+        // A release made for a controller that is gone types nothing.
+        assert_eq!(tracker.release_all(), vec![key(false, None)]);
     }
 }

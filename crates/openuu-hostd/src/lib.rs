@@ -1,8 +1,10 @@
 pub mod bridge_ipc;
 pub mod network;
+mod rate_control;
 pub mod runtime;
 pub mod webrtc_peer;
 
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -14,8 +16,8 @@ use openuu_core::ledger::{
     LedgerError, LedgerStore, PlacedWindowRecord, RecoveryStep, SavedDisplayModeRecord,
 };
 use openuu_core::protocol::{
-    AppSummary, ControlMessage, DevicePlatform, PairAction, PairWindow, PointerMessage,
-    ViewportSpec, WindowSummary,
+    AppSummary, ControlMessage, DevicePlatform, EndReason, PairAction, PairWindow, PointerMessage,
+    VideoMode, ViewportSpec, WindowSummary,
 };
 use openuu_core::session::{SessionDirective, SessionMachine, SessionState};
 use openuu_core::virtual_display::{DisplayModePlan, compute_mode_plan, width_to_fit_window};
@@ -191,9 +193,35 @@ pub trait SystemBridge: Send + Sync {
         height: u32,
     ) -> Result<(), DaemonError>;
     fn stop_media(&self) -> Result<(), DaemonError>;
+    /// The capture ended without anyone stopping it: the program doing it was replaced, or the
+    /// system ended it.
+    fn capture_lost(&self) -> bool {
+        false
+    }
     fn request_keyframe(&self) -> Result<(), DaemonError>;
+    /// A new controller starts on auto, and what was learnt about the link to the last one is forgotten.
+    fn reset_video(&self) -> Result<(), DaemonError> {
+        Ok(())
+    }
+    /// What the person watching wants given up when the link is short.
+    fn set_video_mode(&self, _mode: VideoMode) -> Result<(), DaemonError> {
+        Ok(())
+    }
+    /// What the link to the controller carries. The pictures being sent share it.
+    fn set_bitrate(&self, _bits_per_second: u32) -> Result<(), DaemonError> {
+        Ok(())
+    }
     /// Whether captured desktop pictures include the pointer.
     fn show_pointer(&self, _visible: bool) -> Result<(), DaemonError> {
+        Ok(())
+    }
+    /// Holds off idle sleep while this Mac is shared: asleep, it cannot be reached.
+    fn set_keep_awake(&self, _enabled: bool) -> Result<(), DaemonError> {
+        Ok(())
+    }
+    /// Says that again while it holds. An idle Mac asks its bridge for nothing else, so this is what
+    /// replaces one that ended and gave up its hold on sleep.
+    fn renew_keep_awake(&self) -> Result<(), DaemonError> {
         Ok(())
     }
     fn set_clipboard(&self, text: &str) -> Result<(), DaemonError>;
@@ -247,11 +275,20 @@ pub struct HostDaemon {
     pub active_virtual_display: Option<u32>,
     pub active_rect: Option<DisplayRect>,
     virtual_display_plan: Option<DisplayModePlan>,
+    /// The bridge was told to capture a desktop and not to stop: a new peer clears its
+    /// handshake, while what the one before it started keeps running.
+    capturing_desktop: bool,
     active_window: Option<(i32, u32)>,
     window_pair: Option<WindowPair>,
     last_viewport: Option<(DevicePlatform, ViewportSpec)>,
     pub active_controller_id: Option<String>,
+    /// The device that had the session last, also once that session is over.
+    last_controller: Option<String>,
+    /// Devices whose session was ended on purpose, so that they do not bring it back by themselves.
+    ended: HashMap<String, EndReason>,
     peer_generation: u64,
+    /// The picture mode the capture was last told in this connection.
+    video_mode: VideoMode,
     pub current_pairing: Option<PairingToken>,
     /// Set only after the relay acknowledges the host and the current code.
     pub service_online: bool,
@@ -274,11 +311,15 @@ impl HostDaemon {
             active_virtual_display: None,
             active_rect: None,
             virtual_display_plan: None,
+            capturing_desktop: false,
             active_window: None,
             window_pair: None,
             last_viewport: None,
             active_controller_id: None,
+            last_controller: None,
+            ended: HashMap::new(),
             peer_generation: 0,
+            video_mode: VideoMode::Auto,
             current_pairing: None,
             service_online: false,
             pairing_published: false,
@@ -368,11 +409,16 @@ impl HostDaemon {
         Ok(executed)
     }
 
-    fn check_desktop_capture(&self, active: Option<bool>) -> Result<(), DaemonError> {
+    /// `expected`: a desktop capture is there to be running.
+    fn check_desktop_capture(
+        &self,
+        expected: bool,
+        active: Option<bool>,
+    ) -> Result<(), DaemonError> {
         // A resize can temporarily clear input bounds. The last successful
         // desktop handshake remains valid until switching to a window pair.
         if active == Some(false)
-            && self.last_viewport.is_some()
+            && expected
             && self.window_pair.is_none()
             && !self.bridge.captures_windows()
         {
@@ -384,7 +430,7 @@ impl HostDaemon {
     fn require_permissions(&self) -> Result<(), DaemonError> {
         let (permissions, desktop) = self.bridge.check_session_status()?;
         permissions.require_control()?;
-        self.check_desktop_capture(desktop)
+        self.check_desktop_capture(self.last_viewport.is_some(), desktop)
     }
 
     fn apply_pairing_status(&mut self, status: &SessionStatus) {
@@ -470,6 +516,7 @@ impl HostDaemon {
         {
             return Ok(SessionDirective::Wait);
         }
+        self.give_session_to(&device_id);
         self.active_controller_id = Some(device_id);
         // A Mac controller draws its own pointer. One in the picture would trail behind it.
         self.bridge
@@ -498,6 +545,7 @@ impl HostDaemon {
                 self.virtual_display_plan = Some(plan);
                 let bounds = self.bridge.display_bounds(did)?;
                 self.bridge.reconfigure_media(did, ew, eh)?;
+                self.capturing_desktop = true;
                 self.active_rect = Some(bounds);
                 did
             } else {
@@ -509,7 +557,10 @@ impl HostDaemon {
                 self.ledger.lock().unwrap().record_virtual_display(did)?;
                 self.virtual_display_plan = Some(plan);
                 let bounds = self.bridge.display_bounds(did)?;
+                // A start that fails has stopped the capture before it: nobody else did.
+                self.capturing_desktop = false;
                 self.bridge.start_media(did, ew, eh)?;
+                self.capturing_desktop = true;
                 self.active_rect = Some(bounds);
                 did
             };
@@ -533,6 +584,41 @@ impl HostDaemon {
         }
         self.last_viewport = Some((platform, viewport));
         Ok(directive)
+    }
+
+    /// The session goes to `device_id`. Another device that had it before has been replaced.
+    pub(crate) fn give_session_to(&mut self, device_id: &str) {
+        // It holds the session now, whatever ended an earlier one.
+        self.ended.remove(device_id);
+        if let Some(previous) = self.last_controller.replace(device_id.into())
+            && previous != device_id
+        {
+            // A session already ended for another reason keeps it.
+            self.ended.entry(previous).or_insert(EndReason::TakenOver);
+        }
+    }
+
+    /// The person at this Mac stopped what the last controller was using.
+    pub(crate) fn remember_sharing_stopped(&mut self) {
+        if let Some(device_id) = &self.last_controller {
+            self.ended
+                .insert(device_id.clone(), EndReason::CaptureStopped);
+        }
+    }
+
+    /// `device_id` is connecting by hand, which starts it afresh.
+    pub(crate) fn forget_ended_session(&mut self, device_id: &str) {
+        self.ended.remove(device_id);
+    }
+
+    /// Why `device_id` may not reconnect by itself. An open peer holds it before any handshake.
+    pub(crate) fn resume_refusal(&self, device_id: &str, peer_open: bool) -> Option<EndReason> {
+        let held = peer_open || self.active_controller_id.is_some();
+        let another = held && self.last_controller.as_deref() != Some(device_id);
+        self.ended
+            .get(device_id)
+            .copied()
+            .or(another.then_some(EndReason::TakenOver))
     }
 
     pub(crate) fn require_current_controller(
@@ -951,7 +1037,12 @@ impl HostDaemon {
     }
 
     pub fn handle_control_message(&mut self, msg: &ControlMessage) -> Result<(), DaemonError> {
-        if self.window_pair.is_some() && !matches!(msg, ControlMessage::AudioControl { .. }) {
+        if self.window_pair.is_some()
+            && !matches!(
+                msg,
+                ControlMessage::AudioControl { .. } | ControlMessage::VideoMode { .. }
+            )
+        {
             return Err(DaemonError::Auth("window-specific input required".into()));
         }
         match msg {
@@ -968,6 +1059,14 @@ impl HostDaemon {
             }
             ControlMessage::AudioControl { enabled } => {
                 self.audio_enabled.store(*enabled, Ordering::Relaxed);
+                Ok(())
+            }
+            // Controllers say it again whenever they are connected anew. The capture must not start over for that.
+            ControlMessage::VideoMode { mode } => {
+                if *mode != self.video_mode {
+                    self.bridge.set_video_mode(*mode)?;
+                    self.video_mode = *mode;
+                }
                 Ok(())
             }
             ControlMessage::MouseButton { .. }
@@ -1014,7 +1113,7 @@ impl HostDaemon {
         self.apply_status(status)
     }
 
-    /// Only a grant or an interactive session can change state on an idle tick.
+    /// Only a grant or an unended session can change on an idle tick: capture runs on in grace.
     fn needs_status(&mut self) -> bool {
         if self
             .current_pairing
@@ -1027,7 +1126,9 @@ impl HostDaemon {
         self.current_pairing.is_some()
             || matches!(
                 self.session.state(),
-                SessionState::Active { .. } | SessionState::Locked { .. }
+                SessionState::Active { .. }
+                    | SessionState::Locked { .. }
+                    | SessionState::GracePeriod { .. }
             )
     }
 
@@ -1037,7 +1138,9 @@ impl HostDaemon {
     ) -> Result<Option<ControlMessage>, DaemonError> {
         self.apply_pairing_status(&status);
         let (perms, desktop) = status?;
-        self.check_desktop_capture(desktop)?;
+        // Between a new peer's offer and its handshake too: a stop made then counts.
+        let expected = self.capturing_desktop || self.last_viewport.is_some();
+        self.check_desktop_capture(expected, desktop)?;
         let changed = self.session.on_host_lock_changed(perms.screen_locked);
         if matches!(
             changed,
@@ -1057,6 +1160,8 @@ impl HostDaemon {
         self.peer_generation = self.peer_generation.wrapping_add(1);
         // Even a reconnect from the same device needs a fresh first handshake.
         self.last_viewport = None;
+        // The answer to the new peer tells the capture to start on auto.
+        self.video_mode = VideoMode::Auto;
         // The new peer subscribes to the same broadcast channel. Stop the old
         // pair before subscribing, not when the new handshake eventually arrives.
         if self.window_pair.is_some() {
@@ -1067,6 +1172,15 @@ impl HostDaemon {
 
     pub(crate) fn is_current_peer(&self, generation: u64) -> bool {
         self.peer_generation == generation
+    }
+
+    /// The path to a peer is down but may come back: nothing it holds stays down meanwhile.
+    pub fn release_held_input_for(&mut self, generation: u64) {
+        if self.is_current_peer(generation) {
+            for act in self.input.release_all() {
+                let _ = self.inject_current_action(&act);
+            }
+        }
     }
 
     pub fn on_peer_disconnected_for(
@@ -1107,6 +1221,7 @@ impl HostDaemon {
             let _ = self.inject_current_action(&act);
         }
         self.active_rect = None;
+        self.capturing_desktop = false;
         if let Some(pair) = &mut self.window_pair {
             pair.focused = None;
             // Never resume global input while a pair may still be streaming.
@@ -1157,7 +1272,9 @@ impl HostDaemon {
         }
         let width = (bounds.width.round() as u32).max(2) * 2;
         let height = (bounds.height.round() as u32).max(2) * 2;
+        self.capturing_desktop = false;
         self.bridge.start_media(0, width, height)?;
+        self.capturing_desktop = true;
         self.active_rect = Some(bounds);
         Ok(())
     }

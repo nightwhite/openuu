@@ -42,7 +42,7 @@ async function statusRound(run: StatusRun): Promise<void> {
 }
 
 /** Polls paired Mac online states every 15 s while the home list is on screen and active. */
-export function watchMacStatus(hs: HomeService, targets: () => PairedHost[], setup: () => boolean, status: Signal<Record<string, PairedHostStatus>>): void {
+export function watchMacStatus(hs: Pick<HomeService, "isDisposed">, targets: () => PairedHost[], setup: () => boolean, status: Signal<Record<string, PairedHostStatus>>): void {
   effect(() => {
     if (setup() || lifecycle() !== "active") return;
     const list = targets();

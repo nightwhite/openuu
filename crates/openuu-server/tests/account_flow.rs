@@ -736,6 +736,7 @@ async fn passkey_register_vault_wrap_and_login_returns_ciphertext_and_isolates_a
                 device_id: "dev_owner_b_phone".into(),
                 device_cert_json: Some(serde_json::to_string(&phone_b_cert).unwrap()),
                 known_revocation_seq: Some(0),
+                resume: false,
             })
             .unwrap()
             .into(),
@@ -885,6 +886,7 @@ async fn host_reconnect_withholds_connect_hello_until_revocation_ack_matches_max
                 device_id: "dev_phone_ok".into(),
                 device_cert_json: Some(serde_json::to_string(&phone_cert).unwrap()),
                 known_revocation_seq: Some(1),
+                resume: false,
             })
             .unwrap()
             .into(),
@@ -922,6 +924,7 @@ async fn host_reconnect_withholds_connect_hello_until_revocation_ack_matches_max
                 device_id: "dev_phone_ok".into(),
                 device_cert_json: Some(serde_json::to_string(&phone_cert).unwrap()),
                 known_revocation_seq: Some(1),
+                resume: false,
             })
             .unwrap()
             .into(),
@@ -1966,6 +1969,7 @@ async fn dual_controller_sockets_sharing_default_qr_isolation_session_bounds_and
                 device_id: "dev_ctrl_dual".into(),
                 device_cert_json: None,
                 known_revocation_seq: Some(0),
+                resume: false,
             })
             .unwrap()
             .into(),
@@ -2002,6 +2006,7 @@ async fn dual_controller_sockets_sharing_default_qr_isolation_session_bounds_and
                 nonce_b64: STANDARD.encode([7u8; 32]),
                 host_pubkey_b64: STANDARD.encode(host_id_key.public_key_bytes()),
                 host_sig_b64: STANDARD.encode([9u8; 64]),
+                resume: false,
             })
             .unwrap()
             .into(),

@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -13,11 +13,11 @@ use openuu_core::auth::{
 };
 use openuu_core::ledger::TrustedDeviceRecord;
 use openuu_core::protocol::{
-    AppSummary, ControlMessage, DeviceActor, PointerMessage, SignalMessage,
+    AppSummary, ControlMessage, DeviceActor, EndReason, PointerMessage, SignalMessage,
     WINDOWS_PLATFORM_CAPABILITY_HEADER, WindowSummary, is_valid_app_id,
 };
 use openuu_core::service::{SERVICE_KEY_HEADER, ServiceSettings, private_host_id};
-use openuu_core::session::SessionDirective;
+use openuu_core::session::{RECONNECT_GRACE_MS, SessionDirective};
 use rand::{Rng as _, RngCore as _};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -40,12 +40,14 @@ use webrtc::rtcp::payload_feedbacks::full_intra_request::FullIntraRequest;
 use webrtc::rtcp::payload_feedbacks::picture_loss_indication::PictureLossIndication;
 use webrtc::rtp::codecs::h264::H264Payloader;
 use webrtc::rtp::codecs::opus::OpusPayloader;
+use webrtc::rtp::extension::HeaderExtension;
+use webrtc::rtp::extension::playout_delay_extension::PlayoutDelayExtension;
 use webrtc::rtp::header::Header;
 use webrtc::rtp::packet::Packet;
 use webrtc::rtp::packetizer::Payloader as _;
 use webrtc::rtp_transceiver::RTCPFeedback;
 use webrtc::rtp_transceiver::rtp_codec::{
-    RTCRtpCodecCapability, RTCRtpCodecParameters, RTPCodecType,
+    RTCRtpCodecCapability, RTCRtpCodecParameters, RTCRtpHeaderExtensionCapability, RTPCodecType,
 };
 use webrtc::rtp_transceiver::rtp_sender::RTCRtpSender;
 use webrtc::stats::StatsReportType;
@@ -53,6 +55,7 @@ use webrtc::track::track_local::TrackLocalWriter as _;
 use webrtc::track::track_local::track_local_static_rtp::TrackLocalStaticRTP;
 
 use crate::bridge_ipc::MediaEvent;
+use crate::rate_control::RateControl;
 use crate::{DaemonError, HostDaemon, HostDaemonConfig};
 
 #[derive(Debug, Deserialize)]
@@ -78,6 +81,15 @@ struct MediaTelemetry {
 /// cannot pin the encoder to continuous IDRs, while staying below the client's
 /// 500 ms PLI retry cadence with 100 ms jitter headroom.
 const KEYFRAME_REQUEST_MIN_INTERVAL: Duration = Duration::from_millis(400);
+
+/// A live service answers every ping, so `SIGNAL_SILENCE` without a frame means a dead socket.
+const SIGNAL_PING: Duration = Duration::from_millis(if cfg!(test) { 200 } else { 20_000 });
+const SIGNAL_SILENCE: Duration = Duration::from_millis(if cfg!(test) { 1_000 } else { 50_000 });
+const SIGNAL_REDIAL_DELAY: Duration = Duration::from_secs(3);
+/// Controllers allow 9 s to connect, so the answer cannot wait for a slow STUN or TURN server.
+const ANSWER_GATHER_WAIT: Duration = Duration::from_secs(3);
+/// How long a controller has to take in why its peer is being closed.
+const END_REASON_WAIT: Duration = Duration::from_millis(500);
 
 /// Reusable RTCP read buffer sized above typical compound RTCP packets so
 /// legal oversized compounds (>1460 B) do not fail with `ErrBufferShort`.
@@ -163,12 +175,28 @@ fn next_video_rtp_timestamp(last_pts_us: &mut Option<i64>, current_ts: u32, pts_
     current_ts.wrapping_add(step)
 }
 
+/// Asks a libwebrtc controller to show each picture at once instead of smoothing over jitter.
+fn play_at_once() -> HeaderExtension {
+    HeaderExtension::PlayoutDelay(PlayoutDelayExtension::new(0, 0))
+}
+
+fn send_bitrate(bridge: &Arc<dyn crate::SystemBridge>, bps: u32) -> tokio::task::JoinHandle<()> {
+    let bridge = Arc::clone(bridge);
+    tokio::task::spawn_blocking(move || {
+        if let Err(err) = bridge.set_bitrate(bps) {
+            eprintln!("[openuu-hostd] set_bitrate failed: {err}");
+        }
+    })
+}
+
 struct VideoRtp {
     track: Arc<TrackLocalStaticRTP>,
     payloader: H264Payloader,
     seq: u16,
     timestamp: u32,
     last_pts_us: Option<i64>,
+    ssrc: u32,
+    rate: Arc<Mutex<RateControl>>,
 }
 
 impl VideoRtp {
@@ -177,15 +205,24 @@ impl VideoRtp {
         codec: RTCRtpCodecCapability,
         id: &str,
         stream_id: &str,
+        rate: Arc<Mutex<RateControl>>,
     ) -> anyhow::Result<(Self, Arc<RTCRtpSender>)> {
         let track = Arc::new(TrackLocalStaticRTP::new(codec, id.into(), stream_id.into()));
         let sender = pc.add_track(Arc::clone(&track) as _).await?;
+        let ssrc = sender
+            .get_parameters()
+            .await
+            .encodings
+            .first()
+            .map(|e| e.ssrc);
         let video = Self {
             track,
             payloader: H264Payloader::default(),
             seq: rand::random(),
             timestamp: 0,
             last_pts_us: None,
+            ssrc: ssrc.unwrap_or_default(),
+            rate,
         };
         Ok((video, sender))
     }
@@ -193,9 +230,20 @@ impl VideoRtp {
     async fn write_frame(&mut self, pts_us: i64, annex_b: Vec<u8>, telemetry: &MediaTelemetry) {
         self.timestamp = next_video_rtp_timestamp(&mut self.last_pts_us, self.timestamp, pts_us);
         let byte_len = annex_b.len() as u64;
+        // The Mac bridge starts every keyframe with its parameter sets.
+        let keyframe = annex_b.get(4).is_some_and(|nal| nal & 0x1f == 7);
         let Ok(chunks) = self.payloader.payload(1180, &annex_b.into()) else {
             return;
         };
+        // Unlocked again before the first packet is awaited.
+        self.rate.lock().unwrap().sent(
+            Instant::now(),
+            self.ssrc,
+            byte_len as usize,
+            chunks.len(),
+            keyframe,
+        );
+        let extensions = [play_at_once()];
         let count = chunks.len();
         for (idx, payload) in chunks.into_iter().enumerate() {
             self.seq = self.seq.wrapping_add(1);
@@ -210,7 +258,10 @@ impl VideoRtp {
                 },
                 payload,
             };
-            let _ = self.track.write_rtp(&pkt).await;
+            let _ = self
+                .track
+                .write_rtp_with_extensions(&pkt, &extensions)
+                .await;
         }
         telemetry.video_frames.fetch_add(1, Ordering::Relaxed);
         telemetry.video_bytes.fetch_add(byte_len, Ordering::Relaxed);
@@ -223,6 +274,7 @@ fn spawn_video_rtcp_loop(
     peer_alive: Arc<AtomicBool>,
     mut shutdown_rx: watch::Receiver<bool>,
     min_interval: Duration,
+    rate: Arc<Mutex<RateControl>>,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let video_ssrc = video_sender
@@ -268,12 +320,19 @@ fn spawn_video_rtcp_loop(
             if *shutdown_rx.borrow() || !peer_alive.load(Ordering::Relaxed) {
                 break;
             }
+            let changed = rate.lock().unwrap().receive(&packets, video_ssrc);
+            if let Some(bps) = changed {
+                send_bitrate(&bridge, bps);
+            }
             let (requested, fir_seq) = rtcp_requests_keyframe(&packets, video_ssrc, &last_fir_seq);
             if !requested {
                 continue;
             }
             let now = Instant::now();
-            if last_request.is_some_and(|prev| now.duration_since(prev) < min_interval) {
+            if last_request.is_some_and(|prev| now.duration_since(prev) < min_interval)
+                // The controller asks again while one arrives. A second would only queue behind it.
+                || rate.lock().unwrap().keyframe_on_the_way(now)
+            {
                 continue;
             }
             // Throttle attempts, not only successes: a broken bridge must not
@@ -550,6 +609,105 @@ async fn refresh_host_token_if_needed(
     Ok(())
 }
 
+fn store_token(ctx: &mut Option<AccountSessionCtx>, token: Option<String>) {
+    if let (Some(ctx), Some(token)) = (ctx, token) {
+        ctx.session_token = token;
+        ctx.token_issued_at = Instant::now();
+    }
+}
+
+fn shared_http_client() -> &'static reqwest::Client {
+    static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+    CLIENT.get_or_init(|| {
+        reqwest::Client::builder()
+            .timeout(Duration::from_secs(8))
+            .build()
+            .expect("reqwest HTTP client")
+    })
+}
+
+type SignalSocket =
+    tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
+
+/// How this host introduces itself on a new signaling socket.
+#[derive(Clone)]
+enum Hello {
+    Register(SignalMessage),
+    Account {
+        signal_url: String,
+        device_id: String,
+        identity: HostIdentity,
+    },
+}
+
+/// What it takes to reach the signaling service, owned so redialing can run beside a session.
+#[derive(Clone)]
+struct Dialer {
+    daemon: Arc<Mutex<HostDaemon>>,
+    request: tokio_tungstenite::tungstenite::handshake::client::Request,
+    hello: Hello,
+}
+
+impl Dialer {
+    /// Returns the introduced socket and, for an account host, its new session token.
+    async fn dial(self, delay: Duration) -> Result<(SignalSocket, Option<String>), HostAuthError> {
+        tokio::time::sleep(delay).await;
+        let (hello, token) = match self.hello {
+            Hello::Register(register) => (register, None),
+            Hello::Account {
+                signal_url,
+                device_id,
+                identity,
+            } => {
+                let token = authenticate_host_session_checked(
+                    shared_http_client(),
+                    &signal_url,
+                    &device_id,
+                    &identity,
+                )
+                .await?;
+                let last_revocation_seq = {
+                    let d = self.daemon.lock().unwrap();
+                    let ledger = d.ledger.lock().unwrap();
+                    ledger.max_revocation_seq().unwrap_or(0)
+                };
+                let auth = SignalMessage::AuthSession {
+                    session_token: token.clone(),
+                    device_id,
+                    actor: DeviceActor::Host,
+                    last_revocation_seq,
+                };
+                (auth, Some(token))
+            }
+        };
+        let hello = serde_json::to_string(&hello).map_err(|e| HostAuthError::Other(e.into()))?;
+        let (mut socket, _) = timeout(
+            Duration::from_secs(10),
+            tokio_tungstenite::connect_async(self.request),
+        )
+        .await
+        .map_err(|e| HostAuthError::Other(e.into()))?
+        .map_err(|e| HostAuthError::Other(e.into()))?;
+        socket
+            .send(Message::Text(hello.into()))
+            .await
+            .map_err(|e| HostAuthError::Other(e.into()))?;
+        Ok((socket, token))
+    }
+}
+
+/// A send that fails gives the socket up, and the loop redials.
+async fn send_signal(socket: &mut Option<SignalSocket>, frame: Message) -> bool {
+    let sent = match socket {
+        Some(open) => open.send(frame).await.is_ok(),
+        None => false,
+    };
+    if !sent {
+        *socket = None;
+    }
+    sent
+}
+
 fn unbind_local_host_account(daemon: &Arc<Mutex<HostDaemon>>) {
     let d = daemon.lock().unwrap();
     let mut ledger = d.ledger.lock().unwrap();
@@ -577,6 +735,60 @@ async fn teardown_active_session(
     let _ = d.end_session_and_restore();
 }
 
+/// Says why on the control channel, then closes the peer. The caller has muted it already.
+async fn close_with_reason(
+    pc: Arc<RTCPeerConnection>,
+    ctrl_dc: Option<Arc<Mutex<Option<Arc<webrtc::data_channel::RTCDataChannel>>>>>,
+    reason: EndReason,
+) {
+    let channel = ctrl_dc.and_then(|slot| slot.lock().unwrap().clone());
+    if let Some(dc) = channel
+        && let Ok(json) = serde_json::to_vec(&ControlMessage::SessionEnded { reason })
+    {
+        let _ = timeout(END_REASON_WAIT, async {
+            if dc.send(&json.into()).await.is_ok() {
+                // Closing drops what the other side has not acknowledged.
+                while dc.buffered_amount().await > 0 {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            }
+        })
+        .await;
+    }
+    let _ = pc.close().await;
+}
+
+/// Tells the controller that sharing was switched off, so that it does not bring the session back.
+async fn stop_sharing(
+    daemon: &Mutex<HostDaemon>,
+    active_peer_alive: &mut Option<Arc<AtomicBool>>,
+    active_pc: &mut Option<Arc<RTCPeerConnection>>,
+    active_ctrl_dc: &mut Option<Arc<Mutex<Option<Arc<webrtc::data_channel::RTCDataChannel>>>>>,
+) {
+    daemon.lock().unwrap().remember_sharing_stopped();
+    if let Some(alive) = active_peer_alive.take() {
+        alive.store(false, Ordering::SeqCst);
+    }
+    if let Some(pc) = active_pc.take() {
+        // Awaited: a process that is being ended exits as soon as the session is gone.
+        close_with_reason(pc, active_ctrl_dc.take(), EndReason::CaptureStopped).await;
+    }
+}
+
+/// What a controller that reconnects by itself is told when it may not.
+fn resume_refused(host_id: String, device_id: String, reason: EndReason) -> SignalMessage {
+    let (code, message) = match reason {
+        EndReason::TakenOver => ("session_taken_over", "另一个已配对设备已接管控制权"),
+        EndReason::CaptureStopped => ("sharing_stopped", "对方停止了屏幕共享"),
+    };
+    SignalMessage::Error {
+        code: code.into(),
+        message: message.into(),
+        host_id: Some(host_id),
+        device_id: Some(device_id),
+    }
+}
+
 /// Clear acknowledged state on every exit, including connection errors and cancellation.
 struct ServicePresence(Arc<Mutex<HostDaemon>>);
 
@@ -602,14 +814,12 @@ pub async fn run_signaling_loop(
         audio_enabled,
         bridge,
         initial_binding,
-        initial_rev_seq,
     ) = {
         let d = daemon.lock().unwrap();
         let abort_rx = d.session_abort_notify.subscribe();
         let reload_rx = d.account_reload_notify.subscribe();
         let ledger = d.ledger.lock().unwrap();
         let binding = ledger.get_host_account_binding().ok().flatten();
-        let rev_seq = ledger.max_revocation_seq().unwrap_or(0);
         (
             d.identity.clone(),
             STANDARD.encode(d.identity.public_key_bytes()),
@@ -618,19 +828,8 @@ pub async fn run_signaling_loop(
             Arc::clone(&d.audio_enabled),
             Arc::clone(&d.bridge),
             binding,
-            rev_seq,
         )
     };
-
-    fn shared_http_client() -> &'static reqwest::Client {
-        static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
-        CLIENT.get_or_init(|| {
-            reqwest::Client::builder()
-                .timeout(Duration::from_secs(8))
-                .build()
-                .expect("reqwest HTTP client")
-        })
-    }
 
     let service = if initial_binding.is_none() {
         ServiceSettings::load(&config.data_dir)?
@@ -640,6 +839,11 @@ pub async fn run_signaling_loop(
     let _presence = service
         .as_ref()
         .map(|_| ServicePresence(Arc::clone(&daemon)));
+    let shared = match &initial_binding {
+        Some(binding) => binding.sharing_enabled,
+        None => service.as_ref().is_some_and(|profile| profile.sharing),
+    };
+    let _ = bridge.set_keep_awake(shared);
     if service.as_ref().is_some_and(|profile| !profile.sharing) {
         let _ = reload_rx.changed().await;
         return Ok(());
@@ -652,21 +856,6 @@ pub async fn run_signaling_loop(
     let (effective_signal_url, effective_host_id, mut account_ctx) =
         if let Some(binding) = initial_binding {
             let owner_pubkey = binding.owner_pubkey_bytes()?;
-            let session_token = match authenticate_host_session_checked(
-                shared_http_client(),
-                &binding.signal_url,
-                &binding.device_id,
-                &host_identity,
-            )
-            .await
-            {
-                Ok(tok) => tok,
-                Err(HostAuthError::DeviceRevoked) => {
-                    unbind_local_host_account(&daemon);
-                    return Ok(());
-                }
-                Err(HostAuthError::Other(err)) => return Err(err),
-            };
             let sig_url = binding.signal_url.clone();
             let dev_id = binding.device_id.clone();
             let initial_display_name = binding.display_name.clone();
@@ -679,7 +868,7 @@ pub async fn run_signaling_loop(
                     owner_pubkey,
                     device_id: dev_id,
                     signal_url: sig_url,
-                    session_token,
+                    session_token: String::new(),
                     token_issued_at: Instant::now(),
                     snapshot_synced: false,
                     last_synced_display_name: initial_display_name,
@@ -718,38 +907,45 @@ pub async fn run_signaling_loop(
     request
         .headers_mut()
         .insert(WINDOWS_PLATFORM_CAPABILITY_HEADER, "1".parse()?);
-    let (ws, _) = timeout(
-        Duration::from_secs(10),
-        tokio_tungstenite::connect_async(request),
-    )
-    .await??;
-    let (mut ws_sink, mut ws_stream) = ws.split();
-    let (out_tx, mut out_rx) = mpsc::channel::<String>(128);
-
-    if let Some(ref ctx) = account_ctx {
-        let auth_msg = SignalMessage::AuthSession {
-            session_token: ctx.session_token.clone(),
-            device_id: ctx.device_id.clone(),
-            actor: DeviceActor::Host,
-            last_revocation_seq: initial_rev_seq,
-        };
-        ws_sink
-            .send(Message::Text(serde_json::to_string(&auth_msg)?.into()))
-            .await?;
-    } else {
-        let register = SignalMessage::RegisterHost {
-            host_id: effective_host_id.clone(),
-            host_name: if service.is_some() {
-                config.private_name(&effective_host_id)
-            } else {
-                config.host_name.clone()
+    let dialer = Dialer {
+        daemon: Arc::clone(&daemon),
+        request,
+        hello: match &account_ctx {
+            Some(ctx) => Hello::Account {
+                signal_url: ctx.signal_url.clone(),
+                device_id: ctx.device_id.clone(),
+                identity: host_identity.clone(),
             },
-            host_pubkey_b64: host_pubkey_b64.clone(),
-        };
-        ws_sink
-            .send(Message::Text(serde_json::to_string(&register)?.into()))
-            .await?;
-    }
+            None => Hello::Register(SignalMessage::RegisterHost {
+                host_id: effective_host_id.clone(),
+                host_name: if service.is_some() {
+                    config.private_name(&effective_host_id)
+                } else {
+                    config.host_name.clone()
+                },
+                host_pubkey_b64: host_pubkey_b64.clone(),
+            }),
+        },
+    };
+    let mut socket = match dialer.clone().dial(Duration::ZERO).await {
+        Ok((open, token)) => {
+            store_token(&mut account_ctx, token);
+            Some(open)
+        }
+        Err(HostAuthError::DeviceRevoked) => {
+            unbind_local_host_account(&daemon);
+            return Ok(());
+        }
+        Err(HostAuthError::Other(err)) => return Err(err),
+    };
+    let (out_tx, mut out_rx) = mpsc::channel::<String>(128);
+    // Only polled while `redialing`, and replaced first.
+    let redial = dialer.clone().dial(SIGNAL_REDIAL_DELAY);
+    tokio::pin!(redial);
+    let mut redialing = false;
+    let mut last_heard = Instant::now();
+    let mut ping = interval(SIGNAL_PING);
+    ping.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
     let mut active_pc: Option<Arc<RTCPeerConnection>> = None;
     let mut active_peer_alive: Option<Arc<AtomicBool>> = None;
@@ -760,6 +956,8 @@ pub async fn run_signaling_loop(
     let mut pending_nonces: HashMap<String, ([u8; 32], i64)> = HashMap::new();
     let mut pending_account_keys: HashMap<String, DeviceSubkeyVerifyingKey> = HashMap::new();
     let mut authenticated_devices: HashMap<String, i64> = HashMap::new();
+    // Devices whose latest hello said they are reconnecting by themselves.
+    let mut resuming: HashSet<String> = HashSet::new();
     let mut last_tick_at = Instant::now();
     let mut prev_frames = 0u64;
     let mut prev_bytes = 0u64;
@@ -768,14 +966,76 @@ pub async fn run_signaling_loop(
     let mut tick = interval(Duration::from_millis(500));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
+    // The peer outlives this socket, so the arms below keep enforcing revocation, sharing and lock.
     loop {
+        if socket.is_none() && !redialing {
+            // Whatever was agreed over that socket goes with it.
+            pending_nonces.clear();
+            pending_account_keys.clear();
+            authenticated_devices.clear();
+            if let Some(ctx) = &mut account_ctx {
+                ctx.snapshot_synced = false;
+            }
+            last_publication = None;
+            if service.is_some() {
+                let mut d = daemon.lock().unwrap();
+                d.service_online = false;
+                d.pairing_published = false;
+            }
+            redial.set(dialer.clone().dial(SIGNAL_REDIAL_DELAY));
+            redialing = true;
+        }
         tokio::select! {
+            // Also while the socket is down: the renewal is what replaces a bridge that ended.
+            _ = ping.tick() => {
+                send_signal(&mut socket, Message::Ping(Vec::new().into())).await;
+                let _ = bridge.renew_keep_awake();
+            }
+            _ = tokio::time::sleep_until((last_heard + SIGNAL_SILENCE).into()), if socket.is_some() => {
+                socket = None;
+            }
+            connected = &mut redial, if redialing => match connected {
+                Ok((open, token)) => {
+                    store_token(&mut account_ctx, token);
+                    socket = Some(open);
+                    redialing = false;
+                    last_heard = Instant::now();
+                }
+                Err(HostAuthError::DeviceRevoked) => {
+                    teardown_active_session(
+                        &daemon,
+                        &mut active_peer_alive,
+                        &mut active_pc,
+                        &mut active_ctrl_dc,
+                        &mut active_device,
+                        &mut active_telemetry,
+                    )
+                    .await;
+                    unbind_local_host_account(&daemon);
+                    return Ok(());
+                }
+                Err(HostAuthError::Other(err)) => {
+                    eprintln!("[openuu-hostd] signaling reconnect: {err}");
+                    redial.set(dialer.clone().dial(SIGNAL_REDIAL_DELAY));
+                }
+            },
             Ok(()) = reload_rx.changed() => {
                 let latest = {
                     let d = daemon.lock().unwrap();
                     let ledger = d.ledger.lock().unwrap();
                     ledger.get_host_account_binding().ok().flatten()
                 };
+                // Unbinding the account ends its sharing as well.
+                let sharing_off = match &account_ctx {
+                    Some(_) => !latest.as_ref().is_some_and(|b| b.sharing_enabled),
+                    None => matches!(
+                        ServiceSettings::load(&config.data_dir),
+                        Ok(Some(profile)) if !profile.sharing
+                    ),
+                };
+                if sharing_off {
+                    stop_sharing(&daemon, &mut active_peer_alive, &mut active_pc, &mut active_ctrl_dc).await;
+                }
                 let needs_reconnect = match (&account_ctx, &latest) {
                     (None, Some(_)) | (Some(_), None) => true,
                     (Some(ctx), Some(b)) => {
@@ -798,6 +1058,7 @@ pub async fn run_signaling_loop(
                     return Ok(());
                 }
                 if let (Some(ctx), Some(b)) = (&mut account_ctx, &latest) {
+                    let _ = bridge.set_keep_awake(b.sharing_enabled);
                     if !b.sharing_enabled && active_device.is_some() {
                         teardown_active_session(
                             &daemon,
@@ -896,7 +1157,7 @@ pub async fn run_signaling_loop(
                 }
             }
             Ok(()) = abort_rx.changed() => {
-                let (revoked_devs, must_abort_active) = {
+                let (revoked_devs, must_abort_active, sharing_off) = {
                     let d = daemon.lock().unwrap();
                     let ledger = d.ledger.lock().unwrap();
                     if account_ctx.is_some() {
@@ -914,7 +1175,7 @@ pub async fn run_signaling_loop(
                             !sharing_ok
                                 || ledger.is_account_device_revoked(dev).unwrap_or(true)
                         });
-                        (revs, active_bad)
+                        (revs, active_bad, !sharing_ok)
                     } else {
                         let revs: Vec<String> = authenticated_devices
                             .keys()
@@ -924,13 +1185,16 @@ pub async fn run_signaling_loop(
                         let active_is_revoked = active_device
                             .as_deref()
                             .is_some_and(|dev| ledger.is_device_revoked(&trusted_id(dev)).ok().flatten().unwrap_or(true));
-                        (revs, active_is_revoked)
+                        (revs, active_is_revoked, false)
                     }
                 };
                 for dev in revoked_devs {
                     authenticated_devices.remove(&dev);
                     pending_nonces.remove(&dev);
                     pending_account_keys.remove(&dev);
+                }
+                if sharing_off {
+                    stop_sharing(&daemon, &mut active_peer_alive, &mut active_pc, &mut active_ctrl_dc).await;
                 }
                 if must_abort_active {
                     teardown_active_session(
@@ -945,21 +1209,44 @@ pub async fn run_signaling_loop(
                 }
             }
             _ = tick.tick() => {
+                // Taken before the status query: a grace that runs out while the query is out is
+                // ended by the next tick, after a fresh look at what the person did meanwhile.
+                let ticked = now_millis();
                 let lock_state = crate::poll_lock_state(&daemon).await;
-                let (grace_expired, publication) = {
+                // A grace period starts with its peer already ended, so a live one was begun since.
+                // Its handshake takes the session back: hold the session for it, though not for ever.
+                let reconnecting = active_peer_alive
+                    .as_ref()
+                    .is_some_and(|alive| alive.load(Ordering::SeqCst));
+                let (capture_ran, grace_expired, publication) = {
                     let mut d = daemon.lock().unwrap();
-                    let ge = d.tick_grace(now_millis()).unwrap_or(false);
+                    // Read before the grace can end the session, which stops the capture itself.
+                    let capture_ran = d.capturing_desktop;
+                    let held = if reconnecting { RECONNECT_GRACE_MS } else { 0 };
+                    let ge = d.tick_grace(ticked.saturating_sub(held)).unwrap_or(false);
                     let publication = service.as_ref().and_then(|_| {
                         d.current_pairing.as_ref()
                             .filter(|t| d.service_online && t.expires_at_unix > now_unix_secs()
                                 && t.host_id == effective_host_id && t.signal_url == effective_signal_url)
                             .map(|t| (t.code_6digit.clone(), t.expires_at_unix))
                     });
-                    (ge, publication)
+                    (capture_ran, ge, publication)
                 };
                 // Respect a system stop even when the data channel is healthy.
                 // Require a fresh connection instead of silently restarting capture.
                 if matches!(lock_state, Err(DaemonError::CaptureStopped)) {
+                    // Nobody stopped a replaced bridge, or a capture that failed to start: with no
+                    // reason, the controller comes back.
+                    if capture_ran && !bridge.capture_lost() {
+                        daemon.lock().unwrap().remember_sharing_stopped();
+                        if let Some(alive) = active_peer_alive.take() {
+                            alive.store(false, Ordering::SeqCst);
+                        }
+                        if let Some(pc) = active_pc.take() {
+                            let reason = EndReason::CaptureStopped;
+                            tokio::spawn(close_with_reason(pc, active_ctrl_dc.take(), reason));
+                        }
+                    }
                     teardown_active_session(
                         &daemon,
                         &mut active_peer_alive,
@@ -974,12 +1261,11 @@ pub async fn run_signaling_loop(
                 if publication != last_publication {
                     let (code, expires_at_unix) = publication.clone().unwrap_or_default();
                     let msg = SignalMessage::PublishPairing { host_id: effective_host_id.clone(), code, expires_at_unix };
-                    if ws_sink.send(Message::Text(serde_json::to_string(&msg)?.into())).await.is_err() {
-                        break;
+                    if send_signal(&mut socket, Message::Text(serde_json::to_string(&msg)?.into())).await {
+                        last_publication = publication;
                     }
-                    last_publication = publication;
                 }
-                if grace_expired {
+                if grace_expired && !reconnecting {
                     if let Some(alive) = active_peer_alive.take() {
                         alive.store(false, Ordering::SeqCst);
                     }
@@ -1060,19 +1346,25 @@ pub async fn run_signaling_loop(
                 }
             }
             Some(msg_str) = out_rx.recv() => {
-                if ws_sink.send(Message::Text(msg_str.into())).await.is_err() {
-                    break;
-                }
+                // With no socket this is dropped: it answers a conversation that ended with it.
+                send_signal(&mut socket, Message::Text(msg_str.into())).await;
             }
-            inbound = ws_stream.next() => {
+            inbound = async { socket.as_mut().unwrap().next().await }, if socket.is_some() => {
+                last_heard = Instant::now();
                 let txt = match inbound {
                     Some(Ok(Message::Text(txt))) => txt,
                     Some(Ok(Message::Ping(_))) => {
-                        if ws_sink.flush().await.is_err() { break; }
+                        // The pong is already queued.
+                        if let Some(open) = &mut socket && open.flush().await.is_err() {
+                            socket = None;
+                        }
                         continue;
                     }
                     Some(Ok(Message::Pong(_))) => continue,
-                    _ => break,
+                    _ => {
+                        socket = None;
+                        continue;
+                    }
                 };
                 let Ok(signal) = serde_json::from_str::<SignalMessage>(&txt) else { continue };
                 match signal {
@@ -1097,7 +1389,9 @@ pub async fn run_signaling_loop(
                             d.pairing_published = false;
                         }
                     }
-                    SignalMessage::Error { code, .. } if service.is_some() && code == "host_conflict" => break,
+                    SignalMessage::Error { code, .. } if service.is_some() && code == "host_conflict" => {
+                        socket = None;
+                    }
                     SignalMessage::DeviceDirectorySnapshot {
                         devices,
                         revocations,
@@ -1108,7 +1402,7 @@ pub async fn run_signaling_loop(
                                 .iter()
                                 .find(|d| d.device_id == ctx.device_id)
                                 .map(|d| d.display_name.clone());
-                            let (applied_seq, active_revoked, self_revoked) = {
+                            let (applied, active_revoked, self_revoked) = {
                                 let d = daemon.lock().unwrap();
                                 let mut ledger = d.ledger.lock().unwrap();
                                 if let Some(ref name) = server_self_name
@@ -1116,27 +1410,35 @@ pub async fn run_signaling_loop(
                                 {
                                     let _ = ledger.update_host_display_name(name);
                                 }
-                                let seq = ledger
-                                    .apply_revocation_events(&ctx.owner_pubkey, &revocations)?;
+                                let applied = ledger
+                                    .apply_revocation_events(&ctx.owner_pubkey, &revocations);
                                 let self_rev = ledger
                                     .is_account_device_revoked(&ctx.device_id)
                                     .unwrap_or(false);
                                 if self_rev {
                                     let _ = ledger.unbind_host_account();
                                 }
-                                let act_rev = active_device
-                                    .as_deref()
-                                    .is_some_and(|dev| {
-                                        ledger.is_account_device_revoked(dev).unwrap_or(true)
-                                    });
-                                (seq, act_rev, self_rev)
+                                // A list that cannot be applied leaves trust unknown.
+                                let act_rev = active_device.as_deref().is_some_and(|dev| {
+                                    applied.is_err()
+                                        || ledger.is_account_device_revoked(dev).unwrap_or(true)
+                                });
+                                (applied, act_rev, self_rev)
                             };
                             if let Some(name) = server_self_name {
                                 ctx.last_synced_display_name = name;
                             }
-                            ctx.snapshot_synced = true;
-                            let ack = SignalMessage::RevocationAck { applied_seq };
-                            let _ = out_tx.send(serde_json::to_string(&ack)?).await;
+                            ctx.snapshot_synced = applied.is_ok();
+                            match applied {
+                                Ok(applied_seq) => {
+                                    let ack = SignalMessage::RevocationAck { applied_seq };
+                                    let _ = out_tx.send(serde_json::to_string(&ack)?).await;
+                                }
+                                Err(err) => {
+                                    eprintln!("[openuu-hostd] revocation list rejected: {err}");
+                                    socket = None;
+                                }
+                            }
                             if self_revoked || active_revoked {
                                 teardown_active_session(
                                     &daemon,
@@ -1155,11 +1457,11 @@ pub async fn run_signaling_loop(
                     }
                     SignalMessage::RevocationSync { events } => {
                         if let Some(ref ctx) = account_ctx {
-                            let (applied_seq, revoked_ids, active_revoked, self_revoked) = {
+                            let (applied, revoked_ids, active_revoked, self_revoked) = {
                                 let d = daemon.lock().unwrap();
                                 let mut ledger = d.ledger.lock().unwrap();
-                                let seq =
-                                    ledger.apply_revocation_events(&ctx.owner_pubkey, &events)?;
+                                let applied =
+                                    ledger.apply_revocation_events(&ctx.owner_pubkey, &events);
                                 let self_rev = ledger
                                     .is_account_device_revoked(&ctx.device_id)
                                     .unwrap_or(false);
@@ -1171,17 +1473,26 @@ pub async fn run_signaling_loop(
                                     .map(|e| e.revoked_device_id.clone())
                                     .collect();
                                 let act_rev = active_device.as_deref().is_some_and(|dev| {
-                                    ledger.is_account_device_revoked(dev).unwrap_or(true)
+                                    applied.is_err()
+                                        || ledger.is_account_device_revoked(dev).unwrap_or(true)
                                 });
-                                (seq, ids, act_rev, self_rev)
+                                (applied, ids, act_rev, self_rev)
                             };
                             for id in revoked_ids {
                                 authenticated_devices.remove(&id);
                                 pending_nonces.remove(&id);
                                 pending_account_keys.remove(&id);
                             }
-                            let ack = SignalMessage::RevocationAck { applied_seq };
-                            let _ = out_tx.send(serde_json::to_string(&ack)?).await;
+                            match applied {
+                                Ok(applied_seq) => {
+                                    let ack = SignalMessage::RevocationAck { applied_seq };
+                                    let _ = out_tx.send(serde_json::to_string(&ack)?).await;
+                                }
+                                Err(err) => {
+                                    eprintln!("[openuu-hostd] revocation list rejected: {err}");
+                                    socket = None;
+                                }
+                            }
                             if self_revoked || active_revoked {
                                 teardown_active_session(
                                     &daemon,
@@ -1279,15 +1590,21 @@ pub async fn run_signaling_loop(
                         device_id,
                         device_cert_json,
                         known_revocation_seq,
+                        resume,
                     } => {
                         if host_id != effective_host_id { continue; }
                         if device_id.starts_with("private:") { continue; }
+                        if resume {
+                            resuming.insert(device_id.clone());
+                        } else {
+                            resuming.remove(&device_id);
+                        }
                         if service.is_some() {
                             // A new control socket must prove its own challenge before sending an offer.
                             authenticated_devices.remove(&device_id);
                             pending_nonces.remove(&device_id);
                         }
-                        let msg = if let Some(ref mut ctx) = account_ctx {
+                        let mut msg = if let Some(ref mut ctx) = account_ctx {
                             if !ctx.snapshot_synced {
                                 SignalMessage::Error {
                                     code: "host_syncing".into(),
@@ -1497,6 +1814,7 @@ pub async fn run_signaling_loop(
                                                         nonce_b64: STANDARD.encode(nonce),
                                                         host_pubkey_b64: host_pubkey_b64.clone(),
                                                         host_sig_b64: STANDARD.encode(host_sig),
+                                                        resume: false,
                                                     }
                                                 }
                                                 _ => SignalMessage::Error {
@@ -1531,6 +1849,7 @@ pub async fn run_signaling_loop(
                                         nonce_b64: STANDARD.encode(nonce),
                                         host_pubkey_b64: host_pubkey_b64.clone(),
                                         host_sig_b64: STANDARD.encode(host_sig),
+                                        resume: false,
                                     }
                                 }
                                 Some(_) => SignalMessage::Error {
@@ -1547,6 +1866,24 @@ pub async fn run_signaling_loop(
                                 },
                             }
                         };
+                        // Only a controller that could connect learns what became of its session.
+                        let mut refusal = None;
+                        if let SignalMessage::ConnectChallenge { host_id, device_id, resume: accepted, .. } = &mut msg {
+                            let mut d = daemon.lock().unwrap();
+                            let peer_open = active_peer_alive
+                                .as_ref()
+                                .is_some_and(|alive| alive.load(Ordering::SeqCst));
+                            if !resume {
+                                d.forget_ended_session(device_id);
+                            } else if let Some(reason) = d.resume_refusal(device_id, peer_open) {
+                                refusal = Some(resume_refused(host_id.clone(), device_id.clone(), reason));
+                            } else {
+                                *accepted = true;
+                            }
+                        }
+                        if let Some(refusal) = refusal {
+                            msg = refusal;
+                        }
                         let _ = out_tx.send(serde_json::to_string(&msg)?).await;
                     }
                     SignalMessage::ConnectResponse { host_id, device_id, nonce_b64, device_sig_b64 } => {
@@ -1798,25 +2135,36 @@ pub async fn run_signaling_loop(
                             let mut d = daemon.lock().unwrap();
                             let is_auth = authenticated_devices.get(&device_id)
                                 .is_some_and(|&exp| now_unix_secs() <= exp);
+                            let peer_open = active_peer_alive
+                                .as_ref()
+                                .is_some_and(|alive| alive.load(Ordering::SeqCst));
                             if !is_auth || controller_is_blocked(&d, &device_id, &trust_prefix, account_ctx.is_some()) {
-                                None
+                                Err(SignalMessage::Error {
+                                    code: "unauthorized".into(),
+                                    message: "device authorization changed during connection".into(),
+                                    host_id: Some(host_id.clone()),
+                                    device_id: Some(device_id.clone()),
+                                })
+                            } else if resuming.contains(&device_id)
+                                && let Some(reason) = d.resume_refusal(&device_id, peer_open)
+                            {
+                                Err(resume_refused(host_id.clone(), device_id.clone(), reason))
                             } else {
                                 if let Some(alive) = active_peer_alive.take() {
                                     alive.store(false, Ordering::SeqCst);
                                 }
-                                Some(d.begin_peer()?)
+                                let generation = d.begin_peer()?;
+                                d.give_session_to(&device_id);
+                                Ok(generation)
                             }
                         };
-                        let Some(peer_generation) = peer_generation else {
-                            authenticated_devices.remove(&device_id);
-                            let err = SignalMessage::Error {
-                                code: "unauthorized".into(),
-                                message: "device authorization changed during connection".into(),
-                                host_id: Some(host_id),
-                                device_id: Some(device_id),
-                            };
-                            let _ = out_tx.send(serde_json::to_string(&err)?).await;
-                            continue;
+                        let peer_generation = match peer_generation {
+                            Ok(generation) => generation,
+                            Err(err) => {
+                                authenticated_devices.remove(&device_id);
+                                let _ = out_tx.send(serde_json::to_string(&err)?).await;
+                                continue;
+                            }
                         };
                         if let Some(prev) = active_pc.take() {
                             if let Some(prev_dev) = active_device.take()
@@ -1828,13 +2176,18 @@ pub async fn run_signaling_loop(
                                     target_device_id: Some(prev_dev),
                                 };
                                 let _ = out_tx.send(serde_json::to_string(&notice)?).await;
+                                // That notice leaves only after this offer is answered. The old
+                                // controller must hear before its channel closes, or it comes back.
+                                let reason = EndReason::TakenOver;
+                                tokio::spawn(close_with_reason(prev, active_ctrl_dc.take(), reason));
+                            } else {
+                                let _ = prev.close().await;
                             }
-                            let _ = prev.close().await;
                         }
 
                         let peer_alive = Arc::new(AtomicBool::new(true));
                         let telemetry = Arc::new(MediaTelemetry::default());
-                        let (pc, ctrl_dc, answer_sdp) = accept_webrtc_offer(
+                        let (pc, ctrl_dc) = accept_webrtc_offer(
                             sdp,
                             ice_servers,
                             OfferContext {
@@ -1859,13 +2212,6 @@ pub async fn run_signaling_loop(
                         prev_frames = 0;
                         prev_bytes = 0;
                         last_tick_at = Instant::now();
-
-                        let ans = SignalMessage::Answer {
-                            host_id,
-                            device_id,
-                            sdp: answer_sdp,
-                        };
-                        let _ = out_tx.send(serde_json::to_string(&ans)?).await;
                     }
                     SignalMessage::IceCandidate { host_id, device_id, candidate, sdp_mid, sdp_mline_index } => {
                         if host_id != effective_host_id { continue; }
@@ -1902,18 +2248,6 @@ pub async fn run_signaling_loop(
             }
         }
     }
-    if service.is_some() && active_pc.is_some() {
-        teardown_active_session(
-            &daemon,
-            &mut active_peer_alive,
-            &mut active_pc,
-            &mut active_ctrl_dc,
-            &mut active_device,
-            &mut active_telemetry,
-        )
-        .await;
-    }
-    Ok(())
 }
 
 async fn check_offer_readiness(daemon: Arc<Mutex<HostDaemon>>) -> Result<(), DaemonError> {
@@ -1931,7 +2265,7 @@ async fn check_offer_readiness(daemon: Arc<Mutex<HostDaemon>>) -> Result<(), Dae
             "session changed while checking permissions".into(),
         ));
     }
-    d.check_desktop_capture(desktop)
+    d.check_desktop_capture(d.last_viewport.is_some(), desktop)
 }
 
 fn controller_is_blocked(
@@ -2122,7 +2456,6 @@ async fn accept_webrtc_offer(
 ) -> anyhow::Result<(
     Arc<RTCPeerConnection>,
     Arc<Mutex<Option<Arc<webrtc::data_channel::RTCDataChannel>>>>,
-    String,
 )> {
     let OfferContext {
         daemon,
@@ -2179,6 +2512,14 @@ async fn accept_webrtc_offer(
         RTPCodecType::Audio,
     )?;
 
+    engine.register_header_extension(
+        RTCRtpHeaderExtensionCapability {
+            uri: play_at_once().uri().into_owned(),
+        },
+        RTPCodecType::Video,
+        None,
+    )?;
+
     let registry = register_default_interceptors(Registry::new(), &mut engine)?;
     let api = APIBuilder::new()
         .with_media_engine(engine)
@@ -2213,8 +2554,16 @@ async fn accept_webrtc_offer(
         })
         .nth(1)
         .is_some();
-    let (mut video, video_sender) =
-        VideoRtp::add(&pc, h264_codec.clone(), "video", "openuu").await?;
+    // All pictures of a session share what the link carries.
+    let rate = Arc::new(Mutex::new(RateControl::new(Instant::now())));
+    let (mut video, video_sender) = VideoRtp::add(
+        &pc,
+        h264_codec.clone(),
+        "video",
+        "openuu",
+        Arc::clone(&rate),
+    )
+    .await?;
 
     let audio_track = Arc::new(TrackLocalStaticRTP::new(
         opus_codec,
@@ -2224,18 +2573,20 @@ async fn accept_webrtc_offer(
     let _audio_sender = pc.add_track(Arc::clone(&audio_track) as _).await?;
 
     let (mut secondary, secondary_sender) = if pair_offered {
-        Some(VideoRtp::add(&pc, h264_codec, "video-secondary", "openuu-secondary").await?)
+        let (id, stream) = ("video-secondary", "openuu-secondary");
+        Some(VideoRtp::add(&pc, h264_codec, id, stream, Arc::clone(&rate)).await?)
     } else {
         None
     }
     .unzip();
 
-    let ice_out = out_tx.clone();
+    // Held until the answer is queued: a controller drops any candidate that arrives first.
+    let (candidate_tx, mut candidates) = mpsc::unbounded_channel::<String>();
     let ice_host = host_id.clone();
     let ice_dev = device_id.clone();
     let ice_alive = Arc::clone(&peer_alive);
     pc.on_ice_candidate(Box::new(move |cand| {
-        let tx = ice_out.clone();
+        let tx = candidate_tx.clone();
         let h = ice_host.clone();
         let d = ice_dev.clone();
         let alive = Arc::clone(&ice_alive);
@@ -2254,7 +2605,7 @@ async fn accept_webrtc_offer(
                     sdp_mline_index: json_cand.sdp_mline_index,
                 };
                 if let Ok(s) = serde_json::to_string(&msg) {
-                    let _ = tx.send(s).await;
+                    let _ = tx.send(s);
                 }
             }
         })
@@ -2288,16 +2639,25 @@ async fn accept_webrtc_offer(
     let daemon_dc = Arc::clone(&daemon);
     let alive_dc = Arc::clone(&peer_alive);
     let authenticated_dev = device_id.clone();
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let shutdown_dc = shutdown_tx.clone();
 
     pc.on_data_channel(Box::new(move |dc| {
         let daemon = Arc::clone(&daemon_dc);
         let alive = Arc::clone(&alive_dc);
         let ctrl_dc_register = Arc::clone(&ctrl_dc_register);
         let expected_dev = authenticated_dev.clone();
+        let shutdown = shutdown_dc.clone();
         Box::pin(async move {
             let label = dc.label().to_string();
             if label == "control" {
                 *ctrl_dc_register.lock().unwrap() = Some(Arc::clone(&dc));
+                // Left, or SCTP died on a failed send: unlike a silent path, neither comes back.
+                let (daemon, alive) = (Arc::clone(&daemon), Arc::clone(&alive));
+                dc.on_close(Box::new(move || {
+                    end_peer(&daemon, &alive, &shutdown, peer_generation);
+                    Box::pin(async {})
+                }));
             }
             let dc_reply = Arc::clone(&dc);
             dc.on_message(Box::new(move |msg| {
@@ -2427,26 +2787,36 @@ async fn accept_webrtc_offer(
         })
     }));
 
-    let (shutdown_tx, shutdown_rx) = watch::channel(false);
     let daemon_state = Arc::clone(&daemon);
     let alive_state = Arc::clone(&peer_alive);
+    let bridge_state = Arc::clone(&bridge);
+    let interrupted = Arc::new(AtomicBool::new(false));
     pc.on_peer_connection_state_change(Box::new(move |state| {
         let daemon = Arc::clone(&daemon_state);
         let alive = Arc::clone(&alive_state);
+        let bridge = Arc::clone(&bridge_state);
+        let interrupted = Arc::clone(&interrupted);
         let shutdown_tx = shutdown_tx.clone();
         Box::pin(async move {
-            if matches!(
-                state,
-                RTCPeerConnectionState::Closed
-                    | RTCPeerConnectionState::Failed
-                    | RTCPeerConnectionState::Disconnected
-            ) {
-                let _ = shutdown_tx.send(true);
-                if !alive.swap(false, Ordering::SeqCst) {
-                    return;
+            match state {
+                // ICE often recovers by itself: keep the peer and media, release what was held.
+                RTCPeerConnectionState::Disconnected => {
+                    interrupted.store(true, Ordering::SeqCst);
+                    daemon
+                        .lock()
+                        .unwrap()
+                        .release_held_input_for(peer_generation);
                 }
-                let mut d = daemon.lock().unwrap();
-                let _ = d.on_peer_disconnected_for(peer_generation, now_millis());
+                RTCPeerConnectionState::Connected => {
+                    if interrupted.swap(false, Ordering::SeqCst) && alive.load(Ordering::SeqCst) {
+                        // The picture lost frames that later ones build on.
+                        tokio::task::spawn_blocking(move || bridge.request_keyframe());
+                    }
+                }
+                RTCPeerConnectionState::Failed | RTCPeerConnectionState::Closed => {
+                    end_peer(&daemon, &alive, &shutdown_tx, peer_generation);
+                }
+                _ => {}
             }
         })
     }));
@@ -2548,6 +2918,16 @@ async fn accept_webrtc_offer(
 
     let mut gathered = pc.gathering_complete_promise().await;
     pc.set_local_description(answer).await?;
+    // The capture may still hold what the last session ended with, and what was chosen in it.
+    let fresh = Arc::clone(&bridge);
+    let _ = tokio::task::spawn_blocking(move || {
+        if let Err(err) = fresh.reset_video() {
+            eprintln!("[openuu-hostd] reset_video failed: {err}");
+        }
+    })
+    .await;
+    let start = rate.lock().unwrap().bitrate();
+    let _ = send_bitrate(&bridge, start).await;
     for sender in std::iter::once(video_sender).chain(secondary_sender) {
         spawn_video_rtcp_loop(
             sender,
@@ -2555,15 +2935,44 @@ async fn accept_webrtc_offer(
             Arc::clone(&peer_alive),
             shutdown_rx.clone(),
             KEYFRAME_REQUEST_MIN_INTERVAL,
+            Arc::clone(&rate),
         );
     }
-    let _ = timeout(Duration::from_secs(8), gathered.recv()).await;
-    let sdp = pc
-        .local_description()
-        .await
-        .map(|d| d.sdp)
-        .unwrap_or_default();
-    Ok((pc, ctrl_dc_slot, sdp))
+    let _ = timeout(ANSWER_GATHER_WAIT, gathered.recv()).await;
+    let answer = SignalMessage::Answer {
+        host_id,
+        device_id,
+        sdp: pc
+            .local_description()
+            .await
+            .map(|d| d.sdp)
+            .unwrap_or_default(),
+    };
+    let _ = out_tx.send(serde_json::to_string(&answer)?).await;
+    tokio::spawn(async move {
+        while let Some(candidate) = candidates.recv().await {
+            if !peer_alive.load(Ordering::Acquire) || out_tx.send(candidate).await.is_err() {
+                break;
+            }
+        }
+    });
+    Ok((pc, ctrl_dc_slot))
+}
+
+/// Ends a peer for good: its media stops and its session waits out the grace period.
+fn end_peer(
+    daemon: &Mutex<HostDaemon>,
+    alive: &AtomicBool,
+    shutdown: &watch::Sender<bool>,
+    generation: u64,
+) {
+    let _ = shutdown.send(true);
+    if alive.swap(false, Ordering::SeqCst) {
+        let _ = daemon
+            .lock()
+            .unwrap()
+            .on_peer_disconnected_for(generation, now_millis());
+    }
 }
 
 #[cfg(test)]
@@ -2575,6 +2984,7 @@ mod tests {
     use openuu_core::virtual_display::DisplayModePlan;
     use webrtc::rtcp::payload_feedbacks::full_intra_request::FirEntry;
     use webrtc::rtcp::receiver_report::ReceiverReport;
+    use webrtc::rtcp::reception_report::ReceptionReport;
     use webrtc::rtcp::transport_feedbacks::transport_layer_nack::TransportLayerNack;
     use webrtc::rtp_transceiver::RTCRtpTransceiverInit;
     use webrtc::rtp_transceiver::rtp_transceiver_direction::RTCRtpTransceiverDirection;
@@ -2597,6 +3007,11 @@ mod tests {
         /// How many of the next status checks report that the capture has stopped.
         stopped_answers: AtomicUsize,
         commits: Mutex<Vec<(u32, String)>>,
+        injected: Mutex<Vec<InjectedAction>>,
+        bitrates: Mutex<Vec<u32>>,
+        resets: AtomicUsize,
+        keep_awake: Mutex<Vec<bool>>,
+        renewals: AtomicUsize,
         media_tx: Option<broadcast::Sender<MediaEvent>>,
         pts_us: Arc<AtomicI64>,
     }
@@ -2611,6 +3026,11 @@ mod tests {
                 status_gate: Mutex::new(None),
                 stopped_answers: AtomicUsize::new(0),
                 commits: Mutex::new(Vec::new()),
+                injected: Mutex::default(),
+                bitrates: Mutex::new(Vec::new()),
+                resets: AtomicUsize::new(0),
+                keep_awake: Mutex::default(),
+                renewals: AtomicUsize::new(0),
                 media_tx,
                 pts_us,
             }
@@ -2716,7 +3136,8 @@ mod tests {
         fn retire_virtual_display(&self, _: u32) -> Result<bool, DaemonError> {
             Ok(true)
         }
-        fn inject_action(&self, _: &InjectedAction) -> Result<(), DaemonError> {
+        fn inject_action(&self, action: &InjectedAction) -> Result<(), DaemonError> {
+            self.injected.lock().unwrap().push(action.clone());
             Ok(())
         }
         fn start_media(&self, _: u32, _: u32, _: u32) -> Result<(), DaemonError> {
@@ -2755,6 +3176,22 @@ mod tests {
             Ok(())
         }
         fn release_stuck_inputs_on_recovery(&self) -> Result<(), DaemonError> {
+            Ok(())
+        }
+        fn reset_video(&self) -> Result<(), DaemonError> {
+            self.resets.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+        fn set_bitrate(&self, bits_per_second: u32) -> Result<(), DaemonError> {
+            self.bitrates.lock().unwrap().push(bits_per_second);
+            Ok(())
+        }
+        fn set_keep_awake(&self, enabled: bool) -> Result<(), DaemonError> {
+            self.keep_awake.lock().unwrap().push(enabled);
+            Ok(())
+        }
+        fn renew_keep_awake(&self) -> Result<(), DaemonError> {
+            self.renewals.fetch_add(1, Ordering::SeqCst);
             Ok(())
         }
     }
@@ -2884,9 +3321,155 @@ mod tests {
         bridge: Arc<PliTestBridge>,
         media_tx: broadcast::Sender<MediaEvent>,
         track_rx: mpsc::UnboundedReceiver<Arc<webrtc::track::track_remote::TrackRemote>>,
+        daemon: Arc<Mutex<HostDaemon>>,
+        ctrl_dc: Arc<webrtc::data_channel::RTCDataChannel>,
+        replies:
+            mpsc::UnboundedReceiver<Result<ControlMessage, openuu_core::protocol::ProtocolError>>,
+        /// Taken already when a window pair was opened while connecting.
+        opened: Option<tokio::sync::oneshot::Receiver<()>>,
+        path: Option<FlakyPath>,
+    }
+
+    impl MediaPeers {
+        /// The desktop handshake, after which this controller's input is accepted.
+        async fn start_session(&mut self) -> anyhow::Result<()> {
+            let alive = Arc::clone(&self.peer_alive);
+            let alive = move || alive.load(Ordering::SeqCst);
+            timeout(Duration::from_secs(30), self.opened.take().unwrap())
+                .await
+                .unwrap_or_else(|_| {
+                    panic!("the control channel did not open (alive: {})", alive())
+                })?;
+            self.ctrl_dc.send_text(json!({"type":"handshake", "device_id":"dev-test", "platform":"mac_os",
+                "viewport":{"width":1920, "height":1080, "scale":1, "orientation":"landscape", "virtual_display":false}
+            }).to_string()).await?;
+            let reply = timeout(Duration::from_secs(30), self.replies.recv())
+                .await
+                .unwrap_or_else(|_| panic!("no reply to the handshake (alive: {})", alive()));
+            assert!(matches!(reply, Some(Ok(ControlMessage::WindowList { .. }))));
+            Ok(())
+        }
+
+        async fn send(&self, message: ControlMessage) -> anyhow::Result<()> {
+            self.ctrl_dc
+                .send(&serde_json::to_vec(&message)?.into())
+                .await?;
+            Ok(())
+        }
+
+        async fn close(self) -> anyhow::Result<()> {
+            self.peer_alive.store(false, Ordering::SeqCst);
+            self.host_pc.close().await?;
+            self.client_pc.close().await?;
+            Ok(())
+        }
+    }
+
+    async fn eventually(what: &str, mut done: impl FnMut() -> bool) {
+        timeout(Duration::from_secs(15), async {
+            while !done() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("timed out waiting until {what}"));
+    }
+
+    /// The only way between two peers: every packet passes here, and can be swallowed.
+    struct FlakyPath {
+        down: Arc<AtomicBool>,
+        /// Where the host sends to reach the client, and the other way round.
+        client_for_host: std::net::SocketAddr,
+        host_for_client: std::net::SocketAddr,
+    }
+
+    impl FlakyPath {
+        async fn between(
+            host: std::net::SocketAddr,
+            client: std::net::SocketAddr,
+        ) -> anyhow::Result<Self> {
+            let near_host = Arc::new(tokio::net::UdpSocket::bind("0.0.0.0:0").await?);
+            let near_client = Arc::new(tokio::net::UdpSocket::bind("0.0.0.0:0").await?);
+            let down = Arc::new(AtomicBool::new(false));
+            let path = Self {
+                down: Arc::clone(&down),
+                client_for_host: (host.ip(), near_host.local_addr()?.port()).into(),
+                host_for_client: (client.ip(), near_client.local_addr()?.port()).into(),
+            };
+            for (from, out, only, to) in [
+                (
+                    Arc::clone(&near_host),
+                    Arc::clone(&near_client),
+                    host,
+                    client,
+                ),
+                (near_client, near_host, client, host),
+            ] {
+                let down = Arc::clone(&down);
+                tokio::spawn(async move {
+                    let mut buffer = vec![0u8; 65536];
+                    while let Ok((len, source)) = from.recv_from(&mut buffer).await {
+                        if source == only && !down.load(Ordering::SeqCst) {
+                            let _ = out.send_to(&buffer[..len], to).await;
+                        }
+                    }
+                });
+            }
+            Ok(path)
+        }
+    }
+
+    /// A candidate whose source address survives: build machines can masquerade bridge interfaces.
+    async fn direct_host_candidate(sdp: &str) -> anyhow::Result<std::net::SocketAddr> {
+        let candidates = sdp
+            .lines()
+            .filter_map(|line| line.strip_prefix("a=candidate:"))
+            .filter_map(|line| {
+                let field: Vec<_> = line.split_whitespace().collect();
+                (field[2].eq_ignore_ascii_case("udp") && field[7] == "host")
+                    .then(|| format!("{}:{}", field[4], field[5]).parse().ok())?
+            })
+            .filter(std::net::SocketAddr::is_ipv4);
+        for candidate in candidates {
+            let from = tokio::net::UdpSocket::bind((candidate.ip(), 0)).await?;
+            let into = tokio::net::UdpSocket::bind("0.0.0.0:0").await?;
+            from.send_to(&[0], (candidate.ip(), into.local_addr()?.port()))
+                .await?;
+            let sent_from = from.local_addr()?;
+            let seen = timeout(Duration::from_secs(1), into.recv_from(&mut [0])).await;
+            if seen.is_ok_and(|seen| seen.is_ok_and(|(_, source)| source == sent_from)) {
+                return Ok(candidate);
+            }
+        }
+        anyhow::bail!("no IPv4 host candidate keeps its source address")
+    }
+
+    fn without_candidates(sdp: &str) -> String {
+        sdp.split_inclusive('\n')
+            .filter(|line| {
+                !line.starts_with("a=candidate:") && !line.starts_with("a=end-of-candidates")
+            })
+            .collect()
+    }
+
+    fn only_candidate(addr: std::net::SocketAddr) -> RTCIceCandidateInit {
+        RTCIceCandidateInit {
+            candidate: format!(
+                "candidate:1 1 udp 2130706431 {} {} typ host",
+                addr.ip(),
+                addr.port()
+            ),
+            sdp_mid: Some("0".into()),
+            sdp_mline_index: Some(0),
+            username_fragment: None,
+        }
     }
 
     async fn connect_media_peers(pair: bool) -> anyhow::Result<MediaPeers> {
+        connect_media_peers_over(pair, false).await
+    }
+
+    async fn connect_media_peers_over(pair: bool, flaky: bool) -> anyhow::Result<MediaPeers> {
         let (media_tx, _) = broadcast::channel::<MediaEvent>(64);
         let pts_us = Arc::new(AtomicI64::new(10_000));
         let bridge = Arc::new(PliTestBridge::new(
@@ -2898,7 +3481,7 @@ mod tests {
             HostIdentity::from_seed([7u8; 32]),
             Arc::clone(&bridge) as Arc<dyn SystemBridge>,
         )));
-        let (out_tx, _out_rx) = mpsc::channel::<String>(32);
+        let (out_tx, mut out_rx) = mpsc::channel::<String>(32);
         let peer_alive = Arc::new(AtomicBool::new(true));
         let audio_enabled = Arc::new(AtomicBool::new(false));
         let telemetry = Arc::new(MediaTelemetry::default());
@@ -2943,6 +3526,13 @@ mod tests {
                 ..Default::default()
             },
             RTPCodecType::Audio,
+        )?;
+        engine.register_header_extension(
+            RTCRtpHeaderExtensionCapability {
+                uri: play_at_once().uri().into_owned(),
+            },
+            RTPCodecType::Video,
+            None,
         )?;
         let registry = register_default_interceptors(Registry::new(), &mut engine)?;
         let api = APIBuilder::new()
@@ -2993,11 +3583,19 @@ mod tests {
         let _ = timeout(Duration::from_secs(8), client_gather.recv()).await;
         let offer_sdp = client_pc.local_description().await.unwrap().sdp;
 
-        let (host_pc, _host_dc, answer_sdp) = accept_webrtc_offer(
-            offer_sdp,
+        let client_addr = match flaky {
+            true => Some(direct_host_candidate(&offer_sdp).await?),
+            false => None,
+        };
+        let (host_pc, _host_dc) = accept_webrtc_offer(
+            if flaky {
+                without_candidates(&offer_sdp)
+            } else {
+                offer_sdp
+            },
             Vec::new(),
             OfferContext {
-                daemon,
+                daemon: Arc::clone(&daemon),
                 peer_generation: 0,
                 bridge: Arc::clone(&bridge) as Arc<dyn SystemBridge>,
                 media_rx: media_tx.subscribe(),
@@ -3010,6 +3608,21 @@ mod tests {
             },
         )
         .await?;
+        let first = out_rx.recv().await.unwrap();
+        let SignalMessage::Answer {
+            sdp: answer_sdp, ..
+        } = serde_json::from_str(&first)?
+        else {
+            panic!("expected the answer, got {first}");
+        };
+        let (answer_sdp, path) = match client_addr {
+            Some(client_addr) => {
+                let host_addr = direct_host_candidate(&answer_sdp).await?;
+                let path = FlakyPath::between(host_addr, client_addr).await?;
+                (without_candidates(&answer_sdp), Some(path))
+            }
+            None => (answer_sdp, None),
+        };
         let answer = RTCSessionDescription::answer(answer_sdp)?;
         let sdp = answer.unmarshal()?;
         let videos: Vec<_> = sdp
@@ -3027,9 +3640,19 @@ mod tests {
             );
         }
         client_pc.set_remote_description(answer).await?;
+        if let Some(path) = &path {
+            host_pc
+                .add_ice_candidate(only_candidate(path.client_for_host))
+                .await?;
+            client_pc
+                .add_ice_candidate(only_candidate(path.host_for_client))
+                .await?;
+        }
+        let mut opened = Some(opened);
         if pair {
             // Send the iPad's wire shape over the actual ordered channel. Both
             // windows belong to the same PID, so PID-only routing would fail.
+            let opened = opened.take().unwrap();
             timeout(Duration::from_secs(8), async {
                 opened.await?;
                 ctrl_dc.send_text(json!({"type":"handshake", "device_id":"dev-test", "platform":"ipad_os",
@@ -3057,6 +3680,11 @@ mod tests {
             bridge,
             media_tx,
             track_rx,
+            daemon,
+            ctrl_dc,
+            replies,
+            opened,
+            path,
         })
     }
 
@@ -3070,6 +3698,7 @@ mod tests {
             bridge,
             media_tx,
             mut track_rx,
+            ..
         } = connect_media_peers(false).await?;
         let pts_us = &bridge.pts_us;
 
@@ -3165,6 +3794,154 @@ mod tests {
         peer_alive.store(false, Ordering::SeqCst);
         host_pc.close().await?;
         client_pc.close().await?;
+        Ok(())
+    }
+
+    /// Sends pictures until the controller has its video track.
+    async fn first_video_track(
+        peers: &mut MediaPeers,
+    ) -> anyhow::Result<Arc<webrtc::track::track_remote::TrackRemote>> {
+        let track = timeout(Duration::from_secs(15), async {
+            loop {
+                let _ = peers.media_tx.send(MediaEvent::VideoH264 {
+                    pts_us: peers.bridge.pts_us.fetch_add(16_666, Ordering::Relaxed),
+                    annex_b: vec![0, 0, 0, 1, 0x61, 1, 2, 3],
+                });
+                tokio::select! {
+                    Some(track) = peers.track_rx.recv() => break track,
+                    _ = tokio::time::sleep(Duration::from_millis(50)) => {}
+                }
+            }
+        })
+        .await?;
+        Ok(track)
+    }
+
+    #[tokio::test]
+    async fn pictures_ask_to_be_played_at_once() -> anyhow::Result<()> {
+        let mut peers = connect_media_peers(false).await?;
+        let video = first_video_track(&mut peers).await?;
+        let (packet, _) = timeout(Duration::from_secs(5), video.read_rtp()).await??;
+        let delays = &packet.header.extensions;
+        assert!(
+            delays.iter().any(|e| e.payload.as_ref() == [0, 0, 0]),
+            "no playout delay of zero in {delays:?}"
+        );
+        peers.peer_alive.store(false, Ordering::SeqCst);
+        peers.host_pc.close().await?;
+        peers.client_pc.close().await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_session_starts_at_its_own_bitrate() -> anyhow::Result<()> {
+        let peers = connect_media_peers(false).await?;
+        // Whatever the capture was last told, and whatever the last controller chose.
+        assert_eq!(peers.bridge.resets.load(Ordering::SeqCst), 1);
+        assert_eq!(*peers.bridge.bitrates.lock().unwrap(), [800_000]);
+        peers.peer_alive.store(false, Ordering::SeqCst);
+        peers.host_pc.close().await?;
+        peers.client_pc.close().await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn the_bitrate_follows_the_controllers_reports() -> anyhow::Result<()> {
+        let mut peers = connect_media_peers(false).await?;
+        let video = first_video_track(&mut peers).await?;
+        let media_ssrc = video.ssrc();
+        let drain = tokio::spawn(async move { while video.read_rtp().await.is_ok() {} });
+
+        // A screen in motion: without that, reports say nothing about the link.
+        let moving = || {
+            let pts_us = peers.bridge.pts_us.fetch_add(16_666, Ordering::Relaxed);
+            let mut annex_b = vec![0, 0, 0, 1, 0x61];
+            annex_b.resize(10_000, 0xaa);
+            peers
+                .media_tx
+                .send(MediaEvent::VideoH264 { pts_us, annex_b })
+        };
+        for _ in 0..30 {
+            moving()?;
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+        peers
+            .client_pc
+            .write_rtcp(&[Box::new(ReceiverReport {
+                ssrc: 42,
+                reports: vec![ReceptionReport {
+                    ssrc: media_ssrc,
+                    fraction_lost: 128,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            })])
+            .await?;
+        // Half of the packets lost takes a quarter off, however far the rate had climbed.
+        timeout(Duration::from_secs(5), async {
+            let cut = |rates: &[u32]| rates.windows(2).any(|pair| pair[1] < pair[0]);
+            while !cut(&peers.bridge.bitrates.lock().unwrap()) {
+                moving()?;
+                tokio::time::sleep(Duration::from_millis(30)).await;
+            }
+            Ok::<(), anyhow::Error>(())
+        })
+        .await??;
+
+        drain.abort();
+        peers.peer_alive.store(false, Ordering::SeqCst);
+        peers.host_pc.close().await?;
+        peers.client_pc.close().await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_keyframe_on_its_way_is_not_asked_for_again() -> anyhow::Result<()> {
+        let mut peers = connect_media_peers(false).await?;
+        let video = first_video_track(&mut peers).await?;
+        let media_ssrc = video.ssrc();
+        let pli = || -> Box<dyn webrtc::rtcp::packet::Packet + Send + Sync> {
+            Box::new(PictureLossIndication {
+                sender_ssrc: 42,
+                media_ssrc,
+            })
+        };
+        // 60 kB take 0.6 s at the starting bitrate.
+        let mut annex_b = vec![
+            0, 0, 0, 1, 0x67, 0x42, 0, 0x1f, 0, 0, 0, 1, 0x68, 0xce, 0x3c, 0x80,
+        ];
+        annex_b.extend([0, 0, 0, 1, 0x65]);
+        annex_b.resize(60_000, 0xaa);
+        let pts_us = peers.bridge.pts_us.fetch_add(16_666, Ordering::Relaxed);
+        peers
+            .media_tx
+            .send(MediaEvent::VideoH264 { pts_us, annex_b })?;
+        timeout(Duration::from_secs(5), async {
+            while video.read_rtp().await?.0.payload.len() < 1_000 {}
+            Ok::<(), webrtc::Error>(())
+        })
+        .await??;
+        let arriving = Instant::now();
+        let drain = tokio::spawn(async move { while video.read_rtp().await.is_ok() {} });
+
+        peers.client_pc.write_rtcp(&[pli()]).await?;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(peers.bridge.keyframe_requests.load(Ordering::SeqCst), 0);
+
+        // Once it can have arrived, a request means it did not.
+        tokio::time::sleep_until((arriving + Duration::from_secs(1)).into()).await;
+        peers.client_pc.write_rtcp(&[pli()]).await?;
+        timeout(Duration::from_secs(5), async {
+            while peers.bridge.keyframe_requests.load(Ordering::SeqCst) == 0 {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await?;
+
+        drain.abort();
+        peers.peer_alive.store(false, Ordering::SeqCst);
+        peers.host_pc.close().await?;
+        peers.client_pc.close().await?;
         Ok(())
     }
 
@@ -3432,6 +4209,7 @@ mod tests {
             Arc::clone(&alive),
             shutdown_rx,
             Duration::from_millis(100),
+            Arc::new(Mutex::new(RateControl::new(Instant::now()))),
         );
 
         let media_ssrc = timeout(Duration::from_secs(10), async {
@@ -3596,6 +4374,303 @@ mod tests {
 
         sender_pc.close().await?;
         receiver_pc.close().await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_path_blip_releases_held_input_and_keeps_the_session() -> anyhow::Result<()> {
+        use openuu_core::protocol::KeyAction;
+        let mut peers = connect_media_peers_over(false, true).await?;
+        peers.start_session().await?;
+        let alive = Arc::clone(&peers.peer_alive);
+        let remote = timeout(Duration::from_secs(30), async {
+            let mut pts_us = 0;
+            loop {
+                peers.media_tx.send(MediaEvent::VideoH264 {
+                    pts_us,
+                    annex_b: vec![0, 0, 0, 1, 0x61, 0x11],
+                })?;
+                pts_us += 16_666;
+                tokio::select! {
+                    Some(track) = peers.track_rx.recv() => break anyhow::Ok(track),
+                    _ = tokio::time::sleep(Duration::from_millis(50)) => {}
+                }
+            }
+        })
+        .await
+        .unwrap_or_else(|_| {
+            panic!(
+                "no video before the blip (alive: {})",
+                alive.load(Ordering::SeqCst)
+            )
+        })?;
+        let bridge = Arc::clone(&peers.bridge);
+        let injected = move || bridge.injected.lock().unwrap().clone();
+        let command = |action| ControlMessage::KeyEvent {
+            key_code: 55,
+            modifiers: 0x10_0000,
+            action,
+            text: None,
+        };
+        let press = br#"{"type":"mouse_button","x":0.5,"y":0.5,"button":"left","action":"down"}"#;
+        peers.send(ControlMessage::decode_checked(press)?).await?;
+        peers.send(command(KeyAction::Down)).await?;
+        eventually("the key and button are down", || injected().len() == 2).await;
+
+        let down = Arc::clone(&peers.path.as_ref().unwrap().down);
+        down.store(true, Ordering::SeqCst);
+        eventually("the host sees the path drop", || {
+            peers.host_pc.connection_state() == RTCPeerConnectionState::Disconnected
+        })
+        .await;
+        eventually("nothing is left held down", || injected().len() == 4).await;
+        assert!(matches!(
+            injected()[2..],
+            [
+                InjectedAction::Button { pressed: false, .. },
+                InjectedAction::Key {
+                    key_code: 55,
+                    down: false,
+                    ..
+                }
+            ]
+        ));
+        assert!(
+            peers.peer_alive.load(Ordering::SeqCst),
+            "a blip ended the peer"
+        );
+        assert!(peers.daemon.lock().unwrap().session.can_inject_input());
+        assert_eq!(peers.bridge.keyframe_requests.load(Ordering::SeqCst), 0);
+
+        down.store(false, Ordering::SeqCst);
+        // The host asks for a keyframe itself, and its IDR reaches the controller.
+        timeout(Duration::from_secs(15), async {
+            loop {
+                let (packet, _) = remote.read_rtp().await?;
+                if packet.payload.first().is_some_and(|byte| byte & 0x1f == 5) {
+                    break anyhow::Ok(());
+                }
+            }
+        })
+        .await
+        .expect("no keyframe after the path came back")?;
+        assert_eq!(peers.bridge.keyframe_requests.load(Ordering::SeqCst), 1);
+        peers.send(command(KeyAction::Down)).await?;
+        eventually("input works again", || injected().len() == 5).await;
+        peers.close().await
+    }
+
+    #[tokio::test]
+    async fn a_controller_that_closes_the_control_channel_ends_the_peer_at_once()
+    -> anyhow::Result<()> {
+        let mut peers = connect_media_peers(false).await?;
+        peers.start_session().await?;
+        peers.client_pc.close().await?;
+        // Far sooner than ICE, which needs 30 seconds to give a silent peer up.
+        timeout(Duration::from_secs(3), async {
+            while peers.peer_alive.load(Ordering::SeqCst) {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await?;
+        assert!(matches!(
+            peers.daemon.lock().unwrap().session.state(),
+            openuu_core::session::SessionState::GracePeriod { .. }
+        ));
+        peers.host_pc.close().await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn the_answer_leads_and_does_not_wait_for_a_silent_stun_server() -> anyhow::Result<()> {
+        // Takes STUN requests and never replies, like a server the network cannot reach.
+        let silent = tokio::net::UdpSocket::bind("127.0.0.1:0").await?;
+        let mut engine = MediaEngine::default();
+        engine.register_default_codecs()?;
+        let api = APIBuilder::new().with_media_engine(engine).build();
+        let client = api.new_peer_connection(RTCConfiguration::default()).await?;
+        client
+            .add_transceiver_from_kind(RTPCodecType::Video, None)
+            .await?;
+        client.create_data_channel("control", None).await?;
+        let offer = client.create_offer(None).await?;
+        client.set_local_description(offer.clone()).await?;
+
+        let (media_tx, _) = broadcast::channel(4);
+        let (out_tx, mut out_rx) = mpsc::channel::<String>(128);
+        let bridge = Arc::new(PliTestBridge::new(None, Arc::new(AtomicI64::new(0))));
+        let daemon = Arc::new(Mutex::new(HostDaemon::new(
+            LedgerStore::open_in_memory()?,
+            HostIdentity::from_seed([7u8; 32]),
+            Arc::clone(&bridge) as Arc<dyn SystemBridge>,
+        )));
+        let started = Instant::now();
+        let (host, _) = accept_webrtc_offer(
+            offer.sdp,
+            vec![RTCIceServer {
+                urls: vec![format!("stun:{}", silent.local_addr()?)],
+                ..Default::default()
+            }],
+            OfferContext {
+                daemon,
+                bridge: bridge as Arc<dyn SystemBridge>,
+                media_rx: media_tx.subscribe(),
+                host_id: "host-test".into(),
+                device_id: "dev-test".into(),
+                out_tx,
+                peer_alive: Arc::new(AtomicBool::new(true)),
+                peer_generation: 0,
+                audio_enabled: Arc::new(AtomicBool::new(false)),
+                telemetry: Arc::new(MediaTelemetry::default()),
+            },
+        )
+        .await?;
+        let took = started.elapsed();
+        assert!(took < Duration::from_secs(4), "the answer waited {took:?}");
+
+        let next = |raw: Option<String>| serde_json::from_str::<SignalMessage>(&raw.unwrap());
+        let SignalMessage::Answer { sdp, .. } = next(out_rx.recv().await)? else {
+            panic!("a message overtook the answer");
+        };
+        assert!(sdp.contains("typ host"), "no candidates in the answer");
+        // Candidates found by then still follow it, for a controller that trickles.
+        let trickled = timeout(Duration::from_secs(2), out_rx.recv()).await?;
+        assert!(matches!(
+            next(trickled)?,
+            SignalMessage::IceCandidate { .. }
+        ));
+        host.close().await?;
+        client.close().await?;
+        Ok(())
+    }
+
+    /// A signaling loop for a host with no account, pointed at a bare WebSocket server.
+    async fn signaling_against(
+        listener: &tokio::net::TcpListener,
+    ) -> anyhow::Result<tokio::task::JoinHandle<anyhow::Result<()>>> {
+        let daemon = Arc::new(Mutex::new(HostDaemon::new(
+            LedgerStore::open_in_memory()?,
+            HostIdentity::from_seed([7u8; 32]),
+            Arc::new(PliTestBridge::new(None, Arc::new(AtomicI64::new(0)))),
+        )));
+        let config = HostDaemonConfig {
+            data_dir: std::env::temp_dir().join(format!("ou-ws-{}", rand::random::<u64>())),
+            signal_url: format!("ws://{}/ws", listener.local_addr()?),
+            host_id: "host-test".into(),
+            host_name: "Test Mac".into(),
+            bridge_bin: Default::default(),
+            helper_bin: Default::default(),
+        };
+        let media_tx = broadcast::channel(4).0;
+        Ok(tokio::spawn(run_signaling_loop(daemon, config, media_tx)))
+    }
+
+    #[tokio::test]
+    async fn a_shared_mac_is_kept_awake_until_sharing_is_switched_off() -> anyhow::Result<()> {
+        let data_dir = std::env::temp_dir().join(format!("ou-awake-{}", rand::random::<u64>()));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let server = format!("http://{}", listener.local_addr()?);
+        let set_sharing = |sharing| {
+            ServiceSettings::update(&data_dir, |_| {
+                let mut settings = ServiceSettings::new(&server, &"k".repeat(32))?;
+                settings.sharing = sharing;
+                Ok(settings)
+            })
+        };
+        let bridge = Arc::new(PliTestBridge::new(None, Arc::new(AtomicI64::new(0))));
+        let daemon = Arc::new(Mutex::new(HostDaemon::new(
+            LedgerStore::open_in_memory()?,
+            HostIdentity::from_seed([7u8; 32]),
+            Arc::clone(&bridge) as Arc<dyn SystemBridge>,
+        )));
+        let config = HostDaemonConfig {
+            data_dir: data_dir.clone(),
+            signal_url: "ws://127.0.0.1:1/ws".into(),
+            host_id: "host-test".into(),
+            host_name: "Test Mac".into(),
+            bridge_bin: Default::default(),
+            helper_bin: Default::default(),
+        };
+        let media_tx = broadcast::channel(4).0;
+        set_sharing(true).map_err(anyhow::Error::msg)?;
+        let serving = tokio::spawn(run_signaling_loop(
+            Arc::clone(&daemon),
+            config.clone(),
+            media_tx.clone(),
+        ));
+        let (stream, _) = listener.accept().await?;
+        let mut socket = tokio_tungstenite::accept_async(stream).await?;
+        let answering = tokio::spawn(async move { while socket.next().await.is_some() {} });
+        eventually("a connected Mac keeps renewing that", || {
+            bridge.renewals.load(Ordering::SeqCst) >= 3
+        })
+        .await;
+        // The service goes away. A renewal is still what replaces a bridge that ended meanwhile.
+        answering.abort();
+        drop(listener);
+        let renewed = bridge.renewals.load(Ordering::SeqCst);
+        eventually("an outage does not stop the renewals", || {
+            bridge.renewals.load(Ordering::SeqCst) >= renewed + 5
+        })
+        .await;
+        serving.abort();
+        let _ = serving.await;
+        assert_eq!(*bridge.keep_awake.lock().unwrap(), [true]);
+
+        // With sharing off the loop only waits to be told of a change.
+        set_sharing(false).map_err(anyhow::Error::msg)?;
+        let idle = tokio::spawn(run_signaling_loop(Arc::clone(&daemon), config, media_tx));
+        eventually("sharing off lets the Mac sleep", || {
+            *bridge.keep_awake.lock().unwrap() == [true, false]
+        })
+        .await;
+        daemon
+            .lock()
+            .unwrap()
+            .account_reload_notify
+            .notify_waiters();
+        timeout(Duration::from_secs(5), idle).await???;
+        std::fs::remove_dir_all(&data_dir)?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_signaling_socket_that_stops_answering_is_replaced() -> anyhow::Result<()> {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let signaling = signaling_against(&listener).await?;
+        let (stream, _) = listener.accept().await?;
+        // Open and never read, so no ping is ever answered.
+        let _held = tokio_tungstenite::accept_async(stream).await?;
+        let (stream, _) = timeout(Duration::from_secs(10), listener.accept()).await??;
+        let mut socket = tokio_tungstenite::accept_async(stream).await?;
+        let hello = timeout(Duration::from_secs(5), socket.next())
+            .await?
+            .unwrap()?;
+        assert!(matches!(
+            serde_json::from_str(hello.to_text()?)?,
+            SignalMessage::RegisterHost { .. }
+        ));
+        signaling.abort();
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn an_answering_signaling_socket_is_pinged_and_kept() -> anyhow::Result<()> {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let signaling = signaling_against(&listener).await?;
+        let (stream, _) = listener.accept().await?;
+        let mut socket = tokio_tungstenite::accept_async(stream).await?;
+        let mut pings = 0;
+        // Reading answers each ping. This lasts well past the silence limit.
+        let _ = timeout(Duration::from_secs(3), async {
+            while let Some(Ok(message)) = socket.next().await {
+                pings += usize::from(message.is_ping());
+            }
+        })
+        .await;
+        assert!(pings >= 5, "only {pings} pings");
+        assert!(!signaling.is_finished(), "a live socket was dropped");
+        signaling.abort();
         Ok(())
     }
 }

@@ -11,6 +11,8 @@ export function startRemoteApplication(target: RemoteApplicationTarget): void {
   ensureAccountInitialized();
   let connecting = false;
   let launched = false;
+  /** The failure that brought up the list: once, so that it can be closed. */
+  let shown: unknown;
   effect(() => {
     const account = accountState();
     const ready = directorySnapshotReady();
@@ -40,7 +42,8 @@ export function startRemoteApplication(target: RemoteApplicationTarget): void {
     }
     if (launched && launchStatus?.phase === "error") {
       remoteApplicationNotice.set(launchStatus.message ?? "无法打开远程应用");
-      drawerOpen.set(true);
+      if (shown !== launchStatus) drawerOpen.set(true);
+      shown = launchStatus;
     } else if (launched) {
       remoteApplicationNotice.set("");
     }

@@ -1,6 +1,7 @@
 pub mod account_client;
 mod client;
 mod host_ipc;
+mod input_writer;
 pub mod jbuf;
 #[cfg(target_os = "macos")]
 pub mod mac_ffi;
@@ -22,8 +23,8 @@ use base64::engine::general_purpose::STANDARD;
 use nsh_core::prelude::*;
 use openuu_core::auth::{MasterIdentity, PairingToken, PinnedHost};
 use openuu_core::protocol::{
-    ControlMessage, DevicePlatform, KeyAction, MAX_TEXT_COMMIT_BYTES, MouseButtonKind,
-    PointerMessage, ViewportSpec,
+    ControlMessage, DevicePlatform, KeyAction, MouseButtonKind, PointerMessage, ViewportSpec,
+    text_commit_chunks,
 };
 use openuu_core::virtual_display::compute_mode_plan;
 use serde_json::json;
@@ -50,7 +51,13 @@ fn register_view_input_sink(stream_id: &str, outbound: ControllerSender) {
                 crate::view_input::ViewInputEvent::Wheel { dx, dy, precise } => {
                     OutboundPacket::Pointer(PointerMessage::Wheel { dx, dy, precise })
                 }
-                crate::view_input::ViewInputEvent::Button { x, y, button, down } => {
+                crate::view_input::ViewInputEvent::Button {
+                    x,
+                    y,
+                    button,
+                    down,
+                    clicks,
+                } => {
                     let kind = match button.as_str() {
                         "right" => MouseButtonKind::Right,
                         "middle" => MouseButtonKind::Middle,
@@ -61,22 +68,27 @@ fn register_view_input_sink(stream_id: &str, outbound: ControllerSender) {
                         y: y.clamp(0.0, 1.0),
                         button: kind,
                         action: if down { KeyAction::Down } else { KeyAction::Up },
+                        clicks,
                     })
                 }
                 crate::view_input::ViewInputEvent::Key {
                     key_code,
                     modifiers,
                     down,
+                    text,
                 } => OutboundPacket::Control(ControlMessage::KeyEvent {
                     key_code,
                     modifiers,
                     action: if down { KeyAction::Down } else { KeyAction::Up },
+                    text,
                 }),
                 crate::view_input::ViewInputEvent::Text { text } => {
-                    if text.len() > MAX_TEXT_COMMIT_BYTES {
-                        return;
+                    for piece in text_commit_chunks(&text) {
+                        let text = piece.to_owned();
+                        let _ = outbound
+                            .send(OutboundPacket::Control(ControlMessage::TextCommit { text }));
                     }
-                    OutboundPacket::Control(ControlMessage::TextCommit { text })
+                    return;
                 }
             };
             let _ = outbound.send(packet);
@@ -600,6 +612,7 @@ impl OpenuuSession {
             y: y.clamp(0.0, 1.0),
             button: kind,
             action: if down { KeyAction::Down } else { KeyAction::Up },
+            clicks: None,
         });
     }
 
@@ -609,18 +622,16 @@ impl OpenuuSession {
             key_code: key_code as u16,
             modifiers: modifiers as u64,
             action: if down { KeyAction::Down } else { KeyAction::Up },
+            text: None,
         });
     }
 
-    /// Commits composed UTF-8 text (such as Chinese IME input) up to 512 bytes.
+    /// Commits composed UTF-8 text (such as Chinese IME input), in as many messages as it takes.
     pub fn send_text_commit(&self, text: String) -> Result<(), String> {
-        if text.len() > MAX_TEXT_COMMIT_BYTES {
-            return Err(format!(
-                "text exceeds {MAX_TEXT_COMMIT_BYTES} UTF-8 bytes (got {})",
-                text.len()
-            ));
+        for piece in text_commit_chunks(&text) {
+            let text = piece.to_owned();
+            self.enqueue_control(&ControlMessage::TextCommit { text });
         }
-        self.enqueue_control(&ControlMessage::TextCommit { text });
         Ok(())
     }
 
@@ -644,7 +655,7 @@ impl OpenuuSession {
         let _ = enabled;
     }
 
-    /// Sends an application catalog, launch, or window-list request to the host.
+    /// Sends an application catalog, launch or window-list request, or the picture mode, to the host.
     pub fn send_app_control(&self, payload_json: String) -> Result<(), String> {
         let message = ControlMessage::decode_checked(payload_json.as_bytes())
             .map_err(|err| err.to_string())?;
@@ -653,6 +664,7 @@ impl OpenuuSession {
             ControlMessage::RequestApps { .. }
                 | ControlMessage::LaunchApp { .. }
                 | ControlMessage::RequestWindows
+                | ControlMessage::VideoMode { .. }
         ) {
             return Err("unsupported application control request".into());
         }

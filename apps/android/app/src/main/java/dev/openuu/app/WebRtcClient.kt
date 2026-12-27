@@ -236,6 +236,7 @@ class WebRtcClient(
         streamId: String,
         viewportJson: String,
         auth: KeystoreBiometricAuth,
+        resume: Boolean = false,
         sessionToken: String? = null,
         deviceCertJson: String? = null,
         knownRevocationSeq: Long? = null,
@@ -352,6 +353,7 @@ class WebRtcClient(
                         if (knownRevocationSeq != null) {
                             hello.put("known_revocation_seq", knownRevocationSeq)
                         }
+                        if (resume) hello.put("resume", true)
                         webSocket.send(hello.toString())
                     }
 
@@ -817,7 +819,15 @@ class WebRtcClient(
                 )
             }
             "error" -> {
-                val reason = json.optString("message").ifEmpty { "连接被拒绝" }
+                // The host turns down a reconnect the app made by itself: it reads as the session end it stands for.
+                val ended = when (json.optString("code")) {
+                    "session_taken_over" -> "另一台已配对设备接管了会话"
+                    "sharing_stopped" -> "对方停止了屏幕共享"
+                    else -> null
+                }
+                // Nothing of the attempt goes on, or its deadline would later put another reason over this one.
+                if (ended != null) disconnect()
+                val reason = ended ?: json.optString("message").ifEmpty { "连接被拒绝" }
                 onStatusJson(
                     mapOf(
                         "phase" to "failed",

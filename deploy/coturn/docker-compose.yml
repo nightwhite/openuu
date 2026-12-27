@@ -8,6 +8,11 @@
 #
 # (or `docker compose up -d --remove-orphans`). The `.env` variables do NOT
 # need to change: the RSDESK_* names are still honoured.
+#
+# The relay is the exception (docs/private-service.md). It needs
+# OPENUU_TURN_EXTERNAL_IP, OPENUU_TURN_RELAY_IP and OPENUU_TURN_SECRET in `.env`
+# (rename RSDESK_TURN_SECRET): an empty secret would open the relay to anyone,
+# and Compose cannot require "one of two names".
 services:
   openuu-server:
     build:
@@ -17,28 +22,30 @@ services:
     environment:
       OPENUU_SERVER_BIND: "0.0.0.0:8443"
       # PostgreSQL is supplied separately; use a reachable database URL.
-      # The legacy RSDESK_* names are still honoured so an existing .env keeps
-      # working after the rename.
-      OPENUU_DATABASE_URL: "${OPENUU_DATABASE_URL:-${RSDESK_DATABASE_URL:?set OPENUU_DATABASE_URL or RSDESK_DATABASE_URL in .env}}"
-      OPENUU_TURN_SECRET: "${OPENUU_TURN_SECRET:-${RSDESK_TURN_SECRET:?set OPENUU_TURN_SECRET or RSDESK_TURN_SECRET in .env}}"
-      OPENUU_STUN_URLS: "${OPENUU_STUN_URLS:-${RSDESK_STUN_URLS:-stun:stun.example.com:3478}}"
-      OPENUU_TURN_URLS: "${OPENUU_TURN_URLS:-${RSDESK_TURN_URLS:-turns:turn.example.com:5349?transport=tcp,turn:turn.example.com:3478?transport=udp}}"
+      # The server refuses to start without one. Do not nest `:?` here: Compose
+      # fails on the inner name even when the outer one is set.
+      OPENUU_DATABASE_URL: "${OPENUU_DATABASE_URL:-${RSDESK_DATABASE_URL:-}}"
+      OPENUU_TURN_SECRET: "${OPENUU_TURN_SECRET:-${RSDESK_TURN_SECRET:-}}"
+      OPENUU_STUN_URLS: "${OPENUU_STUN_URLS:-${RSDESK_STUN_URLS:-stun:${OPENUU_TURN_EXTERNAL_IP}:3478}}"
+      # Macs relay only over the UDP URL. Once coturn has a certificate, append
+      # turns:<domain>:5349?transport=tcp for the other devices.
+      OPENUU_TURN_URLS: "${OPENUU_TURN_URLS:-${RSDESK_TURN_URLS:-turn:${OPENUU_TURN_EXTERNAL_IP}:3478?transport=udp,turn:${OPENUU_TURN_EXTERNAL_IP}:3478?transport=tcp}}"
     ports:
       - "8443:8443"
 
   coturn:
     image: coturn/coturn:4.6-alpine
     restart: unless-stopped
+    # Relayed addresses and ports must be the host's own (Linux only).
+    network_mode: host
     command:
       - "-c"
       - "/etc/coturn/turnserver.conf"
-      - "--static-auth-secret=${OPENUU_TURN_SECRET:-${RSDESK_TURN_SECRET:?set OPENUU_TURN_SECRET or RSDESK_TURN_SECRET in .env}}"
+      - "--static-auth-secret=${OPENUU_TURN_SECRET:?set OPENUU_TURN_SECRET in .env}"
       - "--realm=${OPENUU_TURN_REALM:-${RSDESK_TURN_REALM:-turn.example.com}}"
+      # Without a fixed relay address coturn also relays from Docker's bridges.
+      - "--relay-ip=${OPENUU_TURN_RELAY_IP:?set OPENUU_TURN_RELAY_IP to the address on the network card in .env}"
+      - "--external-ip=${OPENUU_TURN_EXTERNAL_IP:?set OPENUU_TURN_EXTERNAL_IP to the public IP in .env}/${OPENUU_TURN_RELAY_IP}"
     volumes:
       - ./turnserver.conf:/etc/coturn/turnserver.conf:ro
       - ./certs:/etc/coturn/certs:ro
-    ports:
-      - "3478:3478/udp"
-      - "3478:3478/tcp"
-      - "5349:5349/tcp"
-      - "49152-65535:49152-65535/udp"
