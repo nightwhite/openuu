@@ -162,6 +162,9 @@ public final class NativeH264DisplayView: NSView {
                 videoSize = CGSize(width: Int(dimensions.width), height: Int(dimensions.height))
             }
         }
+        // A picture is fed when it is due, and its RTP time has no clock to be scheduled against.
+        let attachments = CMSampleBufferGetSampleAttachmentsArray(sampleBuffer, createIfNecessary: true)
+        (attachments as? [NSMutableDictionary])?.first?[kCMSampleAttachmentKey_DisplayImmediately as String] = true
         displayLayer.sampleBufferRenderer.enqueue(sampleBuffer)
     }
 

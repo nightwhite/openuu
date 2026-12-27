@@ -81,6 +81,10 @@ public final class MediaSession {
     public private(set) var metrics = MediaPipelineMetrics()
     /// Off when the controller draws the pointer itself.
     public var showsPointer = true
+    /// What the link to the controller carries, as hostd last measured it.
+    private var linkBitrate: Int?
+    /// What one picture of the current size may use on a fast link.
+    private var pictureBitrate = 4_000_000
     /// What the wheel distances of a touch controller are multiplied by on this Mac.
     public private(set) var scrollScale = 1.0
 
@@ -126,9 +130,23 @@ public final class MediaSession {
         min(8_000_000, max(4_000_000, width * height * 3 / 2))
     }
 
+    /// All pictures share the link.
+    static func share(of preferred: Int, link: Int?, among pictures: Int) -> Int {
+        link.map { min(preferred, $0 / pictures) } ?? preferred
+    }
+
+    public func setBitrate(_ link: Int) {
+        linkBitrate = link
+        for bridge in streams {
+            bridge.setBitrate(Self.share(of: pictureBitrate, link: link, among: streams.count))
+        }
+    }
+
     public func startDesktop(reconfigure: Bool, displayID: UInt32, encodeWidth: Int,
                              encodeHeight: Int, bitrateBps: Int) async throws {
         scrollScale = Self.scrollScale(width: encodeWidth, height: encodeHeight, showsPointer: showsPointer)
+        pictureBitrate = bitrateBps
+        let bitrateBps = Self.share(of: bitrateBps, link: linkBitrate, among: 1)
         if reconfigure, pair == nil, let desktop = streams.first {
             desktop.showsPointer = showsPointer
             try await desktop.reconfigure(displayID: displayID, encodeWidth: encodeWidth,
@@ -169,9 +187,11 @@ public final class MediaSession {
         delivery = output
         streams = MediaDelivery.Track.allCases.map { makeBridge($0, output: output, paired: true) }
         metrics = streams[0].metrics
+        pictureBitrate = 4_000_000
         do {
             for (bridge, window) in zip(streams, targets) {
-                try await bridge.startWindow(window, bitrateBps: 4_000_000)
+                let bitrate = Self.share(of: pictureBitrate, link: linkBitrate, among: streams.count)
+                try await bridge.startWindow(window, bitrateBps: bitrate)
             }
             let deadline = ContinuousClock.now + .seconds(3)
             while try !output.activateIfReady() {

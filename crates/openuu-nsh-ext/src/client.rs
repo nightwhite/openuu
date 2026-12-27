@@ -1313,7 +1313,7 @@ async fn run_peer_attempt(
     let stream_video = stream_id.to_string();
     let pc_for_tracks = Arc::downgrade(&pc);
     let tx = peer_tx.clone();
-    pc.on_track(Box::new(move |track, _, _| {
+    pc.on_track(Box::new(move |track, receiver, _| {
         let sid = stream_video.clone();
         let pc = pc_for_tracks.clone();
         let tx = tx.clone();
@@ -1321,6 +1321,7 @@ async fn run_peer_attempt(
         // let sound and picture block each other.
         tokio::spawn(async move {
             if track.kind() == RTPCodecType::Video {
+                crate::video_receiver::read_sender_reports(receiver);
                 run_video_pipeline(track, sid, pc, &tx).await;
                 let _ = tx.send(PeerEvent::Closed);
             } else if track.kind() == RTPCodecType::Audio {

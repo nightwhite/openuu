@@ -655,6 +655,10 @@ impl SystemBridge for SubprocessSystemBridge {
         .map(|_| ())
     }
 
+    fn set_bitrate(&self, bits_per_second: u32) -> Result<(), DaemonError> {
+        self.send_fire_and_forget(json!({"op": "set_bitrate", "bitrateBps": bits_per_second}))
+    }
+
     fn show_pointer(&self, visible: bool) -> Result<(), DaemonError> {
         self.send_fire_and_forget(json!({"op": "show_pointer", "visible": visible}))
     }
@@ -815,6 +819,29 @@ mod tests {
             "{recorded}"
         );
         assert!(bridge.pending.lock().unwrap().is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_new_bitrate_reaches_the_bridge() {
+        let fixture = FakeBridgeFixture::start(|dir| {
+            format!("#!/bin/sh\ncat >> '{}'\n", dir.join("stdin.log").display())
+        });
+        let bridge = fixture.bridge.as_ref().unwrap();
+        bridge.set_bitrate(750_000).unwrap();
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let line = loop {
+            let log = std::fs::read_to_string(fixture.dir.join("stdin.log")).unwrap_or_default();
+            if log.ends_with('\n') {
+                break log;
+            }
+            assert!(std::time::Instant::now() < deadline, "nothing was sent");
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        let sent: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(sent["op"], "set_bitrate");
+        assert_eq!(sent["bitrateBps"], 750_000);
     }
 
     #[cfg(unix)]

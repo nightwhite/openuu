@@ -207,6 +207,7 @@ public final class OpenuuVideoView: UIView, NshComponent, RTCVideoRenderer {
             sampleBufferOut: &sampleBuffer
         )
         guard sbStatus == noErr, let sampleBuffer else { return }
+        showImmediately(sampleBuffer)
 
         struct SendableSampleBuffer: @unchecked Sendable {
             let buffer: CMSampleBuffer

@@ -14,6 +14,20 @@ private func blankPicture(width: Int, height: Int) throws -> CVPixelBuffer {
     return try #require(buffer)
 }
 
+/// Faint grain: every picture differs, and how much of it is kept depends on the bitrate.
+private func grainPicture(width: Int, height: Int) throws -> CVPixelBuffer {
+    let buffer = try blankPicture(width: width, height: height)
+    CVPixelBufferLockBaseAddress(buffer, [])
+    defer { CVPixelBufferUnlockBaseAddress(buffer, []) }
+    let luma = try #require(CVPixelBufferGetBaseAddressOfPlane(buffer, 0)?.assumingMemoryBound(to: UInt8.self))
+    let count = CVPixelBufferGetBytesPerRowOfPlane(buffer, 0) * height
+    arc4random_buf(luma, count)
+    for index in 0..<count { luma[index] = 112 + luma[index] & 31 }
+    let chroma = try #require(CVPixelBufferGetBaseAddressOfPlane(buffer, 1))
+    memset(chroma, 128, CVPixelBufferGetBytesPerRowOfPlane(buffer, 1) * height / 2)
+    return buffer
+}
+
 /// A picture that the encoder skips goes out a little later.
 private func soon(_ done: () -> Bool) -> Bool {
     let deadline = Date.now + 1
@@ -106,6 +120,36 @@ private func soon(_ done: () -> Bool) -> Bool {
             #expect(soon { sent.withLock { $0 } == Array(repeating: true, count: request) }, "\(sent.withLock { $0 })")
         }
         #expect(!encoder.hasPendingKeyframeRequest)
+    }
+
+    /// The link changes while a session runs. The same encoder follows both ways, without a keyframe.
+    @Test(arguments: [false, true])
+    func theBitrateFollowsTheLink(standardRateControl: Bool) throws {
+        let sent = OSAllocatedUnfairLock(initialState: [(picture: Int, bytes: Int, keyframe: Bool)]())
+        let encoder = try VideoToolboxH264Encoder(
+            width: 1280, height: 720, fps: 30, bitrateBps: 800_000, standardRateControl: standardRateControl,
+            onFrame: { data, ptsUs in
+                let picture = Int((Double(ptsUs) * 30 / 1_000_000).rounded())
+                sent.withLock { $0.append((picture, data.count, data[4] & 0x1F == 7)) }
+            },
+            onError: { Issue.record("encoder error: \($0)") }
+        )
+        let pictures = try (0..<6).map { _ in try grainPicture(width: 1280, height: 720) }
+        /// The bytes of one second at a bitrate, without the third in which the encoder gets there.
+        func bytes(at bitrate: Int, from first: Int) throws -> Int {
+            encoder.setBitrate(bitrate)
+            for number in first..<first + 30 {
+                encoder.encode(pixelBuffer: pictures[number % 6], pts: CMTime(value: CMTimeValue(number), timescale: 30), forceKeyframe: false)
+                try encoder.flush()
+            }
+            return sent.withLock { $0.filter { (first + 10..<first + 30).contains($0.picture) }.reduce(0) { $0 + $1.bytes } }
+        }
+        let slow = try bytes(at: 800_000, from: 0)
+        let fast = try bytes(at: 8_000_000, from: 30)
+        let slowAgain = try bytes(at: 800_000, from: 60)
+        #expect(fast > 4 * slow && fast > 4 * slowAgain, "\(slow), \(fast), \(slowAgain)")
+        #expect(encoder.usesLowLatencyRateControl != standardRateControl)
+        #expect(!sent.withLock { $0.dropFirst().contains { $0.keyframe } })
     }
 
     @Test func encoderUsesLowLatencyRateControlWhenAvailable() throws {

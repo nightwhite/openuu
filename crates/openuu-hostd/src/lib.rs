@@ -1,5 +1,6 @@
 pub mod bridge_ipc;
 pub mod network;
+mod rate_control;
 pub mod runtime;
 pub mod webrtc_peer;
 
@@ -192,6 +193,10 @@ pub trait SystemBridge: Send + Sync {
     ) -> Result<(), DaemonError>;
     fn stop_media(&self) -> Result<(), DaemonError>;
     fn request_keyframe(&self) -> Result<(), DaemonError>;
+    /// What the link to the controller carries. The pictures being sent share it.
+    fn set_bitrate(&self, _bits_per_second: u32) -> Result<(), DaemonError> {
+        Ok(())
+    }
     /// Whether captured desktop pictures include the pointer.
     fn show_pointer(&self, _visible: bool) -> Result<(), DaemonError> {
         Ok(())

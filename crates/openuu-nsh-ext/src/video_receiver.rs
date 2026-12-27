@@ -19,6 +19,14 @@ pub async fn send_pli(
     pc.write_rtcp(&[Box::new(pli)]).await
 }
 
+/// webrtc-rs notes a sender report only as its receiver's RTCP is read. Without that, receiver reports
+/// tell the host no round trip, and it cannot see its uplink queueing.
+pub fn read_sender_reports(
+    receiver: std::sync::Arc<webrtc::rtp_transceiver::rtp_receiver::RTCRtpReceiver>,
+) {
+    tokio::spawn(async move { while receiver.read_rtcp().await.is_ok() {} });
+}
+
 pub enum VideoEvent {
     Frame { timestamp: u32, annex_b: Vec<u8> },
     RequestKeyframe,

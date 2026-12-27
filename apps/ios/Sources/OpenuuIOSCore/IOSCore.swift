@@ -1,3 +1,4 @@
+import CoreMedia
 import CryptoKit
 import Foundation
 
@@ -657,4 +658,10 @@ public struct HardwareRepeatLedger {
         repeatingHID = nil
         return true
     }
+}
+
+/// A decoded picture is fed when it is due, and its time has no clock to be scheduled against.
+public func showImmediately(_ sample: CMSampleBuffer) {
+    let attachments = CMSampleBufferGetSampleAttachmentsArray(sample, createIfNecessary: true)
+    (attachments as? [NSMutableDictionary])?.first?[kCMSampleAttachmentKey_DisplayImmediately as String] = true
 }

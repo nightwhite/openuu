@@ -283,6 +283,7 @@ public final class VideoToolboxH264Encoder: @unchecked Sendable {
         fps: Int32 = 60,
         bitrateBps: Int = 4_000_000,
         legacy: Bool = false,
+        standardRateControl: Bool = false,
         metrics: MediaPipelineMetrics? = nil,
         onFrame: @escaping @Sendable (Data, Int64) -> Void,
         onError: @escaping @Sendable (Error) -> Void
@@ -296,10 +297,11 @@ public final class VideoToolboxH264Encoder: @unchecked Sendable {
         // Sunshine probes a low-latency-rate-control session first and falls
         // back to standard rate control when unsupported (vt_encoder.mm:64-72).
         // `legacy` skips LLRC entirely: it exists to reproduce the pre-change
-        // configuration in the A/B benchmark harness.
+        // configuration in the A/B benchmark harness. Tests pass `standardRateControl`
+        // to run the fallback of an encoder without LLRC.
         var session: VTCompressionSession?
         var usedLowLatency = false
-        if !legacy {
+        if !legacy, !standardRateControl {
             if let llSession = VideoToolboxH264Encoder.createSession(
                 width: width, height: height, lowLatency: true
             ) {
@@ -379,10 +381,7 @@ public final class VideoToolboxH264Encoder: @unchecked Sendable {
                 // Under LLRC this is deliberately omitted — a hard window
                 // makes VT drop complex frames, which costs more latency
                 // than an overshoot (vt_encoder.mm:99-102).
-                bestEffort.append((
-                    kVTCompressionPropertyKey_DataRateLimits,
-                    [NSNumber(value: bitrateBps / 8), NSNumber(value: 1)] as CFArray
-                ))
+                bestEffort.append((kVTCompressionPropertyKey_DataRateLimits, Self.secondLimit(bitrateBps)))
             }
             for (k, v) in bestEffort {
                 _ = VTSessionSetProperty(session, key: k, value: v)
@@ -424,6 +423,21 @@ public final class VideoToolboxH264Encoder: @unchecked Sendable {
 
     public var usesLowLatencyRateControl: Bool { lowLatencyRateControl }
     var framesInFlight: Int { pendingCount.withLock { $0 } }
+
+    private static func secondLimit(_ bps: Int) -> CFArray {
+        [NSNumber(value: bps / 8), NSNumber(value: 1)] as CFArray
+    }
+
+    /// Takes effect with the next picture. The session stays, so no keyframe is due.
+    public func setBitrate(_ bps: Int) {
+        submitQueue.async { [weak self] in
+            guard let self else { return }
+            _ = VTSessionSetProperty(session, key: kVTCompressionPropertyKey_AverageBitRate, value: NSNumber(value: bps))
+            if !lowLatencyRateControl {
+                _ = VTSessionSetProperty(session, key: kVTCompressionPropertyKey_DataRateLimits, value: Self.secondLimit(bps))
+            }
+        }
+    }
 
     /// Another encoder takes over the stream. A late picture of the old size from this one would break it.
     func retire() {
@@ -692,6 +706,10 @@ public final class MediaBridge: NSObject, SCStreamOutput, SCStreamDelegate, @unc
         self.onAudioPcm = onAudioPcm
         self.onError = onError
         super.init()
+    }
+
+    public func setBitrate(_ bps: Int) {
+        state.withLock { $0.encoder }?.setBitrate(bps)
     }
 
     public func requestKeyframe() {

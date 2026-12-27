@@ -40,12 +40,14 @@ use webrtc::rtcp::payload_feedbacks::full_intra_request::FullIntraRequest;
 use webrtc::rtcp::payload_feedbacks::picture_loss_indication::PictureLossIndication;
 use webrtc::rtp::codecs::h264::H264Payloader;
 use webrtc::rtp::codecs::opus::OpusPayloader;
+use webrtc::rtp::extension::HeaderExtension;
+use webrtc::rtp::extension::playout_delay_extension::PlayoutDelayExtension;
 use webrtc::rtp::header::Header;
 use webrtc::rtp::packet::Packet;
 use webrtc::rtp::packetizer::Payloader as _;
 use webrtc::rtp_transceiver::RTCPFeedback;
 use webrtc::rtp_transceiver::rtp_codec::{
-    RTCRtpCodecCapability, RTCRtpCodecParameters, RTPCodecType,
+    RTCRtpCodecCapability, RTCRtpCodecParameters, RTCRtpHeaderExtensionCapability, RTPCodecType,
 };
 use webrtc::rtp_transceiver::rtp_sender::RTCRtpSender;
 use webrtc::stats::StatsReportType;
@@ -53,6 +55,7 @@ use webrtc::track::track_local::TrackLocalWriter as _;
 use webrtc::track::track_local::track_local_static_rtp::TrackLocalStaticRTP;
 
 use crate::bridge_ipc::MediaEvent;
+use crate::rate_control::RateControl;
 use crate::{DaemonError, HostDaemon, HostDaemonConfig};
 
 #[derive(Debug, Deserialize)]
@@ -170,12 +173,27 @@ fn next_video_rtp_timestamp(last_pts_us: &mut Option<i64>, current_ts: u32, pts_
     current_ts.wrapping_add(step)
 }
 
+/// Asks a libwebrtc controller to show each picture at once instead of smoothing over jitter.
+fn play_at_once() -> HeaderExtension {
+    HeaderExtension::PlayoutDelay(PlayoutDelayExtension::new(0, 0))
+}
+
+fn send_bitrate(bridge: &Arc<dyn crate::SystemBridge>, bps: u32) -> tokio::task::JoinHandle<()> {
+    let bridge = Arc::clone(bridge);
+    tokio::task::spawn_blocking(move || {
+        if let Err(err) = bridge.set_bitrate(bps) {
+            eprintln!("[openuu-hostd] set_bitrate failed: {err}");
+        }
+    })
+}
+
 struct VideoRtp {
     track: Arc<TrackLocalStaticRTP>,
     payloader: H264Payloader,
     seq: u16,
     timestamp: u32,
     last_pts_us: Option<i64>,
+    rate: Arc<Mutex<RateControl>>,
 }
 
 impl VideoRtp {
@@ -184,6 +202,7 @@ impl VideoRtp {
         codec: RTCRtpCodecCapability,
         id: &str,
         stream_id: &str,
+        rate: Arc<Mutex<RateControl>>,
     ) -> anyhow::Result<(Self, Arc<RTCRtpSender>)> {
         let track = Arc::new(TrackLocalStaticRTP::new(codec, id.into(), stream_id.into()));
         let sender = pc.add_track(Arc::clone(&track) as _).await?;
@@ -193,6 +212,7 @@ impl VideoRtp {
             seq: rand::random(),
             timestamp: 0,
             last_pts_us: None,
+            rate,
         };
         Ok((video, sender))
     }
@@ -200,9 +220,17 @@ impl VideoRtp {
     async fn write_frame(&mut self, pts_us: i64, annex_b: Vec<u8>, telemetry: &MediaTelemetry) {
         self.timestamp = next_video_rtp_timestamp(&mut self.last_pts_us, self.timestamp, pts_us);
         let byte_len = annex_b.len() as u64;
+        // The Mac bridge starts every keyframe with its parameter sets.
+        let keyframe = annex_b.get(4).is_some_and(|nal| nal & 0x1f == 7);
         let Ok(chunks) = self.payloader.payload(1180, &annex_b.into()) else {
             return;
         };
+        // Unlocked again before the first packet is awaited.
+        self.rate
+            .lock()
+            .unwrap()
+            .sent(Instant::now(), byte_len as usize, keyframe);
+        let extensions = [play_at_once()];
         let count = chunks.len();
         for (idx, payload) in chunks.into_iter().enumerate() {
             self.seq = self.seq.wrapping_add(1);
@@ -217,7 +245,10 @@ impl VideoRtp {
                 },
                 payload,
             };
-            let _ = self.track.write_rtp(&pkt).await;
+            let _ = self
+                .track
+                .write_rtp_with_extensions(&pkt, &extensions)
+                .await;
         }
         telemetry.video_frames.fetch_add(1, Ordering::Relaxed);
         telemetry.video_bytes.fetch_add(byte_len, Ordering::Relaxed);
@@ -230,6 +261,7 @@ fn spawn_video_rtcp_loop(
     peer_alive: Arc<AtomicBool>,
     mut shutdown_rx: watch::Receiver<bool>,
     min_interval: Duration,
+    rate: Arc<Mutex<RateControl>>,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let video_ssrc = video_sender
@@ -275,12 +307,19 @@ fn spawn_video_rtcp_loop(
             if *shutdown_rx.borrow() || !peer_alive.load(Ordering::Relaxed) {
                 break;
             }
+            let changed = rate.lock().unwrap().receive(&packets, video_ssrc);
+            if let Some(bps) = changed {
+                send_bitrate(&bridge, bps);
+            }
             let (requested, fir_seq) = rtcp_requests_keyframe(&packets, video_ssrc, &last_fir_seq);
             if !requested {
                 continue;
             }
             let now = Instant::now();
-            if last_request.is_some_and(|prev| now.duration_since(prev) < min_interval) {
+            if last_request.is_some_and(|prev| now.duration_since(prev) < min_interval)
+                // The controller asks again while one arrives. A second would only queue behind it.
+                || rate.lock().unwrap().keyframe_on_the_way(now)
+            {
                 continue;
             }
             // Throttle attempts, not only successes: a broken bridge must not
@@ -2317,6 +2356,14 @@ async fn accept_webrtc_offer(
         RTPCodecType::Audio,
     )?;
 
+    engine.register_header_extension(
+        RTCRtpHeaderExtensionCapability {
+            uri: play_at_once().uri().into_owned(),
+        },
+        RTPCodecType::Video,
+        None,
+    )?;
+
     let registry = register_default_interceptors(Registry::new(), &mut engine)?;
     let api = APIBuilder::new()
         .with_media_engine(engine)
@@ -2351,8 +2398,16 @@ async fn accept_webrtc_offer(
         })
         .nth(1)
         .is_some();
-    let (mut video, video_sender) =
-        VideoRtp::add(&pc, h264_codec.clone(), "video", "openuu").await?;
+    // All pictures of a session share what the link carries.
+    let rate = Arc::new(Mutex::new(RateControl::new(Instant::now())));
+    let (mut video, video_sender) = VideoRtp::add(
+        &pc,
+        h264_codec.clone(),
+        "video",
+        "openuu",
+        Arc::clone(&rate),
+    )
+    .await?;
 
     let audio_track = Arc::new(TrackLocalStaticRTP::new(
         opus_codec,
@@ -2362,7 +2417,8 @@ async fn accept_webrtc_offer(
     let _audio_sender = pc.add_track(Arc::clone(&audio_track) as _).await?;
 
     let (mut secondary, secondary_sender) = if pair_offered {
-        Some(VideoRtp::add(&pc, h264_codec, "video-secondary", "openuu-secondary").await?)
+        let (id, stream) = ("video-secondary", "openuu-secondary");
+        Some(VideoRtp::add(&pc, h264_codec, id, stream, Arc::clone(&rate)).await?)
     } else {
         None
     }
@@ -2706,6 +2762,9 @@ async fn accept_webrtc_offer(
 
     let mut gathered = pc.gathering_complete_promise().await;
     pc.set_local_description(answer).await?;
+    // The capture may still hold what the last session ended with.
+    let start = rate.lock().unwrap().bitrate();
+    let _ = send_bitrate(&bridge, start).await;
     for sender in std::iter::once(video_sender).chain(secondary_sender) {
         spawn_video_rtcp_loop(
             sender,
@@ -2713,6 +2772,7 @@ async fn accept_webrtc_offer(
             Arc::clone(&peer_alive),
             shutdown_rx.clone(),
             KEYFRAME_REQUEST_MIN_INTERVAL,
+            Arc::clone(&rate),
         );
     }
     let _ = timeout(ANSWER_GATHER_WAIT, gathered.recv()).await;
@@ -2761,6 +2821,7 @@ mod tests {
     use openuu_core::virtual_display::DisplayModePlan;
     use webrtc::rtcp::payload_feedbacks::full_intra_request::FirEntry;
     use webrtc::rtcp::receiver_report::ReceiverReport;
+    use webrtc::rtcp::reception_report::ReceptionReport;
     use webrtc::rtcp::transport_feedbacks::transport_layer_nack::TransportLayerNack;
     use webrtc::rtp_transceiver::RTCRtpTransceiverInit;
     use webrtc::rtp_transceiver::rtp_transceiver_direction::RTCRtpTransceiverDirection;
@@ -2784,6 +2845,7 @@ mod tests {
         stopped_answers: AtomicUsize,
         commits: Mutex<Vec<(u32, String)>>,
         injected: Mutex<Vec<InjectedAction>>,
+        bitrates: Mutex<Vec<u32>>,
         media_tx: Option<broadcast::Sender<MediaEvent>>,
         pts_us: Arc<AtomicI64>,
     }
@@ -2799,6 +2861,7 @@ mod tests {
                 stopped_answers: AtomicUsize::new(0),
                 commits: Mutex::new(Vec::new()),
                 injected: Mutex::default(),
+                bitrates: Mutex::new(Vec::new()),
                 media_tx,
                 pts_us,
             }
@@ -2944,6 +3007,10 @@ mod tests {
             Ok(())
         }
         fn release_stuck_inputs_on_recovery(&self) -> Result<(), DaemonError> {
+            Ok(())
+        }
+        fn set_bitrate(&self, bits_per_second: u32) -> Result<(), DaemonError> {
+            self.bitrates.lock().unwrap().push(bits_per_second);
             Ok(())
         }
     }
@@ -3279,6 +3346,13 @@ mod tests {
             },
             RTPCodecType::Audio,
         )?;
+        engine.register_header_extension(
+            RTCRtpHeaderExtensionCapability {
+                uri: play_at_once().uri().into_owned(),
+            },
+            RTPCodecType::Video,
+            None,
+        )?;
         let registry = register_default_interceptors(Registry::new(), &mut engine)?;
         let api = APIBuilder::new()
             .with_media_engine(engine)
@@ -3539,6 +3613,148 @@ mod tests {
         peer_alive.store(false, Ordering::SeqCst);
         host_pc.close().await?;
         client_pc.close().await?;
+        Ok(())
+    }
+
+    /// Sends pictures until the controller has its video track.
+    async fn first_video_track(
+        peers: &mut MediaPeers,
+    ) -> anyhow::Result<Arc<webrtc::track::track_remote::TrackRemote>> {
+        let track = timeout(Duration::from_secs(15), async {
+            loop {
+                let _ = peers.media_tx.send(MediaEvent::VideoH264 {
+                    pts_us: peers.bridge.pts_us.fetch_add(16_666, Ordering::Relaxed),
+                    annex_b: vec![0, 0, 0, 1, 0x61, 1, 2, 3],
+                });
+                tokio::select! {
+                    Some(track) = peers.track_rx.recv() => break track,
+                    _ = tokio::time::sleep(Duration::from_millis(50)) => {}
+                }
+            }
+        })
+        .await?;
+        Ok(track)
+    }
+
+    #[tokio::test]
+    async fn pictures_ask_to_be_played_at_once() -> anyhow::Result<()> {
+        let mut peers = connect_media_peers(false).await?;
+        let video = first_video_track(&mut peers).await?;
+        let (packet, _) = timeout(Duration::from_secs(5), video.read_rtp()).await??;
+        let delays = &packet.header.extensions;
+        assert!(
+            delays.iter().any(|e| e.payload.as_ref() == [0, 0, 0]),
+            "no playout delay of zero in {delays:?}"
+        );
+        peers.peer_alive.store(false, Ordering::SeqCst);
+        peers.host_pc.close().await?;
+        peers.client_pc.close().await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_session_starts_at_its_own_bitrate() -> anyhow::Result<()> {
+        let peers = connect_media_peers(false).await?;
+        // Whatever the capture was last told.
+        assert_eq!(*peers.bridge.bitrates.lock().unwrap(), [2_000_000]);
+        peers.peer_alive.store(false, Ordering::SeqCst);
+        peers.host_pc.close().await?;
+        peers.client_pc.close().await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn the_bitrate_follows_the_controllers_reports() -> anyhow::Result<()> {
+        let mut peers = connect_media_peers(false).await?;
+        let video = first_video_track(&mut peers).await?;
+        let media_ssrc = video.ssrc();
+        let drain = tokio::spawn(async move { while video.read_rtp().await.is_ok() {} });
+
+        // A screen in motion: without that, reports say nothing about the link.
+        for _ in 0..30 {
+            let pts_us = peers.bridge.pts_us.fetch_add(16_666, Ordering::Relaxed);
+            let mut annex_b = vec![0, 0, 0, 1, 0x61];
+            annex_b.resize(10_000, 0xaa);
+            peers
+                .media_tx
+                .send(MediaEvent::VideoH264 { pts_us, annex_b })?;
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+        peers
+            .client_pc
+            .write_rtcp(&[Box::new(ReceiverReport {
+                ssrc: 42,
+                reports: vec![ReceptionReport {
+                    ssrc: media_ssrc,
+                    fraction_lost: 128,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            })])
+            .await?;
+        // Half of the packets lost takes a quarter off, from the start or from one step above it.
+        timeout(Duration::from_secs(5), async {
+            let lower = |bps: &u32| *bps < 1_700_000;
+            while !peers.bridge.bitrates.lock().unwrap().iter().any(lower) {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await?;
+
+        drain.abort();
+        peers.peer_alive.store(false, Ordering::SeqCst);
+        peers.host_pc.close().await?;
+        peers.client_pc.close().await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_keyframe_on_its_way_is_not_asked_for_again() -> anyhow::Result<()> {
+        let mut peers = connect_media_peers(false).await?;
+        let video = first_video_track(&mut peers).await?;
+        let media_ssrc = video.ssrc();
+        let pli = || -> Box<dyn webrtc::rtcp::packet::Packet + Send + Sync> {
+            Box::new(PictureLossIndication {
+                sender_ssrc: 42,
+                media_ssrc,
+            })
+        };
+        // 150 kB take 0.6 s at the starting bitrate.
+        let mut annex_b = vec![
+            0, 0, 0, 1, 0x67, 0x42, 0, 0x1f, 0, 0, 0, 1, 0x68, 0xce, 0x3c, 0x80,
+        ];
+        annex_b.extend([0, 0, 0, 1, 0x65]);
+        annex_b.resize(150_000, 0xaa);
+        let pts_us = peers.bridge.pts_us.fetch_add(16_666, Ordering::Relaxed);
+        peers
+            .media_tx
+            .send(MediaEvent::VideoH264 { pts_us, annex_b })?;
+        timeout(Duration::from_secs(5), async {
+            while video.read_rtp().await?.0.payload.len() < 1_000 {}
+            Ok::<(), webrtc::Error>(())
+        })
+        .await??;
+        let arriving = Instant::now();
+        let drain = tokio::spawn(async move { while video.read_rtp().await.is_ok() {} });
+
+        peers.client_pc.write_rtcp(&[pli()]).await?;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(peers.bridge.keyframe_requests.load(Ordering::SeqCst), 0);
+
+        // Once it can have arrived, a request means it did not.
+        tokio::time::sleep_until((arriving + Duration::from_secs(1)).into()).await;
+        peers.client_pc.write_rtcp(&[pli()]).await?;
+        timeout(Duration::from_secs(5), async {
+            while peers.bridge.keyframe_requests.load(Ordering::SeqCst) == 0 {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await?;
+
+        drain.abort();
+        peers.peer_alive.store(false, Ordering::SeqCst);
+        peers.host_pc.close().await?;
+        peers.client_pc.close().await?;
         Ok(())
     }
 
@@ -3806,6 +4022,7 @@ mod tests {
             Arc::clone(&alive),
             shutdown_rx,
             Duration::from_millis(100),
+            Arc::new(Mutex::new(RateControl::new(Instant::now()))),
         );
 
         let media_ssrc = timeout(Duration::from_secs(10), async {

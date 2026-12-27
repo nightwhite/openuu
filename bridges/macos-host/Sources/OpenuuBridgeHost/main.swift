@@ -385,6 +385,8 @@ let decoder = JSONDecoder()
         }
     case "show_pointer":
         media.showsPointer = req.visible ?? true
+    case "set_bitrate":
+        if let bitrate = req.bitrateBps { media.setBitrate(bitrate) }
     case "start_media", "reconfigure_media":
         let width = req.encodeWidth ?? 960, height = req.encodeHeight ?? 540
         do {
