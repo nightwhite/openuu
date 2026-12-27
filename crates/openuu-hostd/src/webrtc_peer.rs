@@ -1209,31 +1209,35 @@ pub async fn run_signaling_loop(
                 }
             }
             _ = tick.tick() => {
+                // Taken before the status query: a grace that runs out while the query is out is
+                // ended by the next tick, after a fresh look at what the person did meanwhile.
+                let ticked = now_millis();
                 let lock_state = crate::poll_lock_state(&daemon).await;
                 // A grace period starts with its peer already ended, so a live one was begun since.
                 // Its handshake takes the session back: hold the session for it, though not for ever.
                 let reconnecting = active_peer_alive
                     .as_ref()
                     .is_some_and(|alive| alive.load(Ordering::SeqCst));
-                let (grace_expired, publication) = {
+                let (capture_ran, grace_expired, publication) = {
                     let mut d = daemon.lock().unwrap();
+                    // Read before the grace can end the session, which stops the capture itself.
+                    let capture_ran = d.capturing_desktop;
                     let held = if reconnecting { RECONNECT_GRACE_MS } else { 0 };
-                    let ge = d.tick_grace(now_millis().saturating_sub(held)).unwrap_or(false);
+                    let ge = d.tick_grace(ticked.saturating_sub(held)).unwrap_or(false);
                     let publication = service.as_ref().and_then(|_| {
                         d.current_pairing.as_ref()
                             .filter(|t| d.service_online && t.expires_at_unix > now_unix_secs()
                                 && t.host_id == effective_host_id && t.signal_url == effective_signal_url)
                             .map(|t| (t.code_6digit.clone(), t.expires_at_unix))
                     });
-                    (ge, publication)
+                    (capture_ran, ge, publication)
                 };
                 // Respect a system stop even when the data channel is healthy.
                 // Require a fresh connection instead of silently restarting capture.
                 if matches!(lock_state, Err(DaemonError::CaptureStopped)) {
-                    // Nobody stopped a replaced bridge, or a capture that never started: with no
+                    // Nobody stopped a replaced bridge, or a capture that failed to start: with no
                     // reason, the controller comes back.
-                    let ran = daemon.lock().unwrap().capturing_desktop;
-                    if ran && !bridge.capture_lost() {
+                    if capture_ran && !bridge.capture_lost() {
                         daemon.lock().unwrap().remember_sharing_stopped();
                         if let Some(alive) = active_peer_alive.take() {
                             alive.store(false, Ordering::SeqCst);
