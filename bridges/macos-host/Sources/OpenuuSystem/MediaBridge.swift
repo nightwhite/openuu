@@ -423,6 +423,7 @@ public final class VideoToolboxH264Encoder: @unchecked Sendable {
     }
 
     public var usesLowLatencyRateControl: Bool { lowLatencyRateControl }
+    var framesInFlight: Int { pendingCount.withLock { $0 } }
 
     /// Another encoder takes over the stream. A late picture of the old size from this one would break it.
     func retire() {
@@ -553,7 +554,7 @@ public final class VideoToolboxH264Encoder: @unchecked Sendable {
                     encodeLatencyUs: doneUs &- submitTimeUs,
                     keyframe: sync
                 )
-                onFrame(annexB, micros)
+                if !line.withLock({ $0.retired }) { onFrame(annexB, micros) }
             } catch {
                 metrics.recordAnnexBError()
                 onError(error)
