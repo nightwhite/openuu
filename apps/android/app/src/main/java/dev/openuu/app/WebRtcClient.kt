@@ -464,9 +464,9 @@ class WebRtcClient(
             override fun onSignalingChange(state: PeerConnection.SignalingState) {}
             override fun onIceConnectionChange(state: PeerConnection.IceConnectionState) {
                 mainHandler.post {
-                    // A failure of the direct attempt may still be on its way after the relay has taken over.
+                    // A state of the direct attempt may still be on its way after the relay has taken over.
                     if (gen != sessionGen || peerConnection !== attempt) return@post
-                    if (state == PeerConnection.IceConnectionState.FAILED) escalateToRelayIfNeeded(gen)
+                    onIceState(gen, state)
                 }
             }
             override fun onIceConnectionReceivingChange(receiving: Boolean) {}
@@ -553,13 +553,26 @@ class WebRtcClient(
         }, offerConstraints)
     }
 
-    /** The direct attempt has 9 s before the relay is tried, the relay 15 s before the session is given up. */
+    /** The direct attempt has 9 s to find a path before the relay is tried, the relay 15 s before giving up. */
     internal fun armProbeTimeout(gen: Long, policy: AndroidIcePolicy) {
         // What is left of the direct attempt's time must not cut the relay short.
         probeTimeoutRunnable?.let { mainHandler.removeCallbacks(it) }
         val timeout = Runnable { escalateToRelayIfNeeded(gen) }
         probeTimeoutRunnable = timeout
         mainHandler.postDelayed(timeout, if (policy == AndroidIcePolicy.ALL) 9_000L else 15_000L)
+    }
+
+    internal fun onIceState(gen: Long, state: PeerConnection.IceConnectionState) {
+        when (state) {
+            // The path works. The control channel may open later than the deadline.
+            PeerConnection.IceConnectionState.CONNECTED,
+            PeerConnection.IceConnectionState.COMPLETED -> {
+                probeTimeoutRunnable?.let { mainHandler.removeCallbacks(it) }
+                probeTimeoutRunnable = null
+            }
+            PeerConnection.IceConnectionState.FAILED -> escalateToRelayIfNeeded(gen)
+            else -> {}
+        }
     }
 
     internal fun escalateToRelayIfNeeded(gen: Long) {

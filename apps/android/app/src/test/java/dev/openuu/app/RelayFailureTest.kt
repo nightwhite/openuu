@@ -7,6 +7,7 @@ import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.RuntimeEnvironment
 import org.robolectric.Shadows.shadowOf
+import org.webrtc.PeerConnection
 import java.time.Duration
 
 @RunWith(RobolectricTestRunner::class)
@@ -59,6 +60,28 @@ class RelayFailureTest {
         client.reportConnected(0)
         advance(20)
         assertEquals(listOf("connected" to null), said())
+    }
+
+    @Test
+    fun aDirectPathThatWorksIsNotSwitchedToTheRelay() {
+        // Without a relay, leaving the direct path shows as the end of the session.
+        val client = client(turnUrls = emptyList())
+        client.armProbeTimeout(0, AndroidIcePolicy.ALL)
+        client.onIceState(0, PeerConnection.IceConnectionState.CONNECTED)
+        advance(20)
+        assertEquals(emptyList<Any>(), said())
+    }
+
+    @Test
+    fun aRelayPathThatWorksMayOpenItsControlChannelLate() {
+        val client = clientOnRelay()
+        client.armProbeTimeout(0, AndroidIcePolicy.RELAY)
+        client.onIceState(0, PeerConnection.IceConnectionState.COMPLETED)
+        advance(20)
+        assertEquals(emptyList<Any>(), said())
+        // The deadline is gone, a path that then fails still ends the session.
+        client.onIceState(0, PeerConnection.IceConnectionState.FAILED)
+        assertEquals(listOf("failed" to relayFailed), said())
     }
 
     @Test
