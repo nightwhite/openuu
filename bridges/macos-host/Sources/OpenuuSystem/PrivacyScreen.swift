@@ -41,6 +41,27 @@ struct PrivacyCoverSpec: Equatable {
     }
 }
 
+/// What someone at the Mac reads on a black screen.
+enum PrivacyCoverNote {
+    static let text = "这台 Mac 正在被远程控制，屏幕已隐藏。\n想看屏幕：按 ⌃⌘Q 锁屏，再在这里解锁。"
+
+    @MainActor static func view(size: CGSize) -> NSView {
+        let label = NSTextField(wrappingLabelWithString: text)
+        label.isSelectable = false
+        label.alignment = .center
+        label.font = .systemFont(ofSize: 20)
+        label.textColor = NSColor(white: 1, alpha: 0.55)
+        label.translatesAutoresizingMaskIntoConstraints = false
+        let view = NSView(frame: CGRect(origin: .zero, size: size))
+        view.addSubview(label)
+        NSLayoutConstraint.activate([
+            label.centerXAnchor.constraint(equalTo: view.centerXAnchor),
+            label.centerYAnchor.constraint(equalTo: view.centerYAnchor),
+        ])
+        return view
+    }
+}
+
 @MainActor
 protocol PrivacyCoverWindow: AnyObject {
     var windowID: CGWindowID { get }
@@ -51,12 +72,13 @@ protocol PrivacyCoverWindow: AnyObject {
 
 @MainActor
 final class ShieldingWindow: PrivacyCoverWindow {
-    private let window: NSWindow
+    let window: NSWindow
 
     init(frame: CGRect) {
         let spec = PrivacyCoverSpec.standard
         let window = NSWindow(contentRect: frame, styleMask: spec.styleMask, backing: .buffered, defer: false)
         spec.apply(to: window)
+        window.contentView = PrivacyCoverNote.view(size: frame.size)
         window.setFrame(frame, display: true)
         self.window = window
     }

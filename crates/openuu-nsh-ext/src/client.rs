@@ -697,13 +697,13 @@ impl<'a> ControllerSession<'a> {
         self.press_dropped &= self.stalled || self.reconnecting;
     }
 
-    /// Whether the picture has been missing for too long. Time spent locked or cut off is not
-    /// counted.
+    /// Whether the picture has been missing for too long. Time cut off, or locked without a lock
+    /// screen to show, is not counted.
     fn picture_overdue(&mut self, now: Instant) -> bool {
         let Some(since) = self.waiting_video_since.as_mut() else {
             return false;
         };
-        if self.locked || self.reconnecting {
+        if (self.locked && !self.controllable) || self.reconnecting {
             *since = now;
         }
         now.saturating_duration_since(*since) >= PICTURE_TIMEOUT
@@ -2232,6 +2232,27 @@ mod tests {
         assert_eq!(snapshot()["phase"], "connected");
         assert!(snapshot().get("lockScreen").is_none());
         sender.send(pointer()).unwrap();
+    }
+
+    #[test]
+    fn controller_gives_up_on_a_lock_screen_that_never_shows() {
+        let stop = Notify::new();
+        let (events, _events_rx) = mpsc::unbounded_channel();
+        let mut session = ControllerSession::new(&stop, events, Arc::default(), Arc::default());
+        let now = Instant::now();
+        session.opened = true;
+        session.video_ready(false, now);
+        session.control(ControlMessage::SessionLocked {
+            locked: true,
+            controllable: true,
+        });
+        assert!(session.picture_overdue(now + PICTURE_TIMEOUT));
+        // One that takes no input shows nothing until it is unlocked: the wait does not run.
+        session.control(ControlMessage::SessionLocked {
+            locked: true,
+            controllable: false,
+        });
+        assert!(!session.picture_overdue(now + PICTURE_TIMEOUT));
     }
 
     #[test]

@@ -2,7 +2,7 @@ import { type JSX, Text, View } from "nsh";
 import { Menu, MenuItem, MenuSeparator } from "nsh/base";
 import { Check, ClipboardCopy, Ellipsis, Gauge, type IconNode } from "lucide";
 import { type PointerMode, prefs, savePrefs, type VideoMode } from "../../state/prefs";
-import { activeHostPlatform, audioEnabled, chooseVideoMode, formFactor, hardwareKeyboard, pairOpen, pointerMode, privacyScreen, sendDeviceClipboard, setImeOpen, togglePrivacyScreen, toggleRemoteAudio, videoMode } from "../../state/sessionStore";
+import { activeHostPlatform, audioEnabled, chooseVideoMode, formFactor, hardwareKeyboard, pairOpen, pointerMode, privacyScreen, sendDeviceClipboard, setImeOpen, togglePrivacyScreen, toggleRemoteAudio, videoMode, windowsLocked } from "../../state/sessionStore";
 import { Icon } from "../Icon";
 
 const row = "flex-row items-center gap-3 rounded-(--radius-control) px-3 py-2.5 min-h-11 hover:bg-hover focus:bg-hover active:bg-track disabled:opacity-40";
@@ -101,7 +101,7 @@ export function MoreMenu(props: { disabled: boolean; trigger: (icon: IconNode, l
         <VideoModes disabled={props.disabled} />
         <MenuSeparator class={line} />
       </If>
-      <Action icon={ClipboardCopy} title="把剪贴板发给对方" disabled={props.disabled} onSelect={() => void sendDeviceClipboard()} />
+      <Action icon={ClipboardCopy} title="把剪贴板发给对方" disabled={props.disabled || windowsLocked()} onSelect={() => void sendDeviceClipboard()} />
     </Menu>
   );
 }

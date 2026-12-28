@@ -305,7 +305,19 @@ pub struct HostDaemon {
     lock_view: bool,
     /// Whether the Mac was locked when the last handshake was taken.
     handshake_locked: bool,
+    /// The Mac was locked since its desktop was last captured: a capture that has ended since then
+    /// was not stopped by a person.
+    locked_since_capture: bool,
     privacy_screen: bool,
+    /// The covers are to come down, and the bridge has not said that they are.
+    privacy_lift_pending: bool,
+    /// The controller has yet to hear that this side lit the screens again.
+    privacy_off_unsaid: bool,
+    /// Whether this Mac was locked when last looked at, also while no controller was there.
+    mac_locked: bool,
+    /// The controller typed or clicked since this Mac was last seen unlocked, so unlocking it may
+    /// be its doing.
+    typed_since_unlocked: bool,
     active_window: Option<(i32, u32)>,
     window_pair: Option<WindowPair>,
     last_viewport: Option<(DevicePlatform, ViewportSpec)>,
@@ -342,7 +354,12 @@ impl HostDaemon {
             capturing_desktop: false,
             lock_view: false,
             handshake_locked: false,
+            locked_since_capture: false,
             privacy_screen: false,
+            privacy_lift_pending: false,
+            privacy_off_unsaid: false,
+            mac_locked: false,
+            typed_since_unlocked: false,
             active_window: None,
             window_pair: None,
             last_viewport: None,
@@ -497,24 +514,65 @@ impl HostDaemon {
     /// The peer whose handshake was just taken is up. Returns what it has to be told at once.
     pub fn on_peer_ready(&mut self, now_ms: u64) -> Vec<ControlMessage> {
         self.session.on_ice_state(false, now_ms, false, false, true);
-        // A takeover keeps the state of the session before it, which may be out of date.
-        self.session.on_host_lock_changed(self.handshake_locked);
+        // The state can be that of a session taken over, or be behind the lock as just read.
+        let changed = self.session.on_host_lock_changed(self.handshake_locked);
+        let changed = self.lock_changed(changed);
         let mut messages = Vec::new();
-        // A window pair was told when the Mac locked, and stays as it was.
+        // A new peer knows nothing of a lock that was there before it. A window pair was told when
+        // the Mac locked, and stays as it was.
         if self.handshake_locked && self.window_pair.is_none() {
             messages.push(ControlMessage::SessionLocked {
                 locked: true,
                 controllable: self.lock_view,
             });
+        } else {
+            messages.extend(changed);
         }
         if self.privacy_screen {
             // A bridge started since it was set knows nothing of it.
-            self.privacy_screen = self.bridge.set_privacy_screen(true).unwrap_or(false);
+            self.cover_screens();
+            self.privacy_off_unsaid = false;
             messages.push(ControlMessage::PrivacyScreen {
                 enabled: self.privacy_screen,
             });
+        } else if !self.privacy_lift_pending && std::mem::take(&mut self.privacy_off_unsaid) {
+            messages.push(ControlMessage::PrivacyScreen { enabled: false });
         }
         messages
+    }
+
+    /// Takes in whether this Mac is locked, as just read. Unlocking it with nothing from the
+    /// controller since it was last seen unlocked is done at the Mac itself, by someone who knows
+    /// its password: they get to see its screens.
+    fn note_lock(&mut self, locked: bool) {
+        let unlocked = std::mem::replace(&mut self.mac_locked, locked) && !locked;
+        if unlocked && self.privacy_screen && !self.typed_since_unlocked {
+            self.lift_privacy_screen();
+            self.privacy_off_unsaid = true;
+        }
+        if !locked {
+            self.typed_since_unlocked = false;
+        }
+    }
+
+    /// What follows from the session learning that this Mac locked or was unlocked, and what the
+    /// controller is to hear of it.
+    fn lock_changed(&mut self, changed: Option<ControlMessage>) -> Option<ControlMessage> {
+        let Some(ControlMessage::SessionLocked { locked, .. }) = changed else {
+            return changed;
+        };
+        if locked {
+            if let Some(pair) = self.window_pair.as_mut() {
+                pair.focused = None;
+            }
+            for act in self.input.release_all() {
+                let _ = self.inject_current_action(&act);
+            }
+        }
+        Some(ControlMessage::SessionLocked {
+            locked,
+            controllable: locked && self.lock_view,
+        })
     }
 
     /// The controller of this session asks for the screens here to be blacked out, or lit again.
@@ -527,31 +585,76 @@ impl HostDaemon {
         if self.active_controller_id.as_deref() != Some(controller) {
             return None;
         }
-        match self.bridge.set_privacy_screen(enabled) {
-            Ok(enabled) => self.privacy_screen = enabled,
-            Err(e) => eprintln!("openuu-hostd could not set the privacy screen: {e}"),
+        if enabled {
+            self.cover_screens();
+        } else {
+            match self.bridge.set_privacy_screen(false) {
+                Ok(false) => {
+                    self.privacy_screen = false;
+                    self.privacy_lift_pending = false;
+                }
+                // It still shows as on there, to be asked again.
+                result => eprintln!("openuu-hostd could not lift the privacy screen: {result:?}"),
+            }
         }
+        // Screens that are still on their way to be lit are black, and their lighting is news.
+        let still_black = !enabled && self.privacy_lift_pending;
+        self.privacy_off_unsaid = still_black;
         Some(ControlMessage::PrivacyScreen {
-            enabled: self.privacy_screen,
+            enabled: self.privacy_screen || still_black,
         })
     }
 
-    /// The bridge can lose the covers, when a change of displays defeats it. They are put back,
-    /// and if that fails the controller is told: it must not go on believing the screens are black.
-    pub fn restore_privacy_screen(&mut self) -> Option<ControlMessage> {
-        if !self.privacy_screen || !self.bridge.privacy_screen_dropped() {
-            return None;
+    fn cover_screens(&mut self) {
+        match self.bridge.set_privacy_screen(true) {
+            Ok(true) => {
+                self.privacy_screen = true;
+                self.privacy_lift_pending = false;
+            }
+            // The covers may be up all the same, as after an answer that came too late.
+            result => {
+                eprintln!("openuu-hostd could not set the privacy screen: {result:?}");
+                self.privacy_screen = false;
+                self.privacy_lift_pending = true;
+                self.lift_privacy_screen();
+            }
         }
-        self.privacy_screen = self.bridge.set_privacy_screen(true).unwrap_or(false);
-        (!self.privacy_screen).then_some(ControlMessage::PrivacyScreen { enabled: false })
     }
 
+    /// Lights the screens again, and keeps at it until the bridge says they are.
     fn lift_privacy_screen(&mut self) {
-        if std::mem::take(&mut self.privacy_screen)
-            && let Err(e) = self.bridge.set_privacy_screen(false)
-        {
-            eprintln!("openuu-hostd could not lift the privacy screen: {e}");
+        if std::mem::take(&mut self.privacy_screen) || self.privacy_lift_pending {
+            let result = self.bridge.set_privacy_screen(false);
+            self.privacy_lift_pending = !matches!(result, Ok(false));
+            if self.privacy_lift_pending {
+                eprintln!("openuu-hostd could not lift the privacy screen: {result:?}");
+            }
         }
+    }
+
+    /// Keeps the screens as the session has them: covers the bridge lost are put back, ones that
+    /// would not come down are tried again, and the controller is told what it has not heard.
+    pub fn restore_privacy_screen(&mut self) -> Option<ControlMessage> {
+        if self.privacy_lift_pending {
+            self.lift_privacy_screen();
+        } else if self.privacy_screen && self.bridge.privacy_screen_dropped() {
+            self.cover_screens();
+            self.privacy_off_unsaid |= !self.privacy_screen;
+        }
+        // A bridge that has no covers up, as one started since, has none it failed to take down.
+        if self.privacy_lift_pending
+            && self.bridge.check_session_status().is_ok()
+            && self.bridge.privacy_screen_dropped()
+        {
+            self.privacy_lift_pending = false;
+        }
+        // Nobody is told the screens are lit before they are, nor while no peer is there to hear it.
+        let heard = matches!(
+            self.session.state(),
+            SessionState::Active { .. } | SessionState::Locked { .. }
+        );
+        (heard && !self.privacy_lift_pending && std::mem::take(&mut self.privacy_off_unsaid))
+            .then_some(ControlMessage::PrivacyScreen { enabled: false })
     }
 
     pub fn handle_handshake(
@@ -571,8 +674,9 @@ impl HostDaemon {
         permissions.admit(self.bridge.shows_lock_screen())?;
         let locked = permissions.screen_locked;
         self.handshake_locked = locked;
-        // A capture of the lock screen that ended was not stopped by anyone.
-        if !locked && !self.lock_view {
+        self.note_lock(locked);
+        // A capture that ended at the lock was not stopped by anyone.
+        if !locked && !self.capture_may_have_ended_at_lock() {
             self.check_desktop_capture(self.last_viewport.is_some(), desktop)?;
         }
 
@@ -611,7 +715,7 @@ impl HostDaemon {
         let same_peer = already_active && self.last_viewport.is_some();
         if same_peer
             && !locked
-            && !self.lock_view
+            && !self.capture_may_have_ended_at_lock()
             && viewport.virtual_display
             && self.active_virtual_display.is_some()
             && self.active_rect.is_some()
@@ -710,7 +814,12 @@ impl HostDaemon {
             self.show_physical_display(keep_capture)?;
         }
         self.lock_view = false;
+        self.locked_since_capture = false;
         Ok(())
+    }
+
+    fn capture_may_have_ended_at_lock(&self) -> bool {
+        self.lock_view || self.locked_since_capture
     }
 
     /// Only the physical display shows the lock screen, so the picture moves there. What was placed
@@ -739,6 +848,8 @@ impl HostDaemon {
             && previous != device_id
         {
             self.lift_privacy_screen();
+            self.privacy_off_unsaid = false;
+            self.typed_since_unlocked = false;
             // A session already ended for another reason keeps it.
             self.ended.entry(previous).or_insert(EndReason::TakenOver);
         }
@@ -1221,6 +1332,7 @@ impl HostDaemon {
                 if !self.accepts_input() {
                     return Ok(());
                 }
+                self.typed_since_unlocked = true;
                 let target = self
                     .active_rect
                     .ok_or_else(|| DaemonError::Bridge("no active display bounds".into()))?;
@@ -1284,11 +1396,13 @@ impl HostDaemon {
     ) -> Result<Option<ControlMessage>, DaemonError> {
         self.apply_pairing_status(&status);
         let (perms, desktop) = status?;
+        self.note_lock(perms.screen_locked);
         // Between a new peer's offer and its handshake too: a stop made then counts.
         let expected = self.capturing_desktop || self.last_viewport.is_some();
         let had_lock_view = self.lock_view;
         // A window pair stays as it is: the lock covers its two windows like everything else.
         if perms.screen_locked && self.window_pair.is_none() && self.bridge.shows_lock_screen() {
+            self.locked_since_capture = true;
             let held = matches!(
                 self.session.state(),
                 SessionState::Active { .. } | SessionState::Locked { .. }
@@ -1297,7 +1411,9 @@ impl HostDaemon {
             if expected && held && (!self.lock_view || desktop == Some(false)) {
                 self.show_lock_screen();
             }
-        } else if self.lock_view && !perms.screen_locked {
+        } else if !perms.screen_locked
+            && (self.lock_view || self.locked_since_capture && desktop == Some(false))
+        {
             if let Some((platform, viewport)) = self.last_viewport.clone()
                 && let Err(e) = self.show_desktop(platform, &viewport, desktop != Some(false))
             {
@@ -1305,32 +1421,18 @@ impl HostDaemon {
             }
         } else {
             self.check_desktop_capture(expected, desktop)?;
+            if !perms.screen_locked {
+                self.locked_since_capture = false;
+            }
         }
         let changed = self.session.on_host_lock_changed(perms.screen_locked);
-        if matches!(
-            changed,
-            Some(ControlMessage::SessionLocked { locked: true, .. })
-        ) {
-            if let Some(pair) = self.window_pair.as_mut() {
-                pair.focused = None;
-            }
-            for act in self.input.release_all() {
-                let _ = self.inject_current_action(&act);
-            }
-        }
-        Ok(match changed {
-            Some(ControlMessage::SessionLocked { locked, .. }) => {
-                Some(ControlMessage::SessionLocked {
-                    locked,
-                    controllable: locked && self.lock_view,
-                })
-            }
+        Ok(match self.lock_changed(changed) {
             // The lock screen came into the picture after the lock was reported.
             None if self.lock_view && !had_lock_view => Some(ControlMessage::SessionLocked {
                 locked: true,
                 controllable: true,
             }),
-            other => other,
+            message => message,
         })
     }
 
@@ -1401,6 +1503,7 @@ impl HostDaemon {
         self.active_rect = None;
         self.capturing_desktop = false;
         self.lock_view = false;
+        self.locked_since_capture = false;
         if let Some(pair) = &mut self.window_pair {
             pair.focused = None;
             // Never resume global input while a pair may still be streaming.
@@ -1464,6 +1567,8 @@ impl HostDaemon {
         self.active_controller_id = None;
         self.last_viewport = None;
         self.lift_privacy_screen();
+        self.privacy_off_unsaid = false;
+        self.typed_since_unlocked = false;
         self.restore_desktop_and_stop_media()?;
         self.active_rect = if self.bridge.captures_windows() {
             None
@@ -1471,6 +1576,15 @@ impl HostDaemon {
             self.bridge.display_bounds(0).ok()
         };
         Ok(())
+    }
+
+    /// The windows a controller is told of when it connects or switches: none of what is behind a
+    /// lock screen.
+    pub(crate) fn visible_windows(&mut self) -> Option<Vec<WindowSummary>> {
+        if matches!(self.session.state(), SessionState::Locked { .. }) {
+            return Some(Vec::new());
+        }
+        self.list_window_summaries().ok()
     }
 
     pub fn list_window_summaries(&mut self) -> Result<Vec<WindowSummary>, DaemonError> {

@@ -221,6 +221,8 @@ export function say(text: string): void {
 }
 
 let restorePhysicalPending = false;
+/** The lock screen was up, and what it held back has not been made up for yet. */
+let lockedSinceReplay = false;
 
 export function restorePhysicalDisplayMode(): void {
   if (windowsLocked()) {
@@ -337,7 +339,8 @@ export function toggleRemoteAudio(): void {
   activeSession()?.setAudioEnabled(next);
 }
 
-const PRIVACY_ANSWER_MS = 3_000;
+/** A Mac still starting its capture, waking its display first, answers several seconds late. */
+const PRIVACY_ANSWER_MS = 10_000;
 /** Whether the Mac has confirmed that its own screens are blacked out. The switch shows on only then. */
 export const privacyScreen = signal<boolean>(false);
 /** What the person chose for this Mac: asked for again each time a session connects. */
@@ -365,7 +368,11 @@ function askPrivacyScreen(enabled: boolean): void {
   void sendControlMessage({ type: "privacy_screen", enabled });
   privacyTimer = setTimeout(() => {
     privacyTimer = undefined;
+    // A Mac out of reach has refused nothing: it is asked again once it is back.
+    if (sessionStats().phase !== "connected") return;
     privacyAsked = undefined;
+    // Not asked for again on the next connection, where it would only fail the same way.
+    if (enabled) rememberMac(activeHostId(), { privacyScreen: false });
     say("那台 Mac 上的 OpenUU 版本太旧，不支持防窥屏。更新后再试。");
   }, PRIVACY_ANSWER_MS);
 }
@@ -374,7 +381,8 @@ function askPrivacyScreen(enabled: boolean): void {
 export function togglePrivacyScreen(): void {
   if (pairOpen() || !activeSession()) return;
   const next = !privacyScreen();
-  rememberMac(activeHostId(), { privacyScreen: next });
+  // A black screen is remembered once the Mac says it has one. Wanting it lit needs no one's answer.
+  if (!next) rememberMac(activeHostId(), { privacyScreen: false });
   askPrivacyScreen(next);
 }
 
@@ -383,6 +391,9 @@ function receivePrivacyScreen(enabled: unknown): void {
   stopWaitingForPrivacy();
   const was = privacyScreen();
   privacyScreen.set(enabled);
+  // Only the answer to asking for a black screen is the person's wish for one.
+  if (enabled && privacyAsked === true) rememberMac(activeHostId(), { privacyScreen: true });
+  else if (!enabled && privacyAsked === true) rememberMac(activeHostId(), { privacyScreen: false });
   // Nobody must go on thinking that the screens there are black when they are not.
   if (!enabled && privacyAsked === true) say("那台 Mac 开不了防窥屏，它的屏幕没有变黑");
   else if (!enabled && privacyAsked === undefined && was) say("那台 Mac 的防窥屏关掉了，那边又能看到屏幕了");
@@ -725,7 +736,8 @@ function pollLaunchFlow(flow: AppLaunchFlow): void {
     cancelAppLaunchFlow(flow);
     return;
   }
-  if (windowsLocked()) {
+  // Nor is a switch given up before what the lock held back was made up for.
+  if (windowsLocked() || lockedSinceReplay) {
     scheduleLaunchPoll(flow);
     return;
   }
@@ -878,7 +890,7 @@ function pollManualSwitchFlow(flow: ManualSwitchFlow): void {
     cancelManualSwitchFlow();
     return;
   }
-  if (windowsLocked()) {
+  if (windowsLocked() || lockedSinceReplay) {
     scheduleManualSwitchPoll(flow);
     return;
   }
@@ -1124,17 +1136,22 @@ function reportConnection(report: SessionStats): void {
     lockScreen: report.lockScreen === true && !["idle", "probing_direct", "switching_relay", "locked", "failed", "ended"].includes(report.phase),
   };
   const arrived = next.phase === "connected" && sessionStats().phase !== "connected";
-  const wasLocked = windowsLocked();
   sessionStats.set(next);
+  lockedSinceReplay ||= windowsLocked();
   // The other Mac keeps the choice an earlier session made.
   if (arrived) activeSession()?.setAudioEnabled(audioEnabled());
   // Its picture mode it does not: each connection starts on auto.
   if (arrived && videoMode() !== "auto") void sendControlMessage({ type: "video_mode", mode: videoMode() });
-  if (arrived && activeHostPlatform() !== "windows" && privacyScreenChoice()) askPrivacyScreen(true);
+  // The chosen privacy screen, or a request whose answer may have been lost with the link.
+  const privacy = privacyAsked ?? (privacyScreenChoice() || undefined);
+  if (arrived && activeHostPlatform() !== "windows" && privacy !== undefined) askPrivacyScreen(privacy);
   // A computer may have had the window list before the picture, or the Mac may just have been unlocked.
   if (next.phase === "connected" && !windowsLocked()) {
     if (restorePhysicalPending) restorePhysicalDisplayMode();
-    if (wasLocked) {
+    if (lockedSinceReplay) {
+      lockedSinceReplay = false;
+      // A locked Mac names no windows, and they may have changed by now.
+      refreshWindows();
       // Time while the lock screen refused changes does not count against a switch still on its way.
       if (manualSwitchFlow) manualSwitchFlow.deadline = Date.now() + CONTROL_DEADLINE_MS;
       if (appLaunchFlow) appLaunchFlow.deadline = Date.now() + CONTROL_DEADLINE_MS;
@@ -1176,6 +1193,7 @@ export function startControlSession(hostItem: HostItem, retryable = false, resum
   letGo();
   forgetPrivacyScreen();
   restorePhysicalPending = false;
+  lockedSinceReplay = false;
   if (imeOpen()) activeSession()?.focusIme(false);
   activeSession()?.disconnect();
   // Android's screens never ask for this, and what an ended session says there is to press it.
@@ -1286,6 +1304,7 @@ export function endControlSession(): void {
   reached = false;
   forgetPrivacyScreen();
   restorePhysicalPending = false;
+  lockedSinceReplay = false;
   remoteClipboard.set("");
   selectedDisplay.set("main");
   letGo();

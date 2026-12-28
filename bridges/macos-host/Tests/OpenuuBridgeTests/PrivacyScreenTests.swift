@@ -332,6 +332,156 @@ private let secondScreen = PrivacyScreenInfo(displayID: 2, frame: CGRect(x: 1440
     await session.stop()
 }
 
+/// Screens change while ScreenCaptureKit works, so it misses the covers it was asked to leave out.
+@MainActor
+private func swapScreens(_ factory: CoverFactory, _ screens: [PrivacyScreenInfo], missing ids: [CGWindowID]) throws {
+    factory.screens = screens
+    factory.screenHandler?()
+    throw PrivacyScreenError.windowsNotListed(ids)
+}
+
+@Test @MainActor func screensThatChangeWhileTheCoversAreLeftOutKeepThePrivacyScreenOn() async throws {
+    let factory = CoverFactory(screens: [firstScreen])
+    let power = TestPower()
+    let session = makeSession(privacy: factory.privacy, power: power)
+    session.captureRunningForTests = true
+    session.startStream = { _, _, _, _, _, _, _ in }
+    try await session.startDesktop(reconfigure: false, displayID: 1, encodeWidth: 640, encodeHeight: 360,
+                                   bitrateBps: 1_000_000)
+    var updates: [[CGWindowID]] = []
+    session.setStreamExclusion = { _, ids in
+        updates.append(ids)
+        // Once while it is turned on, and once more while the new screens are followed up.
+        if updates.count == 1 { try swapScreens(factory, [firstScreen, secondScreen], missing: ids) }
+        if updates.count == 3 { try swapScreens(factory, [secondScreen], missing: ids) }
+    }
+
+    #expect(try await session.setPrivacyScreen(true))
+    #expect(factory.privacy.isEnabled)
+    for _ in 0..<100 where updates.count < 4 {
+        try await Task.sleep(for: .milliseconds(5))
+    }
+    #expect(updates.count >= 4 && updates.last == factory.privacy.windowIDs)
+    #expect(factory.privacy.isEnabled && factory.privacy.windowIDs.count == 1)
+    await session.stop()
+}
+
+@Test @MainActor func screensThatChangeWhileTheCaptureStartsOrSwitchesKeepThePrivacyScreenOn() async throws {
+    let factory = CoverFactory(screens: [firstScreen])
+    let power = TestPower()
+    let session = makeSession(privacy: factory.privacy, power: power)
+    #expect(try await session.setPrivacyScreen(true))
+    var started: [[CGWindowID]] = []
+    session.startStream = { _, _, _, _, _, _, ids in
+        started.append(ids)
+        if started.count == 1 { try swapScreens(factory, [firstScreen, secondScreen], missing: ids) }
+    }
+
+    try await session.startDesktop(reconfigure: false, displayID: 1, encodeWidth: 640, encodeHeight: 360,
+                                   bitrateBps: 1_000_000)
+    #expect(started.count == 2 && started.last == factory.privacy.windowIDs)
+
+    var switched: [[CGWindowID]] = []
+    session.captureRunningForTests = true
+    session.setStreamExclusion = { _, _ in }
+    session.reconfigureStream = { _, _, _, _, _, _, ids in
+        switched.append(ids)
+        if switched.count == 1 { try swapScreens(factory, [secondScreen], missing: ids) }
+    }
+    try await session.startDesktop(reconfigure: true, displayID: 2, encodeWidth: 640, encodeHeight: 360,
+                                   bitrateBps: 1_000_000)
+    #expect(switched.count == 2 && switched.last == factory.privacy.windowIDs)
+    #expect(factory.privacy.isEnabled)
+    await session.stop()
+}
+
+@Test @MainActor func screensThatNeverSettleTurnThePrivacyScreenOffAgain() async throws {
+    let factory = CoverFactory(screens: [firstScreen])
+    let power = TestPower()
+    let session = makeSession(privacy: factory.privacy, power: power)
+    session.captureRunningForTests = true
+    session.startStream = { _, _, _, _, _, _, _ in }
+    try await session.startDesktop(reconfigure: false, displayID: 1, encodeWidth: 640, encodeHeight: 360,
+                                   bitrateBps: 1_000_000)
+    var tries = 0
+    session.setStreamExclusion = { _, ids in
+        guard !ids.isEmpty else { return }
+        tries += 1
+        try swapScreens(factory, tries.isMultiple(of: 2) ? [firstScreen] : [secondScreen], missing: ids)
+    }
+
+    await #expect(throws: PrivacyScreenError.self) {
+        _ = try await session.setPrivacyScreen(true)
+    }
+    #expect(tries > 1 && tries <= 5)
+    #expect(!factory.privacy.isEnabled)
+    await session.stop()
+}
+
+@Test @MainActor func theCoverWindowTellsSomeoneAtTheMacHowToGetTheScreenBack() throws {
+    // Never ordered front, so nothing appears on the screen.
+    let cover = ShieldingWindow(frame: CGRect(x: 0, y: 0, width: 1440, height: 900))
+    defer { cover.close() }
+    let content = try #require(cover.window.contentView)
+    content.layoutSubtreeIfNeeded()
+    let label = try #require(content.subviews.first as? NSTextField)
+    #expect(label.stringValue.contains("远程控制") && label.stringValue.contains("⌃⌘Q"))
+    #expect(label.frame.width > 200 && label.frame.height > 20)
+    #expect(abs(label.frame.midX - 720) <= 1 && abs(label.frame.midY - 450) <= 1)
+}
+
+@Test @MainActor func screensAnnouncedButNotYetHandledStillCountAsChanged() async throws {
+    let factory = CoverFactory(screens: [firstScreen])
+    let power = TestPower()
+    let session = makeSession(privacy: factory.privacy, power: power)
+    session.captureRunningForTests = true
+    session.startStream = { _, _, _, _, _, _, _ in }
+    try await session.startDesktop(reconfigure: false, displayID: 1, encodeWidth: 640, encodeHeight: 360,
+                                   bitrateBps: 1_000_000)
+    var updates: [[CGWindowID]] = []
+    session.setStreamExclusion = { _, ids in
+        updates.append(ids)
+        if updates.count == 1 {
+            // The notification is still on its way to the covers.
+            factory.screens = [secondScreen]
+            throw PrivacyScreenError.windowsNotListed(ids)
+        }
+    }
+
+    #expect(try await session.setPrivacyScreen(true))
+    #expect(updates.count >= 2 && updates[1] != updates[0])
+    #expect(session.privacyScreenOn)
+    await session.stop()
+}
+
+@Test @MainActor func aCaptureThatIsGoneLeavesTheCoversUp() async throws {
+    let factory = CoverFactory(screens: [firstScreen, secondScreen])
+    let power = TestPower()
+    let session = makeSession(privacy: factory.privacy, power: power)
+    session.captureRunningForTests = true
+    session.startStream = { _, _, _, _, _, _, _ in }
+    try await session.startDesktop(reconfigure: false, displayID: 1, encodeWidth: 640, encodeHeight: 360,
+                                   bitrateBps: 1_000_000)
+    var failure = MediaBridgeError.displayNotFound(1)
+    var tries = 0
+    session.setStreamExclusion = { _, _ in
+        tries += 1
+        throw failure
+    }
+
+    // Turned on just as the captured display was unplugged: the next capture leaves the covers out.
+    #expect(try await session.setPrivacyScreen(true))
+    failure = .captureStopped
+    factory.screens = [secondScreen]
+    factory.screenHandler?()
+    for _ in 0..<100 where tries < 2 {
+        try await Task.sleep(for: .milliseconds(5))
+    }
+    await session.stop()
+    #expect(tries == 2)
+    #expect(session.privacyScreenOn && factory.privacy.windowIDs.count == 1)
+}
+
 @Test @MainActor func coversStayUpWhenThePhysicalScreensDoNotChange() {
     // A virtual display coming or going changes the screens too.
     let factory = CoverFactory(screens: [firstScreen])

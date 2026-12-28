@@ -2269,7 +2269,7 @@ async fn check_offer_readiness(daemon: Arc<Mutex<HostDaemon>>) -> Result<(), Dae
         ));
     }
     // A capture that ended at the lock screen was not stopped by anyone.
-    if permissions.screen_locked || d.lock_view {
+    if permissions.screen_locked || d.capture_may_have_ended_at_lock() {
         return Ok(());
     }
     d.check_desktop_capture(d.last_viewport.is_some(), desktop)
@@ -2758,11 +2758,7 @@ async fn accept_webrtc_offer(
                                             match d.handle_handshake(device_id, platform, viewport, now, true) {
                                                 Ok(_) => {
                                                     let replies = d.on_peer_ready(now);
-                                                    // The list says the handshake was taken, so a lock screen
-                                                    // gets one even if the windows cannot be read behind it.
-                                                    let windows = d.list_window_summaries().ok()
-                                                        .or_else(|| d.lock_view.then(Vec::new));
-                                                    (windows, replies)
+                                                    (d.visible_windows(), replies)
                                                 }
                                                 Err(DaemonError::SessionLocked) => {
                                                     (None, vec![ControlMessage::SessionLocked { locked: true, controllable: false }])
@@ -2780,16 +2776,22 @@ async fn accept_webrtc_offer(
                                         if d.active_controller_id.as_deref() != Some(expected_dev.as_str()) {
                                             (None, Vec::new())
                                         } else {
-                                            let _ = d.handle_control_message(&other);
-                                            if matches!(other, ControlMessage::SwitchWindow { .. } | ControlMessage::RestorePhysicalDisplay { .. }) {
-                                                (d.list_window_summaries().ok(), Vec::new())
-                                            } else {
-                                                (None, Vec::new())
-                                            }
+                                            let result = d.handle_control_message(&other);
+                                            // Refused as locked, it names no windows: the session state may not know yet.
+                                            let names_windows = matches!(other, ControlMessage::SwitchWindow { .. } | ControlMessage::RestorePhysicalDisplay { .. })
+                                                && !matches!(result, Err(DaemonError::SessionLocked));
+                                            (names_windows.then(|| d.visible_windows()).flatten(), Vec::new())
                                         }
                                     }
                                 }
                             };
+                            // What the Mac is like comes before the list: a controller picks what to
+                            // show from the list, and a locked Mac refuses that.
+                            for reply in replies {
+                                if let Ok(json) = serde_json::to_vec(&reply) {
+                                    let _ = dc_reply.send(&json.into()).await;
+                                }
+                            }
                             if let Some(windows) = reply_windows
                                 && let Ok(json) = serde_json::to_vec(&ControlMessage::WindowList {
                                     windows,
@@ -2797,11 +2799,6 @@ async fn accept_webrtc_offer(
                                 })
                             {
                                 let _ = dc_reply.send(&json.into()).await;
-                            }
-                            for reply in replies {
-                                if let Ok(json) = serde_json::to_vec(&reply) {
-                                    let _ = dc_reply.send(&json.into()).await;
-                                }
                             }
                         }
                     } else if label == "pointer"
@@ -4188,13 +4185,20 @@ mod tests {
                 .await?
                 .expect("the control channel closed")?)
         };
-        // A controller takes the window list as the handshake's answer, so it comes first.
-        assert!(matches!(reply().await?, ControlMessage::WindowList { .. }));
+        // Said first: a controller picks what to show from the list, which a locked Mac refuses.
         assert_eq!(
             reply().await?,
             ControlMessage::SessionLocked {
                 locked: true,
                 controllable: true
+            }
+        );
+        // The list answers the handshake, and says nothing of the windows behind the lock.
+        assert_eq!(
+            reply().await?,
+            ControlMessage::WindowList {
+                windows: Vec::new(),
+                error: None
             }
         );
         // Messages are taken in order: the second answer says the text before it was.
@@ -4214,6 +4218,41 @@ mod tests {
         assert_eq!(
             *peers.bridge.injected.lock().unwrap(),
             [InjectedAction::UnicodeText("pw".into())]
+        );
+        peers.close().await
+    }
+
+    #[tokio::test]
+    async fn a_switch_refused_as_locked_names_no_windows() -> anyhow::Result<()> {
+        let mut peers = connect_media_peers(false).await?;
+        check_offer_readiness(Arc::clone(&peers.daemon)).await?;
+        timeout(Duration::from_secs(30), peers.opened.take().unwrap()).await??;
+        peers.ctrl_dc.send_text(json!({"type":"handshake", "device_id":"dev-test", "platform":"mac_os",
+            "viewport":{"width":1920, "height":1080, "scale":1, "orientation":"landscape", "virtual_display":false}
+        }).to_string()).await?;
+        let mut reply = async || -> anyhow::Result<ControlMessage> {
+            Ok(timeout(Duration::from_secs(30), peers.replies.recv())
+                .await?
+                .expect("the control channel closed")?)
+        };
+        assert!(matches!(reply().await?, ControlMessage::WindowList { .. }));
+        // It locks, and the switch is asked for before a status check saw that.
+        peers.bridge.locked.store(true, Ordering::SeqCst);
+        for message in [
+            ControlMessage::SwitchWindow {
+                window_id: 1,
+                font_delta: 0,
+            },
+            ControlMessage::PrivacyScreen { enabled: false },
+        ] {
+            peers
+                .ctrl_dc
+                .send(&serde_json::to_vec(&message)?.into())
+                .await?;
+        }
+        assert_eq!(
+            reply().await?,
+            ControlMessage::PrivacyScreen { enabled: false }
         );
         peers.close().await
     }

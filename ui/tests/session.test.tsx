@@ -1222,6 +1222,48 @@ test("a switch asked for just before the lock is made once unlocked, not while l
   ]);
 });
 
+test("the clipboard cannot be sent while the Mac is locked", async () => {
+  const { app } = await connect("ipad_os");
+  await app.host.send("remoteControl", { type: "session_locked", locked: true, controllable: true });
+  await app.waitFor("text:/那台 Mac 已锁屏/");
+  await app.press("role:button[更多]");
+  await app.waitFor("label:把剪贴板发给对方");
+  expect(app.accessibility("label:把剪贴板发给对方")?.disabled).toBe(true);
+});
+
+test("a switch held back by the lock is made once the picture is there again after unlocking", async () => {
+  const { app, sent } = await connect("ipad_os");
+  await app.host.send("windows", [{ ...editor, is_on_virtual_display: true }, { ...editor, window_id: 8, app_name: "终端" }]);
+  await app.press("role:button[窗口]");
+  await app.waitFor("label:终端");
+  await app.press("label:终端");
+  await app.press("label:关闭");
+  await app.host.send("remoteControl", { type: "session_locked", locked: true, controllable: true });
+  await app.waitFor("text:/那台 Mac 已锁屏/");
+  // Longer locked than a switch may take.
+  await app.clock!.runFor(25_000);
+  // The capture starts over on unlocking, so the lock is gone before the picture is back.
+  await app.host.send("sessionStatus", { phase: "waiting_video", path: "direct", rttMs: 8, fps: 0, lockScreen: false });
+  await app.clock!.runFor(1_000);
+  await app.host.send("sessionStatus", { phase: "connected", path: "direct", rttMs: 8, fps: 60 });
+  await app.wait(30);
+  expect(sent.filter((m) => m.type === "switch_window").map((m) => m.window_id)).toEqual([8, 8]);
+});
+
+test("the windows are asked for anew after unlocking, as the locked Mac named none", async () => {
+  const { app, sent } = await connect("ipad_os", { prefs: { macs: { [mac.hostId]: { at: 1, desktop: true } } } });
+  await app.host.send("remoteControl", { type: "session_locked", locked: true, controllable: true });
+  await app.host.send("windows", []);
+  await app.waitFor("text:/那台 Mac 已锁屏/");
+  const beforeUnlock = sent.length;
+  await app.host.send("remoteControl", { type: "session_locked", locked: false });
+  await app.wait(30);
+  expect(sent.slice(beforeUnlock).filter((m) => m.type === "request_windows")).toHaveLength(1);
+});
+
+const savedPrivacy = (app: App): unknown =>
+  JSON.parse(app.storage()["openuu.prefs"] ?? "{}").macs?.[mac.hostId]?.privacyScreen;
+
 test("the desktop toolbar switches the privacy screen on only once the Mac confirms", async () => {
   const { app, sent, phase } = await connectMac();
   await phase("connected");
@@ -1230,9 +1272,10 @@ test("the desktop toolbar switches the privacy screen on only once the Mac confi
   await app.press("role:button[防窥屏]");
   expect(sent.filter((m) => m.type === "privacy_screen")).toEqual([{ type: "privacy_screen", enabled: true }]);
   await app.wait(10);
-  expect(JSON.parse(app.storage()["openuu.prefs"]).macs[mac.hostId].privacyScreen).toBe(true);
+  expect(savedPrivacy(app)).not.toBe(true);
   await app.host.send("remoteControl", { type: "privacy_screen", enabled: true });
   await app.wait(30);
+  expect(savedPrivacy(app)).toBe(true);
   await app.press("role:button[防窥屏]");
   expect(sent.filter((m) => m.type === "privacy_screen")).toEqual([
     { type: "privacy_screen", enabled: true },
@@ -1254,7 +1297,7 @@ test("the privacy switch shows on only once the Mac confirms, and remembers the 
   await app.press("label:防窥屏");
   expect(privacy()).toEqual([true]);
   await app.wait(10);
-  expect(JSON.parse(app.storage()["openuu.prefs"]).macs[mac.hostId].privacyScreen).toBe(true);
+  expect(savedPrivacy(app)).not.toBe(true);
 
   // The switch stays off until the Mac confirms what holds.
   await app.press("role:button[更多]");
@@ -1263,10 +1306,15 @@ test("the privacy switch shows on only once the Mac confirms, and remembers the 
   await app.host.send("remoteControl", { type: "privacy_screen", enabled: true });
   await app.wait(30);
   expect(app.accessibility("label:防窥屏")?.checked).toBe("true");
+  expect(savedPrivacy(app)).toBe(true);
   await app.press("label:防窥屏");
   expect(privacy()).toEqual([true, false]);
   await app.wait(10);
-  expect(JSON.parse(app.storage()["openuu.prefs"]).macs[mac.hostId].privacyScreen).toBe(false);
+  expect(savedPrivacy(app)).toBe(false);
+  // A Mac that could not light its screens again still has them black: the choice stays off.
+  await app.host.send("remoteControl", { type: "privacy_screen", enabled: true });
+  await app.wait(30);
+  expect(savedPrivacy(app)).toBe(false);
 
   // Turning it off waits for the Mac too: it still shows on until the Mac says so.
   await app.press("role:button[更多]");
@@ -1290,17 +1338,61 @@ test("a Mac that cannot black out its screens says so, as does one that lights t
   await app.wait(30);
   await app.host.send("remoteControl", { type: "privacy_screen", enabled: false });
   await app.waitFor("text:/防窥屏关掉了/");
+  // Someone there lit the screens: the next connection asks for black ones again.
+  expect(savedPrivacy(app)).toBe(true);
 });
 
 test("a Mac that does not answer the privacy request is called too old for it", async () => {
   const { app } = await connect("ios");
   await app.press("role:button[更多]");
   await app.press("label:防窥屏");
-  await app.clock!.runFor(3_500);
+  // A Mac still starting its capture answers late.
+  await app.clock!.runFor(8_000);
+  expect(app.shows("text:/版本太旧/")).toBe(false);
+  await app.clock!.runFor(2_500);
   await app.waitFor("text:/OpenUU 版本太旧.*防窥屏/");
   await app.press("role:button[更多]");
   await app.waitFor("label:防窥屏");
   expect(app.accessibility("label:防窥屏")?.checked).toBe("false");
+});
+
+test("a privacy screen the Mac refuses or leaves unanswered is not asked for on the next connection", async () => {
+  for (const answer of [false, undefined]) {
+    const prefs = { macs: { [mac.hostId]: { at: 1, privacyScreen: true } } };
+    const { app, sent, phase } = await connect("ios", { ready: false, prefs });
+    await phase("connected");
+    expect(sent.filter((m) => m.type === "privacy_screen")).toHaveLength(1);
+    if (answer === false) await app.host.send("remoteControl", { type: "privacy_screen", enabled: false });
+    else await app.clock!.runFor(10_500);
+    await app.wait(10);
+    expect(savedPrivacy(app)).toBe(false);
+  }
+});
+
+test("a privacy request cut off by a lost link is asked again once it is back", async () => {
+  const prefs = { macs: { [mac.hostId]: { at: 1, privacyScreen: true } } };
+  const { app, sent, phase } = await connect("ios", { ready: false, prefs });
+  const privacy = () => sent.filter((m) => m.type === "privacy_screen").map((m) => m.enabled);
+  await phase("connected");
+  expect(privacy()).toEqual([true]);
+  // Longer out of reach than the Mac has to answer: it has refused nothing.
+  await phase("reconnecting");
+  await app.clock!.runFor(12_000);
+  expect(app.shows("text:/版本太旧/")).toBe(false);
+  await phase("connected");
+  expect(privacy()).toEqual([true, true]);
+  await app.host.send("remoteControl", { type: "privacy_screen", enabled: true });
+  await app.wait(10);
+  expect(savedPrivacy(app)).toBe(true);
+});
+
+test("a privacy screen the Mac only reports is not remembered as the person's choice", async () => {
+  const prefs = { macs: { [mac.hostId]: { at: 1, privacyScreen: false } } };
+  const { app } = await connect("ios", { prefs });
+  // Said on a new connection, as after a request to turn it off that never arrived.
+  await app.host.send("remoteControl", { type: "privacy_screen", enabled: true });
+  await app.wait(30);
+  expect(savedPrivacy(app)).toBe(false);
 });
 
 test("the privacy choice is asked again on connect, and leaving forgets what the Mac confirmed", async () => {

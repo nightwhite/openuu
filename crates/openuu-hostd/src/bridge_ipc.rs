@@ -347,8 +347,9 @@ impl SystemBridge for SubprocessSystemBridge {
             .call(json!({"op": "check_permissions"}))?
             .ok_or_else(|| DaemonError::Bridge("missing check_permissions data".into()))?;
         let active = val["desktopCaptureActive"].as_bool();
+        // A bridge that says nothing of one has no privacy screen.
         self.privacy_dropped.store(
-            val["privacyScreen"].as_bool() == Some(false),
+            val["privacyScreen"].as_bool() != Some(true),
             Ordering::Relaxed,
         );
         if val["captureEndedBySystem"].as_bool() == Some(true) {
@@ -767,7 +768,14 @@ mod tests {
             std::fs::create_dir_all(&dir).unwrap();
             let mut fixture = Self { dir, bridge: None };
             let path = fixture.dir.join("fake-bridge.sh");
-            std::fs::write(&path, script(&fixture.dir)).unwrap();
+            // Copied by another process: had this one written the script, a test
+            // forking on another thread could hold it open and fail the spawn.
+            let draft = fixture.dir.join("fake-bridge.draft");
+            std::fs::write(&draft, script(&fixture.dir)).unwrap();
+            let copied = std::process::Command::new("cp")
+                .args([&draft, &path])
+                .status();
+            assert!(copied.unwrap().success());
             std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
             fixture.bridge = Some(SubprocessSystemBridge::spawn(&path, &path).unwrap());
             fixture
@@ -999,6 +1007,19 @@ mod tests {
         });
         let bridge = fixture.bridge.as_ref().unwrap();
         assert!(!bridge.privacy_screen_dropped());
+        bridge.check_session_status().unwrap();
+        assert!(bridge.privacy_screen_dropped());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_bridge_with_no_privacy_screen_covers_nothing() {
+        // As the Windows bridge answers.
+        let fixture = FakeBridgeFixture::start(|_| {
+            "#!/bin/sh\nwhile IFS= read -r line; do\n  id=$(printf '%s' \"$line\" | sed -n 's/.*\"id\":\\([0-9]*\\).*/\\1/p')\n  printf '{\"id\":%s,\"ok\":true,\"data\":{\"screenRecording\":true,\"accessibility\":true,\"screenLocked\":false},\"error\":null}\\n' \"$id\"\ndone\n"
+                .into()
+        });
+        let bridge = fixture.bridge.as_ref().unwrap();
         bridge.check_session_status().unwrap();
         assert!(bridge.privacy_screen_dropped());
     }

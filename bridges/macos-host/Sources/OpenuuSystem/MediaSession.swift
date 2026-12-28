@@ -249,16 +249,16 @@ public final class MediaSession {
     /// Shows the ladder's current step on the running capture. A window keeps its size.
     private func apply() async {
         let profile = ladder.profile
-        let exclusion = privacy.isEnabled ? privacy.windowIDs : []
         do {
             if pair == nil, let desktop, let stream = streams.first {
                 let size = Self.scaled(width: desktop.width, height: desktop.height, by: profile.scale)
                 if let current = stream.pictureSize, current == size {
                     try await stream.setFrameRate(profile.fps)
                 } else {
-                    try await reconfigureStream(stream, desktop.displayID, size.width, size.height,
-                                                pictureShare, profile.fps, exclusion)
-                    streamExclusion = exclusion
+                    try await leavingOutCovers {
+                        try await reconfigureStream(stream, desktop.displayID, size.width, size.height,
+                                                    pictureShare, profile.fps, $0)
+                    }
                 }
                 scrollScale = Self.scrollScale(width: desktop.width, height: desktop.height,
                                                showsPointer: showsPointer, scale: profile.scale)
@@ -294,20 +294,20 @@ public final class MediaSession {
             let scrolls = Self.scrollScale(width: encodeWidth, height: encodeHeight,
                                            showsPointer: showsPointer, scale: profile.scale)
             pictureBitrate = bitrateBps
-            let exclusion = privacy.isEnabled ? privacy.windowIDs : []
             power.wakeDisplay()
             _ = await waitForDisplayAwake(displayID)
             // One that has ended, as it can while the Mac locks, takes no new settings: it starts anew.
             if reconfigure, desktopCaptureRunning, let stream = streams.first {
                 stream.showsPointer = showsPointer
                 do {
-                    try await reconfigureStream(stream, displayID, size.width, size.height,
-                                                pictureShare, profile.fps, exclusion)
+                    try await leavingOutCovers {
+                        try await reconfigureStream(stream, displayID, size.width, size.height,
+                                                    pictureShare, profile.fps, $0)
+                    }
                 } catch {
                     await privacyExclusionFailed(error)
                     throw error
                 }
-                streamExclusion = exclusion
                 desktop = (displayID, encodeWidth, encodeHeight)
                 scrollScale = scrolls
                 return
@@ -323,8 +323,9 @@ public final class MediaSession {
             desktop = (displayID, encodeWidth, encodeHeight)
             scrollScale = scrolls
             do {
-                try await startStream(stream, displayID, size.width, size.height, pictureShare, profile.fps, exclusion)
-                streamExclusion = exclusion
+                try await leavingOutCovers {
+                    try await startStream(stream, displayID, size.width, size.height, pictureShare, profile.fps, $0)
+                }
             } catch {
                 await stopStreams()
                 if error is PrivacyScreenError, privacy.isEnabled {
@@ -347,17 +348,17 @@ public final class MediaSession {
             guard !privacy.isEnabled else { return true }
             privacy.enable()
             if desktopCaptureRunning, let stream = streams.first {
-                let ids = privacy.windowIDs
                 do {
-                    try await setStreamExclusion(stream, ids)
-                    streamExclusion = ids
-                } catch {
+                    try await leavingOutCovers { try await setStreamExclusion(stream, $0) }
+                } catch where Self.mayShowCovers(error) {
                     privacy.disable()
                     if streamExclusion != [] {
                         try? await setStreamExclusion(stream, [])
                         streamExclusion = []
                     }
                     throw error
+                } catch {
+                    // The capture is gone: the next one leaves the covers out.
                 }
             }
             return true
@@ -379,17 +380,46 @@ public final class MediaSession {
     private func refreshPrivacyCovers() async {
         await exclusively {
             guard privacy.isEnabled, desktopCaptureRunning, let stream = streams.first else { return }
-            let ids = privacy.windowIDs
             do {
-                try await setStreamExclusion(stream, ids)
-                streamExclusion = ids
-            } catch {
+                try await leavingOutCovers { try await setStreamExclusion(stream, $0) }
+            } catch where Self.mayShowCovers(error) {
                 privacy.disable()
                 if streamExclusion != [] {
                     try? await setStreamExclusion(stream, [])
                     streamExclusion = []
                 }
                 FileHandle.standardError.write(Data("[openuu-bridge] privacy screen turned off: \(error)\n".utf8))
+            } catch {
+                // The capture is gone: the next one leaves the covers out.
+            }
+        }
+    }
+
+    /// Whether a capture that failed to leave the covers out may now show them. One that has ended,
+    /// or lost its display, shows nothing.
+    private static func mayShowCovers(_ error: Error) -> Bool {
+        switch error {
+        case MediaBridgeError.captureStopped, MediaBridgeError.displayNotFound: false
+        default: true
+        }
+    }
+
+    /// Runs one change of the capture that leaves the covers out. Screens can change while
+    /// ScreenCaptureKit works, which swaps the covers: missing the old ones is then no failure, and
+    /// the change is made again with the new ones.
+    private func leavingOutCovers(_ change: @MainActor ([CGWindowID]) async throws -> Void) async throws {
+        var retries = 0
+        while true {
+            let covers = privacy.isEnabled ? privacy.windowIDs : []
+            do {
+                try await change(covers)
+                streamExclusion = covers
+                return
+            } catch let error as PrivacyScreenError {
+                // A change of screens may be announced and not yet handled.
+                privacy.screensChanged()
+                guard retries < 4, privacy.isEnabled, privacy.windowIDs != covers else { throw error }
+                retries += 1
             }
         }
     }
