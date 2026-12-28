@@ -71,13 +71,18 @@ public final class MediaSession {
     private let windows: AXWindowManager
     private let injector: InputInjector
     private let power: PowerAssertions
+    private let privacy: PrivacyScreen
     private let onVideoFrame: @Sendable (String, Data, Int64) -> Void
     private let onAudioPcm: @Sendable (Data, Int64) -> Void
     private let onError: @Sendable (Error) -> Void
     private var delivery: MediaDelivery?
     private var streams: [MediaBridge] = []
     private var pair: WindowPair?
+    /// Window IDs the running desktop capture leaves out, so they can be put back on turning it off.
+    private var streamExclusion: [CGWindowID] = []
     public var pairDisplayID: UInt32? { pair?.displayID }
+    /// Whether black covers are over this Mac's screens.
+    public var privacyScreenOn: Bool { privacy.isEnabled }
     public var desktopCaptureActive: Bool { pair == nil && streams.first?.isCapturing == true }
     public var desktopCaptureEndedBySystem: Bool { pair == nil && streams.first?.endedBySystem == true }
     public private(set) var metrics = MediaPipelineMetrics()
@@ -97,9 +102,25 @@ public final class MediaSession {
     private var changing = false
     private var queued: [CheckedContinuation<Void, Never>] = []
     /// Tests put a fake here: they do not record the screen.
-    var startStream: @MainActor (MediaBridge, CGDirectDisplayID, Int, Int, Int, Int32) async throws -> Void = {
-        try await $0.start(displayID: $1, encodeWidth: $2, encodeHeight: $3, bitrateBps: $4, fps: $5)
+    var startStream: @MainActor (MediaBridge, CGDirectDisplayID, Int, Int, Int, Int32, [CGWindowID]) async throws -> Void = {
+        try await $0.start(displayID: $1, encodeWidth: $2, encodeHeight: $3, bitrateBps: $4, fps: $5,
+                           excludingWindowIDs: $6)
     }
+    /// Tests put a fake here: they do not ask ScreenCaptureKit to change a running filter.
+    var setStreamExclusion: @MainActor (MediaBridge, [CGWindowID]) async throws -> Void = {
+        try await $0.updateExclusion($1)
+    }
+    /// Tests put a fake here: they do not reconfigure a real ScreenCaptureKit stream.
+    var reconfigureStream: @MainActor (MediaBridge, CGDirectDisplayID, Int, Int, Int, Int32, [CGWindowID]) async throws -> Void = {
+        try await $0.reconfigure(displayID: $1, encodeWidth: $2, encodeHeight: $3, bitrateBps: $4, fps: $5,
+                                 excludingWindowIDs: $6)
+    }
+    /// Tests put a fake here: they do not wait for CoreGraphics to report the target display awake.
+    var waitForDisplayAwake: @MainActor (CGDirectDisplayID) async -> Bool = { displayID in
+        await DisplayWake.waitUntilAwake(displayID: displayID)
+    }
+    /// Tests put a fake here: without ScreenCaptureKit there is no running stream to report.
+    var captureRunningForTests: Bool?
 
     /// A touch controller takes two picture pixels for one point of this Mac. A shrunk picture has fewer.
     static func scrollScale(width: Int, height: Int, showsPointer: Bool, scale: Double = 1) -> Double {
@@ -118,6 +139,7 @@ public final class MediaSession {
 
     public init(displays: VirtualDisplayManager, windows: AXWindowManager, injector: InputInjector,
                 power: PowerAssertions = PowerAssertions(),
+                privacy: PrivacyScreen? = nil,
                 onVideoFrame: @escaping @Sendable (String, Data, Int64) -> Void,
                 onAudioPcm: @escaping @Sendable (Data, Int64) -> Void,
                 onError: @escaping @Sendable (Error) -> Void) {
@@ -125,9 +147,15 @@ public final class MediaSession {
         self.windows = windows
         self.injector = injector
         self.power = power
+        self.privacy = privacy ?? PrivacyScreen(displays: displays)
         self.onVideoFrame = onVideoFrame
         self.onAudioPcm = onAudioPcm
         self.onError = onError
+        self.privacy.onScreensChanged = { [weak self] in self?.privacyScreensDidChange() }
+    }
+
+    private var desktopCaptureRunning: Bool {
+        pair == nil && (captureRunningForTests ?? streams.first?.isCapturing == true)
     }
 
     private func makeBridge(_ track: MediaDelivery.Track, output: MediaDelivery, paired: Bool) -> MediaBridge {
@@ -221,14 +249,16 @@ public final class MediaSession {
     /// Shows the ladder's current step on the running capture. A window keeps its size.
     private func apply() async {
         let profile = ladder.profile
+        let exclusion = privacy.isEnabled ? privacy.windowIDs : []
         do {
             if pair == nil, let desktop, let stream = streams.first {
                 let size = Self.scaled(width: desktop.width, height: desktop.height, by: profile.scale)
                 if let current = stream.pictureSize, current == size {
                     try await stream.setFrameRate(profile.fps)
                 } else {
-                    try await stream.reconfigure(displayID: desktop.displayID, encodeWidth: size.width,
-                                                 encodeHeight: size.height, bitrateBps: pictureShare, fps: profile.fps)
+                    try await reconfigureStream(stream, desktop.displayID, size.width, size.height,
+                                                pictureShare, profile.fps, exclusion)
+                    streamExclusion = exclusion
                 }
                 scrollScale = Self.scrollScale(width: desktop.width, height: desktop.height,
                                                showsPointer: showsPointer, scale: profile.scale)
@@ -264,10 +294,20 @@ public final class MediaSession {
             let scrolls = Self.scrollScale(width: encodeWidth, height: encodeHeight,
                                            showsPointer: showsPointer, scale: profile.scale)
             pictureBitrate = bitrateBps
-            if reconfigure, pair == nil, let stream = streams.first {
+            let exclusion = privacy.isEnabled ? privacy.windowIDs : []
+            power.wakeDisplay()
+            _ = await waitForDisplayAwake(displayID)
+            // One that has ended, as it can while the Mac locks, takes no new settings: it starts anew.
+            if reconfigure, desktopCaptureRunning, let stream = streams.first {
                 stream.showsPointer = showsPointer
-                try await stream.reconfigure(displayID: displayID, encodeWidth: size.width,
-                                             encodeHeight: size.height, bitrateBps: pictureShare, fps: profile.fps)
+                do {
+                    try await reconfigureStream(stream, displayID, size.width, size.height,
+                                                pictureShare, profile.fps, exclusion)
+                } catch {
+                    await privacyExclusionFailed(error)
+                    throw error
+                }
+                streamExclusion = exclusion
                 desktop = (displayID, encodeWidth, encodeHeight)
                 scrollScale = scrolls
                 return
@@ -283,12 +323,83 @@ public final class MediaSession {
             desktop = (displayID, encodeWidth, encodeHeight)
             scrollScale = scrolls
             do {
-                try await startStream(stream, displayID, size.width, size.height, pictureShare, profile.fps)
+                try await startStream(stream, displayID, size.width, size.height, pictureShare, profile.fps, exclusion)
+                streamExclusion = exclusion
             } catch {
                 await stopStreams()
+                if error is PrivacyScreenError, privacy.isEnabled {
+                    privacy.disable()
+                }
                 throw error
             }
             startPacer()
+        }
+    }
+
+    /// Turns the black covers on or off and keeps a running desktop capture excluding them.
+    /// Returns the state now in force.
+    public func setPrivacyScreen(_ enabled: Bool) async throws -> Bool {
+        try await exclusively { try await applyPrivacyScreen(enabled) }
+    }
+
+    private func applyPrivacyScreen(_ enabled: Bool) async throws -> Bool {
+        if enabled {
+            guard !privacy.isEnabled else { return true }
+            privacy.enable()
+            if desktopCaptureRunning, let stream = streams.first {
+                let ids = privacy.windowIDs
+                do {
+                    try await setStreamExclusion(stream, ids)
+                    streamExclusion = ids
+                } catch {
+                    privacy.disable()
+                    if streamExclusion != [] {
+                        try? await setStreamExclusion(stream, [])
+                        streamExclusion = []
+                    }
+                    throw error
+                }
+            }
+            return true
+        }
+        privacy.disable()
+        if desktopCaptureRunning, let stream = streams.first, streamExclusion != [] {
+            try? await setStreamExclusion(stream, [])
+            streamExclusion = []
+        }
+        return false
+    }
+
+    private func privacyScreensDidChange() {
+        Task { @MainActor [weak self] in
+            await self?.refreshPrivacyCovers()
+        }
+    }
+
+    private func refreshPrivacyCovers() async {
+        await exclusively {
+            guard privacy.isEnabled, desktopCaptureRunning, let stream = streams.first else { return }
+            let ids = privacy.windowIDs
+            do {
+                try await setStreamExclusion(stream, ids)
+                streamExclusion = ids
+            } catch {
+                privacy.disable()
+                if streamExclusion != [] {
+                    try? await setStreamExclusion(stream, [])
+                    streamExclusion = []
+                }
+                FileHandle.standardError.write(Data("[openuu-bridge] privacy screen turned off: \(error)\n".utf8))
+            }
+        }
+    }
+
+    private func privacyExclusionFailed(_ error: Error) async {
+        guard error is PrivacyScreenError, privacy.isEnabled else { return }
+        privacy.disable()
+        if desktopCaptureRunning, let stream = streams.first, streamExclusion != [] {
+            try? await setStreamExclusion(stream, [])
+            streamExclusion = []
         }
     }
 
@@ -359,6 +470,7 @@ public final class MediaSession {
         delivery?.close()
         delivery = nil
         pair = nil
+        streamExclusion = []
         let previous = streams
         streams = []
         for bridge in previous { await bridge.stop() }

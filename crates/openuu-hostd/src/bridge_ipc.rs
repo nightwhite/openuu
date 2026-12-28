@@ -85,6 +85,7 @@ pub struct SubprocessSystemBridge {
     /// The desktop capture ended without anyone stopping it: the bridge was replaced, or the
     /// system ended the capture. Cleared once it captures again.
     capture_lost: AtomicBool,
+    privacy_dropped: AtomicBool,
     pub media_tx: broadcast::Sender<MediaEvent>,
 }
 
@@ -104,6 +105,7 @@ impl SubprocessSystemBridge {
             next_id: AtomicU64::new(1),
             keep_awake: AtomicBool::new(false),
             capture_lost: AtomicBool::new(false),
+            privacy_dropped: AtomicBool::new(false),
             media_tx,
         })
     }
@@ -345,6 +347,10 @@ impl SystemBridge for SubprocessSystemBridge {
             .call(json!({"op": "check_permissions"}))?
             .ok_or_else(|| DaemonError::Bridge("missing check_permissions data".into()))?;
         let active = val["desktopCaptureActive"].as_bool();
+        self.privacy_dropped.store(
+            val["privacyScreen"].as_bool() == Some(false),
+            Ordering::Relaxed,
+        );
         if val["captureEndedBySystem"].as_bool() == Some(true) {
             self.capture_lost.store(true, Ordering::Relaxed);
         }
@@ -585,6 +591,10 @@ impl SystemBridge for SubprocessSystemBridge {
     fn shows_lock_screen(&self) -> bool {
         // The Windows bridge captures single windows, and its secure desktop is out of reach.
         !self.captures_windows()
+    }
+
+    fn privacy_screen_dropped(&self) -> bool {
+        self.privacy_dropped.load(Ordering::Relaxed)
     }
 
     fn set_privacy_screen(&self, enabled: bool) -> Result<bool, DaemonError> {
@@ -978,6 +988,19 @@ mod tests {
         assert!(!bridge.capture_lost());
         assert_eq!(bridge.check_session_status().unwrap().1, Some(false));
         assert!(bridge.capture_lost());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_bridge_says_when_nothing_covers_the_screens() {
+        let fixture = FakeBridgeFixture::start(|_| {
+            "#!/bin/sh\nwhile IFS= read -r line; do\n  id=$(printf '%s' \"$line\" | sed -n 's/.*\"id\":\\([0-9]*\\).*/\\1/p')\n  printf '{\"id\":%s,\"ok\":true,\"data\":{\"screenRecording\":true,\"accessibility\":true,\"screenLocked\":false,\"privacyScreen\":false},\"error\":null}\\n' \"$id\"\ndone\n"
+                .into()
+        });
+        let bridge = fixture.bridge.as_ref().unwrap();
+        assert!(!bridge.privacy_screen_dropped());
+        bridge.check_session_status().unwrap();
+        assert!(bridge.privacy_screen_dropped());
     }
 
     #[cfg(unix)]

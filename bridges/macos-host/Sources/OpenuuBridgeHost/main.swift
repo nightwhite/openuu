@@ -276,11 +276,13 @@ let decoder = JSONDecoder()
         writeJsonLine(BridgeResponse<Bool>(id: req.id, ok: false, data: nil, error: "pair_input required"))
         return
     }
+    if req.op.hasPrefix("inject_") || req.op == "pair_input" { power.noteRemoteInput() }
 
     switch req.op {
     case "check_permissions":
         // macOS can take a second to answer. Input that arrives meanwhile must not wait behind it.
         let id = req.id, capturing = media.desktopCaptureActive, ended = media.desktopCaptureEndedBySystem
+        let covered = media.privacyScreenOn
         DispatchQueue.global().async {
             let status = SecurityAndPermissions.checkStatus()
             let snapshot = [
@@ -289,6 +291,7 @@ let decoder = JSONDecoder()
                 "screenLocked": status.screenLocked,
                 "desktopCaptureActive": capturing,
                 "captureEndedBySystem": ended,
+                "privacyScreen": covered,
             ]
             writeJsonLine(BridgeResponse(id: id, ok: true, data: snapshot, error: nil))
         }
@@ -415,6 +418,13 @@ let decoder = JSONDecoder()
     case "stop_media":
         await media.stop()
         writeJsonLine(BridgeResponse(id: req.id, ok: true, data: true, error: nil))
+    case "privacy_screen":
+        do {
+            let now = try await media.setPrivacyScreen(req.enabled ?? false)
+            writeJsonLine(BridgeResponse(id: req.id, ok: true, data: now, error: nil))
+        } catch {
+            writeJsonLine(BridgeResponse<Bool>(id: req.id, ok: false, data: nil, error: "\(error)"))
+        }
     case "media_stats":
         // Additive op (pre-change hostd never sends it): pipeline counters
         // for end-to-end latency decomposition — capture/encode rates, drops,

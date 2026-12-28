@@ -37,6 +37,7 @@ struct MockBridge {
     window_capture_ok: Mutex<bool>,
     lock_screen: Mutex<bool>,
     privacy_ok: Mutex<bool>,
+    privacy_dropped: Mutex<bool>,
 }
 
 impl MockBridge {
@@ -85,6 +86,7 @@ impl MockBridge {
             window_capture_ok: Mutex::new(true),
             lock_screen: Mutex::new(false),
             privacy_ok: Mutex::new(true),
+            privacy_dropped: Mutex::new(false),
         }
     }
 
@@ -274,6 +276,10 @@ impl SystemBridge for MockBridge {
 
     fn shows_lock_screen(&self) -> bool {
         *self.lock_screen.lock().unwrap()
+    }
+
+    fn privacy_screen_dropped(&self) -> bool {
+        *self.privacy_dropped.lock().unwrap()
     }
 
     fn set_privacy_screen(&self, enabled: bool) -> Result<bool, DaemonError> {
@@ -1087,6 +1093,29 @@ fn the_privacy_screen_lasts_as_long_as_the_session_it_was_asked_in() {
         daemon.set_privacy_screen("phone", true),
         Some(ControlMessage::PrivacyScreen { enabled: false })
     );
+}
+
+#[test]
+fn a_privacy_screen_the_bridge_no_longer_holds_is_put_back_or_reported() {
+    let (mut daemon, bridge) = mac_that_shows_its_lock_screen(false);
+    connect_tablet(&mut daemon, "ipad", false);
+    daemon.set_privacy_screen("ipad", true);
+    assert_eq!(daemon.restore_privacy_screen(), None);
+    assert_eq!(calls_starting_with(&bridge, "privacy:"), ["privacy:true"]);
+
+    *bridge.privacy_dropped.lock().unwrap() = true;
+    assert_eq!(daemon.restore_privacy_screen(), None);
+    assert_eq!(
+        calls_starting_with(&bridge, "privacy:"),
+        ["privacy:true"; 2]
+    );
+
+    *bridge.privacy_ok.lock().unwrap() = false;
+    assert_eq!(
+        daemon.restore_privacy_screen(),
+        Some(ControlMessage::PrivacyScreen { enabled: false })
+    );
+    assert_eq!(daemon.restore_privacy_screen(), None);
 }
 
 fn phone_session_with_two_windows() -> (HostDaemon, Arc<MockBridge>) {

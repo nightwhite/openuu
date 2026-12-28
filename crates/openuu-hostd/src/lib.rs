@@ -167,6 +167,10 @@ pub trait SystemBridge: Send + Sync {
     fn shows_lock_screen(&self) -> bool {
         false
     }
+    /// Nothing covers the screens, as the last [`SystemBridge::check_session_status`] saw it.
+    fn privacy_screen_dropped(&self) -> bool {
+        false
+    }
     /// Blacks out this host's screens while the desktop picture stays. Returns what now holds.
     fn set_privacy_screen(&self, _enabled: bool) -> Result<bool, DaemonError> {
         Err(DaemonError::Bridge("privacy screen unavailable".into()))
@@ -530,6 +534,16 @@ impl HostDaemon {
         Some(ControlMessage::PrivacyScreen {
             enabled: self.privacy_screen,
         })
+    }
+
+    /// The bridge can lose the covers, when a change of displays defeats it. They are put back,
+    /// and if that fails the controller is told: it must not go on believing the screens are black.
+    pub fn restore_privacy_screen(&mut self) -> Option<ControlMessage> {
+        if !self.privacy_screen || !self.bridge.privacy_screen_dropped() {
+            return None;
+        }
+        self.privacy_screen = self.bridge.set_privacy_screen(true).unwrap_or(false);
+        (!self.privacy_screen).then_some(ControlMessage::PrivacyScreen { enabled: false })
     }
 
     fn lift_privacy_screen(&mut self) {

@@ -1218,7 +1218,7 @@ pub async fn run_signaling_loop(
                 let reconnecting = active_peer_alive
                     .as_ref()
                     .is_some_and(|alive| alive.load(Ordering::SeqCst));
-                let (capture_ran, grace_expired, publication) = {
+                let (capture_ran, grace_expired, publication, privacy_msg) = {
                     let mut d = daemon.lock().unwrap();
                     // Read before the grace can end the session, which stops the capture itself.
                     let capture_ran = d.capturing_desktop;
@@ -1230,7 +1230,7 @@ pub async fn run_signaling_loop(
                                 && t.host_id == effective_host_id && t.signal_url == effective_signal_url)
                             .map(|t| (t.code_6digit.clone(), t.expires_at_unix))
                     });
-                    (capture_ran, ge, publication)
+                    (capture_ran, ge, publication, d.restore_privacy_screen())
                 };
                 // Respect a system stop even when the data channel is healthy.
                 // Require a fresh connection instead of silently restarting capture.
@@ -1276,12 +1276,14 @@ pub async fn run_signaling_loop(
                     active_device = None;
                     active_telemetry = None;
                 }
-                if let (Some(msg), Some(dc_slot)) = (lock_msg, &active_ctrl_dc) {
-                    let dc = dc_slot.lock().unwrap().clone();
-                    if let Some(dc) = dc
-                        && let Ok(json) = serde_json::to_vec(&msg)
-                    {
-                        let _ = dc.send(&json.into()).await;
+                if let Some(dc_slot) = &active_ctrl_dc {
+                    for msg in lock_msg.into_iter().chain(privacy_msg) {
+                        let dc = dc_slot.lock().unwrap().clone();
+                        if let Some(dc) = dc
+                            && let Ok(json) = serde_json::to_vec(&msg)
+                        {
+                            let _ = dc.send(&json.into()).await;
+                        }
                     }
                 }
                 let elapsed_secs = last_tick_at.elapsed().as_secs_f64().max(0.1);
