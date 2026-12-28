@@ -406,20 +406,26 @@ export function togglePrivacyScreen(): void {
   askPrivacyScreen(next);
 }
 
-function receivePrivacyScreen(enabled: unknown): void {
+const PRIVACY_LIFTED = "那台 Mac 的防窥屏关掉了，那边又能看到屏幕了";
+
+function receivePrivacyScreen(enabled: unknown, atTheMac: unknown): void {
   if (typeof enabled !== "boolean") return;
-  stopWaitingForPrivacy();
   const was = privacyScreen();
   privacyScreen.set(enabled);
+  // Not an answer to anything: someone at the Mac lit its screens, so black ones are not asked for again.
+  if (atTheMac === true) {
+    if (was || privacyToAsk === true) say(PRIVACY_LIFTED);
+    privacyToAsk = undefined;
+    return;
+  }
+  stopWaitingForPrivacy();
   // Only the answer to asking for a black screen is the person's wish for one.
   if (privacyAsked === true) rememberMac(activeHostId(), { privacyScreen: enabled });
   // Nobody must go on thinking that the screens there are black when they are not.
   if (!enabled && privacyAsked === true) say("那台 Mac 开不了防窥屏，它的屏幕没有变黑");
-  else if (!enabled && privacyAsked === undefined && (was || privacyToAsk === true)) {
-    say("那台 Mac 的防窥屏关掉了，那边又能看到屏幕了");
-  }
-  // That settles what was still to be asked, except lighting screens that are black.
-  if (!enabled || privacyToAsk === true) privacyToAsk = undefined;
+  else if (!enabled && privacyAsked === undefined && was) say(PRIVACY_LIFTED);
+  // Screens already as wanted need no asking. A Mac that only lost its black ones is still asked.
+  if (privacyToAsk === enabled) privacyToAsk = undefined;
   privacyAsked = undefined;
   privacyOverdue = false;
 }
@@ -1023,7 +1029,7 @@ function handleSessionEvent(ev: { event: string; data: unknown }): void {
       const message = JSON.parse(ev.data) as Record<string, unknown>;
       if (message.type === "app_list") handleAppListMessage(message);
       if (message.type === "app_launch_result") handleAppLaunchResult(message);
-      if (message.type === "privacy_screen") receivePrivacyScreen(message.enabled);
+      if (message.type === "privacy_screen") receivePrivacyScreen(message.enabled, message.at_the_mac);
     } catch {
       // Ignore malformed control messages.
     }
@@ -1436,7 +1442,7 @@ host.on<Record<string, unknown>>("remoteControl", (msg) => {
       lockScreen: msg.locked && controllable,
     });
   } else if (msg.type === "privacy_screen") {
-    receivePrivacyScreen(msg.enabled);
+    receivePrivacyScreen(msg.enabled, msg.at_the_mac);
   } else if (msg.type === "path_report") {
     const prev = sessionStats();
     if (prev.phase === "failed" || prev.phase === "ended") return;

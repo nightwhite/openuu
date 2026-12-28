@@ -961,7 +961,10 @@ fn a_locked_mac_is_controlled_through_its_lock_screen_until_it_is_unlocked() {
     assert!(calls_starting_with(&bridge, "set_clipboard:").is_empty());
     assert_eq!(
         daemon.set_privacy_screen("ipad", true),
-        Some(ControlMessage::PrivacyScreen { enabled: true })
+        Some(ControlMessage::PrivacyScreen {
+            enabled: true,
+            at_the_mac: false
+        })
     );
 
     // Turning the tablet keeps the lock screen, and counts once unlocked.
@@ -1062,7 +1065,10 @@ fn a_window_pair_on_a_locked_mac_stays_view_only_when_its_screen_is_turned() {
 #[test]
 fn the_privacy_screen_lasts_as_long_as_the_session_it_was_asked_in() {
     let (mut daemon, bridge) = mac_that_shows_its_lock_screen(false);
-    let on = Some(ControlMessage::PrivacyScreen { enabled: true });
+    let on = Some(ControlMessage::PrivacyScreen {
+        enabled: true,
+        at_the_mac: false,
+    });
     connect_tablet(&mut daemon, "ipad", false);
     assert_eq!(daemon.set_privacy_screen("someone-else", true), None);
     assert_eq!(daemon.set_privacy_screen("ipad", true), on);
@@ -1071,7 +1077,13 @@ fn the_privacy_screen_lasts_as_long_as_the_session_it_was_asked_in() {
     daemon.on_peer_disconnected(2_000).unwrap();
     assert_eq!(calls_starting_with(&bridge, "privacy:"), ["privacy:true"]);
     let ready = connect_tablet(&mut daemon, "ipad", false);
-    assert_eq!(ready, [ControlMessage::PrivacyScreen { enabled: true }]);
+    assert_eq!(
+        ready,
+        [ControlMessage::PrivacyScreen {
+            enabled: true,
+            at_the_mac: false
+        }]
+    );
 
     // Another device starts with them lit.
     assert_eq!(connect_tablet(&mut daemon, "phone", false), []);
@@ -1091,7 +1103,10 @@ fn the_privacy_screen_lasts_as_long_as_the_session_it_was_asked_in() {
     connect_tablet(&mut daemon, "phone", false);
     assert_eq!(
         daemon.set_privacy_screen("phone", true),
-        Some(ControlMessage::PrivacyScreen { enabled: false })
+        Some(ControlMessage::PrivacyScreen {
+            enabled: false,
+            at_the_mac: false
+        })
     );
 }
 
@@ -1113,7 +1128,10 @@ fn a_privacy_screen_the_bridge_no_longer_holds_is_put_back_or_reported() {
     *bridge.privacy_ok.lock().unwrap() = false;
     assert_eq!(
         daemon.restore_privacy_screen(),
-        Some(ControlMessage::PrivacyScreen { enabled: false })
+        Some(ControlMessage::PrivacyScreen {
+            enabled: false,
+            at_the_mac: false
+        })
     );
     assert_eq!(daemon.restore_privacy_screen(), None);
 }
@@ -1169,7 +1187,10 @@ fn a_lock_and_unlock_while_its_controller_is_away_end_nothing() {
 
 #[test]
 fn unlocking_at_the_mac_itself_lights_its_screens_again() {
-    let off = Some(ControlMessage::PrivacyScreen { enabled: false });
+    let off = Some(ControlMessage::PrivacyScreen {
+        enabled: false,
+        at_the_mac: true,
+    });
     let (mut daemon, bridge) = mac_that_shows_its_lock_screen(false);
     let lock = |daemon: &mut HostDaemon, locked: bool| {
         bridge.permissions.lock().unwrap().screen_locked = locked;
@@ -1238,7 +1259,10 @@ fn unlocking_at_the_mac_while_its_controller_is_away_lights_its_screens() {
     );
     assert_eq!(
         connect_tablet(&mut daemon, "ipad", false),
-        [ControlMessage::PrivacyScreen { enabled: false }]
+        [ControlMessage::PrivacyScreen {
+            enabled: false,
+            at_the_mac: true
+        }]
     );
     assert_eq!(daemon.restore_privacy_screen(), None);
 }
@@ -1264,7 +1288,26 @@ fn input_the_lock_may_have_overtaken_keeps_the_screens_black() {
     lock(&mut daemon, &bridge, false);
     assert_eq!(
         daemon.restore_privacy_screen(),
-        Some(ControlMessage::PrivacyScreen { enabled: false })
+        Some(ControlMessage::PrivacyScreen {
+            enabled: false,
+            at_the_mac: true
+        })
+    );
+}
+
+#[test]
+fn screens_not_covered_again_for_a_returning_controller_are_blamed_on_nobody() {
+    let (mut daemon, bridge) = mac_that_shows_its_lock_screen(false);
+    connect_tablet(&mut daemon, "ipad", false);
+    daemon.set_privacy_screen("ipad", true);
+    daemon.on_peer_disconnected(2_000).unwrap();
+    *bridge.privacy_ok.lock().unwrap() = false;
+    assert_eq!(
+        connect_tablet(&mut daemon, "ipad", false),
+        [ControlMessage::PrivacyScreen {
+            enabled: false,
+            at_the_mac: false
+        }]
     );
 }
 
@@ -1280,12 +1323,18 @@ fn screens_that_stay_black_are_not_reported_lit() {
     assert_eq!(daemon.restore_privacy_screen(), None);
     assert_eq!(
         daemon.set_privacy_screen("ipad", false),
-        Some(ControlMessage::PrivacyScreen { enabled: true })
+        Some(ControlMessage::PrivacyScreen {
+            enabled: true,
+            at_the_mac: false
+        })
     );
     *bridge.privacy_ok.lock().unwrap() = true;
     assert_eq!(
         daemon.restore_privacy_screen(),
-        Some(ControlMessage::PrivacyScreen { enabled: false })
+        Some(ControlMessage::PrivacyScreen {
+            enabled: false,
+            at_the_mac: false
+        })
     );
 }
 
@@ -1318,7 +1367,10 @@ fn what_an_ended_session_typed_keeps_no_later_screens_black() {
     lock(&mut daemon, &bridge, false);
     assert_eq!(
         daemon.restore_privacy_screen(),
-        Some(ControlMessage::PrivacyScreen { enabled: false })
+        Some(ControlMessage::PrivacyScreen {
+            enabled: false,
+            at_the_mac: true
+        })
     );
 }
 
@@ -1330,12 +1382,18 @@ fn screens_asked_to_light_are_lit_once_the_bridge_manages() {
     *bridge.privacy_ok.lock().unwrap() = false;
     assert_eq!(
         daemon.set_privacy_screen("ipad", false),
-        Some(ControlMessage::PrivacyScreen { enabled: true })
+        Some(ControlMessage::PrivacyScreen {
+            enabled: true,
+            at_the_mac: false
+        })
     );
     *bridge.privacy_ok.lock().unwrap() = true;
     assert_eq!(
         daemon.restore_privacy_screen(),
-        Some(ControlMessage::PrivacyScreen { enabled: false })
+        Some(ControlMessage::PrivacyScreen {
+            enabled: false,
+            at_the_mac: false
+        })
     );
     assert_eq!(
         calls_starting_with(&bridge, "privacy:"),

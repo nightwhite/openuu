@@ -730,8 +730,9 @@ impl<'a> ControllerSession<'a> {
                     self.emit("windows_error", "无法获取窗口列表");
                 }
             }
-            mut
-            ctrl @ (ControlMessage::AppList { .. } | ControlMessage::AppLaunchResult { .. }) => {
+            mut ctrl @ (ControlMessage::AppList { .. }
+            | ControlMessage::AppLaunchResult { .. }
+            | ControlMessage::PrivacyScreen { .. }) => {
                 match &mut ctrl {
                     ControlMessage::AppList { error: Some(e), .. } => {
                         *e = "无法获取应用列表".into()
@@ -757,12 +758,6 @@ impl<'a> ControllerSession<'a> {
                 }
                 self.emit("locked", locked);
                 self.report();
-            }
-            ControlMessage::PrivacyScreen { enabled } => {
-                if let Ok(data) = serde_json::to_string(&ControlMessage::PrivacyScreen { enabled })
-                {
-                    self.emit("app_control", data);
-                }
             }
             ControlMessage::PathReport {
                 relayed,
@@ -2263,7 +2258,10 @@ mod tests {
         session.opened = true;
         for enabled in [true, false] {
             assert_eq!(
-                session.control(ControlMessage::PrivacyScreen { enabled }),
+                session.control(ControlMessage::PrivacyScreen {
+                    enabled,
+                    at_the_mac: false
+                }),
                 None
             );
             let event: serde_json::Value =
@@ -2273,6 +2271,19 @@ mod tests {
                 serde_json::from_str(event["data"].as_str().unwrap()).unwrap();
             assert_eq!(data, json!({"type": "privacy_screen", "enabled": enabled}));
         }
+        // Who lit them decides whether they are asked for again, so the UI hears that too.
+        session.control(ControlMessage::PrivacyScreen {
+            enabled: false,
+            at_the_mac: true,
+        });
+        let event: serde_json::Value =
+            serde_json::from_str(&events_rx.try_recv().unwrap()).unwrap();
+        let data: serde_json::Value =
+            serde_json::from_str(event["data"].as_str().unwrap()).unwrap();
+        assert_eq!(
+            data,
+            json!({"type": "privacy_screen", "enabled": false, "at_the_mac": true})
+        );
     }
 
     #[test]

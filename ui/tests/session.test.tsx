@@ -1416,13 +1416,35 @@ async function privacyThroughALostLink(beforeItFails: (app: App) => Promise<void
 test("screens lit at the Mac while the link was down are not blacked out again", async () => {
   const { app, sessions, show, asked } = await privacyThroughALostLink();
   expect(sessions.length).toBe(2);
-  await app.host.send("remoteControl", { type: "privacy_screen", enabled: false });
+  await app.host.send("remoteControl", { type: "privacy_screen", enabled: false, at_the_mac: true });
   await app.host.send("windows", [editor]);
   await app.host.send("windows", [{ ...editor, is_on_virtual_display: true }]);
   await show(786, 1422);
   await app.waitFor("text:/防窥屏关掉了/");
   expect(asked()).toEqual([]);
   // The person still wants one, the next time.
+  expect(savedPrivacy(app)).toBe(true);
+});
+
+test("screens the Mac could not keep black for a returning controller are asked for again", async () => {
+  const { app, show, asked } = await privacyThroughALostLink();
+  await app.host.send("remoteControl", { type: "privacy_screen", enabled: false });
+  await app.host.send("windows", [editor]);
+  await app.host.send("windows", [{ ...editor, is_on_virtual_display: true }]);
+  await show(786, 1422);
+  await app.wait(30);
+  // Nobody at the Mac did anything, so nothing says so.
+  expect(app.count("那台 Mac 的防窥屏关掉了，那边又能看到屏幕了")).toBe(0);
+  expect(asked()).toEqual([true]);
+});
+
+test("someone lighting the screens at the Mac does not answer a request still on its way", async () => {
+  const { app } = await connect("ios");
+  await app.press("role:button[更多]");
+  await app.press("label:防窥屏");
+  await app.host.send("remoteControl", { type: "privacy_screen", enabled: false, at_the_mac: true });
+  await app.host.send("remoteControl", { type: "privacy_screen", enabled: true });
+  await app.wait(30);
   expect(savedPrivacy(app)).toBe(true);
 });
 

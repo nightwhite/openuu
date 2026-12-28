@@ -369,6 +369,9 @@ pub enum ControlMessage {
     /// host sends back what now holds. A host that does not know this answers nothing.
     PrivacyScreen {
         enabled: bool,
+        /// Someone who unlocked the Mac there lit them, so they are to stay lit.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        at_the_mac: bool,
     },
     SessionEnded {
         reason: EndReason,
@@ -661,7 +664,10 @@ mod tests {
         );
         assert_eq!(
             ControlMessage::decode_checked(br#"{"type":"privacy_screen","enabled":true}"#).unwrap(),
-            ControlMessage::PrivacyScreen { enabled: true }
+            ControlMessage::PrivacyScreen {
+                enabled: true,
+                at_the_mac: false,
+            }
         );
         // A host from before says nothing about typing on its lock screen: it cannot.
         assert_eq!(

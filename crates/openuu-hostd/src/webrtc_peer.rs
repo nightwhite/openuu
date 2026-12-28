@@ -2679,7 +2679,7 @@ async fn accept_webrtc_offer(
                     }
                     if label == "control" {
                         if let Ok(ctrl) = ControlMessage::decode_checked(&msg.data) {
-                            if let ControlMessage::PrivacyScreen { enabled } = ctrl {
+                            if let ControlMessage::PrivacyScreen { enabled, .. } = ctrl {
                                 let worker_daemon = Arc::clone(&daemon);
                                 let worker_device = expected_dev.clone();
                                 let worker_alive = Arc::clone(&alive);
@@ -4203,9 +4203,15 @@ mod tests {
         );
         // Messages are taken in order: the second answer says the text before it was.
         for message in [
-            ControlMessage::PrivacyScreen { enabled: true },
+            ControlMessage::PrivacyScreen {
+                enabled: true,
+                at_the_mac: false,
+            },
             ControlMessage::TextCommit { text: "pw".into() },
-            ControlMessage::PrivacyScreen { enabled: false },
+            ControlMessage::PrivacyScreen {
+                enabled: false,
+                at_the_mac: false,
+            },
         ] {
             peers
                 .ctrl_dc
@@ -4213,7 +4219,13 @@ mod tests {
                 .await?;
         }
         for enabled in [true, false] {
-            assert_eq!(reply().await?, ControlMessage::PrivacyScreen { enabled });
+            assert_eq!(
+                reply().await?,
+                ControlMessage::PrivacyScreen {
+                    enabled,
+                    at_the_mac: false
+                }
+            );
         }
         assert_eq!(
             *peers.bridge.injected.lock().unwrap(),
@@ -4243,7 +4255,10 @@ mod tests {
                 window_id: 1,
                 font_delta: 0,
             },
-            ControlMessage::PrivacyScreen { enabled: false },
+            ControlMessage::PrivacyScreen {
+                enabled: false,
+                at_the_mac: false,
+            },
         ] {
             peers
                 .ctrl_dc
@@ -4252,7 +4267,10 @@ mod tests {
         }
         assert_eq!(
             reply().await?,
-            ControlMessage::PrivacyScreen { enabled: false }
+            ControlMessage::PrivacyScreen {
+                enabled: false,
+                at_the_mac: false
+            }
         );
         peers.close().await
     }

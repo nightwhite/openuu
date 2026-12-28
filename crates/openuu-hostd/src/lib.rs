@@ -311,8 +311,9 @@ pub struct HostDaemon {
     privacy_screen: bool,
     /// The covers are to come down, and the bridge has not said that they are.
     privacy_lift_pending: bool,
-    /// The controller has yet to hear that this side lit the screens again.
-    privacy_off_unsaid: bool,
+    /// Set while the controller has not heard that the screens are lit: whether it was someone
+    /// unlocking this Mac here who lit them.
+    privacy_off_unsaid: Option<bool>,
     /// Whether this Mac was locked when last looked at, also while no controller was there.
     mac_locked: bool,
     /// The controller typed or clicked since this Mac was last seen unlocked, so unlocking it may
@@ -357,7 +358,7 @@ impl HostDaemon {
             locked_since_capture: false,
             privacy_screen: false,
             privacy_lift_pending: false,
-            privacy_off_unsaid: false,
+            privacy_off_unsaid: None,
             mac_locked: false,
             typed_since_unlocked: false,
             active_window: None,
@@ -531,12 +532,18 @@ impl HostDaemon {
         if self.privacy_screen {
             // A bridge started since it was set knows nothing of it.
             self.cover_screens();
-            self.privacy_off_unsaid = false;
+            self.privacy_off_unsaid = None;
             messages.push(ControlMessage::PrivacyScreen {
                 enabled: self.privacy_screen,
+                at_the_mac: false,
             });
-        } else if !self.privacy_lift_pending && std::mem::take(&mut self.privacy_off_unsaid) {
-            messages.push(ControlMessage::PrivacyScreen { enabled: false });
+        } else if !self.privacy_lift_pending
+            && let Some(at_the_mac) = self.privacy_off_unsaid.take()
+        {
+            messages.push(ControlMessage::PrivacyScreen {
+                enabled: false,
+                at_the_mac,
+            });
         }
         messages
     }
@@ -548,7 +555,7 @@ impl HostDaemon {
         let unlocked = std::mem::replace(&mut self.mac_locked, locked) && !locked;
         if unlocked && self.privacy_screen && !self.typed_since_unlocked {
             self.lift_privacy_screen();
-            self.privacy_off_unsaid = true;
+            self.privacy_off_unsaid = Some(true);
         }
         if !locked {
             self.typed_since_unlocked = false;
@@ -592,9 +599,10 @@ impl HostDaemon {
         }
         // Screens that are still on their way to be lit are black, and their lighting is news.
         let still_black = !enabled && self.privacy_lift_pending;
-        self.privacy_off_unsaid = still_black;
+        self.privacy_off_unsaid = still_black.then_some(false);
         Some(ControlMessage::PrivacyScreen {
             enabled: self.privacy_screen || still_black,
+            at_the_mac: false,
         })
     }
 
@@ -632,7 +640,9 @@ impl HostDaemon {
             self.lift_privacy_screen();
         } else if self.privacy_screen && self.bridge.privacy_screen_dropped() {
             self.cover_screens();
-            self.privacy_off_unsaid |= !self.privacy_screen;
+            if !self.privacy_screen {
+                self.privacy_off_unsaid.get_or_insert(false);
+            }
         }
         // A bridge that has no covers up, as one started since, has none it failed to take down.
         if self.privacy_lift_pending
@@ -646,8 +656,14 @@ impl HostDaemon {
             self.session.state(),
             SessionState::Active { .. } | SessionState::Locked { .. }
         );
-        (heard && !self.privacy_lift_pending && std::mem::take(&mut self.privacy_off_unsaid))
-            .then_some(ControlMessage::PrivacyScreen { enabled: false })
+        if !heard || self.privacy_lift_pending {
+            return None;
+        }
+        let at_the_mac = self.privacy_off_unsaid.take()?;
+        Some(ControlMessage::PrivacyScreen {
+            enabled: false,
+            at_the_mac,
+        })
     }
 
     pub fn handle_handshake(
@@ -841,7 +857,7 @@ impl HostDaemon {
             && previous != device_id
         {
             self.lift_privacy_screen();
-            self.privacy_off_unsaid = false;
+            self.privacy_off_unsaid = None;
             self.typed_since_unlocked = false;
             // A session already ended for another reason keeps it.
             self.ended.entry(previous).or_insert(EndReason::TakenOver);
@@ -1560,7 +1576,7 @@ impl HostDaemon {
         self.active_controller_id = None;
         self.last_viewport = None;
         self.lift_privacy_screen();
-        self.privacy_off_unsaid = false;
+        self.privacy_off_unsaid = None;
         self.typed_since_unlocked = false;
         self.restore_desktop_and_stop_media()?;
         self.active_rect = if self.bridge.captures_windows() {
