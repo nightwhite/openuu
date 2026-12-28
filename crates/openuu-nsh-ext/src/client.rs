@@ -738,7 +738,7 @@ impl<'a> ControllerSession<'a> {
                     self.emit("app_control", data);
                 }
             }
-            ControlMessage::SessionLocked { locked } => {
+            ControlMessage::SessionLocked { locked, .. } => {
                 self.locked = locked;
                 if locked {
                     self.held_buttons.clear();
@@ -2146,7 +2146,10 @@ mod tests {
         let mut session = ControllerSession::new(&stop, tx, slot.clone(), Arc::default());
         let snapshot = || serde_json::from_str::<serde_json::Value>(&slot.lock().unwrap()).unwrap();
         session.opened = true;
-        session.control(ControlMessage::SessionLocked { locked: true });
+        session.control(ControlMessage::SessionLocked {
+            locked: true,
+            controllable: false,
+        });
         session.control(ControlMessage::PathReport {
             relayed: true,
             rtt_ms: 40,
@@ -2159,7 +2162,10 @@ mod tests {
             snapshot(),
             json!({"phase":"locked", "path":"relay", "rttMs":56, "fps":30, "bitrateKbps":4500})
         );
-        session.control(ControlMessage::SessionLocked { locked: false });
+        session.control(ControlMessage::SessionLocked {
+            locked: false,
+            controllable: false,
+        });
         assert_eq!(snapshot()["phase"], "connected");
     }
 
@@ -2189,15 +2195,27 @@ mod tests {
         assert!(session.state_slot.lock().unwrap().contains("waiting_video"));
         assert!(sender.send(pointer()).is_err());
         assert!(sender.send(text()).is_err());
-        session.control(ControlMessage::SessionLocked { locked: true });
+        session.control(ControlMessage::SessionLocked {
+            locked: true,
+            controllable: false,
+        });
         session.video_ready(true, now);
         assert!(sender.send(pointer()).is_err());
-        session.control(ControlMessage::SessionLocked { locked: false });
+        session.control(ControlMessage::SessionLocked {
+            locked: false,
+            controllable: false,
+        });
         assert!(rx.try_recv().is_err());
         sender.send(pointer()).unwrap();
-        session.control(ControlMessage::SessionLocked { locked: true });
+        session.control(ControlMessage::SessionLocked {
+            locked: true,
+            controllable: false,
+        });
         assert!(sender.send(text()).is_err());
-        session.control(ControlMessage::SessionLocked { locked: false });
+        session.control(ControlMessage::SessionLocked {
+            locked: false,
+            controllable: false,
+        });
         sender.send(text()).unwrap();
         session.state("failed", Some(NETWORK_LOST));
         assert!(sender.send(pointer()).is_err());
@@ -2262,9 +2280,15 @@ mod tests {
         // A locked Mac lets go of everything itself and takes nothing.
         session.video_ready(true, now);
         assert!(session.lets_out(&button(KeyAction::Down)));
-        session.control(ControlMessage::SessionLocked { locked: true });
+        session.control(ControlMessage::SessionLocked {
+            locked: true,
+            controllable: false,
+        });
         assert!(sender.send(key(KeyAction::Up)).is_err());
-        session.control(ControlMessage::SessionLocked { locked: false });
+        session.control(ControlMessage::SessionLocked {
+            locked: false,
+            controllable: false,
+        });
         session.video_ready(false, now);
         assert!(!session.lets_out(&button(KeyAction::Up)));
     }
@@ -2360,8 +2384,14 @@ mod tests {
         // A lock lifts everything on the Mac, so a press made blind after it is a new one.
         session.stalled = false;
         assert!(session.lets_out(&key(3, KeyAction::Down)));
-        session.control(ControlMessage::SessionLocked { locked: true });
-        session.control(ControlMessage::SessionLocked { locked: false });
+        session.control(ControlMessage::SessionLocked {
+            locked: true,
+            controllable: false,
+        });
+        session.control(ControlMessage::SessionLocked {
+            locked: false,
+            controllable: false,
+        });
         session.reconnecting = true;
         assert!(!session.lets_out(&key(3, KeyAction::Down)));
         assert!(!session.lets_out(&key(3, KeyAction::Up)));
@@ -2383,7 +2413,10 @@ mod tests {
             );
         }
         assert_eq!(
-            session.control(ControlMessage::SessionLocked { locked: true }),
+            session.control(ControlMessage::SessionLocked {
+                locked: true,
+                controllable: false
+            }),
             None
         );
     }
@@ -2443,7 +2476,10 @@ mod tests {
         let mut current = ControllerSession::new(&stop, tx, slot.clone(), Arc::default());
         current.relayed = true;
         current.state("failed", Some(RELAY_FAILED));
-        old.control(ControlMessage::SessionLocked { locked: true });
+        old.control(ControlMessage::SessionLocked {
+            locked: true,
+            controllable: false,
+        });
         old.state("failed", Some(NETWORK_LOST));
         let event: serde_json::Value = serde_json::from_str(&rx.try_recv().unwrap()).unwrap();
         let state: serde_json::Value = serde_json::from_str(&slot.lock().unwrap()).unwrap();

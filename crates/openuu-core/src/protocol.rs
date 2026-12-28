@@ -361,6 +361,14 @@ pub enum ControlMessage {
     },
     SessionLocked {
         locked: bool,
+        /// The lock screen is in the picture and takes input, so the password can be typed from here.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        controllable: bool,
+    },
+    /// Blacks out the screens of the controlled Mac while the picture still shows its desktop. The
+    /// host sends back what now holds. A host that does not know this answers nothing.
+    PrivacyScreen {
+        enabled: bool,
     },
     SessionEnded {
         reason: EndReason,
@@ -649,6 +657,18 @@ mod tests {
             ControlMessage::decode_checked(br#"{"type":"video_mode","mode":"sharp"}"#).unwrap(),
             ControlMessage::VideoMode {
                 mode: VideoMode::Sharp
+            }
+        );
+        assert_eq!(
+            ControlMessage::decode_checked(br#"{"type":"privacy_screen","enabled":true}"#).unwrap(),
+            ControlMessage::PrivacyScreen { enabled: true }
+        );
+        // A host from before says nothing about typing on its lock screen: it cannot.
+        assert_eq!(
+            ControlMessage::decode_checked(br#"{"type":"session_locked","locked":true}"#).unwrap(),
+            ControlMessage::SessionLocked {
+                locked: true,
+                controllable: false
             }
         );
 

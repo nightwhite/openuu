@@ -1144,7 +1144,7 @@ impl HostDaemon {
         let changed = self.session.on_host_lock_changed(perms.screen_locked);
         if matches!(
             changed,
-            Some(ControlMessage::SessionLocked { locked: true })
+            Some(ControlMessage::SessionLocked { locked: true, .. })
         ) {
             if let Some(pair) = self.window_pair.as_mut() {
                 pair.focused = None;

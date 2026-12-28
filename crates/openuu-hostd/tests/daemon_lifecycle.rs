@@ -1793,7 +1793,10 @@ fn lock_screen_and_grace_expiry_release_input_and_restore_layout() {
     bridge.permissions.lock().unwrap().screen_locked = true;
     assert_eq!(
         daemon.poll_lock_state().unwrap(),
-        Some(ControlMessage::SessionLocked { locked: true })
+        Some(ControlMessage::SessionLocked {
+            locked: true,
+            controllable: false
+        })
     );
     assert!(!daemon.session.can_inject_input());
     assert!(
@@ -3262,7 +3265,10 @@ mod signaling_outage {
         rig.bridge.permissions.lock().unwrap().screen_locked = true;
         assert_eq!(
             rig.next_message().await,
-            ControlMessage::SessionLocked { locked: true }
+            ControlMessage::SessionLocked {
+                locked: true,
+                controllable: false
+            }
         );
         let moves = rig.pointer_moves();
         rig.move_pointer().await;
@@ -3271,7 +3277,10 @@ mod signaling_outage {
         rig.bridge.permissions.lock().unwrap().screen_locked = false;
         assert_eq!(
             rig.next_message().await,
-            ControlMessage::SessionLocked { locked: false }
+            ControlMessage::SessionLocked {
+                locked: false,
+                controllable: false
+            }
         );
 
         // The host registers again, and it is still the same session.

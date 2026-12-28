@@ -2732,7 +2732,7 @@ async fn accept_webrtc_offer(
                                                     (d.list_window_summaries().ok(), None)
                                                 }
                                                 Err(DaemonError::SessionLocked) => {
-                                                    (None, Some(ControlMessage::SessionLocked { locked: true }))
+                                                    (None, Some(ControlMessage::SessionLocked { locked: true, controllable: false }))
                                                 }
                                                 Err(e) => {
                                                     eprintln!("[openuu-hostd] handle_handshake failed: {e}");
