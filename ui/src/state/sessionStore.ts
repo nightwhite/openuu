@@ -70,6 +70,8 @@ export interface SessionStats {
   reason?: string;
   /** A failure on the way to the Mac, which trying again may get past. */
   network?: boolean;
+  /** The Mac's lock screen is in the picture and takes input, so the session is still usable. */
+  lockScreen?: boolean;
 }
 
 export interface HostStatus {
@@ -164,6 +166,12 @@ export const sessionStats = signal<SessionStats>({
   fps: 0,
   bitrateKbps: 0,
 });
+/** The Mac's lock screen takes input: the session stays operable and shows a banner instead of 「只能看」. */
+export const lockScreen = computed<boolean>(() => sessionStats().lockScreen === true);
+/** The Mac's lock screen is up, so it refuses window and display changes until unlocked. */
+export function windowsLocked(): boolean {
+  return sessionStats().phase === "locked" || lockScreen();
+}
 
 /** Phones and tablets start with one window of a Mac instead of a whole desktop too small to use. */
 function startingDisplay(): "main" | "virtual" {
@@ -212,7 +220,14 @@ export function say(text: string): void {
   if (text) noteTimer = setTimeout(() => sessionNote.set(""), Math.max(4_000, text.length * 200));
 }
 
+let restorePhysicalPending = false;
+
 export function restorePhysicalDisplayMode(): void {
+  if (windowsLocked()) {
+    restorePhysicalPending = true;
+    return;
+  }
+  restorePhysicalPending = false;
   cancelAppLaunchFlow(appLaunchFlow);
   cancelManualSwitchFlow();
   selectedDisplay.set("main");
@@ -322,6 +337,58 @@ export function toggleRemoteAudio(): void {
   activeSession()?.setAudioEnabled(next);
 }
 
+const PRIVACY_ANSWER_MS = 3_000;
+/** Whether the Mac has confirmed that its own screens are blacked out. The switch shows on only then. */
+export const privacyScreen = signal<boolean>(false);
+/** What the person chose for this Mac: asked for again each time a session connects. */
+export const privacyScreenChoice = computed<boolean>(() => prefs().macs[activeHostId()]?.privacyScreen === true);
+let privacyTimer: ReturnType<typeof setTimeout> | undefined;
+/** What was last asked for, until the Mac answers it. */
+let privacyAsked: boolean | undefined;
+
+function stopWaitingForPrivacy(): void {
+  if (privacyTimer !== undefined) {
+    clearTimeout(privacyTimer);
+    privacyTimer = undefined;
+  }
+}
+
+function forgetPrivacyScreen(): void {
+  stopWaitingForPrivacy();
+  privacyAsked = undefined;
+  privacyScreen.set(false);
+}
+
+function askPrivacyScreen(enabled: boolean): void {
+  stopWaitingForPrivacy();
+  privacyAsked = enabled;
+  void sendControlMessage({ type: "privacy_screen", enabled });
+  privacyTimer = setTimeout(() => {
+    privacyTimer = undefined;
+    privacyAsked = undefined;
+    say("那台 Mac 上的 OpenUU 版本太旧，不支持防窥屏。更新后再试。");
+  }, PRIVACY_ANSWER_MS);
+}
+
+/** Turns the Mac's own screens black from here. Only the Mac's answer shows the switch as on. */
+export function togglePrivacyScreen(): void {
+  if (pairOpen() || !activeSession()) return;
+  const next = !privacyScreen();
+  rememberMac(activeHostId(), { privacyScreen: next });
+  askPrivacyScreen(next);
+}
+
+function receivePrivacyScreen(enabled: unknown): void {
+  if (typeof enabled !== "boolean") return;
+  stopWaitingForPrivacy();
+  const was = privacyScreen();
+  privacyScreen.set(enabled);
+  // Nobody must go on thinking that the screens there are black when they are not.
+  if (!enabled && privacyAsked === true) say("那台 Mac 开不了防窥屏，它的屏幕没有变黑");
+  else if (!enabled && privacyAsked === undefined && was) say("那台 Mac 的防窥屏关掉了，那边又能看到屏幕了");
+  privacyAsked = undefined;
+}
+
 export function usesNativeKeyboard(): boolean {
   return handheld && activeHostPlatform() === "mac_os";
 }
@@ -343,6 +410,7 @@ export function setImeOpen(open: boolean): void {
 }
 
 export function changeTextSize(windowId: number, steps: 1 | -1): void {
+  if (windowsLocked()) return;
   cancelAppLaunchFlow(appLaunchFlow);
   cancelManualSwitchFlow();
   sendWindowSwitch(windowId, steps);
@@ -424,10 +492,12 @@ function publishAppsRequest(req: AppsRequestState): void {
 }
 
 export function refreshWindows(): void {
+  if (windowsLocked()) return;
   void sendControlMessage({ type: "request_windows" });
 }
 
 export function requestInstalledApps(): void {
+  if (windowsLocked()) return;
   cancelAppsRequest();
   if (!activeSession()) {
     remoteAppList.set([]);
@@ -553,7 +623,7 @@ function cancelAppLaunchFlow(flow: AppLaunchFlow | null): void {
 }
 
 function ensureVirtualDisplay(): void {
-  if (activeHostPlatform() === "windows" || selectedDisplay() === "virtual") return;
+  if (windowsLocked() || activeHostPlatform() === "windows" || selectedDisplay() === "virtual") return;
   selectedDisplay.set("virtual");
   const s = activeSession();
   if (s && formFactor() !== "desktop") {
@@ -567,7 +637,7 @@ export function canOpenWindowPair(): boolean {
 
 export async function openWindowPair(first: WindowEntry, second: WindowEntry): Promise<void> {
   const session = activeSession();
-  if (!session || pairOpen() || !canOpenWindowPair() || first.window_id === second.window_id) return;
+  if (!session || pairOpen() || windowsLocked() || !canOpenWindowPair() || first.window_id === second.window_id) return;
   cancelAppLaunchFlow(appLaunchFlow);
   cancelManualSwitchFlow();
   letGo();
@@ -595,6 +665,7 @@ function openingTextSteps(windowId: number): number {
 }
 
 function sendWindowSwitch(windowId: number, fontDelta: number): void {
+  if (windowsLocked()) return;
   ensureVirtualDisplay();
   activeSession()?.switchWindow(windowId, fontDelta);
 }
@@ -652,6 +723,10 @@ function pollLaunchFlow(flow: AppLaunchFlow): void {
   flow.timer = null;
   if (flow.gen !== activeSessionGen || !activeSession()) {
     cancelAppLaunchFlow(flow);
+    return;
+  }
+  if (windowsLocked()) {
+    scheduleLaunchPoll(flow);
     return;
   }
   if (Date.now() > flow.deadline) {
@@ -730,7 +805,7 @@ function handleAppLaunchResult(msg: Record<string, unknown>): void {
   setAppLaunchStatus({ appId: flow.appId, appName: flow.appName, phase: "confirming", message: null });
   // Contract: once the pid is known, pull the current window list immediately
   // instead of waiting for the next poll.
-  void sendControlMessage({ type: "request_windows" });
+  if (!windowsLocked()) void sendControlMessage({ type: "request_windows" });
   evaluateLaunchFlow(flow);
 }
 
@@ -748,6 +823,7 @@ interface ManualSwitchFlow {
   windowId: number;
   /** Opened by the app itself on connecting, so it must never leave an empty screen behind. */
   automatic: boolean;
+  fontDelta: number;
   gen: number;
   sendVersion: number;
   deadline: number;
@@ -802,6 +878,10 @@ function pollManualSwitchFlow(flow: ManualSwitchFlow): void {
     cancelManualSwitchFlow();
     return;
   }
+  if (windowsLocked()) {
+    scheduleManualSwitchPoll(flow);
+    return;
+  }
   if (Date.now() > flow.deadline) {
     manualSwitchFlow = null;
     if (flow.automatic) {
@@ -826,16 +906,18 @@ export function switchWindowWithConfirmation(windowId: number): void {
 }
 
 function openWindow(windowId: number, automatic: boolean): void {
-  if (!activeSession()) return;
+  if (!activeSession() || windowsLocked()) return;
   if (manualSwitchFlow && manualSwitchFlow.windowId === windowId) {
     manualSwitchFlow.automatic &&= automatic;
     return;
   }
   cancelAppLaunchFlow(appLaunchFlow);
   cancelManualSwitchFlow();
+  const fontDelta = openingTextSteps(windowId);
   const flow: ManualSwitchFlow = {
     windowId,
     automatic,
+    fontDelta,
     gen: activeSessionGen,
     sendVersion: windowsListVersion,
     deadline: Date.now() + (automatic ? FIRST_WINDOW_DEADLINE_MS : CONTROL_DEADLINE_MS),
@@ -843,7 +925,7 @@ function openWindow(windowId: number, automatic: boolean): void {
   };
   manualSwitchFlow = flow;
   windowSwitchState.set({ windowId, phase: "switching", message: null });
-  sendWindowSwitch(windowId, openingTextSteps(windowId));
+  sendWindowSwitch(windowId, fontDelta);
   scheduleManualSwitchPoll(flow);
 }
 
@@ -851,6 +933,8 @@ function openWindow(windowId: number, automatic: boolean): void {
 
 function abortActiveControlWork(): void {
   // Keep the retry prompt clear of the previous device's controls.
+  forgetPrivacyScreen();
+  restorePhysicalPending = false;
   imeOpen.set(false);
   dragLocked.set(false);
   if (retryTarget) drawerOpen.set(false);
@@ -878,7 +962,7 @@ function handleSessionEvent(ev: { event: string; data: unknown }): void {
     try {
       const parsed = JSON.parse(ev.data) as SessionStats;
       if (parsed && typeof parsed.phase === "string") {
-        reportConnection(parsed);
+        reportConnection({ ...parsed, lockScreen: parsed.lockScreen === true });
         if (parsed.phase === "failed" || parsed.phase === "ended") {
           abortActiveControlWork();
         }
@@ -902,6 +986,7 @@ function handleSessionEvent(ev: { event: string; data: unknown }): void {
       const message = JSON.parse(ev.data) as Record<string, unknown>;
       if (message.type === "app_list") handleAppListMessage(message);
       if (message.type === "app_launch_result") handleAppLaunchResult(message);
+      if (message.type === "privacy_screen") receivePrivacyScreen(message.enabled);
     } catch {
       // Ignore malformed control messages.
     }
@@ -999,6 +1084,8 @@ let firstWindowGen = 0;
 
 function openFirstWindow(): void {
   if (!firstWindowGen || firstWindowGen !== activeSessionGen) return;
+  // The Mac refuses window and display changes while its lock screen is up: do it once unlocked.
+  if (windowsLocked()) return;
   // The Mac client drops a window switch sent before its picture is there.
   if (computer && sessionStats().phase !== "connected") return;
   firstWindowGen = 0;
@@ -1031,14 +1118,42 @@ function reportConnection(report: SessionStats): void {
     reached = true;
     stopReconnecting();
   } else if (reconnecting) next = { ...report, phase: "reconnecting" };
+  // Only a session that takes input carries its lock screen; view-only locking keeps phase "locked".
+  next = {
+    ...next,
+    lockScreen: report.lockScreen === true && !["idle", "probing_direct", "switching_relay", "locked", "failed", "ended"].includes(report.phase),
+  };
   const arrived = next.phase === "connected" && sessionStats().phase !== "connected";
+  const wasLocked = windowsLocked();
   sessionStats.set(next);
   // The other Mac keeps the choice an earlier session made.
   if (arrived) activeSession()?.setAudioEnabled(audioEnabled());
   // Its picture mode it does not: each connection starts on auto.
   if (arrived && videoMode() !== "auto") void sendControlMessage({ type: "video_mode", mode: videoMode() });
-  // A computer may have had the window list before the picture.
-  if (arrived && windowsList().length) openFirstWindow();
+  if (arrived && activeHostPlatform() !== "windows" && privacyScreenChoice()) askPrivacyScreen(true);
+  // A computer may have had the window list before the picture, or the Mac may just have been unlocked.
+  if (next.phase === "connected" && !windowsLocked()) {
+    if (restorePhysicalPending) restorePhysicalDisplayMode();
+    if (wasLocked) {
+      // Time while the lock screen refused changes does not count against a switch still on its way.
+      if (manualSwitchFlow) manualSwitchFlow.deadline = Date.now() + CONTROL_DEADLINE_MS;
+      if (appLaunchFlow) appLaunchFlow.deadline = Date.now() + CONTROL_DEADLINE_MS;
+      // A switch asked for just before the lock was refused with the rest: do it now if it still waits.
+      const waiting = manualSwitchFlow;
+      if (waiting) {
+        const shown = windowsList().find((w) => w.window_id === waiting.windowId);
+        if (!shown || !shown.is_on_virtual_display) sendWindowSwitch(waiting.windowId, waiting.fontDelta);
+      }
+      const launching = appLaunchFlow;
+      if (launching && launching.selectedWindowId !== null) {
+        const shown = windowsList().find((w) => w.window_id === launching.selectedWindowId);
+        if (!shown || !shown.is_on_virtual_display) {
+          sendWindowSwitch(launching.selectedWindowId, openingTextSteps(launching.selectedWindowId));
+        }
+      }
+    }
+    if (windowsList().length) openFirstWindow();
+  }
   noteConnection();
 }
 
@@ -1059,6 +1174,8 @@ export function startControlSession(hostItem: HostItem, retryable = false, resum
   heardAt = 0;
   slept = false;
   letGo();
+  forgetPrivacyScreen();
+  restorePhysicalPending = false;
   if (imeOpen()) activeSession()?.focusIme(false);
   activeSession()?.disconnect();
   // Android's screens never ask for this, and what an ended session says there is to press it.
@@ -1167,6 +1284,8 @@ export function endControlSession(): void {
   retryTarget = null;
   stopReconnecting();
   reached = false;
+  forgetPrivacyScreen();
+  restorePhysicalPending = false;
   remoteClipboard.set("");
   selectedDisplay.set("main");
   letGo();
@@ -1219,16 +1338,21 @@ const stale = (report: unknown): boolean => {
 
 function receiveHostStatus(next: SessionStats): void {
   if (activeSession() && next && typeof next.phase === "string" && !stale(next)) {
-    const current = sessionStats().phase;
+    const prev = sessionStats();
+    const current = prev.phase;
     if ((current === "failed" || current === "ended") && next.phase !== "failed" && next.phase !== "ended") return;
+    const lockScreen = typeof next.lockScreen === "boolean"
+      ? next.lockScreen
+      : (next.phase === "connected" || next.phase === "reconnecting" || next.phase === "waiting_video") && prev.lockScreen === true;
     reportConnection({
-      phase: current === "locked" && (next.phase === "connected" || next.phase === "waiting_video") ? "locked" : next.phase,
+      phase: current === "locked" && (next.phase === "connected" || next.phase === "waiting_video") && !lockScreen ? "locked" : next.phase,
       path: next.path === "relay" ? "relay" : "direct",
       rttMs: Number(next.rttMs ?? 0),
       fps: Number(next.fps ?? 0),
       bitrateKbps: Number(next.bitrateKbps ?? 0),
       reason: next.reason,
       network: next.network === true,
+      lockScreen,
     });
     if (next.phase === "failed" || next.phase === "ended") {
       abortActiveControlWork();
@@ -1253,7 +1377,14 @@ host.on<Record<string, unknown>>("remoteControl", (msg) => {
   } else if (msg.type === "session_locked") {
     const prev = sessionStats();
     if (typeof msg.locked !== "boolean" || prev.phase === "ended" || prev.phase === "failed") return;
-    reportConnection({ ...prev, phase: msg.locked ? "locked" : "connected" });
+    const controllable = msg.controllable === true;
+    reportConnection({
+      ...prev,
+      phase: msg.locked && !controllable ? "locked" : "connected",
+      lockScreen: msg.locked && controllable,
+    });
+  } else if (msg.type === "privacy_screen") {
+    receivePrivacyScreen(msg.enabled);
   } else if (msg.type === "path_report") {
     const prev = sessionStats();
     if (prev.phase === "failed" || prev.phase === "ended") return;

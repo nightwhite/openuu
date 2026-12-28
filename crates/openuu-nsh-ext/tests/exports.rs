@@ -127,6 +127,12 @@ fn auth_and_session_validation_enforce_wallet_and_text_limits() {
             .send_app_control(r#"{"type":"request_apps","request_id":1}"#.into())
             .is_err()
     );
+    assert_eq!(
+        session
+            .send_app_control(r#"{"type":"privacy_screen","enabled":true}"#.into())
+            .unwrap_err(),
+        "session is not connected"
+    );
 }
 
 #[tokio::test]

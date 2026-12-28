@@ -15,6 +15,8 @@ export interface RecentMac {
   /** The window this Mac last showed, remembered across launches while that window stays open. */
   window?: number;
   video?: VideoMode;
+  /** The screens of this Mac stay black while looking at it. */
+  privacyScreen?: boolean;
 }
 
 /** Conveniences only: never a service key, a pairing code or a server address. */

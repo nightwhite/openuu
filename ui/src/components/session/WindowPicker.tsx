@@ -24,6 +24,7 @@ import {
   type WindowEntry,
   windowsList,
   windowsListError,
+  windowsLocked,
   windowSwitchState,
 } from "../../state/sessionStore";
 import { Icon } from "../Icon";
@@ -31,15 +32,15 @@ import { Button, IconButton, Notice, ThemedInput } from "../UiPrimitives";
 
 /** Something to show on the picture. The check says it is there now. */
 function Row(props: {
-  icon: IconNode; title: string; detail?: string; status?: string; failed?: boolean; current?: boolean;
+  icon: IconNode; title: string; detail?: string; status?: string; failed?: boolean; current?: boolean; disabled?: boolean;
   onPress: () => void; children?: JSX.Element;
 }) {
   return (
     <View class={`flex-row items-center gap-1 rounded-(--radius-control) border pr-1.5 ${props.current ? "border-info bg-info-tint" : "border-border bg-card"}`}>
-      <Pressable accessibilityLabel={props.title} accessibilityState={{ selected: props.current }}
+      <Pressable accessibilityLabel={props.title} accessibilityState={{ selected: props.current }} disabled={props.disabled}
         accessibilityValue={{ text: props.status || props.detail }} onPress={() => props.onPress()}
         class="flex-1 rounded-(--radius-control) px-3 py-2 hover:bg-hover focus-visible:bg-hover active:bg-track"
-        style={{ minHeight: 52, minWidth: 0, justifyContent: "center" }}>
+        style={{ minHeight: 52, minWidth: 0, justifyContent: "center", opacity: props.disabled ? 0.5 : 1 }}>
         {/* One view for all of it: a base button loses its other children when one of them comes or goes. */}
         <View class="flex-row items-center gap-3">
           <Icon icon={props.icon} size={20} class={props.current ? "tint-info-foreground" : "tint-muted-foreground"} />
@@ -62,6 +63,7 @@ function Row(props: {
 
 function Windows() {
   const windowsHost = () => activeHostPlatform() === "windows";
+  const locked = () => windowsLocked();
   const isCurrent = (w: WindowEntry) => currentWindow()?.window_id === w.window_id;
 
   /** The window on screen and the chosen one, next to each other. One press is enough. */
@@ -79,7 +81,7 @@ function Windows() {
   return (
     <View style={{ gap: 8 }}>
       <If when={!windowsHost()}>
-        <Row icon={Monitor} title="整个桌面" current={selectedDisplay() === "main"}
+        <Row icon={Monitor} title="整个桌面" current={selectedDisplay() === "main"} disabled={locked()}
           onPress={() => { showWholeDesktop(); drawerOpen.set(false); }} />
       </If>
       <If when={!windowsList().length}>
@@ -89,15 +91,15 @@ function Windows() {
       </If>
       <Each of={windowsList()} key={(w) => w.window_id}>{(w) => (
         <Row icon={AppWindow} title={w().app_name} detail={w().title} current={isCurrent(w())} status={status(w())}
-          failed={windowSwitchState()?.phase === "error"}
+          failed={windowSwitchState()?.phase === "error"} disabled={locked()}
           onPress={() => isCurrent(w()) ? drawerOpen.set(false) : switchWindowWithConfirmation(w().window_id)}>
           <If when={!windowsHost() && isCurrent(w())}>
-            <IconButton icon={AArrowDown} label="缩小文字" onPress={() => changeTextSize(w().window_id, -1)} />
-            <IconButton icon={AArrowUp} label="放大文字" onPress={() => changeTextSize(w().window_id, 1)} />
+            <IconButton icon={AArrowDown} label="缩小文字" disabled={locked()} onPress={() => changeTextSize(w().window_id, -1)} />
+            <IconButton icon={AArrowUp} label="放大文字" disabled={locked()} onPress={() => changeTextSize(w().window_id, 1)} />
           </If>
           <If when={canOpenWindowPair() && !isCurrent(w()) && windowsList().length > 1}>
             <View>
-              <Button variant="outline" accessibilityLabel={`并排打开 ${w().app_name}`} onPress={() => openBeside(w())}>并排</Button>
+              <Button variant="outline" accessibilityLabel={`并排打开 ${w().app_name}`} disabled={locked()} onPress={() => openBeside(w())}>并排</Button>
             </View>
           </If>
         </Row>
@@ -111,6 +113,7 @@ function Apps() {
   const opening = signal("");
   const failure = signal<{ appId: string; message: string } | null>(null);
   const separate = openuuBridge.canOpenRemoteApplication() && activeHostPlatform() === "windows";
+  const locked = () => windowsLocked();
 
   async function openSeparately(app: RemoteAppEntry) {
     if (opening()) return;
@@ -144,7 +147,7 @@ function Apps() {
     <View style={{ gap: 8 }}>
       <View class="flex-row items-center">
         <Text role="header" class="text-foreground" style={{ flex: 1, fontSize: 16, fontWeight: "700" }}>打开应用</Text>
-        <IconButton icon={RefreshCw} label="刷新应用列表" disabled={appListState().phase === "loading"} onPress={requestInstalledApps} />
+        <IconButton icon={RefreshCw} label="刷新应用列表" disabled={locked() || appListState().phase === "loading"} onPress={requestInstalledApps} />
       </View>
       <ThemedInput accessibilityLabel="搜索应用" placeholder="搜索应用" autoCorrect={false} value={query()} onChange={(e) => query.set(e.value)} />
       <If when={appListState().phase === "loading"}>
@@ -156,11 +159,11 @@ function Apps() {
       </If>
       <Each of={matches()} key={(app) => app.app_id}>{(app) => (
         <Row icon={AppWindow} title={app().name} detail={app().running ? "运行中" : undefined} status={status(app())}
-          failed={failure()?.appId === app().app_id || launch(app())?.phase === "error"}
+          failed={failure()?.appId === app().app_id || launch(app())?.phase === "error"} disabled={locked()}
           onPress={() => launchRemoteApp(app().app_id, app().name)}>
           <If when={separate}>
             <View>
-              <Button variant="outline" disabled={Boolean(opening())} onPress={() => void openSeparately(app())}>
+              <Button variant="outline" disabled={locked() || Boolean(opening())} onPress={() => void openSeparately(app())}>
                 {opening() === app().app_id ? "打开中…" : "在 Mac 单独打开"}
               </Button>
             </View>
@@ -176,7 +179,7 @@ function Picker() {
     if (!drawerOpen()) return;
     // Both lists can be old by now. Keep the host calls outside the render pass.
     const timer = setTimeout(() => {
-      if (!drawerOpen()) return;
+      if (!drawerOpen() || windowsLocked()) return;
       refreshWindows();
       requestInstalledApps();
     }, 0);

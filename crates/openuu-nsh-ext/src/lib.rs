@@ -655,7 +655,7 @@ impl OpenuuSession {
         let _ = enabled;
     }
 
-    /// Sends an application catalog, launch or window-list request, or the picture mode, to the host.
+    /// Sends an application catalog, launch or window-list request, the picture mode, or the privacy screen, to the host.
     pub fn send_app_control(&self, payload_json: String) -> Result<(), String> {
         let message = ControlMessage::decode_checked(payload_json.as_bytes())
             .map_err(|err| err.to_string())?;
@@ -665,6 +665,7 @@ impl OpenuuSession {
                 | ControlMessage::LaunchApp { .. }
                 | ControlMessage::RequestWindows
                 | ControlMessage::VideoMode { .. }
+                | ControlMessage::PrivacyScreen { .. }
         ) {
             return Err("unsupported application control request".into());
         }

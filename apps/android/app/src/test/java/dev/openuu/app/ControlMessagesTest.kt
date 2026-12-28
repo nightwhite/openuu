@@ -29,6 +29,13 @@ class ControlMessagesTest {
     }
 
     @Test
+    fun readsTheHostsPrivacyScreenAnswer() {
+        val message = controlMessageOf(frame("""{"type":"privacy_screen","enabled":true}""", binary = true))
+        assertEquals("privacy_screen", message?.getString("type"))
+        assertEquals(true, message?.getBoolean("enabled"))
+    }
+
+    @Test
     fun ignoresAFrameThatHoldsNoMessage() {
         assertNull(controlMessageOf(frame("not json", binary = true)))
         assertNull(controlMessageOf(frame("", binary = true)))

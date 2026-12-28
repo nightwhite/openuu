@@ -616,6 +616,7 @@ public final class WebRtcClient: NSObject {
             "phase": phase, "path": relayed ? "relay" : "direct", "rttMs": rttMs, "fps": fps,
             "bitrateKbps": kbps, "streamId": stream ?? activeStreamId,
         ]
+        status["lockScreen"] = link.lockScreen
         if let reason { status["reason"] = reason }
         if network { status["network"] = true }
         delegate?.webRtcClient(self, didUpdateStatus: status)
@@ -853,7 +854,9 @@ extension WebRtcClient: RTCDataChannelDelegate {
                 self.report("ended", reason: reason, stream: stream)
                 return
             }
-            if json["type"] as? String == "session_locked" { self.link.locked = json["locked"] as? Bool == true }
+            if self.link.applyLock(json), let stats = self.statsTimer {
+                stats.fire()
+            }
             var message = json
             message["streamId"] = self.activeStreamId
             self.delegate?.webRtcClient(self, didReceiveControl: message)

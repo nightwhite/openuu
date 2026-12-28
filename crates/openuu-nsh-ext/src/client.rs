@@ -475,6 +475,8 @@ struct ControllerSession<'a> {
     blind_keys: Vec<u16>,
     opened: bool,
     locked: bool,
+    /// The Mac's lock screen takes input, so being locked does not hold input back.
+    controllable: bool,
     waiting_video_since: Option<Instant>,
     relayed: bool,
     rtt_ms: u32,
@@ -507,6 +509,7 @@ impl<'a> ControllerSession<'a> {
             blind_keys: Vec::new(),
             opened: false,
             locked: false,
+            controllable: false,
             waiting_video_since: None,
             relayed: false,
             rtt_ms: 0,
@@ -535,7 +538,7 @@ impl<'a> ControllerSession<'a> {
     }
 
     fn state(&self, phase: &str, reason: Option<&'static str>) {
-        // A locked Mac lets go of everything itself and takes nothing.
+        // A locked Mac that takes no input lets go of everything itself and takes nothing.
         let gate = match phase {
             "connected" if self.opened => EVERYTHING,
             "waiting_video" if self.opened => RELEASES,
@@ -549,6 +552,10 @@ impl<'a> ControllerSession<'a> {
             "fps": self.fps,
             "bitrateKbps": self.bitrate_kbps,
         });
+        // Its lock screen is in the picture and takes typing, so the session stays useful.
+        if self.locked && self.controllable && matches!(phase, "connected" | "waiting_video") {
+            payload["lockScreen"] = true.into();
+        }
         if let Some(reason) = reason {
             payload["reason"] = reason.into();
             payload["network"] = trying_again_may_help(reason).into();
@@ -614,7 +621,7 @@ impl<'a> ControllerSession<'a> {
     }
 
     fn report(&self) {
-        let phase = if self.locked {
+        let phase = if self.locked && !self.controllable {
             "locked"
         } else if self.waiting_video_since.is_some() {
             "waiting_video"
@@ -738,14 +745,24 @@ impl<'a> ControllerSession<'a> {
                     self.emit("app_control", data);
                 }
             }
-            ControlMessage::SessionLocked { locked, .. } => {
+            ControlMessage::SessionLocked {
+                locked,
+                controllable,
+            } => {
                 self.locked = locked;
+                self.controllable = locked && controllable;
                 if locked {
                     self.held_buttons.clear();
                     self.held_keys.clear();
                 }
                 self.emit("locked", locked);
                 self.report();
+            }
+            ControlMessage::PrivacyScreen { enabled } => {
+                if let Ok(data) = serde_json::to_string(&ControlMessage::PrivacyScreen { enabled })
+                {
+                    self.emit("app_control", data);
+                }
             }
             ControlMessage::PathReport {
                 relayed,
@@ -2167,6 +2184,74 @@ mod tests {
             controllable: false,
         });
         assert_eq!(snapshot()["phase"], "connected");
+    }
+
+    #[test]
+    fn controller_types_on_a_locked_mac_that_takes_input() {
+        let stop = Notify::new();
+        let (events, _events_rx) = mpsc::unbounded_channel();
+        let slot = Arc::new(Mutex::new(String::new()));
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let sender = ControllerSender {
+            tx,
+            gate: Arc::default(),
+        };
+        let mut session = ControllerSession::new(&stop, events, slot.clone(), sender.gate.clone());
+        let snapshot = || serde_json::from_str::<serde_json::Value>(&slot.lock().unwrap()).unwrap();
+        let pointer = || OutboundPacket::Pointer(PointerMessage::MouseMove { x: 0.5, y: 0.5 });
+        let text = || OutboundPacket::Control(ControlMessage::TextCommit { text: "pw".into() });
+        session.opened = true;
+        session.video_ready(true, Instant::now());
+        session.control(ControlMessage::SessionLocked {
+            locked: true,
+            controllable: true,
+        });
+        assert_eq!(snapshot()["phase"], "connected");
+        assert_eq!(snapshot()["lockScreen"], true);
+        sender.send(pointer()).unwrap();
+        sender.send(text()).unwrap();
+        assert!(matches!(rx.try_recv(), Ok(OutboundPacket::Pointer(_))));
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(OutboundPacket::Control(ControlMessage::TextCommit { text })) if text == "pw"
+        ));
+
+        // A host from before only lets its lock screen be watched.
+        session.control(ControlMessage::SessionLocked {
+            locked: true,
+            controllable: false,
+        });
+        assert_eq!(snapshot()["phase"], "locked");
+        assert!(snapshot().get("lockScreen").is_none());
+        assert!(sender.send(pointer()).is_err());
+
+        session.control(ControlMessage::SessionLocked {
+            locked: false,
+            controllable: false,
+        });
+        assert_eq!(snapshot()["phase"], "connected");
+        assert!(snapshot().get("lockScreen").is_none());
+        sender.send(pointer()).unwrap();
+    }
+
+    #[test]
+    fn controller_forwards_what_privacy_screen_holds() {
+        let stop = Notify::new();
+        let (events, mut events_rx) = mpsc::unbounded_channel();
+        let mut session = ControllerSession::new(&stop, events, Arc::default(), Arc::default());
+        session.opened = true;
+        for enabled in [true, false] {
+            assert_eq!(
+                session.control(ControlMessage::PrivacyScreen { enabled }),
+                None
+            );
+            let event: serde_json::Value =
+                serde_json::from_str(&events_rx.try_recv().unwrap()).unwrap();
+            assert_eq!(event["event"], "app_control");
+            let data: serde_json::Value =
+                serde_json::from_str(event["data"].as_str().unwrap()).unwrap();
+            assert_eq!(data, json!({"type": "privacy_screen", "enabled": enabled}));
+        }
     }
 
     #[test]

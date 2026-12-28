@@ -102,17 +102,44 @@ public enum IOSSignalRefusal: Equatable, Sendable {
     }
 }
 
+/// What `session_locked` from the Mac says about using it. A Mac from before only locks: its lock screen takes no input.
+public struct IOSSessionLock: Equatable, Sendable {
+    /// The lock screen takes no input: only watch.
+    public let viewOnly: Bool
+    /// The lock screen is in the picture and takes input, so the session stays usable.
+    public let lockScreen: Bool
+
+    /// How the Mac's `session_locked` message reads; nil for another message.
+    public static func of(_ message: [String: Any]) -> IOSSessionLock? {
+        guard message["type"] as? String == "session_locked" else { return nil }
+        let locked = message["locked"] as? Bool ?? true
+        let controllable = message["controllable"] as? Bool == true
+        return IOSSessionLock(viewOnly: locked && !controllable, lockScreen: locked && controllable)
+    }
+}
+
 /// An open session's way to its Mac: what the status says, and what may still be sent.
 public struct IOSSessionLink: Sendable {
     /// The network is gone for now; the session waits for it.
     public private(set) var lost = false
     public var locked = false
+    /// The Mac's lock screen is in the picture and takes input, so the session is still usable.
+    public var lockScreen = false
     /// Buttons and keys whose press was dropped. A lone release would still act on the Mac, so theirs is dropped too.
     private var unsent: Set<String> = []
 
     public init() {}
 
     public var phase: String { lost ? "reconnecting" : locked ? "locked" : "connected" }
+
+    /// Takes what `session_locked` says; false when the message says something else.
+    @discardableResult
+    public mutating func applyLock(_ message: [String: Any]) -> Bool {
+        guard let state = IOSSessionLock.of(message) else { return false }
+        locked = state.viewOnly
+        lockScreen = state.lockScreen
+        return true
+    }
 
     /// False when nothing changed.
     public mutating func changed(lost: Bool) -> Bool {

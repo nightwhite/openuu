@@ -123,9 +123,13 @@ final class WindowPairController: UIViewController {
         guard phase != .finished else { return }
         let type = json["type"] as? String
         if type == "session_locked" {
-            locked = json["locked"] as? Bool ?? true
-            clearFocus()
-            status.text = locked ? "对方锁屏了，现在只能看" : "已解锁，轻点要操作的窗口"
+            if let lock = IOSSessionLock.of(json) {
+                locked = lock.viewOnly
+                clearFocus()
+                status.text = lock.viewOnly
+                    ? "对方锁屏了，现在只能看"
+                    : lock.lockScreen ? "那台 Mac 已锁屏，输入它的登录密码即可解锁" : "已解锁，轻点要操作的窗口"
+            }
             return
         }
         guard (json["request_id"] as? NSNumber)?.uint64Value == focus.requestID else { return }

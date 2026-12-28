@@ -23,6 +23,7 @@ import {
   SESSION_BAR,
   setImeOpen,
   usesNativeKeyboard,
+  windowsLocked,
 } from "../state/sessionStore";
 import { sessionView } from "../state/sessionView";
 
@@ -78,7 +79,7 @@ export function MobileHud() {
     <View class="flex-1 bg-background">
       <SessionBar height={SESSION_BAR} detailed={named()} onName={switchableMacs().length ? () => macListOpen.set(true) : undefined}
         leading={<BarButton icon={X} label="断开" named={named()} onPress={endControlSession} />}>
-        <BarButton icon={AppWindow} label="窗口" named={named()} on={drawerOpen()} disabled={off()} onPress={() => drawerOpen.set(true)} />
+        <BarButton icon={AppWindow} label="窗口" named={named()} on={drawerOpen()} disabled={off() || windowsLocked()} onPress={() => drawerOpen.set(true)} />
         <BarButton icon={Keyboard} label="键盘" named={named()} on={imeOpen()} disabled={off()} onPress={() => setImeOpen(!imeOpen())} />
         <MoreMenu disabled={off()} trigger={(icon: IconNode, label: string) => <BarButton icon={icon} label={label} named={named()} />} />
       </SessionBar>
