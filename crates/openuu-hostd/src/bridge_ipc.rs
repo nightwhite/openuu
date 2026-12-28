@@ -582,6 +582,17 @@ impl SystemBridge for SubprocessSystemBridge {
         cfg!(target_os = "windows")
     }
 
+    fn shows_lock_screen(&self) -> bool {
+        // The Windows bridge captures single windows, and its secure desktop is out of reach.
+        !self.captures_windows()
+    }
+
+    fn set_privacy_screen(&self, enabled: bool) -> Result<bool, DaemonError> {
+        self.call(json!({"op": "privacy_screen", "enabled": enabled}))?
+            .and_then(|data| data.as_bool())
+            .ok_or_else(|| DaemonError::Bridge("privacy screen not confirmed".into()))
+    }
+
     fn start_window_pair(
         &self,
         display: u32,

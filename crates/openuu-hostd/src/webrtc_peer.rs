@@ -17,7 +17,7 @@ use openuu_core::protocol::{
     WINDOWS_PLATFORM_CAPABILITY_HEADER, WindowSummary, is_valid_app_id,
 };
 use openuu_core::service::{SERVICE_KEY_HEADER, ServiceSettings, private_host_id};
-use openuu_core::session::{RECONNECT_GRACE_MS, SessionDirective};
+use openuu_core::session::RECONNECT_GRACE_MS;
 use rand::{Rng as _, RngCore as _};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -2255,15 +2255,20 @@ async fn check_offer_readiness(daemon: Arc<Mutex<HostDaemon>>) -> Result<(), Dae
         let d = daemon.lock().unwrap();
         (Arc::clone(&d.bridge), d.peer_generation)
     };
+    let lock_screen = bridge.shows_lock_screen();
     let (permissions, desktop) = tokio::task::spawn_blocking(move || bridge.check_session_status())
         .await
         .map_err(|e| DaemonError::Bridge(e.to_string()))??;
-    permissions.require_control()?;
+    permissions.admit(lock_screen)?;
     let d = daemon.lock().unwrap();
     if !d.is_current_peer(generation) {
         return Err(DaemonError::Auth(
             "session changed while checking permissions".into(),
         ));
+    }
+    // A capture that ended at the lock screen was not stopped by anyone.
+    if permissions.screen_locked || d.lock_view {
+        return Ok(());
     }
     d.check_desktop_capture(d.last_viewport.is_some(), desktop)
 }
@@ -2672,6 +2677,28 @@ async fn accept_webrtc_offer(
                     }
                     if label == "control" {
                         if let Ok(ctrl) = ControlMessage::decode_checked(&msg.data) {
+                            if let ControlMessage::PrivacyScreen { enabled } = ctrl {
+                                let worker_daemon = Arc::clone(&daemon);
+                                let worker_device = expected_dev.clone();
+                                let worker_alive = Arc::clone(&alive);
+                                // The bridge redraws the screens before it answers.
+                                let reply = tokio::task::spawn_blocking(move || {
+                                    let mut d = worker_daemon.lock().unwrap();
+                                    (worker_alive.load(Ordering::Acquire) && d.is_current_peer(peer_generation))
+                                        .then(|| d.set_privacy_screen(&worker_device, enabled))
+                                        .flatten()
+                                })
+                                .await
+                                .ok()
+                                .flatten();
+                                if let Some(reply) = reply
+                                    && alive.load(Ordering::Acquire)
+                                    && let Ok(json) = serde_json::to_vec(&reply)
+                                {
+                                    let _ = dc_reply.send(&json.into()).await;
+                                }
+                                return;
+                            }
                             if matches!(
                                 &ctrl,
                                 ControlMessage::RequestApps { .. }
@@ -2717,7 +2744,7 @@ async fn accept_webrtc_offer(
                                 }
                                 return;
                             }
-                            let (reply_windows, reply_locked) = {
+                            let (reply_windows, replies) = {
                                 let mut d = daemon.lock().unwrap();
                                 if !alive.load(Ordering::Acquire) || !d.is_current_peer(peer_generation) {
                                     return;
@@ -2727,41 +2754,40 @@ async fn accept_webrtc_offer(
                                         if device_id == expected_dev {
                                             let now = now_millis();
                                             match d.handle_handshake(device_id, platform, viewport, now, true) {
-                                                Ok(SessionDirective::Takeover { .. }) | Ok(_) => {
-                                                    d.session.on_ice_state(false, now, false, false, true);
-                                                    (d.list_window_summaries().ok(), None)
+                                                Ok(_) => {
+                                                    let replies = d.on_peer_ready(now);
+                                                    // The list says the handshake was taken, so a lock screen
+                                                    // gets one even if the windows cannot be read behind it.
+                                                    let windows = d.list_window_summaries().ok()
+                                                        .or_else(|| d.lock_view.then(Vec::new));
+                                                    (windows, replies)
                                                 }
                                                 Err(DaemonError::SessionLocked) => {
-                                                    (None, Some(ControlMessage::SessionLocked { locked: true, controllable: false }))
+                                                    (None, vec![ControlMessage::SessionLocked { locked: true, controllable: false }])
                                                 }
                                                 Err(e) => {
                                                     eprintln!("[openuu-hostd] handle_handshake failed: {e}");
-                                                    (None, None)
+                                                    (None, Vec::new())
                                                 }
                                             }
                                         } else {
-                                            (None, None)
+                                            (None, Vec::new())
                                         }
                                     }
                                     other => {
                                         if d.active_controller_id.as_deref() != Some(expected_dev.as_str()) {
-                                            (None, None)
+                                            (None, Vec::new())
                                         } else {
                                             let _ = d.handle_control_message(&other);
                                             if matches!(other, ControlMessage::SwitchWindow { .. } | ControlMessage::RestorePhysicalDisplay { .. }) {
-                                                (d.list_window_summaries().ok(), None)
+                                                (d.list_window_summaries().ok(), Vec::new())
                                             } else {
-                                                (None, None)
+                                                (None, Vec::new())
                                             }
                                         }
                                     }
                                 }
                             };
-                            if let Some(locked_msg) = reply_locked
-                                && let Ok(json) = serde_json::to_vec(&locked_msg)
-                            {
-                                let _ = dc_reply.send(&json.into()).await;
-                            }
                             if let Some(windows) = reply_windows
                                 && let Ok(json) = serde_json::to_vec(&ControlMessage::WindowList {
                                     windows,
@@ -2769,6 +2795,11 @@ async fn accept_webrtc_offer(
                                 })
                             {
                                 let _ = dc_reply.send(&json.into()).await;
+                            }
+                            for reply in replies {
+                                if let Ok(json) = serde_json::to_vec(&reply) {
+                                    let _ = dc_reply.send(&json.into()).await;
+                                }
                             }
                         }
                     } else if label == "pointer"
@@ -3014,6 +3045,7 @@ mod tests {
         renewals: AtomicUsize,
         media_tx: Option<broadcast::Sender<MediaEvent>>,
         pts_us: Arc<AtomicI64>,
+        locked: AtomicBool,
     }
 
     impl PliTestBridge {
@@ -3033,6 +3065,7 @@ mod tests {
                 renewals: AtomicUsize::new(0),
                 media_tx,
                 pts_us,
+                locked: AtomicBool::new(false),
             }
         }
     }
@@ -3042,8 +3075,14 @@ mod tests {
             Ok(BridgePermissions {
                 screen_recording: true,
                 accessibility: true,
-                screen_locked: false,
+                screen_locked: self.locked.load(Ordering::SeqCst),
             })
+        }
+        fn shows_lock_screen(&self) -> bool {
+            true
+        }
+        fn set_privacy_screen(&self, enabled: bool) -> Result<bool, DaemonError> {
+            Ok(enabled)
         }
         fn check_session_status(&self) -> Result<(BridgePermissions, Option<bool>), DaemonError> {
             let count = self.status_checks.fetch_add(1, Ordering::SeqCst) + 1;
@@ -4131,6 +4170,50 @@ mod tests {
             assert_eq!(matches!(state, Err(DaemonError::CaptureStopped)), ends);
             assert_eq!(bridge.status_checks.load(Ordering::SeqCst), checks);
         }
+    }
+
+    #[tokio::test]
+    async fn a_locked_mac_may_be_connected_to_and_typed_at() -> anyhow::Result<()> {
+        let mut peers = connect_media_peers(false).await?;
+        peers.bridge.locked.store(true, Ordering::SeqCst);
+        check_offer_readiness(Arc::clone(&peers.daemon)).await?;
+        timeout(Duration::from_secs(30), peers.opened.take().unwrap()).await??;
+        peers.ctrl_dc.send_text(json!({"type":"handshake", "device_id":"dev-test", "platform":"mac_os",
+            "viewport":{"width":1920, "height":1080, "scale":1, "orientation":"landscape", "virtual_display":false}
+        }).to_string()).await?;
+        let mut reply = async || -> anyhow::Result<ControlMessage> {
+            Ok(timeout(Duration::from_secs(30), peers.replies.recv())
+                .await?
+                .expect("the control channel closed")?)
+        };
+        // A controller takes the window list as the handshake's answer, so it comes first.
+        assert!(matches!(reply().await?, ControlMessage::WindowList { .. }));
+        assert_eq!(
+            reply().await?,
+            ControlMessage::SessionLocked {
+                locked: true,
+                controllable: true
+            }
+        );
+        // Messages are taken in order: the second answer says the text before it was.
+        for message in [
+            ControlMessage::PrivacyScreen { enabled: true },
+            ControlMessage::TextCommit { text: "pw".into() },
+            ControlMessage::PrivacyScreen { enabled: false },
+        ] {
+            peers
+                .ctrl_dc
+                .send(&serde_json::to_vec(&message)?.into())
+                .await?;
+        }
+        for enabled in [true, false] {
+            assert_eq!(reply().await?, ControlMessage::PrivacyScreen { enabled });
+        }
+        assert_eq!(
+            *peers.bridge.injected.lock().unwrap(),
+            [InjectedAction::UnicodeText("pw".into())]
+        );
+        peers.close().await
     }
 
     #[tokio::test]

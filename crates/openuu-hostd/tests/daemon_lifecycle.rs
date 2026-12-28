@@ -35,6 +35,8 @@ struct MockBridge {
     undo_font_ok: Mutex<bool>,
     window_capture: Mutex<bool>,
     window_capture_ok: Mutex<bool>,
+    lock_screen: Mutex<bool>,
+    privacy_ok: Mutex<bool>,
 }
 
 impl MockBridge {
@@ -81,6 +83,8 @@ impl MockBridge {
             undo_font_ok: Mutex::new(true),
             window_capture: Mutex::new(false),
             window_capture_ok: Mutex::new(true),
+            lock_screen: Mutex::new(false),
+            privacy_ok: Mutex::new(true),
         }
     }
 
@@ -266,6 +270,21 @@ impl SystemBridge for MockBridge {
 
     fn captures_windows(&self) -> bool {
         *self.window_capture.lock().unwrap()
+    }
+
+    fn shows_lock_screen(&self) -> bool {
+        *self.lock_screen.lock().unwrap()
+    }
+
+    fn set_privacy_screen(&self, enabled: bool) -> Result<bool, DaemonError> {
+        self.log(format!("privacy:{enabled}"));
+        if *self.privacy_ok.lock().unwrap() {
+            Ok(enabled)
+        } else {
+            Err(DaemonError::Bridge(
+                "the desktop picture cannot leave it out".into(),
+            ))
+        }
     }
 
     fn start_window_pair(
@@ -855,6 +874,219 @@ fn app_catalog_and_launch_require_the_active_unlocked_controller() {
         daemon.launch_app_for_controller("iphone-1", "org.example.Safari"),
         Err(DaemonError::Auth(_))
     ));
+}
+
+fn mac_that_shows_its_lock_screen(locked: bool) -> (HostDaemon, Arc<MockBridge>) {
+    let bridge = Arc::new(MockBridge::new(BridgePermissions {
+        screen_recording: true,
+        accessibility: true,
+        screen_locked: locked,
+    }));
+    *bridge.lock_screen.lock().unwrap() = true;
+    let store = LedgerStore::open_in_memory().unwrap();
+    let daemon = HostDaemon::new(store, HostIdentity::generate(), bridge.clone());
+    (daemon, bridge)
+}
+
+fn connect_tablet(daemon: &mut HostDaemon, device: &str, portrait: bool) -> Vec<ControlMessage> {
+    let (width, height, orientation) = if portrait {
+        (1668, 2388, Orientation::Portrait)
+    } else {
+        (2388, 1668, Orientation::Landscape)
+    };
+    let viewport = ViewportSpec {
+        width,
+        height,
+        scale: 2.0,
+        orientation,
+        virtual_display: true,
+    };
+    daemon
+        .handle_handshake(device.into(), DevicePlatform::IpadOs, viewport, 1_000, true)
+        .unwrap();
+    daemon.on_peer_ready(1_100)
+}
+
+fn calls_starting_with(bridge: &MockBridge, prefix: &str) -> Vec<String> {
+    let calls = bridge.calls.lock().unwrap();
+    calls
+        .iter()
+        .filter(|c| c.starts_with(prefix))
+        .cloned()
+        .collect()
+}
+
+const LOCKED: ControlMessage = ControlMessage::SessionLocked {
+    locked: true,
+    controllable: true,
+};
+const UNLOCKED: ControlMessage = ControlMessage::SessionLocked {
+    locked: false,
+    controllable: false,
+};
+
+#[test]
+fn a_locked_mac_is_controlled_through_its_lock_screen_until_it_is_unlocked() {
+    let (mut daemon, bridge) = mac_that_shows_its_lock_screen(true);
+    assert_eq!(connect_tablet(&mut daemon, "ipad", false), [LOCKED]);
+    // A virtual display is black while the Mac is locked.
+    assert_eq!(
+        calls_starting_with(&bridge, "start_media:"),
+        ["start_media:0:5120x2880"]
+    );
+    assert!(calls_starting_with(&bridge, "create_virtual_display:").is_empty());
+
+    assert!(daemon.accepts_input());
+    daemon
+        .handle_control_message(&ControlMessage::TextCommit { text: "pw".into() })
+        .unwrap();
+    daemon
+        .handle_pointer_message(&PointerMessage::MouseMove { x: 0.5, y: 0.5 })
+        .unwrap();
+    let typed = calls_starting_with(&bridge, "inject:");
+    assert_eq!(typed[0], r#"inject:UnicodeText("pw")"#);
+    assert!(typed[1].contains("x: 1280.0, y: 720.0"), "{typed:?}");
+
+    // What works on the desktop waits until there is one.
+    assert!(daemon.list_apps_for_controller("ipad").is_err());
+    daemon
+        .handle_control_message(&ControlMessage::ClipboardText { text: "x".into() })
+        .unwrap();
+    assert!(calls_starting_with(&bridge, "set_clipboard:").is_empty());
+    assert_eq!(
+        daemon.set_privacy_screen("ipad", true),
+        Some(ControlMessage::PrivacyScreen { enabled: true })
+    );
+
+    // Turning the tablet keeps the lock screen, and counts once unlocked.
+    connect_tablet(&mut daemon, "ipad", true);
+    assert_eq!(calls_starting_with(&bridge, "start_media:").len(), 1);
+    assert_eq!(daemon.poll_lock_state().unwrap(), None);
+
+    bridge.permissions.lock().unwrap().screen_locked = false;
+    assert_eq!(daemon.poll_lock_state().unwrap(), Some(UNLOCKED));
+    assert_eq!(
+        calls_starting_with(&bridge, "create_virtual_display:").len(),
+        1
+    );
+    assert_eq!(calls_starting_with(&bridge, "start_media:99:").len(), 1);
+    assert!(daemon.accepts_input());
+}
+
+#[test]
+fn locking_a_shared_mac_moves_the_picture_to_its_lock_screen_and_back() {
+    let (mut daemon, bridge) = mac_that_shows_its_lock_screen(false);
+    assert_eq!(connect_tablet(&mut daemon, "ipad", false), []);
+    assert_eq!(calls_starting_with(&bridge, "start_media:99:").len(), 1);
+
+    // The stream of the virtual display can end with the lock: nobody stopped it.
+    bridge.permissions.lock().unwrap().screen_locked = true;
+    *bridge.desktop_active.lock().unwrap() = Some(false);
+    bridge.calls.lock().unwrap().clear();
+    assert_eq!(daemon.poll_lock_state().unwrap(), Some(LOCKED));
+    assert_eq!(
+        calls_starting_with(&bridge, "start_media:"),
+        ["start_media:0:5120x2880"]
+    );
+    assert!(calls_starting_with(&bridge, "retire_virtual_display:").is_empty());
+    assert!(calls_starting_with(&bridge, "restore_window:").is_empty());
+
+    // Nor can anyone stop one that ends while locked, so it starts again.
+    bridge.calls.lock().unwrap().clear();
+    assert_eq!(daemon.poll_lock_state().unwrap(), None);
+    assert_eq!(calls_starting_with(&bridge, "start_media:0:").len(), 1);
+    *bridge.desktop_active.lock().unwrap() = Some(true);
+    bridge.calls.lock().unwrap().clear();
+    assert_eq!(daemon.poll_lock_state().unwrap(), None);
+    assert!(calls_starting_with(&bridge, "start_media:").is_empty());
+
+    bridge.permissions.lock().unwrap().screen_locked = false;
+    assert_eq!(daemon.poll_lock_state().unwrap(), Some(UNLOCKED));
+    assert_eq!(
+        calls_starting_with(&bridge, "reconfigure_media:99:").len(),
+        1
+    );
+    daemon
+        .handle_pointer_message(&PointerMessage::MouseMove { x: 0.0, y: 0.0 })
+        .unwrap();
+    let moved = calls_starting_with(&bridge, "inject:");
+    assert!(
+        moved.last().unwrap().contains("x: 2560.0, y: 0.0"),
+        "{moved:?}"
+    );
+}
+
+#[test]
+fn a_mac_that_locks_while_its_controller_is_away_keeps_the_session() {
+    let (mut daemon, bridge) = mac_that_shows_its_lock_screen(false);
+    connect_tablet(&mut daemon, "ipad", false);
+    daemon.on_peer_disconnected(2_000).unwrap();
+    bridge.permissions.lock().unwrap().screen_locked = true;
+    *bridge.desktop_active.lock().unwrap() = Some(false);
+    bridge.calls.lock().unwrap().clear();
+    assert_eq!(daemon.poll_lock_state().unwrap(), None);
+    assert!(calls_starting_with(&bridge, "start_media:").is_empty());
+
+    assert_eq!(connect_tablet(&mut daemon, "ipad", false), [LOCKED]);
+    assert_eq!(calls_starting_with(&bridge, "start_media:0:").len(), 1);
+
+    // Another device that takes over is told as much.
+    assert_eq!(connect_tablet(&mut daemon, "phone", false), [LOCKED]);
+    assert!(daemon.accepts_input());
+}
+
+#[test]
+fn a_window_pair_on_a_locked_mac_stays_view_only_when_its_screen_is_turned() {
+    let (mut d, bridge, targets) = ipad_session();
+    *bridge.lock_screen.lock().unwrap() = true;
+    d.open_window_pair("ipad", 1, targets).unwrap();
+    bridge.permissions.lock().unwrap().screen_locked = true;
+    assert_eq!(
+        d.poll_lock_state().unwrap(),
+        Some(ControlMessage::SessionLocked {
+            locked: true,
+            controllable: false
+        })
+    );
+    assert_eq!(connect_tablet(&mut d, "ipad", true), []);
+    assert!(!d.accepts_input());
+    assert_eq!(d.poll_lock_state().unwrap(), None);
+}
+
+#[test]
+fn the_privacy_screen_lasts_as_long_as_the_session_it_was_asked_in() {
+    let (mut daemon, bridge) = mac_that_shows_its_lock_screen(false);
+    let on = Some(ControlMessage::PrivacyScreen { enabled: true });
+    connect_tablet(&mut daemon, "ipad", false);
+    assert_eq!(daemon.set_privacy_screen("someone-else", true), None);
+    assert_eq!(daemon.set_privacy_screen("ipad", true), on);
+
+    // A lost link may be back in a moment: the screens stay dark for it.
+    daemon.on_peer_disconnected(2_000).unwrap();
+    assert_eq!(calls_starting_with(&bridge, "privacy:"), ["privacy:true"]);
+    let ready = connect_tablet(&mut daemon, "ipad", false);
+    assert_eq!(ready, [ControlMessage::PrivacyScreen { enabled: true }]);
+
+    // Another device starts with them lit.
+    assert_eq!(connect_tablet(&mut daemon, "phone", false), []);
+    assert_eq!(
+        calls_starting_with(&bridge, "privacy:").last().unwrap(),
+        "privacy:false"
+    );
+
+    assert_eq!(daemon.set_privacy_screen("phone", true), on);
+    daemon.end_session_and_restore().unwrap();
+    assert_eq!(
+        calls_starting_with(&bridge, "privacy:").last().unwrap(),
+        "privacy:false"
+    );
+
+    *bridge.privacy_ok.lock().unwrap() = false;
+    connect_tablet(&mut daemon, "phone", false);
+    assert_eq!(
+        daemon.set_privacy_screen("phone", true),
+        Some(ControlMessage::PrivacyScreen { enabled: false })
+    );
 }
 
 fn phone_session_with_two_windows() -> (HostDaemon, Arc<MockBridge>) {

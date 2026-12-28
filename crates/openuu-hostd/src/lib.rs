@@ -83,17 +83,22 @@ pub struct BridgePermissions {
 }
 
 impl BridgePermissions {
-    fn require_control(self) -> Result<(), DaemonError> {
+    /// What control needs, and an unlocked screen unless the lock screen itself can be shown.
+    fn admit(self, lock_screen: bool) -> Result<(), DaemonError> {
         if !self.screen_recording {
             return Err(DaemonError::PermissionDenied("screen_recording".into()));
         }
         if !self.accessibility {
             return Err(DaemonError::PermissionDenied("accessibility".into()));
         }
-        if self.screen_locked {
+        if self.screen_locked && !lock_screen {
             return Err(DaemonError::SessionLocked);
         }
         Ok(())
+    }
+
+    fn require_control(self) -> Result<(), DaemonError> {
+        self.admit(false)
     }
 }
 
@@ -158,6 +163,14 @@ pub trait SystemBridge: Send + Sync {
     fn restore_display_mode(&self, mode: &SavedDisplayModeRecord) -> Result<bool, DaemonError>;
     fn retire_virtual_display(&self, screen_id: u32) -> Result<bool, DaemonError>;
     fn inject_action(&self, action: &InjectedAction) -> Result<(), DaemonError>;
+    /// Whether capture and input reach the lock screen, so that a locked host can still be used.
+    fn shows_lock_screen(&self) -> bool {
+        false
+    }
+    /// Blacks out this host's screens while the desktop picture stays. Returns what now holds.
+    fn set_privacy_screen(&self, _enabled: bool) -> Result<bool, DaemonError> {
+        Err(DaemonError::Bridge("privacy screen unavailable".into()))
+    }
     /// True when the host captures a selected window instead of a display.
     fn captures_windows(&self) -> bool {
         false
@@ -252,6 +265,12 @@ impl HostDaemonConfig {
 
 const WINDOW_INPUT_EXTENT: f64 = 65_536.0;
 
+/// Twice the points of a physical display: what a Retina picture of it has.
+fn physical_capture_size(bounds: DisplayRect) -> (u32, u32) {
+    let pixels = |points: f64| (points.round() as u32).max(2) * 2;
+    (pixels(bounds.width), pixels(bounds.height))
+}
+
 fn current_unix_secs() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -278,6 +297,11 @@ pub struct HostDaemon {
     /// The bridge was told to capture a desktop and not to stop: a new peer clears its
     /// handshake, while what the one before it started keeps running.
     capturing_desktop: bool,
+    /// The picture is the lock screen of this locked Mac, and it takes input.
+    lock_view: bool,
+    /// Whether the Mac was locked when the last handshake was taken.
+    handshake_locked: bool,
+    privacy_screen: bool,
     active_window: Option<(i32, u32)>,
     window_pair: Option<WindowPair>,
     last_viewport: Option<(DevicePlatform, ViewportSpec)>,
@@ -312,6 +336,9 @@ impl HostDaemon {
             active_rect: None,
             virtual_display_plan: None,
             capturing_desktop: false,
+            lock_view: false,
+            handshake_locked: false,
+            privacy_screen: false,
             active_window: None,
             window_pair: None,
             last_viewport: None,
@@ -457,6 +484,62 @@ impl HostDaemon {
         }
     }
 
+    /// The controller's pointer and keys reach this Mac.
+    pub fn accepts_input(&self) -> bool {
+        self.session.can_inject_input()
+            || self.lock_view && matches!(self.session.state(), SessionState::Locked { .. })
+    }
+
+    /// The peer whose handshake was just taken is up. Returns what it has to be told at once.
+    pub fn on_peer_ready(&mut self, now_ms: u64) -> Vec<ControlMessage> {
+        self.session.on_ice_state(false, now_ms, false, false, true);
+        // A takeover keeps the state of the session before it, which may be out of date.
+        self.session.on_host_lock_changed(self.handshake_locked);
+        let mut messages = Vec::new();
+        // A window pair was told when the Mac locked, and stays as it was.
+        if self.handshake_locked && self.window_pair.is_none() {
+            messages.push(ControlMessage::SessionLocked {
+                locked: true,
+                controllable: self.lock_view,
+            });
+        }
+        if self.privacy_screen {
+            // A bridge started since it was set knows nothing of it.
+            self.privacy_screen = self.bridge.set_privacy_screen(true).unwrap_or(false);
+            messages.push(ControlMessage::PrivacyScreen {
+                enabled: self.privacy_screen,
+            });
+        }
+        messages
+    }
+
+    /// The controller of this session asks for the screens here to be blacked out, or lit again.
+    /// Returns what now holds, and `None` to a device that has no session.
+    pub fn set_privacy_screen(
+        &mut self,
+        controller: &str,
+        enabled: bool,
+    ) -> Option<ControlMessage> {
+        if self.active_controller_id.as_deref() != Some(controller) {
+            return None;
+        }
+        match self.bridge.set_privacy_screen(enabled) {
+            Ok(enabled) => self.privacy_screen = enabled,
+            Err(e) => eprintln!("openuu-hostd could not set the privacy screen: {e}"),
+        }
+        Some(ControlMessage::PrivacyScreen {
+            enabled: self.privacy_screen,
+        })
+    }
+
+    fn lift_privacy_screen(&mut self) {
+        if std::mem::take(&mut self.privacy_screen)
+            && let Err(e) = self.bridge.set_privacy_screen(false)
+        {
+            eprintln!("openuu-hostd could not lift the privacy screen: {e}");
+        }
+    }
+
     pub fn handle_handshake(
         &mut self,
         device_id: String,
@@ -470,12 +553,21 @@ impl HostDaemon {
                 "unauthenticated controller handshake".into(),
             ));
         }
-        self.require_permissions()?;
+        let (permissions, desktop) = self.bridge.check_session_status()?;
+        permissions.admit(self.bridge.shows_lock_screen())?;
+        let locked = permissions.screen_locked;
+        self.handshake_locked = locked;
+        // A capture of the lock screen that ended was not stopped by anyone.
+        if !locked && !self.lock_view {
+            self.check_desktop_capture(self.last_viewport.is_some(), desktop)?;
+        }
 
         let already_active = self.active_controller_id.as_deref() == Some(device_id.as_str())
             && matches!(
                 self.session.state(),
-                SessionState::Active { controller_id, .. } if controller_id == &device_id
+                SessionState::Active { controller_id, .. }
+                    | SessionState::Locked { controller_id, .. }
+                    if controller_id == &device_id
             );
         if let Some(pair) = &self.window_pair {
             if already_active && pair.generation == self.peer_generation {
@@ -504,6 +596,8 @@ impl HostDaemon {
         };
         let same_peer = already_active && self.last_viewport.is_some();
         if same_peer
+            && !locked
+            && !self.lock_view
             && viewport.virtual_display
             && self.active_virtual_display.is_some()
             && self.active_rect.is_some()
@@ -528,8 +622,27 @@ impl HostDaemon {
                 self.active_window = None;
                 self.bridge.stop_media()?;
             }
-        } else if viewport.virtual_display {
-            let plan = compute_mode_plan(&viewport, platform, None)
+        } else if locked {
+            if !(self.lock_view && self.capturing_desktop && desktop != Some(false)) {
+                self.show_lock_screen();
+            }
+        } else {
+            self.show_desktop(platform, &viewport, same_peer && desktop != Some(false))?;
+        }
+        self.last_viewport = Some((platform, viewport));
+        Ok(directive)
+    }
+
+    /// The picture this controller asked for: a display made for it, or the one that is there.
+    /// `keep_capture`: a capture of the physical display that is running may go on.
+    fn show_desktop(
+        &mut self,
+        platform: DevicePlatform,
+        viewport: &ViewportSpec,
+        keep_capture: bool,
+    ) -> Result<(), DaemonError> {
+        if viewport.virtual_display {
+            let plan = compute_mode_plan(viewport, platform, None)
                 .map_err(|e| DaemonError::InvalidViewport(e.to_string()))?;
             let mode = plan.modes_ascending.first().copied();
             let (ew, eh) = mode
@@ -580,10 +693,28 @@ impl HostDaemon {
                 }
             }
         } else {
-            self.show_physical_display(same_peer)?;
+            self.show_physical_display(keep_capture)?;
         }
-        self.last_viewport = Some((platform, viewport));
-        Ok(directive)
+        self.lock_view = false;
+        Ok(())
+    }
+
+    /// Only the physical display shows the lock screen, so the picture moves there. What was placed
+    /// on a virtual display stays where it is until the Mac is unlocked.
+    fn show_lock_screen(&mut self) {
+        let bounds = match self.bridge.display_bounds(0) {
+            Ok(bounds) => bounds,
+            Err(e) => return eprintln!("openuu-hostd found no display for the lock screen: {e}"),
+        };
+        self.lock_view = true;
+        self.active_rect = Some(bounds);
+        self.capturing_desktop = false;
+        let (width, height) = physical_capture_size(bounds);
+        match self.bridge.start_media(0, width, height) {
+            Ok(()) => self.capturing_desktop = true,
+            // The next status check finds no capture and tries again.
+            Err(e) => eprintln!("openuu-hostd could not show the lock screen: {e}"),
+        }
     }
 
     /// The session goes to `device_id`. Another device that had it before has been replaced.
@@ -593,6 +724,7 @@ impl HostDaemon {
         if let Some(previous) = self.last_controller.replace(device_id.into())
             && previous != device_id
         {
+            self.lift_privacy_screen();
             // A session already ended for another reason keeps it.
             self.ended.entry(previous).or_insert(EndReason::TakenOver);
         }
@@ -1072,7 +1204,7 @@ impl HostDaemon {
             ControlMessage::MouseButton { .. }
             | ControlMessage::KeyEvent { .. }
             | ControlMessage::TextCommit { .. } => {
-                if !self.session.can_inject_input() {
+                if !self.accepts_input() {
                     return Ok(());
                 }
                 let target = self
@@ -1092,7 +1224,7 @@ impl HostDaemon {
     }
 
     pub fn handle_pointer_message(&mut self, msg: &PointerMessage) -> Result<(), DaemonError> {
-        if !self.session.can_inject_input() {
+        if !self.accepts_input() {
             return Ok(());
         }
         let target = self
@@ -1140,7 +1272,26 @@ impl HostDaemon {
         let (perms, desktop) = status?;
         // Between a new peer's offer and its handshake too: a stop made then counts.
         let expected = self.capturing_desktop || self.last_viewport.is_some();
-        self.check_desktop_capture(expected, desktop)?;
+        let had_lock_view = self.lock_view;
+        // A window pair stays as it is: the lock covers its two windows like everything else.
+        if perms.screen_locked && self.window_pair.is_none() && self.bridge.shows_lock_screen() {
+            let held = matches!(
+                self.session.state(),
+                SessionState::Active { .. } | SessionState::Locked { .. }
+            );
+            // No capture that ends here was stopped by a person: nobody can at a locked Mac.
+            if expected && held && (!self.lock_view || desktop == Some(false)) {
+                self.show_lock_screen();
+            }
+        } else if self.lock_view && !perms.screen_locked {
+            if let Some((platform, viewport)) = self.last_viewport.clone()
+                && let Err(e) = self.show_desktop(platform, &viewport, desktop != Some(false))
+            {
+                eprintln!("openuu-hostd could not bring the desktop back: {e}");
+            }
+        } else {
+            self.check_desktop_capture(expected, desktop)?;
+        }
         let changed = self.session.on_host_lock_changed(perms.screen_locked);
         if matches!(
             changed,
@@ -1153,7 +1304,20 @@ impl HostDaemon {
                 let _ = self.inject_current_action(&act);
             }
         }
-        Ok(changed)
+        Ok(match changed {
+            Some(ControlMessage::SessionLocked { locked, .. }) => {
+                Some(ControlMessage::SessionLocked {
+                    locked,
+                    controllable: locked && self.lock_view,
+                })
+            }
+            // The lock screen came into the picture after the lock was reported.
+            None if self.lock_view && !had_lock_view => Some(ControlMessage::SessionLocked {
+                locked: true,
+                controllable: true,
+            }),
+            other => other,
+        })
     }
 
     pub fn begin_peer(&mut self) -> Result<u64, DaemonError> {
@@ -1222,6 +1386,7 @@ impl HostDaemon {
         }
         self.active_rect = None;
         self.capturing_desktop = false;
+        self.lock_view = false;
         if let Some(pair) = &mut self.window_pair {
             pair.focused = None;
             // Never resume global input while a pair may still be streaming.
@@ -1270,8 +1435,7 @@ impl HostDaemon {
             self.active_rect = Some(bounds);
             return Ok(());
         }
-        let width = (bounds.width.round() as u32).max(2) * 2;
-        let height = (bounds.height.round() as u32).max(2) * 2;
+        let (width, height) = physical_capture_size(bounds);
         self.capturing_desktop = false;
         self.bridge.start_media(0, width, height)?;
         self.capturing_desktop = true;
@@ -1285,6 +1449,7 @@ impl HostDaemon {
         self.session.end();
         self.active_controller_id = None;
         self.last_viewport = None;
+        self.lift_privacy_screen();
         self.restore_desktop_and_stop_media()?;
         self.active_rect = if self.bridge.captures_windows() {
             None
