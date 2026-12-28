@@ -588,14 +588,7 @@ impl HostDaemon {
         if enabled {
             self.cover_screens();
         } else {
-            match self.bridge.set_privacy_screen(false) {
-                Ok(false) => {
-                    self.privacy_screen = false;
-                    self.privacy_lift_pending = false;
-                }
-                // It still shows as on there, to be asked again.
-                result => eprintln!("openuu-hostd could not lift the privacy screen: {result:?}"),
-            }
+            self.lift_privacy_screen();
         }
         // Screens that are still on their way to be lit are black, and their lighting is news.
         let still_black = !enabled && self.privacy_lift_pending;

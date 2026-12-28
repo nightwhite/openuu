@@ -1322,6 +1322,27 @@ fn what_an_ended_session_typed_keeps_no_later_screens_black() {
     );
 }
 
+#[test]
+fn screens_asked_to_light_are_lit_once_the_bridge_manages() {
+    let (mut daemon, bridge) = mac_that_shows_its_lock_screen(false);
+    connect_tablet(&mut daemon, "ipad", false);
+    daemon.set_privacy_screen("ipad", true);
+    *bridge.privacy_ok.lock().unwrap() = false;
+    assert_eq!(
+        daemon.set_privacy_screen("ipad", false),
+        Some(ControlMessage::PrivacyScreen { enabled: true })
+    );
+    *bridge.privacy_ok.lock().unwrap() = true;
+    assert_eq!(
+        daemon.restore_privacy_screen(),
+        Some(ControlMessage::PrivacyScreen { enabled: false })
+    );
+    assert_eq!(
+        calls_starting_with(&bridge, "privacy:"),
+        ["privacy:true", "privacy:false", "privacy:false"]
+    );
+}
+
 fn phone_session_with_two_windows() -> (HostDaemon, Arc<MockBridge>) {
     let store = LedgerStore::open_in_memory().unwrap();
     let bridge = Arc::new(MockBridge::new(BridgePermissions {

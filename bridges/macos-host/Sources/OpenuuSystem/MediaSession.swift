@@ -350,7 +350,7 @@ public final class MediaSession {
             if desktopCaptureRunning, let stream = streams.first {
                 do {
                     try await leavingOutCovers { try await setStreamExclusion(stream, $0) }
-                } catch where Self.mayShowCovers(error) {
+                } catch where Self.mayShowCovers(error) && desktopCaptureRunning {
                     privacy.disable()
                     if streamExclusion != [] {
                         try? await setStreamExclusion(stream, [])
@@ -382,7 +382,7 @@ public final class MediaSession {
             guard privacy.isEnabled, desktopCaptureRunning, let stream = streams.first else { return }
             do {
                 try await leavingOutCovers { try await setStreamExclusion(stream, $0) }
-            } catch where Self.mayShowCovers(error) {
+            } catch where Self.mayShowCovers(error) && desktopCaptureRunning {
                 privacy.disable()
                 if streamExclusion != [] {
                     try? await setStreamExclusion(stream, [])

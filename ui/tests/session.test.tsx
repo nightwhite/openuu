@@ -1361,6 +1361,7 @@ test("a privacy screen the Mac refuses or leaves unanswered is not asked for on 
     const prefs = { macs: { [mac.hostId]: { at: 1, privacyScreen: true } } };
     const { app, sent, phase } = await connect("ios", { ready: false, prefs });
     await phase("connected");
+    await app.host.send("windows", [editor]);
     expect(sent.filter((m) => m.type === "privacy_screen")).toHaveLength(1);
     if (answer === false) await app.host.send("remoteControl", { type: "privacy_screen", enabled: false });
     else await app.clock!.runFor(10_500);
@@ -1374,6 +1375,7 @@ test("a privacy request cut off by a lost link is asked again once it is back", 
   const { app, sent, phase } = await connect("ios", { ready: false, prefs });
   const privacy = () => sent.filter((m) => m.type === "privacy_screen").map((m) => m.enabled);
   await phase("connected");
+  await app.host.send("windows", [editor]);
   expect(privacy()).toEqual([true]);
   // Longer out of reach than the Mac has to answer: it has refused nothing.
   await phase("reconnecting");
@@ -1395,11 +1397,80 @@ test("a privacy screen the Mac only reports is not remembered as the person's ch
   expect(savedPrivacy(app)).toBe(false);
 });
 
+/** A session whose chosen privacy screen is on, until the link fails and is tried again by itself. */
+async function privacyThroughALostLink(beforeItFails: (app: App) => Promise<void> = async () => {}) {
+  const prefs = { macs: { [mac.hostId]: { at: 1, privacyScreen: true } } };
+  const connected = await connect("ios", { prefs });
+  const { app, sent, phase } = connected;
+  await app.host.send("remoteControl", { type: "privacy_screen", enabled: true });
+  await app.wait(30);
+  await beforeItFails(app);
+  const mark = sent.length;
+  await phase("failed", { reason: "连接已断开，请检查网络后重试", network: true });
+  await app.clock!.runFor(1_500);
+  await phase("connected");
+  const asked = () => sent.slice(mark).filter((m) => m.type === "privacy_screen").map((m) => m.enabled);
+  return { ...connected, asked };
+}
+
+test("screens lit at the Mac while the link was down are not blacked out again", async () => {
+  const { app, sessions, show, asked } = await privacyThroughALostLink();
+  expect(sessions.length).toBe(2);
+  await app.host.send("remoteControl", { type: "privacy_screen", enabled: false });
+  await app.host.send("windows", [editor]);
+  await app.host.send("windows", [{ ...editor, is_on_virtual_display: true }]);
+  await show(786, 1422);
+  await app.waitFor("text:/防窥屏关掉了/");
+  expect(asked()).toEqual([]);
+  // The person still wants one, the next time.
+  expect(savedPrivacy(app)).toBe(true);
+});
+
+test("a privacy screen turned off as the link failed is turned off once it is back", async () => {
+  const { app, asked } = await privacyThroughALostLink(async (app) => {
+    await app.press("role:button[更多]");
+    await app.press("label:防窥屏");
+  });
+  // The Mac kept the screens black for the controller it had lost.
+  await app.host.send("remoteControl", { type: "privacy_screen", enabled: true });
+  await app.host.send("windows", [editor]);
+  await app.wait(30);
+  expect(asked()).toEqual([false]);
+  await app.host.send("remoteControl", { type: "privacy_screen", enabled: false });
+  await app.wait(10);
+  expect(savedPrivacy(app)).toBe(false);
+});
+
+test("an answer that comes after the Mac was given up on still counts", async () => {
+  const { app } = await connect("ios");
+  await app.press("role:button[更多]");
+  await app.press("label:防窥屏");
+  await app.clock!.runFor(10_500);
+  await app.waitFor("text:/版本太旧/");
+  await app.host.send("remoteControl", { type: "privacy_screen", enabled: true });
+  await app.wait(30);
+  expect(savedPrivacy(app)).toBe(true);
+});
+
+test("unlocking a Mac that could only be watched asks for nothing again", async () => {
+  const prefs = { macs: { [mac.hostId]: { at: 1, privacyScreen: true } } };
+  const { app, sent } = await connect("ios", { prefs });
+  await app.host.send("remoteControl", { type: "privacy_screen", enabled: true });
+  const before = sent.filter((m) => m.type === "privacy_screen").length;
+  await app.host.send("remoteControl", { type: "session_locked", locked: true });
+  await app.host.send("remoteControl", { type: "session_locked", locked: false });
+  await app.wait(30);
+  expect(sent.filter((m) => m.type === "privacy_screen")).toHaveLength(before);
+});
+
 test("the privacy choice is asked again on connect, and leaving forgets what the Mac confirmed", async () => {
   const prefs = { macs: { [mac.hostId]: { at: 1, privacyScreen: true } } };
   const { app, sent, sessions, phase, show } = await connect("ios", { ready: false, prefs });
   const privacy = () => sent.filter((m) => m.type === "privacy_screen").map((m) => m.enabled);
   await phase("connected");
+  // Not before the Mac has answered: it may say first that someone there lit its screens.
+  expect(privacy()).toEqual([]);
+  await app.host.send("windows", [editor]);
   expect(privacy()).toEqual([true]);
   await show(786, 1422);
   await app.waitFor("可以操作");
@@ -1417,8 +1488,8 @@ test("the privacy choice is asked again on connect, and leaving forgets what the
   await app.press(mac.hostName);
   await app.waitFor(leave);
   await app.host.send("sessionStatus", { phase: "connected", path: "direct", rttMs: 8, fps: 60 });
-  expect(privacy()).toEqual([true, true]);
   await app.host.send("windows", [editor, { ...editor, is_on_virtual_display: true }]);
+  expect(privacy()).toEqual([true, true]);
   const room = app.layout(picture)!;
   await app.host.send("videoSize", { streamId: sessions.at(-1).streamId, width: room.width * 2, height: room.height * 2 });
   await app.waitFor("可以操作");
@@ -1454,6 +1525,7 @@ test("opening another Mac forgets the confirmed privacy screen, and only a Mac t
 
   await switchTo(app, mac.hostName);
   await app.host.send("sessionStatus", { phase: "connected", path: "direct", rttMs: 8, fps: 60 });
+  await app.host.send("windows", [editor]);
   expect(privacy()).toEqual([true, true]);
 });
 

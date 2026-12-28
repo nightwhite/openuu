@@ -482,6 +482,25 @@ private func swapScreens(_ factory: CoverFactory, _ screens: [PrivacyScreenInfo]
     #expect(session.privacyScreenOn && factory.privacy.windowIDs.count == 1)
 }
 
+@Test @MainActor func aCaptureThatStopsWhileTheCoversAreLeftOutKeepsThemUp() async throws {
+    let factory = CoverFactory(screens: [firstScreen])
+    let power = TestPower()
+    let session = makeSession(privacy: factory.privacy, power: power)
+    session.captureRunningForTests = true
+    session.startStream = { _, _, _, _, _, _, _ in }
+    try await session.startDesktop(reconfigure: false, displayID: 1, encodeWidth: 640, encodeHeight: 360,
+                                   bitrateBps: 1_000_000)
+    // The system stops the stream while ScreenCaptureKit changes it, and it fails in its own way.
+    session.setStreamExclusion = { _, _ in
+        session.captureRunningForTests = false
+        throw CancellationError()
+    }
+
+    #expect(try await session.setPrivacyScreen(true))
+    #expect(session.privacyScreenOn && factory.made[0].cover.outs == 0)
+    await session.stop()
+}
+
 @Test @MainActor func coversStayUpWhenThePhysicalScreensDoNotChange() {
     // A virtual display coming or going changes the screens too.
     let factory = CoverFactory(screens: [firstScreen])

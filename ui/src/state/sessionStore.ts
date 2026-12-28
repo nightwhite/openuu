@@ -348,6 +348,14 @@ export const privacyScreenChoice = computed<boolean>(() => prefs().macs[activeHo
 let privacyTimer: ReturnType<typeof setTimeout> | undefined;
 /** What was last asked for, until the Mac answers it. */
 let privacyAsked: boolean | undefined;
+/** The Mac left that unanswered for too long: an answer still counts, but it is not asked again. */
+let privacyOverdue = false;
+/** What this session is still to ask for, once the Mac has answered its handshake. */
+let privacyToAsk: boolean | undefined;
+/** What a failed session had not heard about, for the one that brings it back. */
+let privacyCarried: boolean | undefined;
+/** The Mac has sent this session its window list, which answers the handshake. */
+let handshakeAnswered = false;
 
 function stopWaitingForPrivacy(): void {
   if (privacyTimer !== undefined) {
@@ -359,22 +367,33 @@ function stopWaitingForPrivacy(): void {
 function forgetPrivacyScreen(): void {
   stopWaitingForPrivacy();
   privacyAsked = undefined;
+  privacyOverdue = false;
+  privacyToAsk = undefined;
   privacyScreen.set(false);
 }
 
 function askPrivacyScreen(enabled: boolean): void {
   stopWaitingForPrivacy();
   privacyAsked = enabled;
+  privacyOverdue = false;
   void sendControlMessage({ type: "privacy_screen", enabled });
   privacyTimer = setTimeout(() => {
     privacyTimer = undefined;
     // A Mac out of reach has refused nothing: it is asked again once it is back.
     if (sessionStats().phase !== "connected") return;
-    privacyAsked = undefined;
+    privacyOverdue = true;
     // Not asked for again on the next connection, where it would only fail the same way.
     if (enabled) rememberMac(activeHostId(), { privacyScreen: false });
     say("那台 Mac 上的 OpenUU 版本太旧，不支持防窥屏。更新后再试。");
   }, PRIVACY_ANSWER_MS);
+}
+
+/** Not before the handshake is answered: the Mac may say first that someone there lit its screens. */
+function askPrivacyWhenAnswered(): void {
+  if (privacyToAsk === undefined || !handshakeAnswered || sessionStats().phase !== "connected") return;
+  const enabled = privacyToAsk;
+  privacyToAsk = undefined;
+  askPrivacyScreen(enabled);
 }
 
 /** Turns the Mac's own screens black from here. Only the Mac's answer shows the switch as on. */
@@ -383,6 +402,7 @@ export function togglePrivacyScreen(): void {
   const next = !privacyScreen();
   // A black screen is remembered once the Mac says it has one. Wanting it lit needs no one's answer.
   if (!next) rememberMac(activeHostId(), { privacyScreen: false });
+  privacyToAsk = undefined;
   askPrivacyScreen(next);
 }
 
@@ -392,12 +412,16 @@ function receivePrivacyScreen(enabled: unknown): void {
   const was = privacyScreen();
   privacyScreen.set(enabled);
   // Only the answer to asking for a black screen is the person's wish for one.
-  if (enabled && privacyAsked === true) rememberMac(activeHostId(), { privacyScreen: true });
-  else if (!enabled && privacyAsked === true) rememberMac(activeHostId(), { privacyScreen: false });
+  if (privacyAsked === true) rememberMac(activeHostId(), { privacyScreen: enabled });
   // Nobody must go on thinking that the screens there are black when they are not.
   if (!enabled && privacyAsked === true) say("那台 Mac 开不了防窥屏，它的屏幕没有变黑");
-  else if (!enabled && privacyAsked === undefined && was) say("那台 Mac 的防窥屏关掉了，那边又能看到屏幕了");
+  else if (!enabled && privacyAsked === undefined && (was || privacyToAsk === true)) {
+    say("那台 Mac 的防窥屏关掉了，那边又能看到屏幕了");
+  }
+  // That settles what was still to be asked, except lighting screens that are black.
+  if (!enabled || privacyToAsk === true) privacyToAsk = undefined;
   privacyAsked = undefined;
+  privacyOverdue = false;
 }
 
 export function usesNativeKeyboard(): boolean {
@@ -944,6 +968,7 @@ function openWindow(windowId: number, automatic: boolean): void {
 // --- session-level abort -------------------------------------------------------
 
 function abortActiveControlWork(): void {
+  if (reconnecting && !privacyOverdue) privacyCarried = privacyAsked ?? privacyToAsk;
   // Keep the retry prompt clear of the previous device's controls.
   forgetPrivacyScreen();
   restorePhysicalPending = false;
@@ -1083,8 +1108,10 @@ function again(target: HostItem, resume = false): void {
   const shortcuts = shortcutPassthrough();
   // Also one that an earlier, failed try still had to bring back.
   const windowed = selectedDisplay() === "virtual" || firstWindowGen === activeSessionGen;
+  const carried = privacyCarried;
   // A new stream ID resets the decoder even when the viewer stays mounted.
   startControlSession(target, true, resume);
+  if (carried !== undefined) privacyToAsk = carried;
   audioEnabled.set(sound);
   shortcutPassthrough.set(shortcuts);
   if (windowed) firstWindowGen = activeSessionGen;
@@ -1142,9 +1169,9 @@ function reportConnection(report: SessionStats): void {
   if (arrived) activeSession()?.setAudioEnabled(audioEnabled());
   // Its picture mode it does not: each connection starts on auto.
   if (arrived && videoMode() !== "auto") void sendControlMessage({ type: "video_mode", mode: videoMode() });
-  // The chosen privacy screen, or a request whose answer may have been lost with the link.
-  const privacy = privacyAsked ?? (privacyScreenChoice() || undefined);
-  if (arrived && activeHostPlatform() !== "windows" && privacy !== undefined) askPrivacyScreen(privacy);
+  // A request whose answer may have been lost with the link.
+  if (arrived && privacyAsked !== undefined && !privacyOverdue) askPrivacyScreen(privacyAsked);
+  askPrivacyWhenAnswered();
   // A computer may have had the window list before the picture, or the Mac may just have been unlocked.
   if (next.phase === "connected" && !windowsLocked()) {
     if (restorePhysicalPending) restorePhysicalDisplayMode();
@@ -1192,6 +1219,8 @@ export function startControlSession(hostItem: HostItem, retryable = false, resum
   slept = false;
   letGo();
   forgetPrivacyScreen();
+  privacyCarried = undefined;
+  handshakeAnswered = false;
   restorePhysicalPending = false;
   lockedSinceReplay = false;
   if (imeOpen()) activeSession()?.focusIme(false);
@@ -1213,6 +1242,7 @@ export function startControlSession(hostItem: HostItem, retryable = false, resum
   activeHostId.set(hostItem.hostId);
   activeHostName.set(hostItem.hostName);
   activeHostPlatform.set(hostItem.targetPlatform ?? "mac_os");
+  privacyToAsk = activeHostPlatform() !== "windows" && privacyScreenChoice() ? true : undefined;
   const s = openuuBridge.createSession(hostItem.hostId);
   activeSession.set(s);
   s.startEventLoop?.((event) => {
@@ -1303,6 +1333,7 @@ export function endControlSession(): void {
   stopReconnecting();
   reached = false;
   forgetPrivacyScreen();
+  privacyCarried = undefined;
   restorePhysicalPending = false;
   lockedSinceReplay = false;
   remoteClipboard.set("");
@@ -1336,6 +1367,8 @@ export function endControlSession(): void {
 
 function receiveWindows(list: unknown[]): void {
   setWindowsList(list);
+  handshakeAnswered = true;
+  askPrivacyWhenAnswered();
   openFirstWindow();
 }
 
