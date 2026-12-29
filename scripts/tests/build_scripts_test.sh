@@ -197,6 +197,12 @@ set -e
 assert_contains "$ERR_ARCH" "arm64 or x86_64" "package-macos.sh unknown architecture"
 assert_contains "$ERR_INTEL" "npm ci --prefix ui" "package-macos.sh must accept x86_64"
 
+# macOS asks about the local network in OpenUU's name and words only with both of these.
+for needle in "NSLocalNetworkUsageDescription" \
+  "<key>AssociatedBundleIdentifiers</key><array><string>dev.openuu.app</string></array>"; do
+  grep -qF "$needle" "$ROOT_DIR/apps/macos/scripts/package-macos.sh" ||
+    fail "package-macos.sh missing $needle"
+done
 if ! grep -q "OPENUU_PASSKEY_DOMAIN" "$ROOT_DIR/apps/macos/scripts/package-macos.sh"; then
   fail "package-macos.sh missing OPENUU_PASSKEY_DOMAIN associated-domains packaging support"
 fi

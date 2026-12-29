@@ -33,6 +33,18 @@ import Testing
     #expect(plist.contains("<key>ExitTimeOut</key><integer>20</integer>"))
 }
 
+@Test func launchAgentBelongsToTheAppSoMacOSNamesOpenUU() throws {
+    let plist = LaunchAgentPlistBuilder.render(
+        label: "dev.openuu.hostd",
+        hostdExecutablePath: "/Applications/openuu.app/Contents/MacOS/openuu-hostd",
+        dataDirPath: "/Users/example/Library/Application Support/openuu",
+        installedFile: "42 1700000000"
+    )
+    let agent = try PropertyListSerialization.propertyList(from: Data(plist.utf8), format: nil) as? [String: Any]
+    // Without it the local network question names openuu-hostd and shows no reason.
+    #expect(agent?["AssociatedBundleIdentifiers"] as? [String] == ["dev.openuu.app"])
+}
+
 @Test func annexBNaluParserExtractsSpsPpsAndSliceUnits() {
     // 4-byte start code (SPS 0x67), 3-byte start code (PPS 0x68), 4-byte start code (IDR 0x65)
     let stream = Data([

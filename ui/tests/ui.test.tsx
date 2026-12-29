@@ -778,6 +778,7 @@ test("a device list that cannot be read does not pretend the background service 
   expect(app.shows("启动共享服务")).toBe(false);
   expect(app.shows("暂无已授权的控制端设备")).toBe(false);
   expect(app.shows("屏幕录制已开启")).toBe(true);
+  expect(app.shows("text:/系统设置 › 隐私与安全性 › 本地网络/")).toBe(true);
 
   deviceReadFails = false;
   await app.press("刷新状态");

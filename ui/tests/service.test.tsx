@@ -502,6 +502,40 @@ test("sharing from the wrong copy of the app says so instead of blaming permissi
   }
 });
 
+test("a shared Mac says where to allow the local network, during setup and afterwards", async () => {
+  let state: typeof configured & { screenRecording?: boolean; accessibility?: boolean } = configured;
+  const app = await open("../App.tsx", {
+    platform: "macos", width: 480, height: 690, clock: { time: 1_900_000_000_000 },
+    modules: { "openuu/native": {
+      "RemoteApplication.currentTarget": null,
+      "OpenuuAccount.loadLocalState": JSON.stringify(signedOut),
+      "OpenuuAuth.serviceSettings": () => JSON.stringify(state),
+      "HostControl.authorizeOwner": true,
+      "OpenuuAuth.setServiceSharing": () => {
+        state = { ...configured, sharing: true, online: true, screenRecording: false, accessibility: false };
+        return JSON.stringify(state);
+      },
+    } },
+  });
+  // macOS has no way to read this permission, so the place is named whether or not it was refused.
+  const where = "text:/系统设置 › 隐私与安全性 › 本地网络/";
+  await app.waitFor(sharing);
+  expect(app.shows(where)).toBe(false);
+  await app.press(sharing);
+  await app.waitFor("label:去开启屏幕录制");
+  expect(app.shows(where)).toBe(true);
+  state.screenRecording = true;
+  state.accessibility = true;
+  await app.wait(4100);
+  await app.waitFor("可以被控制");
+  expect(app.shows(where)).toBe(true);
+  // A private server on the same network stays out of reach until the permission is given.
+  state.online = false;
+  await app.wait(4100);
+  await app.waitFor("正在上线…");
+  expect(app.shows(where)).toBe(true);
+});
+
 test("Mac permissions follow the host check, including unknown status and a return from Settings", async () => {
   const state: typeof configured & { screenRecording?: boolean; accessibility?: boolean } = { ...configured, sharing: true, online: true };
   const app = await open("../App.tsx", {

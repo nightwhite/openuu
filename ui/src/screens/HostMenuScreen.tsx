@@ -1,7 +1,10 @@
 import { Badge, Button, Card, CardHeader, CardPanel, CardTitle } from "../components/UiPrimitives";
-import { Scroll, signal, Text, View } from "nsh";
-import { openuuBridge } from "../state/bridge";
+import { platform, Scroll, signal, Text, View } from "nsh";
+import { getHostParams, openuuBridge } from "../state/bridge";
 import { type HostStatus, screen, type TrustedDevice } from "../state/sessionStore";
+
+/** The older screen also opens on Windows, which has no such permission. */
+const mac = ["macos", "mac_os"].includes(String(getHostParams().platform ?? platform.os));
 
 /** Sharing over the older account and six-digit server. */
 export function HostMenuScreen() {
@@ -136,6 +139,11 @@ export function HostMenuScreen() {
                   </View>
                 );
               }}
+              {mac ? (
+                <Text class="text-muted-foreground" style={{ fontSize: 13 }}>
+                  同一网络里连不上？到「系统设置 › 隐私与安全性 › 本地网络」打开 OpenUU。
+                </Text>
+              ) : null}
               <View style={{ flexDirection: "row", gap: 10 }}>
                 {() =>
                   daemonOffline() ? (

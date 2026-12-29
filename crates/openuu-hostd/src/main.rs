@@ -112,6 +112,10 @@ async fn main() -> anyhow::Result<()> {
         Ok(network) => daemon.network = Some(Arc::new(network)),
         Err(err) => eprintln!("trusted-device network is unavailable: {err:#}"),
     }
+    // This service first starts when someone at the Mac sets sharing up, and again after the app is
+    // replaced or at login. An answered question is not asked a second time.
+    daemon.ask_local_network = openuu_hostd::local_network::ask;
+    (daemon.ask_local_network)();
     let daemon = Arc::new(Mutex::new(daemon));
     let sock_path = data_dir.join("hostd.sock");
 

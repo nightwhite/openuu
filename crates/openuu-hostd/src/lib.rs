@@ -1,5 +1,6 @@
 pub mod bridge_ipc;
 mod clipboard;
+pub mod local_network;
 pub mod network;
 mod rate_control;
 pub mod runtime;
@@ -360,6 +361,9 @@ pub struct HostDaemon {
     pub audio_enabled: Arc<AtomicBool>,
     /// Has its own lock. Do not hold the daemon while calling it.
     pub network: Option<Arc<NetworkService>>,
+    /// Raises the local network question while someone is here to answer it. Does nothing unless
+    /// the running service sets it, so that tests leave the network alone.
+    pub ask_local_network: fn(),
 }
 
 impl HostDaemon {
@@ -398,6 +402,7 @@ impl HostDaemon {
             account_reload_notify: Arc::new(EventSignal::new()),
             audio_enabled: Arc::new(AtomicBool::new(true)),
             network: None,
+            ask_local_network: || {},
         }
     }
 
