@@ -20,8 +20,10 @@ final class MediaDelivery: Sendable {
     }
 
     private let state: OSAllocatedUnfairLock<State>
+    private let screenLocked: @Sendable () -> Bool
 
-    init(pair: Bool) {
+    init(pair: Bool, screenLocked: @escaping @Sendable () -> Bool = SecurityAndPermissions.isScreenLocked) {
+        self.screenLocked = screenLocked
         state = OSAllocatedUnfairLock(initialState: State(active: !pair))
     }
 
@@ -58,9 +60,11 @@ final class MediaDelivery: Sendable {
     }
 
     func close(error: Error? = nil, report: @Sendable () -> Void = {}) {
+        // Nobody can stop sharing at a locked Mac: what ends there was not stopped by a person.
+        let meant = error.map(MediaBridge.stoppedOnPurpose) == true && !screenLocked()
         state.withLock { s in
             // Either stream of a pair may be the one to say this, and not the first to end.
-            if let error, MediaBridge.stoppedOnPurpose(error) { s.stoppedOnPurpose = true }
+            if meant { s.stoppedOnPurpose = true }
             guard !s.closed else { return }
             s.closed = true
             s.error = error

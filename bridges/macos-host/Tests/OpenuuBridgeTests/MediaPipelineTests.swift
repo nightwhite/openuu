@@ -73,12 +73,17 @@ import Testing
     #expect(!MediaBridge.stoppedOnPurpose(error(-3815)))
     #expect(!MediaBridge.stoppedOnPurpose(MediaBridgeError.osStatus("VTCompressionSessionEncodeFrame", -12902)))
 
-    let output = MediaDelivery(pair: true)
+    let output = MediaDelivery(pair: true, screenLocked: { false })
     output.close(error: error(-3815))
     #expect(!output.stoppedOnPurpose)
     // The other stream can say that it was the person, when the pair is closed already.
     output.close(error: error(-3817))
     #expect(output.stoppedOnPurpose)
+
+    // Nobody is at a locked Mac to stop anything.
+    let locked = MediaDelivery(pair: true, screenLocked: { true })
+    locked.close(error: error(-3817))
+    #expect(!locked.stoppedOnPurpose)
 }
 
 @Test func thePictureLeavesOutAPointerTheControllerDraws() {

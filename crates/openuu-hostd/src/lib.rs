@@ -1297,17 +1297,21 @@ impl HostDaemon {
         self.restore_after_pair(controller)
     }
 
+    /// Stops the pair's pictures. `Err(CaptureStopped)`: the person stopped them first, so nothing
+    /// is to be captured again, and the pair stays for the next status check to end the session.
+    fn stop_pair_media(&mut self) -> Result<(), DaemonError> {
+        // With the pictures down nothing more can happen to them.
+        self.bridge.stop_media()?;
+        let (_, desktop) = self.bridge.check_session_status()?;
+        self.check_desktop_capture(false, desktop)
+    }
+
     fn restore_after_pair(&mut self, controller: &str) -> Result<(), DaemonError> {
         let (platform, viewport) = self
             .last_viewport
             .clone()
             .ok_or_else(|| DaemonError::InvalidViewport("missing viewport".into()))?;
-        // With the pictures down nothing more can happen to them. If the person stopped them,
-        // whatever brought us here, nothing is captured again: the pair stays for the next status
-        // check to end the session.
-        self.bridge.stop_media()?;
-        let (_, desktop) = self.bridge.check_session_status()?;
-        self.check_desktop_capture(false, desktop)?;
+        self.stop_pair_media()?;
         self.restore_desktop_and_stop_media()?;
         // The desktop is intentionally stopped while leaving a window pair.
         self.last_viewport = None;
@@ -1500,7 +1504,14 @@ impl HostDaemon {
         // The new peer subscribes to the same broadcast channel. Stop the old
         // pair before subscribing, not when the new handshake eventually arrives.
         if self.window_pair.is_some() {
-            self.restore_desktop_and_stop_media()?;
+            match self.stop_pair_media() {
+                // The new handshake is refused too, and the next status check ends the session.
+                Err(DaemonError::CaptureStopped) => {}
+                stopped => {
+                    stopped?;
+                    self.restore_desktop_and_stop_media()?;
+                }
+            }
         }
         Ok(self.peer_generation)
     }
