@@ -27,6 +27,8 @@ export interface Prefs {
   keyBar?: boolean;
   /** The gestures were explained once. */
   hinted?: boolean;
+  /** Off: what is copied on a Mac stays there. On unless switched off. */
+  clipboardSync?: boolean;
 }
 
 export interface PrefsStorage {
@@ -62,6 +64,7 @@ function mergePrefs(saved: Partial<Prefs>, now: Prefs): Prefs {
     pointer: now.pointer ?? saved.pointer,
     keyBar: now.keyBar ?? saved.keyBar,
     hinted: now.hinted ?? saved.hinted,
+    clipboardSync: now.clipboardSync ?? saved.clipboardSync,
   };
 }
 

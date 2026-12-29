@@ -715,7 +715,7 @@ test("a Mac shows the whole desktop, one window of it, and says where shortcuts 
 test("a small remote-app window keeps every control and the status in reach", async () => {
   const app = await open("../App.tsx", {
     width: 320, height: 240,
-    host: { params: { formFactor: "desktop", initialScreen: "control", hostName: "Windows 工作站" } },
+    host: { params: { formFactor: "desktop", initialScreen: "control", hostName: "Windows 工作站", hostPlatform: "windows" } },
   });
   for (const label of ["断开", "窗口", "关掉对方声音", "快捷键发给对方"]) {
     const button = app.layout(`role:button[${label}]`)!;
@@ -948,8 +948,7 @@ test("derives tablet formFactor for ipad_os, avoids fake 12ms latency, and passe
   });
 
   // A connected channel without measured telemetry must not invent metrics.
-  expect(app.shows("直连 12 ms · 60 fps")).toBe(false);
-  expect(app.shows("直连 0 ms · 0 fps")).toBe(false);
+  expect(app.shows("text:/ ms|fps/")).toBe(false);
   expect(app.shows("可以操作")).toBe(true);
   expect(app.shows("直连")).toBe(true);
 

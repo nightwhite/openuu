@@ -1,6 +1,6 @@
 import { effect, nativeComponent, signal, View, windowSize } from "nsh";
-import { AppWindow, Command, EyeOff, Volume2, VolumeX, X } from "lucide";
-import { VideoModeMenu } from "../components/session/MoreMenu";
+import { AppWindow, ClipboardCheck, ClipboardX, Command, EyeOff, Volume2, VolumeX, X } from "lucide";
+import { CLIPBOARD_DETAIL, VideoModeMenu } from "../components/session/MoreMenu";
 import { BarButton, SessionBar } from "../components/session/SessionBar";
 import { SessionOverlay } from "../components/session/SessionOverlay";
 import { WindowPicker } from "../components/session/WindowPicker";
@@ -8,12 +8,15 @@ import {
   activeHostPlatform,
   activeSession,
   audioEnabled,
+  clipboardOffered,
+  clipboardSync,
   drawerOpen,
   endControlSession,
   pairOpen,
   privacyScreen,
   SESSION_BAR,
   shortcutPassthrough,
+  toggleClipboardSync,
   togglePrivacyScreen,
   toggleRemoteAudio,
   windowsLocked,
@@ -27,8 +30,10 @@ const OpenuuVideo = nativeComponent<{ streamId: string; keyboard: boolean }>("op
 /** A session on a Mac. The mouse and keyboard over the picture are the remote ones, handled natively. */
 export function DesktopViewer() {
   const ready = () => sessionView() === "ready";
-  /** A window for one remote app can be small: the icons alone then leave room for the status. */
-  const named = () => windowSize().width >= 640;
+  /** Words beside every icon only where the status keeps room beside them. */
+  const named = () => windowSize().width >= 960;
+  /** A window for one remote app can be smaller than the buttons: some then move into one menu. */
+  const folded = () => windowSize().width < 440 && activeHostPlatform() !== "windows";
   const choosingPicture = signal(false);
   effect(() => {
     const session = activeSession();
@@ -38,14 +43,22 @@ export function DesktopViewer() {
   });
   return (
     <View class="flex-1 bg-background">
-      <SessionBar height={SESSION_BAR} detailed={named()} leading={<BarButton icon={X} label="断开" named={named()} onPress={endControlSession} />}>
+      <SessionBar height={SESSION_BAR} detailed leading={<BarButton icon={X} label="断开" named={named()} onPress={endControlSession} />}>
         <BarButton icon={AppWindow} label="窗口" named={named()} on={drawerOpen()} disabled={!ready() || windowsLocked()} onPress={() => drawerOpen.set(true)} />
-        <BarButton icon={audioEnabled() ? Volume2 : VolumeX} label={audioEnabled() ? "关掉对方声音" : "播放对方声音"}
-          disabled={!ready()} onPress={toggleRemoteAudio} />
+        <If when={!folded()}>
+          <BarButton icon={audioEnabled() ? Volume2 : VolumeX} label={audioEnabled() ? "关掉对方声音" : "播放对方声音"}
+            disabled={!ready()} onPress={toggleRemoteAudio} />
+        </If>
+        <If when={clipboardOffered() && !folded()}>
+          <BarButton icon={clipboardSync() ? ClipboardCheck : ClipboardX} label="同步剪贴板" detail={CLIPBOARD_DETAIL}
+            named={named()} on={clipboardSync()} onPress={toggleClipboardSync} />
+        </If>
         <If when={activeHostPlatform() !== "windows"}>
-          <BarButton icon={EyeOff} label="防窥屏" detail="那台 Mac 的屏幕变黑，只有这里看得到画面"
-            named={named()} on={privacyScreen()} disabled={!ready() || pairOpen()} onPress={togglePrivacyScreen} />
-          <VideoModeMenu disabled={!ready()} onOpen={(open) => choosingPicture.set(open)}
+          <If when={!folded()}>
+            <BarButton icon={EyeOff} label="防窥屏" detail="那台 Mac 的屏幕变黑，只有这里看得到画面"
+              named={named()} on={privacyScreen()} disabled={!ready() || pairOpen()} onPress={togglePrivacyScreen} />
+          </If>
+          <VideoModeMenu disabled={!ready()} folded={folded()} onOpen={(open) => choosingPicture.set(open)}
             trigger={(icon, label) => <BarButton icon={icon} label={label} named={named()} disabled={!ready()} />} />
         </If>
         <BarButton icon={Command} label={ready() && shortcutPassthrough() ? "快捷键发给对方" : "快捷键留在本机"} named={named()}

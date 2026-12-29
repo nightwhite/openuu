@@ -31,6 +31,13 @@ fn main() {
         "cargo:rerun-if-changed={}",
         macos_pkg.join("Sources").display()
     );
+    // The pasteboard code is shared with the bridge.
+    println!(
+        "cargo:rerun-if-changed={}",
+        macos_pkg
+            .join("../../bridges/macos-host/Sources/OpenuuPasteboard")
+            .display()
+    );
 
     let build_status = Command::new("swift")
         .arg("build")

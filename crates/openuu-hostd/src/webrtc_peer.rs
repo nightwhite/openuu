@@ -2657,6 +2657,11 @@ async fn accept_webrtc_offer(
         let shutdown = shutdown_dc.clone();
         Box::pin(async move {
             let label = dc.label().to_string();
+            if label == openuu_core::clipboard::CHANNEL {
+                let gone = shutdown.subscribe();
+                crate::clipboard::serve(dc, daemon, expected_dev, peer_generation, alive, gone);
+                return;
+            }
             if label == "control" {
                 *ctrl_dc_register.lock().unwrap() = Some(Arc::clone(&dc));
                 // Left, or SCTP died on a failed send: unlike a silent path, neither comes back.
@@ -3021,6 +3026,8 @@ mod tests {
 
     use super::*;
     use crate::{BridgePermissions, SystemBridge, WindowSnapshot};
+    use openuu_core::clipboard::{self, Clip};
+    use std::path::Path;
 
     type StatusGate = (
         usize,
@@ -3045,11 +3052,13 @@ mod tests {
         media_tx: Option<broadcast::Sender<MediaEvent>>,
         pts_us: Arc<AtomicI64>,
         locked: AtomicBool,
+        clipboard: TextBoard,
     }
 
     impl PliTestBridge {
         fn new(media_tx: Option<broadcast::Sender<MediaEvent>>, pts_us: Arc<AtomicI64>) -> Self {
             Self {
+                clipboard: TextBoard::default(),
                 keyframe_attempts: AtomicUsize::new(0),
                 keyframe_requests: AtomicUsize::new(0),
                 failures_remaining: AtomicUsize::new(0),
@@ -3079,6 +3088,20 @@ mod tests {
         }
         fn shows_lock_screen(&self) -> bool {
             true
+        }
+        fn syncs_clipboard(&self) -> bool {
+            true
+        }
+        fn clipboard_count(&self) -> Result<i64, DaemonError> {
+            Ok(self.clipboard.count())
+        }
+        fn clipboard_read(&self, directory: &Path) -> Result<Option<Clip>, DaemonError> {
+            self.clipboard.read(directory).map_err(DaemonError::Bridge)
+        }
+        fn clipboard_write(&self, clip: &Clip, count: i64) -> Result<Option<i64>, DaemonError> {
+            self.clipboard
+                .write(clip, count)
+                .map_err(DaemonError::Bridge)
         }
         fn set_privacy_screen(&self, enabled: bool) -> Result<bool, DaemonError> {
             Ok(enabled)
@@ -4231,6 +4254,135 @@ mod tests {
             *peers.bridge.injected.lock().unwrap(),
             [InjectedAction::UnicodeText("pw".into())]
         );
+        peers.close().await
+    }
+
+    /// A clipboard holding one text.
+    #[derive(Default)]
+    struct TextBoard(Mutex<(i64, String)>);
+
+    impl TextBoard {
+        fn copy(&self, text: &str) -> i64 {
+            let mut board = self.0.lock().unwrap();
+            *board = (board.0 + 1, text.into());
+            board.0
+        }
+        fn text(&self) -> String {
+            self.0.lock().unwrap().1.clone()
+        }
+        fn count(&self) -> i64 {
+            self.0.lock().unwrap().0
+        }
+        fn read(&self, directory: &Path) -> Result<Option<Clip>, String> {
+            std::fs::create_dir_all(directory).map_err(|e| e.to_string())?;
+            let path = directory.join("text");
+            std::fs::write(&path, self.text()).map_err(|e| e.to_string())?;
+            let reps = vec![clipboard::Rep {
+                uti: "public.utf8-plain-text".into(),
+                path,
+            }];
+            Ok(Some(Clip {
+                reps,
+                ..Clip::default()
+            }))
+        }
+        fn write(&self, clip: &Clip, count: i64) -> Result<Option<i64>, String> {
+            if self.count() != count {
+                return Ok(None);
+            }
+            let text = std::fs::read_to_string(&clip.reps[0].path).map_err(|e| e.to_string())?;
+            Ok(Some(self.copy(&text)))
+        }
+    }
+
+    struct ControllerBoard(Arc<TextBoard>);
+
+    impl clipboard::Pasteboard for ControllerBoard {
+        fn change_count(&self) -> clipboard::Count {
+            clipboard::Count::Open(self.0.count())
+        }
+        fn read(&self, directory: &Path) -> Result<Option<Clip>, String> {
+            self.0.read(directory)
+        }
+        fn write(&self, clip: &Clip, count: i64) -> Result<Option<i64>, String> {
+            self.0.write(clip, count)
+        }
+    }
+
+    #[tokio::test]
+    async fn the_clipboard_is_carried_both_ways_for_the_controller_of_the_session()
+    -> anyhow::Result<()> {
+        let mut peers = connect_media_peers(false).await?;
+        let scratch =
+            std::env::temp_dir().join(format!("openuu-peer-clip-{:016x}", rand::random::<u64>()));
+        peers.daemon.lock().unwrap().clipboard_dir = scratch.join("host");
+        check_offer_readiness(Arc::clone(&peers.daemon)).await?;
+        timeout(Duration::from_secs(30), peers.opened.take().unwrap()).await??;
+        peers.ctrl_dc.send_text(json!({"type":"handshake", "device_id":"dev-test", "platform":"mac_os",
+            "viewport":{"width":1920, "height":1080, "scale":1, "orientation":"landscape", "virtual_display":false}
+        }).to_string()).await?;
+        timeout(Duration::from_secs(30), peers.replies.recv()).await?;
+
+        let dc = peers
+            .client_pc
+            .create_data_channel(clipboard::CHANNEL, None)
+            .await?;
+        let (frames_tx, frames) = mpsc::channel::<Vec<u8>>(256);
+        dc.on_message(Box::new(move |msg| {
+            let tx = frames_tx.clone();
+            Box::pin(async move {
+                let _ = tx.send(msg.data.to_vec()).await;
+            })
+        }));
+        let board = Arc::new(TextBoard::default());
+        let config = clipboard::Config {
+            role: clipboard::Role::Controller,
+            dir: scratch.join("controller"),
+            poll: Duration::from_millis(20),
+        };
+        let (_switch, enabled) = tokio::sync::watch::channel(true);
+        let send_dc = Arc::clone(&dc);
+        let (available_tx, mut available) = mpsc::unbounded_channel();
+        let controller = tokio::spawn(clipboard::sync(
+            config,
+            Arc::new(ControllerBoard(Arc::clone(&board))),
+            frames,
+            enabled,
+            move |frame| {
+                let dc = Arc::clone(&send_dc);
+                async move { dc.send(&frame.into()).await.is_ok() }
+            },
+            move |event| {
+                if event == clipboard::Event::Available {
+                    let _ = available_tx.send(());
+                }
+            },
+        ));
+        // The host says that it syncs.
+        timeout(Duration::from_secs(30), available.recv()).await?;
+
+        peers.bridge.clipboard.copy("copied on the host");
+        eventually("the host's text on the controller", || {
+            board.text() == "copied on the host"
+        })
+        .await;
+        board.copy("copied on the controller");
+        eventually("the controller's text on the host", || {
+            peers.bridge.clipboard.text() == "copied on the controller"
+        })
+        .await;
+
+        // The session is being ended: the channel is still up, and nothing more goes either way.
+        peers.peer_alive.store(false, Ordering::SeqCst);
+        board.copy("copied on the controller as sharing ended");
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        assert_eq!(peers.bridge.clipboard.text(), "copied on the controller");
+        peers.bridge.clipboard.copy("copied on the host after that");
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        assert_eq!(board.text(), "copied on the controller as sharing ended");
+
+        controller.abort();
+        let _ = std::fs::remove_dir_all(scratch);
         peers.close().await
     }
 

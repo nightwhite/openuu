@@ -4,6 +4,7 @@ import CoreMedia
 import Foundation
 import os
 import OpenuuMacCore
+import OpenuuPasteboard
 
 @MainActor
 private final class NativeVideoHostBox {
@@ -495,20 +496,36 @@ public func openuu_mac_show_service_key(_ value: UnsafePointer<CChar>?) -> Bool 
         alert.accessoryView = field
         alert.addButton(withTitle: "关闭")
         alert.addButton(withTitle: "复制密钥")
-        if alert.runModal() == .alertSecondButtonReturn {
-            let board = NSPasteboard.general
-            board.clearContents()
-            let item = NSPasteboardItem()
-            item.setData(Data(), forType: .init("org.nspasteboard.ConcealedType"))
-            item.setString(key, forType: .string)
-            guard board.writeObjects([item]) else { return false }
-            let count = board.changeCount
-            DispatchQueue.main.asyncAfter(deadline: .now() + 60) {
-                if NSPasteboard.general.changeCount == count { NSPasteboard.general.clearContents() }
-            }
+        if alert.runModal() == .alertSecondButtonReturn, !copyForAMinute(key) {
+            let failed = NSAlert()
+            failed.messageText = "没有复制密钥"
+            failed.informativeText = "剪贴板正忙。先回答系统的“允许粘贴”提示，再复制一次。"
+            failed.runModal()
         }
         return true
     }
+}
+
+/// Puts a secret on the pasteboard for a minute. False when it could not be done at once.
+func copyForAMinute(
+    _ secret: String, on name: NSPasteboard.Name = .general, queue: DispatchQueue = pasteboardQueue,
+    keptFor seconds: Double = 60
+) -> Bool {
+    let copied: Void? = try? onPasteboard(queue, within: 1) {
+        let board = NSPasteboard(name: name)
+        board.clearContents()
+        let item = NSPasteboardItem()
+        item.setData(Data(), forType: .init("org.nspasteboard.ConcealedType"))
+        item.setString(secret, forType: .string)
+        guard board.writeObjects([item]) else { throw ClipPasteboardError.refused }
+        // Set from here: what was written goes again, also if nobody waited for it any more.
+        let count = board.changeCount
+        queue.asyncAfter(deadline: .now() + seconds) {
+            let board = NSPasteboard(name: name)
+            if board.changeCount == count { board.clearContents() }
+        }
+    }
+    return copied != nil
 }
 
 @_cdecl("openuu_mac_launch_agent_outdated")

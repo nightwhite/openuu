@@ -118,6 +118,7 @@ test("a failed window listing shows the host reason instead of an empty list", a
 test("only a Mac is offered the picture choice it can follow", async () => {
   for (const [hostPlatform, offered] of [["mac_os", true], ["windows", false]] as const) {
     const app = await open("../App.tsx", {
+      width: 860, height: 620,
       host: { params: { formFactor: "desktop", initialScreen: "control", hostPlatform } },
     });
     await app.waitFor("role:button[断开]");

@@ -3,6 +3,7 @@ import type { Service } from "../../state/service";
 import { Badge, Card, Notice, Switch } from "../UiPrimitives";
 import { sharingBadge, sharingState, syncSharingApproval, turnSharing, OPENING_MS, type SharingContext } from "./sharingActions";
 import { SharingManageFooter, SharingStateSections } from "./SharingSections";
+import { SshAccess } from "./SshAccess";
 
 /** Lets other devices control this Mac. Off, it asks for nothing and checks nothing. */
 export function SharingCard(props: { service: Service; onManage: () => void }) {
@@ -44,6 +45,8 @@ export function SharingCard(props: { service: Service; onManage: () => void }) {
         </View>
 
         <SharingStateSections ctx={ctx} state={state} />
+
+        <If when={ctx.service.settings().ssh}><SshAccess ctx={ctx} /></If>
 
         <If when={ctx.error()}>{(text) => <Notice>{text()}</Notice>}</If>
 

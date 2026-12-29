@@ -8,6 +8,7 @@ use std::time::Duration;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
+use openuu_core::clipboard::Clip;
 use openuu_core::input::{DisplayRect, InjectedAction};
 use openuu_core::ledger::{PlacedWindowRecord, SavedDisplayModeRecord};
 use openuu_core::protocol::{AppSummary, MouseButtonKind, PairAction, PairWindow, VideoMode};
@@ -17,6 +18,9 @@ use serde_json::{Value, json};
 use tokio::sync::broadcast;
 
 use crate::{BridgePermissions, DaemonError, SystemBridge, WINDOW_INPUT_EXTENT, WindowSnapshot};
+
+/// Reading or putting back a large picture takes longer than other requests.
+const CLIPBOARD_TIMEOUT: Duration = Duration::from_secs(30);
 
 #[derive(Debug, Clone)]
 pub enum MediaEvent {
@@ -733,6 +737,34 @@ impl SystemBridge for SubprocessSystemBridge {
             return Ok(());
         }
         self.send_fire_and_forget(json!({"op": "keep_awake", "enabled": true}))
+    }
+
+    fn syncs_clipboard(&self) -> bool {
+        // Only the Mac bridge reads a clipboard.
+        !self.captures_windows()
+    }
+
+    fn clipboard_count(&self) -> Result<i64, DaemonError> {
+        let count = self.call(json!({"op": "clipboard_count"}))?;
+        count
+            .and_then(|count| count.as_i64())
+            .ok_or_else(|| DaemonError::Bridge("no clipboard count".into()))
+    }
+
+    fn clipboard_read(&self, directory: &Path) -> Result<Option<Clip>, DaemonError> {
+        let request = json!({"op": "clipboard_read", "directory": directory});
+        self.call_with_timeout(request, CLIPBOARD_TIMEOUT)?
+            .filter(|clip| !clip.is_null())
+            .map(|clip| {
+                serde_json::from_value(clip).map_err(|e| DaemonError::Bridge(e.to_string()))
+            })
+            .transpose()
+    }
+
+    fn clipboard_write(&self, clip: &Clip, count: i64) -> Result<Option<i64>, DaemonError> {
+        let request = json!({"op": "clipboard_write", "clip": clip, "count": count});
+        let written = self.call_with_timeout(request, CLIPBOARD_TIMEOUT)?;
+        Ok(written.and_then(|count| count.as_i64()))
     }
 
     fn set_clipboard(&self, text: &str) -> Result<(), DaemonError> {

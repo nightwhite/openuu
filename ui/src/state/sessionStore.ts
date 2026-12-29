@@ -1,4 +1,4 @@
-import { Clipboard, computed, effect, host, lifecycle, safeArea, signal } from "nsh";
+import { Clipboard, computed, effect, host, lifecycle, platform, safeArea, signal } from "nsh";
 import {
   accountBridge,
   deriveFormFactor,
@@ -7,7 +7,7 @@ import {
   openuuBridge,
   type SessionBridge,
 } from "./bridge";
-import { type PointerMode, prefs, rememberMac, type VideoMode } from "./prefs";
+import { type PointerMode, prefs, rememberMac, savePrefs, type VideoMode } from "./prefs";
 
 export type AppScreen = "auth" | "devices" | "pairing" | "control" | "host" | "trusted" | "account_security";
 export type { FormFactor };
@@ -428,6 +428,32 @@ function receivePrivacyScreen(enabled: unknown, atTheMac: unknown): void {
   if (privacyToAsk === enabled) privacyToAsk = undefined;
   privacyAsked = undefined;
   privacyOverdue = false;
+}
+
+/** Only between two Macs is what is copied on one there to paste on the other. */
+const onMac = ["macos", "mac_os"].includes(String(params.platform ?? platform.os));
+export const clipboardSync = computed<boolean>(() => prefs().clipboardSync !== false);
+/** The Mac of this session has said that it syncs. */
+export const clipboardOffered = signal<boolean>(false);
+/** How far a copy large enough to take a while has got, in words. */
+export const clipboardMoving = signal<string>("");
+
+export function toggleClipboardSync(): void {
+  const next = !clipboardSync();
+  savePrefs({ clipboardSync: next });
+  activeSession()?.setClipboardSync(next);
+}
+
+function receiveClipboardSync(data: unknown): void {
+  const sync = data as { state?: unknown; done?: unknown; total?: unknown } | null;
+  if (!activeSession() || typeof sync?.state !== "string") return;
+  const total = Number(sync.total);
+  // A copy of ordinary size is over before a percentage could be read.
+  const moving = (sync.state === "sending" || sync.state === "receiving") && total >= 1_000_000;
+  clipboardMoving.set(moving ? `${sync.state === "sending" ? "发送" : "接收"}剪贴板 ${Math.floor((Number(sync.done) * 100) / total)}%` : "");
+  if (sync.state === "available") clipboardOffered.set(onMac && activeHostPlatform() === "mac_os");
+  else if (sync.state === "too_big") say("复制的内容太大，没有同步：文件最多 500 MB，文字和图片最多 64 MB");
+  else if (sync.state === "failed") say("复制的内容没有同步过去");
 }
 
 export function usesNativeKeyboard(): boolean {
@@ -978,6 +1004,7 @@ function abortActiveControlWork(): void {
   // Keep the retry prompt clear of the previous device's controls.
   forgetPrivacyScreen();
   restorePhysicalPending = false;
+  clipboardMoving.set("");
   imeOpen.set(false);
   dragLocked.set(false);
   if (retryTarget) drawerOpen.set(false);
@@ -1035,6 +1062,8 @@ function handleSessionEvent(ev: { event: string; data: unknown }): void {
     }
   } else if (ev.event === "clipboard" && typeof ev.data === "string") {
     remoteClipboard.set(ev.data);
+  } else if (ev.event === "clipboard_sync") {
+    receiveClipboardSync(ev.data);
   }
 }
 
@@ -1235,6 +1264,8 @@ export function startControlSession(hostItem: HostItem, retryable = false, resum
   retryTarget = retryable || params.platform === "android" ? hostItem : null;
   drawerOpen.set(false);
   remoteClipboard.set("");
+  clipboardOffered.set(false);
+  clipboardMoving.set("");
   imeOpen.set(false);
   shortcutPassthrough.set(true);
   audioEnabled.set(true);
@@ -1251,6 +1282,8 @@ export function startControlSession(hostItem: HostItem, retryable = false, resum
   privacyToAsk = activeHostPlatform() !== "windows" && privacyScreenChoice() ? true : undefined;
   const s = openuuBridge.createSession(hostItem.hostId);
   activeSession.set(s);
+  // Before it connects, so that a sync that was switched off never starts.
+  if (onMac && activeHostPlatform() === "mac_os") s.setClipboardSync(clipboardSync());
   s.startEventLoop?.((event) => {
     if (activeSessionGen === gen && activeSession() === s) handleSessionEvent(event);
   });
@@ -1419,6 +1452,7 @@ function receiveHostStatus(next: SessionStats): void {
 }
 
 host.on<SessionStats>("stats", receiveHostStatus);
+host.on("clipboardSync", receiveClipboardSync);
 host.on<SessionStats>("sessionStatus", receiveHostStatus);
 
 host.on<Record<string, unknown>>("remoteControl", (msg) => {

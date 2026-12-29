@@ -17,6 +17,10 @@ export interface NativeHostControl {
   installAndStartHostd(): Promise<boolean>;
   stopHostd(): Promise<boolean>;
   authorizeOwner(reason: string): Promise<boolean>;
+  setSshAllowed(enabled: boolean): Promise<boolean>;
+  sshTo(hostId: string): Promise<string>;
+  allowSshTo(hostId: string): Promise<string>;
+  openSharingSettings(): Promise<boolean>;
 }
 
 export interface NativeOpenuuSession {
@@ -33,6 +37,7 @@ export interface NativeOpenuuSession {
   sendKey(keyCode: number, modifiers: number, down: boolean): void;
   sendTextCommit(text: string): void;
   sendClipboard(text: string): void;
+  setClipboardSync(enabled: boolean): void;
   setAudioEnabled(enabled: boolean): void;
   setShortcutPassthrough(enabled: boolean): void;
   sendAppControl(payloadJson: string): void;
@@ -208,6 +213,14 @@ export interface ServiceSettings {
   publishing?: boolean;
   controlling?: boolean;
   hostReloadFailed?: boolean;
+  /** This Mac's side of SSH, while it is shared. */
+  ssh?: {
+    /** Paired Macs may connect. */
+    allowed: boolean;
+    /** macOS answers SSH: "Remote Login" is on. */
+    remoteLogin: boolean;
+    user: string;
+  };
 }
 
 // Check the original path before URL parsing can remove dot segments.
@@ -244,6 +257,7 @@ function readServiceSettings(value: ServiceSettings): ServiceSettings {
     screenLocked: value.screenLocked === true, publishing: value.publishing === true, controlling: value.controlling === true,
     hostReloadFailed: value.hostReloadFailed === true,
     code: online ? value.code : undefined, expiresAt: online ? value.expiresAt : undefined,
+    ssh: sharing ? value.ssh : undefined,
   };
 }
 
@@ -270,6 +284,8 @@ export interface SessionBridge {
   sendKey(keyCode: number, modifiers: number): void;
   sendTextCommit(text: string): void;
   sendClipboard(text: string): Promise<boolean>;
+  /** Whether what is copied on this computer and on the Mac are kept the same. */
+  setClipboardSync(enabled: boolean): void;
   setAudioEnabled(enabled: boolean): void;
   setShortcutPassthrough(enabled: boolean): void;
   sendAppControl(payload: Record<string, unknown>): Promise<boolean>;
@@ -508,6 +524,25 @@ export const openuuBridge = {
     return getNative().HostControl.authorizeOwner(reason);
   },
 
+  /** Asks for this Mac's owner first when letting paired Macs in. */
+  async setSshAllowed(enabled: boolean): Promise<boolean> {
+    return getNative().HostControl.setSshAllowed(enabled);
+  },
+
+  /** The command that reaches a paired Mac over SSH, through a port here. */
+  async sshCommand(hostId: string): Promise<string> {
+    return (JSON.parse(await getNative().HostControl.sshTo(hostId)) as { command: string }).command;
+  },
+
+  /** Allows a paired Mac again that was removed here, once the owner has said who they are. */
+  async allowSshCommand(hostId: string): Promise<string> {
+    return (JSON.parse(await getNative().HostControl.allowSshTo(hostId)) as { command: string }).command;
+  },
+
+  async openSharingSettings(): Promise<boolean> {
+    return getNative().HostControl.openSharingSettings();
+  },
+
   createSession(hostId: string): SessionBridge {
     if (host.available()) {
       const streamId = `stream-${mobileStreamPrefix}-${++mobileStreamSequence}`;
@@ -591,6 +626,9 @@ export const openuuBridge = {
           } catch {
             return false;
           }
+        },
+        setClipboardSync(enabled: boolean) {
+          void host.call("openuu.setClipboardSync", { enabled }).catch(() => {});
         },
         setAudioEnabled(enabled: boolean) {
           void host.call("openuu.sendControl", { type: "audio_control", enabled }).catch(() => {});
@@ -679,6 +717,9 @@ export const openuuBridge = {
         } catch {
           return false;
         }
+      },
+      setClipboardSync(enabled: boolean) {
+        nativeSess.setClipboardSync(enabled);
       },
       setAudioEnabled(enabled: boolean) {
         nativeSess.setAudioEnabled(enabled);
