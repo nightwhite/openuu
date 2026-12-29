@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use tokio::sync::mpsc;
-use tokio::time::{Instant, sleep, sleep_until, timeout};
+use tokio::time::{sleep, sleep_until, timeout, Instant};
 use util::conn::conn_pipe::pipe;
 
 use super::*;
@@ -342,6 +342,31 @@ async fn a_transfer_gets_back_up_to_speed_after_an_outage() {
     all_of(&count, 512).await;
     typing.abort();
     typed.abort();
+    reader.abort();
+}
+
+#[tokio::test]
+async fn a_window_kept_full_grows_though_nothing_waits_for_it() {
+    let ends = establish().await;
+    let there = Arc::clone(&ends.bulk.1);
+    let reader = tokio::spawn(async move {
+        loop {
+            read(&there).await;
+        }
+    });
+    let window = || async { ends.client.association_internal.lock().await.cwnd as usize };
+    let initial = window().await;
+    // Only what fits the window is handed over, as a paced transfer may do: nothing is waiting for
+    // it when an acknowledgement comes, which upstream took for a window not used.
+    let until = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < until {
+        while ends.bulk.0.buffered_amount() + 1024 <= window().await {
+            write(&ends.bulk.0, vec![0; 1024]).await;
+        }
+        sleep(Duration::from_millis(5)).await;
+    }
+    let grown = window().await;
+    assert!(grown >= 4 * initial, "from {initial} to {grown} bytes");
     reader.abort();
 }
 
