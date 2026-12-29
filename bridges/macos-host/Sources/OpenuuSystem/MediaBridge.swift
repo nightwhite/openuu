@@ -1010,6 +1010,12 @@ public final class MediaBridge: NSObject, SCStreamOutput, SCStreamDelegate, @unc
         return [-3804, -3805, -3811, -3814, -3815, -3821].contains(error.code)
     }
 
+    /// A stream was stopped and someone meant it, as `endedBySystem` tells it. An encoder's
+    /// errors are not the stream's: they leave it running.
+    static func stoppedOnPurpose(_ error: Error) -> Bool {
+        (error as NSError).domain == SCStreamErrorDomain && !endedBySystem(error)
+    }
+
     public func stream(_ stream: SCStream, didOutputSampleBuffer sample: CMSampleBuffer, of type: SCStreamOutputType) {
         switch type {
         case .screen:

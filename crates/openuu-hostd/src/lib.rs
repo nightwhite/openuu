@@ -198,6 +198,11 @@ pub trait SystemBridge: Send + Sync {
     fn capture_lost(&self) -> bool {
         false
     }
+    /// The person at this computer stopped the window pair's pictures, as the last
+    /// [`SystemBridge::check_session_status`] saw it.
+    fn pair_stopped_by_user(&self) -> bool {
+        false
+    }
     fn request_keyframe(&self) -> Result<(), DaemonError>;
     /// A new controller starts on auto, and what was learnt about the link to the last one is forgotten.
     fn reset_video(&self) -> Result<(), DaemonError> {
@@ -409,19 +414,22 @@ impl HostDaemon {
         Ok(executed)
     }
 
-    /// `expected`: a desktop capture is there to be running.
+    /// `expected`: a desktop capture is there to be running. A window pair takes its place.
     fn check_desktop_capture(
         &self,
         expected: bool,
         active: Option<bool>,
     ) -> Result<(), DaemonError> {
-        // A resize can temporarily clear input bounds. The last successful
-        // desktop handshake remains valid until switching to a window pair.
-        if active == Some(false)
-            && expected
-            && self.window_pair.is_none()
-            && !self.bridge.captures_windows()
-        {
+        let stopped = if self.window_pair.is_some() {
+            // A pair's pictures also end when a window is closed, and then the controller goes
+            // back to the desktop. Only the person's own stop ends the session.
+            self.bridge.pair_stopped_by_user()
+        } else {
+            // A resize can temporarily clear input bounds. The last successful
+            // desktop handshake remains valid until switching to a window pair.
+            active == Some(false) && expected && !self.bridge.captures_windows()
+        };
+        if stopped {
             return Err(DaemonError::CaptureStopped);
         }
         Ok(())
@@ -996,6 +1004,12 @@ impl HostDaemon {
             .last_viewport
             .clone()
             .ok_or_else(|| DaemonError::InvalidViewport("missing viewport".into()))?;
+        // With the pictures down nothing more can happen to them. If the person stopped them,
+        // whatever brought us here, nothing is captured again: the pair stays for the next status
+        // check to end the session.
+        self.bridge.stop_media()?;
+        let (_, desktop) = self.bridge.check_session_status()?;
+        self.check_desktop_capture(false, desktop)?;
         self.restore_desktop_and_stop_media()?;
         // The desktop is intentionally stopped while leaving a window pair.
         self.last_viewport = None;

@@ -14,6 +14,7 @@ final class MediaDelivery: Sendable {
         var active: Bool
         var closed = false
         var error: Error?
+        var stoppedOnPurpose = false
         var ready: Set<Track> = []
         var needsIDR: Set<Track> = []
     }
@@ -25,6 +26,7 @@ final class MediaDelivery: Sendable {
     }
 
     var isActive: Bool { state.withLock { $0.active && !$0.closed } }
+    var stoppedOnPurpose: Bool { state.withLock { $0.stoppedOnPurpose } }
 
     func video(_ track: Track, data: Data, send: @Sendable () -> Void) {
         state.withLock { s in
@@ -57,6 +59,8 @@ final class MediaDelivery: Sendable {
 
     func close(error: Error? = nil, report: @Sendable () -> Void = {}) {
         state.withLock { s in
+            // Either stream of a pair may be the one to say this, and not the first to end.
+            if let error, MediaBridge.stoppedOnPurpose(error) { s.stoppedOnPurpose = true }
             guard !s.closed else { return }
             s.closed = true
             s.error = error
@@ -77,7 +81,11 @@ public final class MediaSession {
     private var delivery: MediaDelivery?
     private var streams: [MediaBridge] = []
     private var pair: WindowPair?
+    /// The last window pair's, kept after it has ended to tell how it did.
+    private var pairDelivery: MediaDelivery?
     public var pairDisplayID: UInt32? { pair?.displayID }
+    /// The person stopped the last window pair. Said until another capture is started.
+    public var pairStoppedByUser: Bool { pairDelivery?.stoppedOnPurpose == true }
     public var desktopCaptureActive: Bool { pair == nil && streams.first?.isCapturing == true }
     public var desktopCaptureEndedBySystem: Bool { pair == nil && streams.first?.endedBySystem == true }
     public private(set) var metrics = MediaPipelineMetrics()
@@ -259,6 +267,7 @@ public final class MediaSession {
     public func startDesktop(reconfigure: Bool, displayID: UInt32, encodeWidth: Int,
                              encodeHeight: Int, bitrateBps: Int) async throws {
         try await exclusively {
+            pairDelivery = nil
             let profile = ladder.profile
             let size = Self.scaled(width: encodeWidth, height: encodeHeight, by: profile.scale)
             let scrolls = Self.scrollScale(width: encodeWidth, height: encodeHeight,
@@ -299,6 +308,7 @@ public final class MediaSession {
     }
 
     private func openWindowPair(displayID: UInt32?, windows specs: [PairWindowSpec]?) async throws {
+        pairDelivery = nil
         await stopStreams()
         let requested = try WindowPair(displayID: displayID, windows: specs)
         let workspace = try displays.pairWorkspace(requested.displayID)
@@ -314,6 +324,7 @@ public final class MediaSession {
         }
         let output = MediaDelivery(pair: true)
         delivery = output
+        pairDelivery = output
         streams = MediaDelivery.Track.allCases.map { makeBridge($0, output: output, paired: true) }
         metrics = streams[0].metrics
         pictureBitrate = 4_000_000

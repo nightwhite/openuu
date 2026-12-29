@@ -66,6 +66,21 @@ import Testing
     #expect(!MediaBridge.endedBySystem(NSError(domain: NSCocoaErrorDomain, code: -3805)))
 }
 
+@Test func aWindowPairRemembersThatItsStopWasMeant() {
+    let error = { (code: Int) in NSError(domain: SCStreamErrorDomain, code: code) }
+    #expect(MediaBridge.stoppedOnPurpose(error(-3817)))
+    // A source that is gone, and an encoder's trouble, are nobody's doing.
+    #expect(!MediaBridge.stoppedOnPurpose(error(-3815)))
+    #expect(!MediaBridge.stoppedOnPurpose(MediaBridgeError.osStatus("VTCompressionSessionEncodeFrame", -12902)))
+
+    let output = MediaDelivery(pair: true)
+    output.close(error: error(-3815))
+    #expect(!output.stoppedOnPurpose)
+    // The other stream can say that it was the person, when the pair is closed already.
+    output.close(error: error(-3817))
+    #expect(output.stoppedOnPurpose)
+}
+
 @Test func thePictureLeavesOutAPointerTheControllerDraws() {
     let media = MediaBridge(onVideoFrame: { _, _ in }, onAudioPcm: { _, _ in }, onError: { _ in })
     #expect(media.makeStreamConfig(width: 640, height: 480, fps: 60).showsCursor)

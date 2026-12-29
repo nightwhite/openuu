@@ -85,6 +85,8 @@ pub struct SubprocessSystemBridge {
     /// The desktop capture ended without anyone stopping it: the bridge was replaced, or the
     /// system ended the capture. Cleared once it captures again.
     capture_lost: AtomicBool,
+    /// The person stopped the window pair's pictures, as the last status check saw it.
+    pair_stopped: AtomicBool,
     pub media_tx: broadcast::Sender<MediaEvent>,
 }
 
@@ -104,6 +106,7 @@ impl SubprocessSystemBridge {
             next_id: AtomicU64::new(1),
             keep_awake: AtomicBool::new(false),
             capture_lost: AtomicBool::new(false),
+            pair_stopped: AtomicBool::new(false),
             media_tx,
         })
     }
@@ -348,6 +351,8 @@ impl SystemBridge for SubprocessSystemBridge {
         if val["captureEndedBySystem"].as_bool() == Some(true) {
             self.capture_lost.store(true, Ordering::Relaxed);
         }
+        let pair_stopped = val["pairStoppedByUser"].as_bool() == Some(true);
+        self.pair_stopped.store(pair_stopped, Ordering::Relaxed);
         let permissions: BridgePermissions =
             serde_json::from_value(val).map_err(|e| DaemonError::Bridge(e.to_string()))?;
         let mut process = self.process.lock().unwrap();
@@ -673,6 +678,10 @@ impl SystemBridge for SubprocessSystemBridge {
         self.capture_lost.load(Ordering::Relaxed)
     }
 
+    fn pair_stopped_by_user(&self) -> bool {
+        self.pair_stopped.load(Ordering::Relaxed)
+    }
+
     fn request_keyframe(&self) -> Result<(), DaemonError> {
         // Keep bridge rejections visible so FIR state is not committed for a
         // request that was never accepted. Bound the wait independently of the
@@ -967,6 +976,19 @@ mod tests {
         assert!(!bridge.capture_lost());
         assert_eq!(bridge.check_session_status().unwrap().1, Some(false));
         assert!(bridge.capture_lost());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_window_pair_the_person_stopped_is_seen_with_the_status() {
+        let fixture = FakeBridgeFixture::start(|_| {
+            "#!/bin/sh\nwhile IFS= read -r line; do\n  id=$(printf '%s' \"$line\" | sed -n 's/.*\"id\":\\([0-9]*\\).*/\\1/p')\n  printf '{\"id\":%s,\"ok\":true,\"data\":{\"screenRecording\":true,\"accessibility\":true,\"screenLocked\":false,\"desktopCaptureActive\":false,\"pairStoppedByUser\":true},\"error\":null}\\n' \"$id\"\ndone\n"
+                .into()
+        });
+        let bridge = fixture.bridge.as_ref().unwrap();
+        assert!(!bridge.pair_stopped_by_user());
+        bridge.check_session_status().unwrap();
+        assert!(bridge.pair_stopped_by_user());
     }
 
     #[cfg(unix)]
