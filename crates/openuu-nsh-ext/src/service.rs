@@ -112,7 +112,7 @@ fn uses_login_item(dir: &Path) -> bool {
 }
 
 /// Starting, replacing and stopping the service must not overlap.
-fn lock_host() -> MutexGuard<'static, ()> {
+pub(crate) fn lock_host() -> MutexGuard<'static, ()> {
     static HOST: Mutex<()> = Mutex::new(());
     HOST.lock().unwrap_or_else(PoisonError::into_inner)
 }
@@ -488,8 +488,10 @@ pub async fn set_sharing(dir: &Path, enabled: bool) -> Result<String, String> {
             // closes sharing while leaving connections to other devices open.
             ensure_host(dir)?;
             reload_host(dir)?;
-        } else {
-            stop_host()?;
+        } else if let Err(err) = stop_host() {
+            // It may still run, and then it has to learn that sharing is off.
+            let _ = ipc(dir, "reload_service");
+            return Err(err);
         }
     } else if enabled || host_ipc::is_hostd_listening_in_dir(dir) {
         // This also ends a running session, so that the controlling device learns about it.

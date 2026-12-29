@@ -530,7 +530,10 @@ func copyForAMinute(
 
 @_cdecl("openuu_mac_launch_agent_outdated")
 public func openuu_mac_launch_agent_outdated(_ sharing: Bool) -> Bool {
-    Bundle.main.bundleIdentifier == "dev.openuu.app" && LaunchAgentManager().isOutdated(sharing: sharing)
+    let agent = LaunchAgentManager()
+    // A service that something stopped is brought back as well: the switch still says that it runs.
+    return Bundle.main.bundleIdentifier == "dev.openuu.app"
+        && (agent.isOutdated(sharing: sharing) || sharing && agent.isStopped)
 }
 
 @_cdecl("openuu_mac_launch_agent_can_restart")

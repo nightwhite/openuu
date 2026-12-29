@@ -121,6 +121,8 @@ start() {
   local failed=0
   if [[ -n $loaded ]]; then
     failed=1
+    # A service that was switched off while it ran would refuse to start again.
+    launchctl enable "$domain/$label" 2>/dev/null || true
     # launchd refuses a job until the one before it has ended.
     for _ in $(seq 70); do
       # The app may have loaded it itself by now.

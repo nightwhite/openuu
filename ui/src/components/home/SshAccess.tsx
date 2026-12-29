@@ -2,7 +2,7 @@ import { effect, Text, untracked, View } from "nsh";
 import { openuuBridge } from "../../state/bridge";
 import { sshError } from "../../state/serviceErrors";
 import { Button, Switch } from "../UiPrimitives";
-import type { SharingContext } from "./sharingActions";
+import { whileVerifying, type SharingContext } from "./sharingActions";
 
 const LABEL = "允许已配对的 Mac 用 SSH 连接";
 
@@ -14,7 +14,9 @@ export function SshAccess(props: { ctx: SharingContext }) {
   const allow = (on: boolean) => void service.run("ssh", async () => {
     props.ctx.error.set("");
     try {
-      await openuuBridge.setSshAllowed(on);
+      // Only allowing it asks who is at the Mac.
+      const set = openuuBridge.setSshAllowed(on);
+      await (on ? whileVerifying(props.ctx, set) : set);
       await refresh();
     } catch (cause) {
       props.ctx.error.set(sshError(cause));

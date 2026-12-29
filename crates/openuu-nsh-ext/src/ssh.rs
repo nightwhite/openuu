@@ -59,7 +59,9 @@ const REMOVED_HERE: &str = "这台 Mac 在本机被移除过授权";
 /// The peer ID of the paired Mac `host_id` on the network.
 fn find(dir: &Path, host_id: &str) -> Result<String, String> {
     if !host_ipc::is_hostd_listening_in_dir(dir) {
-        // Sharing is off here: the service is started for the network alone.
+        // Sharing is off here: the service is started for the network alone. Not while the app is
+        // starting or stopping it.
+        let _host = service::lock_host();
         service::ensure_host(dir)?;
     }
     let status = ask(dir, json!({"op": "network_status"}))?;

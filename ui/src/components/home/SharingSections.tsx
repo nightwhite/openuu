@@ -91,7 +91,7 @@ function ReadyBody(props: { ctx: SharingContext }) {
           <Text class="text-muted-foreground" style={muted}>配对过的设备点这台 Mac 的名字就能连，不用再输授权码。</Text>
           <Button variant="outline" disabled={Boolean(props.ctx.service.pending()) || props.ctx.service.settings().publishing}
             onPress={() => showSharingCode(props.ctx)}>
-            {props.ctx.service.pending() === "code" ? "正在准备授权码…" : "显示授权码"}
+            {props.ctx.service.pending() === "code" && !props.ctx.verifying() ? "正在准备授权码…" : "显示授权码"}
           </Button>
         </View>
       }>
