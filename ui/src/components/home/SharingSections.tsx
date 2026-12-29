@@ -69,6 +69,9 @@ function PermissionsBody(props: { ctx: SharingContext }) {
       <Text class="text-muted-foreground" style={muted}>
         在打开的系统设置里，把 OpenUU 的开关打开，回来后这里会自动更新。列表里没有 OpenUU，就把浮窗里的图标拖进去。系统提示重新打开时，照做就行。
       </Text>
+      <Text class="text-muted-foreground" style={muted}>
+        系统问能否查找本地网络上的设备时，点「允许」，同一网络里的设备才能直接连接。点过不允许，就到「系统设置 › 隐私与安全性 › 本地网络」打开 OpenUU。
+      </Text>
       <If when={props.ctx.triedPrivacy()}>
         <Text class="text-muted-foreground" style={muted}>开关已经开了这里却没变？再点一次「去开启」，OpenUU 会重新登记。</Text>
         <View style={{ marginLeft: -14 }}>
@@ -99,7 +102,17 @@ function ReadyBody(props: { ctx: SharingContext }) {
           <Button variant="outline" disabled={Boolean(props.ctx.service.pending())} onPress={() => props.ctx.showing.set(false)}>收起授权码</Button>
         </If>
       </If>
+      <LocalNetworkHint />
     </View>
+  );
+}
+
+/** macOS gives no way to read this permission, so where to allow it is said whether or not it was refused. */
+function LocalNetworkHint() {
+  return (
+    <Text class="text-muted-foreground" style={muted}>
+      同一网络里连不上？到「系统设置 › 隐私与安全性 › 本地网络」打开 OpenUU。
+    </Text>
   );
 }
 
@@ -117,6 +130,7 @@ export function SharingStateSections(props: { ctx: SharingContext; state: () => 
       </If>
       <If when={props.state() === "offline"}>
         <Text class="text-muted-foreground" style={muted}>正在连接服务器，连上后其他设备就能控制这台 Mac。</Text>
+        <LocalNetworkHint />
       </If>
       <If when={props.state() === "ready"}><ReadyBody ctx={props.ctx} /></If>
     </View>

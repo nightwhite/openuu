@@ -44,6 +44,7 @@ public enum LaunchAgentPlistBuilder {
         <plist version="1.0">
         <dict>
           <key>Label</key><string>\(label)</string>
+          <key>AssociatedBundleIdentifiers</key><array><string>dev.openuu.app</string></array>
           <key>ProgramArguments</key>
           <array>
             <string>\(hostdExecutablePath)</string>

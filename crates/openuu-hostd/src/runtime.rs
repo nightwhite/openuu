@@ -373,12 +373,39 @@ fn dispatch_network(
     ControlSocketResponse::Error { error }
 }
 
+/// Whether the person at this computer is turning on something other devices reach directly, or
+/// that lets them reach each other.
+fn turns_on_direct_access(request: &ControlSocketRequest, data_dir: &Path) -> bool {
+    use ControlSocketRequest as Request;
+    match request {
+        // A private service switches sharing in its settings, which are then read again.
+        Request::ReloadService => {
+            matches!(ServiceSettings::load(data_dir), Ok(Some(service)) if service.sharing)
+        }
+        Request::SetSharingEnabled { enabled }
+        | Request::NetworkSetAuto { enabled }
+        | Request::NetworkSetSsh { enabled } => *enabled,
+        Request::BindAccount {
+            sharing_enabled, ..
+        } => *sharing_enabled,
+        Request::NetworkAllow { .. } => true,
+        _ => false,
+    }
+}
+
 fn dispatch_control_line(
     line: &str,
     daemon: &Arc<Mutex<HostDaemon>>,
     cfg: &HostDaemonConfig,
 ) -> ControlSocketResponse {
-    match serde_json::from_str::<ControlSocketRequest>(line) {
+    let request = serde_json::from_str::<ControlSocketRequest>(line);
+    if let Ok(request) = &request
+        && turns_on_direct_access(request, &cfg.data_dir)
+    {
+        let ask = daemon.lock().unwrap().ask_local_network;
+        ask();
+    }
+    match request {
         Ok(ControlSocketRequest::NetworkStatus) => dispatch_network(daemon, |network| {
             // The app may have written down a pairing a moment ago.
             network.refresh();

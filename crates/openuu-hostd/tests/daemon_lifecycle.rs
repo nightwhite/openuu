@@ -3055,6 +3055,105 @@ async fn private_codes_require_both_permissions_and_expire_on_lock_or_revocation
     std::fs::remove_dir_all(dir).unwrap();
 }
 
+/// Turning something on that other devices reach directly is the moment someone is at the Mac to
+/// answer the local network question.
+#[cfg(unix)]
+#[tokio::test]
+async fn turning_sharing_or_the_device_network_on_asks_for_the_local_network() {
+    use openuu_core::service::ServiceSettings;
+    use openuu_hostd::HostDaemonConfig;
+    use openuu_hostd::runtime::serve_control_socket;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    use tokio::net::UnixStream;
+
+    static ASKED: AtomicUsize = AtomicUsize::new(0);
+
+    let dir = std::env::temp_dir().join(format!("ou-ask-{}", rand::random::<u64>()));
+    let sharing = |on: bool| {
+        let mut profile = ServiceSettings::new("https://example.org", &"x".repeat(32)).unwrap();
+        profile.sharing = on;
+        ServiceSettings::update(&dir, |_| Ok(profile)).unwrap();
+    };
+    sharing(false);
+    let bridge = Arc::new(MockBridge::new(BridgePermissions {
+        screen_recording: true,
+        accessibility: true,
+        screen_locked: false,
+    }));
+    let mut daemon = HostDaemon::new(
+        LedgerStore::open_in_memory().unwrap(),
+        HostIdentity::generate(),
+        bridge,
+    );
+    daemon.ask_local_network = || {
+        ASKED.fetch_add(1, Ordering::SeqCst);
+    };
+    let cfg = HostDaemonConfig {
+        data_dir: dir.clone(),
+        signal_url: "wss://example.org/ws".into(),
+        host_id: "test".into(),
+        host_name: "Test Mac".into(),
+        bridge_bin: Default::default(),
+        helper_bin: Default::default(),
+    };
+    let path = dir.join("hostd.sock");
+    let server = tokio::spawn({
+        let path = path.clone();
+        let daemon = Arc::new(Mutex::new(daemon));
+        async move { serve_control_socket(&path, daemon, cfg).await }
+    });
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while !path.exists() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    let mut socket = UnixStream::connect(path).await.unwrap();
+    /// How often it had asked once the request was answered.
+    async fn after(socket: &mut UnixStream, request: &str) -> usize {
+        socket
+            .write_all(format!("{request}\n").as_bytes())
+            .await
+            .unwrap();
+        BufReader::new(socket)
+            .read_line(&mut String::new())
+            .await
+            .unwrap();
+        ASKED.load(Ordering::SeqCst)
+    }
+
+    // Looking changes nothing, and neither does turning things off.
+    for request in [
+        r#"{"op":"status"}"#,
+        r#"{"op":"reload_service"}"#,
+        r#"{"op":"set_sharing_enabled","enabled":false}"#,
+        r#"{"op":"network_set_auto","enabled":false}"#,
+        r#"{"op":"network_set_ssh","enabled":false}"#,
+    ] {
+        assert_eq!(after(&mut socket, request).await, 0, "{request}");
+    }
+    // A private service switches sharing in its settings, which are then read again.
+    sharing(true);
+    for (asked, request) in [
+        r#"{"op":"reload_service"}"#,
+        r#"{"op":"set_sharing_enabled","enabled":true}"#,
+        r#"{"op":"network_set_auto","enabled":true}"#,
+        r#"{"op":"network_set_ssh","enabled":true}"#,
+        r#"{"op":"network_allow","peer_id":"studio"}"#,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        assert_eq!(after(&mut socket, request).await, asked + 1, "{request}");
+    }
+
+    server.abort();
+    let _ = server.await;
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 /// The fields and codes the interface relies on, see section 8 of
 /// docs/superpowers/specs/2026-12-24-trusted-network-design.md.
 #[cfg(unix)]
