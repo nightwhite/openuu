@@ -19,7 +19,7 @@ const ONE_WAY: Duration = Duration::from_millis(100);
 const AT_ONCE: Duration = Duration::from_millis(180);
 const CHUNK: usize = 16 * 1024;
 
-/// What goes from the client to the server: counted, and lost as the test decides.
+/// What goes one way: counted, and lost as the test decides.
 #[derive(Default)]
 struct Tap {
     sent: AtomicUsize,
@@ -131,7 +131,9 @@ struct Ends {
     client: Association,
     _server: Association,
     up: Arc<AtomicBool>,
+    /// From the client to the server, and back.
     tap: Arc<Tap>,
+    back: Arc<Tap>,
     keys: (Arc<Stream>, Arc<Stream>),
     bulk: (Arc<Stream>, Arc<Stream>),
 }
@@ -154,6 +156,7 @@ async fn establish() -> Ends {
     let (a, b) = pipe();
     let up = Arc::new(AtomicBool::new(true));
     let tap = Arc::new(Tap::default());
+    let back = Arc::new(Tap::default());
     let config = |conn| Config {
         net_conn: conn,
         max_receive_buffer_size: 0,
@@ -164,7 +167,7 @@ async fn establish() -> Ends {
     };
     let (client, server) = tokio::join!(
         Association::client(config(way(a, &up, &tap))),
-        Association::server(config(way(b, &up, &Arc::default()))),
+        Association::server(config(way(b, &up, &back))),
     );
     let (client, server) = (client.unwrap(), server.unwrap());
     let keys = client
@@ -190,6 +193,7 @@ async fn establish() -> Ends {
         _server: server,
         up,
         tap,
+        back,
         keys: (keys, keys_there),
         bulk: (bulk, bulk_there),
     }
@@ -474,6 +478,37 @@ async fn what_a_timeout_left_is_sent_again_no_faster_than_the_window_grows() {
     sending.await.unwrap();
     all_of(&count, 512).await;
     reader.abort();
+}
+
+#[tokio::test]
+async fn a_transfer_goes_a_burst_at_a_time() {
+    let ends = establish().await;
+    // No acknowledgement gets back from here on to call for more.
+    *ends.back.lose.lock().unwrap() = Some(Box::new(|_| true));
+    let full = Arc::new(AtomicUsize::new(0));
+    let counted = Arc::clone(&full);
+    *ends.tap.lose.lock().unwrap() = Some(Box::new(move |packet| {
+        counted.fetch_add(usize::from(packet.len() > 1200), Ordering::SeqCst);
+        false
+    }));
+    {
+        let mut ai = ends.client.association_internal.lock().await;
+        // Room for far more, as once a transfer has filled a long way.
+        ai.cwnd = 1 << 20;
+        transfer(&ends.bulk.0, 8).await;
+        let (packets, _) = ai.gather_outbound().await;
+        // 16 KiB in packets of 1200 bytes.
+        assert!(
+            (13..=15).contains(&packets.len()),
+            "{} packets at once",
+            packets.len()
+        );
+        assert!(ai.bulk_resume().is_some());
+    }
+    // The rest follows on a timer. (What was gathered here never left.)
+    sleep(Duration::from_millis(200)).await;
+    let full = full.load(Ordering::SeqCst);
+    assert!(full >= 75, "only {full} more packets");
 }
 
 #[tokio::test]

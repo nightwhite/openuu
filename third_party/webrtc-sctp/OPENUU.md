@@ -23,10 +23,19 @@ and through `ui/.cargo/config.toml` for the workspace nsh writes to build the ap
 - `src/queue/pending_queue.rs`, `src/stream/mod.rs`, `src/association/association_internal.rs`: a
   channel opened with the protocol "bulk" (both ends see it in the DATA_CHANNEL_OPEN) queues apart,
   with 1 MiB of its own, behind everything else. Other messages may go 16 KiB beyond the congestion
-  window, and are resent first; bulk goes out 32 KiB at a time. Upstream had one 128 KiB queue for
-  all, so a large transfer made what was typed wait for it.
+  window, and are resent first. Upstream had one 128 KiB queue for all, so a large transfer made
+  what was typed wait for it.
+- `src/association/mod.rs`, `src/association/association_internal.rs`: the write loop serialises
+  packets itself, and sends bulk at most 16 KiB a millisecond (14 full packets). Upstream handed
+  each packet to a blocking thread, and waking it and being woken by it was most of what a packet
+  cost to send: the sender's processor time for a transfer is about half of what it was. Without
+  the pause a window leaves at once and overruns the receiver's socket buffer (Linux's default
+  holds 93 full packets) and holds up what is pictured: 32 KiB a millisecond raised the picture's
+  wait p95 on the simulated 100 ms link to 3–5 ms, 16 KiB keeps it at 3 ms (2–3 ms before).
+  Tokio's millisecond timer wakes about every 1.6 ms, so bulk on a fast link goes at about 10 MB/s.
 - `src/association/association_internal.rs`: the congestion window grows when the SACK found it full,
-  not only while data waits to be sent, which a paced sender rarely has at that moment.
+  not when data waits to be sent: a paced sender rarely has any at that moment, and bulk held back
+  by the pause above has some with the window half empty.
 - `src/association/association_internal.rs`: until all that was sent by a timeout is acknowledged,
   what is found missing is resent without cutting the window again (RFC 6582 3.2). A second timeout
   does not lower the slow-start threshold again (RFC 5681 3.1). Upstream left the window at a few

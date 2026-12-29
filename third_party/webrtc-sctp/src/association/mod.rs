@@ -486,62 +486,36 @@ impl Association {
         log::debug!("[{name}] write_loop entered");
         let done = Arc::new(AtomicBool::new(false));
         let name = Arc::new(name);
+        let mut buffer = BytesMut::with_capacity(16 * 1024);
 
-        'outer: while !done.load(Ordering::Relaxed) {
+        while !done.load(Ordering::Relaxed) {
             //log::debug!("[{}] gather_outbound begin", name);
-            let (packets, continue_loop) = {
+            let (packets, continue_loop, bulk_resume) = {
                 let mut ai = association_internal.lock().await;
-                ai.gather_outbound().await
+                let (packets, continue_loop) = ai.gather_outbound().await;
+                (packets, continue_loop, ai.bulk_resume())
             };
             //log::debug!("[{}] gather_outbound done with {}", name, packets.len());
 
-            let net_conn = Arc::clone(&net_conn);
-            let bytes_sent = Arc::clone(&bytes_sent);
-            let name2 = Arc::clone(&name);
-            let done2 = Arc::clone(&done);
-            let mut buffer = None;
+            // Serialised here. Upstream handed each packet to a blocking thread so that the read
+            // loop could run meanwhile, and waking that thread and being woken by it was most of
+            // what a packet cost to send. The read loop gets its turn at each send, and a transfer
+            // sends no more than a burst at a time (gather_outbound).
             for raw in packets {
-                let mut buf = buffer
-                    .take()
-                    .unwrap_or_else(|| BytesMut::with_capacity(16 * 1024));
-
-                // We do the marshalling work in a blocking task here for a reason:
-                // If we don't tokio tends to run the write_loop and read_loop of one connection on the same OS thread
-                // This means that even though we release the lock above, the read_loop isn't able to take it, simply because it is not being scheduled by tokio
-                // Doing it this way, tokio schedules this work on a dedicated blocking thread, this future is suspended, and the read_loop can make progress
-                match tokio::task::spawn_blocking(move || raw.marshal_to(&mut buf).map(|_| buf))
-                    .await
-                {
-                    Ok(Ok(mut buf)) => {
-                        let raw = buf.as_ref();
-                        if let Err(err) = net_conn.send(raw.as_ref()).await {
-                            log::warn!("[{name2}] failed to write packets on net_conn: {err}");
-                            // Otherwise only this packet is lost, as it would be on the network,
-                            // and SCTP's own retransmission covers it.
-                            if conn_closed(&err) {
-                                done2.store(true, Ordering::Relaxed)
-                            }
-                        } else {
-                            bytes_sent.fetch_add(raw.len(), Ordering::SeqCst);
-                        }
-
-                        // Reuse allocation. Have to use options, since spawn blocking can't borrow, has to take ownership.
-                        buf.clear();
-                        buffer = Some(buf);
+                buffer.clear();
+                if let Err(err) = raw.marshal_to(&mut buffer) {
+                    log::warn!("[{name}] failed to serialize a packet: {err:?}");
+                    continue;
+                }
+                if let Err(err) = net_conn.send(&buffer).await {
+                    log::warn!("[{name}] failed to write packets on net_conn: {err}");
+                    // Otherwise only this packet is lost, as it would be on the network, and
+                    // SCTP's own retransmission covers it.
+                    if conn_closed(&err) {
+                        done.store(true, Ordering::Relaxed)
                     }
-                    Ok(Err(err)) => {
-                        log::warn!("[{name2}] failed to serialize a packet: {err:?}");
-                    }
-                    Err(err) => {
-                        if err.is_cancelled() {
-                            log::debug!(
-                                "[{name}] task cancelled while serializing a packet: {err:?}"
-                            );
-                            break 'outer;
-                        } else {
-                            log::error!("[{name}] panic while serializing a packet: {err:?}");
-                        }
-                    }
+                } else {
+                    bytes_sent.fetch_add(buffer.len(), Ordering::SeqCst);
                 }
                 //log::debug!("[{}] sending {} bytes done", name, raw.len());
             }
@@ -553,6 +527,7 @@ impl Association {
             //log::debug!("[{}] wait awake_write_loop_ch", name);
             tokio::select! {
                 _ = awake_write_loop_ch.recv() =>{}
+                _ = tokio::time::sleep(bulk_resume.unwrap_or_default()), if bulk_resume.is_some() => {}
                 _ = close_loop_ch.recv() => {
                     done.store(true, Ordering::Relaxed);
                 }

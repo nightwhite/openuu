@@ -11,7 +11,8 @@
 //! `upload`, `download` and `stall`. `LINK_RTT_MS=0` connects the two without a way in between.
 //!
 //! To try one build against another, run one as `LINK_PEER=host` and the other as
-//! `LINK_PEER=controller`, both with the same empty `LINK_DIR`.
+//! `LINK_PEER=controller`, both with the same empty `LINK_DIR`. Each prints the processor time it
+//! used (on Linux); with `LINK_RUN=upload` or `download` on both, one of them only sends.
 
 use anyhow::{Context, Result, ensure};
 use openuu_core::clipboard::{self, Clip, Config, Count, Event, Pasteboard, Role, Running};
@@ -685,9 +686,23 @@ async fn run(settings: Settings, scratch: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Processor time this process has used, on all its threads. `None` where there is no /proc.
+fn cpu_time() -> Option<Duration> {
+    let stat = std::fs::read_to_string("/proc/self/stat").ok()?;
+    // utime and stime, the 14th and 15th fields, in hundredths of a second. The second field is
+    // the command in parentheses, which may hold spaces.
+    let mut fields = stat.rsplit_once(')')?.1.split_whitespace().skip(11);
+    let ticks: u64 = fields.next()?.parse().ok()?;
+    let system: u64 = fields.next()?.parse().ok()?;
+    Some(Duration::from_millis((ticks + system) * 10))
+}
+
 /// One side of a session whose two ends may be different builds: each copies a file to the other
-/// and checks it, while the controller types.
+/// and checks it, while the controller types. `LINK_RUN=upload` or `download` copies only that
+/// way, so that one end is only the sender.
 async fn one_side(role: &str, dir: &Path, settings: Settings) -> Result<()> {
+    let run = std::env::var("LINK_RUN").unwrap_or_else(|_| "upload,download".into());
+    let (up, down) = (run.contains("upload"), run.contains("download"));
     let scratch = dir.join(role);
     std::fs::create_dir_all(&scratch)?;
     let pc = peer().await?;
@@ -703,7 +718,7 @@ async fn one_side(role: &str, dir: &Path, settings: Settings) -> Result<()> {
         Ok(())
     };
     let taken = async |name: &str| -> Result<String> {
-        for _ in 0..600 {
+        for _ in 0..6000 {
             if let Ok(found) = std::fs::read_to_string(dir.join(name)) {
                 return Ok(found);
             }
@@ -713,7 +728,7 @@ async fn one_side(role: &str, dir: &Path, settings: Settings) -> Result<()> {
     };
     let mut written = board.written.subscribe();
     let mut arrived = async || -> Result<()> {
-        tokio::time::timeout(Duration::from_secs(120), written.changed())
+        tokio::time::timeout(Duration::from_secs(600), written.changed())
             .await
             .context("nothing arrived")??;
         let (_, path) = written.borrow().clone().context("nothing written")?;
@@ -746,10 +761,20 @@ async fn one_side(role: &str, dir: &Path, settings: Settings) -> Result<()> {
             .await?;
         let answer = pc.create_answer(None).await?;
         pass("answer", &gathered(&pc, answer).await?)?;
-        arrived().await?;
-        println!("host: the controller's file arrived");
-        board.copy(&mine);
+        taken("ready").await?;
+        let before = cpu_time();
+        if up {
+            arrived().await?;
+            pass("got", "got")?;
+            println!("host: the controller's file arrived");
+        }
+        if down {
+            board.copy(&mine);
+        }
         taken("done").await?;
+        if let Some((before, after)) = before.zip(cpu_time()) {
+            println!("host: cpu {:.2} s", (after - before).as_secs_f64());
+        }
         println!("host: {} keys arrived", keys.lock().unwrap().len());
     } else {
         let control = pc.create_data_channel("control", None).await?;
@@ -776,10 +801,20 @@ async fn one_side(role: &str, dir: &Path, settings: Settings) -> Result<()> {
             .await
             .context("the host did not say hello")?;
         type_along(control, KEY_EVERY, KEY_BYTES, Arc::default());
-        let start = Instant::now();
-        board.copy(&mine);
-        arrived().await?;
-        println!("controller: both files arrived in {:?}", start.elapsed());
+        pass("ready", "ready")?;
+        let (start, before) = (Instant::now(), cpu_time());
+        if up {
+            board.copy(&mine);
+        }
+        if down {
+            arrived().await?;
+        } else {
+            taken("got").await?;
+        }
+        println!("controller: {run} done in {:?}", start.elapsed());
+        if let Some((before, after)) = before.zip(cpu_time()) {
+            println!("controller: cpu {:.2} s", (after - before).as_secs_f64());
+        }
         pass("done", "done")?;
         tokio::time::sleep(Duration::from_secs(1)).await;
     }
