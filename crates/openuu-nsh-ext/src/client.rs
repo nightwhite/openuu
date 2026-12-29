@@ -16,7 +16,7 @@ use rand::RngCore as _;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use tokio::runtime::Runtime;
-use tokio::sync::{Notify, futures::Notified, mpsc, oneshot};
+use tokio::sync::{Notify, futures::Notified, mpsc, oneshot, watch};
 use tokio::time::{interval, timeout};
 use tokio_tungstenite::tungstenite::{Error as WsError, Message};
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
@@ -405,6 +405,7 @@ pub fn spawn_controller_session(
     viewport: ViewportSpec,
     event_tx: mpsc::UnboundedSender<String>,
     state_slot: Arc<Mutex<String>>,
+    clipboard_switch: watch::Receiver<bool>,
 ) -> LiveSessionHandle {
     let stop_notify = Arc::new(Notify::new());
     let (tx, outbound_rx) = mpsc::unbounded_channel();
@@ -417,6 +418,7 @@ pub fn spawn_controller_session(
 
     runtime().spawn(async move {
         let mut session = ControllerSession::new(&stop_clone, event_tx, state_slot, gate);
+        session.clipboard_switch = clipboard_switch;
         if let Err(reason) = run_controller_task(
             &host_id,
             &stream_id,
@@ -475,6 +477,8 @@ struct ControllerSession<'a> {
     blind_keys: Vec<u16>,
     opened: bool,
     locked: bool,
+    /// The Mac's lock screen takes input, so being locked does not hold input back.
+    controllable: bool,
     waiting_video_since: Option<Instant>,
     relayed: bool,
     rtt_ms: u32,
@@ -488,6 +492,8 @@ struct ControllerSession<'a> {
     stalled: bool,
     /// A press was dropped since the link last answered.
     press_dropped: bool,
+    /// Whether what is copied is to be synced, as the window last said.
+    clipboard_switch: watch::Receiver<bool>,
 }
 
 impl<'a> ControllerSession<'a> {
@@ -507,6 +513,7 @@ impl<'a> ControllerSession<'a> {
             blind_keys: Vec::new(),
             opened: false,
             locked: false,
+            controllable: false,
             waiting_video_since: None,
             relayed: false,
             rtt_ms: 0,
@@ -516,6 +523,7 @@ impl<'a> ControllerSession<'a> {
             heard: Instant::now(),
             stalled: false,
             press_dropped: false,
+            clipboard_switch: watch::channel(true).1,
         }
     }
 
@@ -534,8 +542,13 @@ impl<'a> ControllerSession<'a> {
             .send(json!({ "event": event, "data": data }).to_string());
     }
 
+    /// How the sync of what is copied stands.
+    fn clipboard(&self, event: openuu_core::clipboard::Event) {
+        self.emit("clipboard_sync", crate::clipboard::told(event));
+    }
+
     fn state(&self, phase: &str, reason: Option<&'static str>) {
-        // A locked Mac lets go of everything itself and takes nothing.
+        // A locked Mac that takes no input lets go of everything itself and takes nothing.
         let gate = match phase {
             "connected" if self.opened => EVERYTHING,
             "waiting_video" if self.opened => RELEASES,
@@ -549,6 +562,10 @@ impl<'a> ControllerSession<'a> {
             "fps": self.fps,
             "bitrateKbps": self.bitrate_kbps,
         });
+        // Its lock screen is in the picture and takes typing, so the session stays useful.
+        if self.locked && self.controllable && matches!(phase, "connected" | "waiting_video") {
+            payload["lockScreen"] = true.into();
+        }
         if let Some(reason) = reason {
             payload["reason"] = reason.into();
             payload["network"] = trying_again_may_help(reason).into();
@@ -614,7 +631,7 @@ impl<'a> ControllerSession<'a> {
     }
 
     fn report(&self) {
-        let phase = if self.locked {
+        let phase = if self.locked && !self.controllable {
             "locked"
         } else if self.waiting_video_since.is_some() {
             "waiting_video"
@@ -690,13 +707,13 @@ impl<'a> ControllerSession<'a> {
         self.press_dropped &= self.stalled || self.reconnecting;
     }
 
-    /// Whether the picture has been missing for too long. Time spent locked or cut off is not
-    /// counted.
+    /// Whether the picture has been missing for too long. Time cut off, or locked without a lock
+    /// screen to show, is not counted.
     fn picture_overdue(&mut self, now: Instant) -> bool {
         let Some(since) = self.waiting_video_since.as_mut() else {
             return false;
         };
-        if self.locked || self.reconnecting {
+        if (self.locked && !self.controllable) || self.reconnecting {
             *since = now;
         }
         now.saturating_duration_since(*since) >= PICTURE_TIMEOUT
@@ -723,8 +740,9 @@ impl<'a> ControllerSession<'a> {
                     self.emit("windows_error", "无法获取窗口列表");
                 }
             }
-            mut
-            ctrl @ (ControlMessage::AppList { .. } | ControlMessage::AppLaunchResult { .. }) => {
+            mut ctrl @ (ControlMessage::AppList { .. }
+            | ControlMessage::AppLaunchResult { .. }
+            | ControlMessage::PrivacyScreen { .. }) => {
                 match &mut ctrl {
                     ControlMessage::AppList { error: Some(e), .. } => {
                         *e = "无法获取应用列表".into()
@@ -738,8 +756,12 @@ impl<'a> ControllerSession<'a> {
                     self.emit("app_control", data);
                 }
             }
-            ControlMessage::SessionLocked { locked } => {
+            ControlMessage::SessionLocked {
+                locked,
+                controllable,
+            } => {
                 self.locked = locked;
+                self.controllable = locked && controllable;
                 if locked {
                     self.held_buttons.clear();
                     self.held_keys.clear();
@@ -1367,6 +1389,7 @@ enum PeerEvent {
     VideoReady(bool),
     Closed,
     Control(ControlMessage),
+    Clipboard(openuu_core::clipboard::Event),
 }
 
 fn ice_changed(
@@ -1594,12 +1617,34 @@ async fn run_peer_attempt(
     let input = InputWriter::spawn(Arc::clone(&ctrl_dc), Arc::clone(&ptr_dc), move || {
         let _ = tx.send(PeerEvent::Closed);
     });
+    let tx = peer_tx.clone();
     ctrl_dc.on_message(Box::new(move |msg| {
         if let Ok(ctrl) = ControlMessage::decode_checked(&msg.data) {
-            let _ = peer_tx.send(PeerEvent::Control(ctrl));
+            let _ = tx.send(PeerEvent::Control(ctrl));
         }
         Box::pin(async {})
     }));
+
+    // What is copied travels on a channel of its own, between Macs, and stops with the attempt.
+    let _clipboard = match crate::clipboard::system_pasteboard() {
+        Some(pasteboard)
+            if config.target_platform == Some(openuu_core::protocol::DevicePlatform::MacOs) =>
+        {
+            let label = openuu_core::clipboard::CHANNEL;
+            let channel = pc.create_data_channel(label, None).await?;
+            let tx = peer_tx.clone();
+            Some(crate::clipboard::serve(
+                &channel,
+                pasteboard,
+                openuu_core::clipboard::cache_dir(),
+                session.clipboard_switch.clone(),
+                move |event| {
+                    let _ = tx.send(PeerEvent::Clipboard(event));
+                },
+            ))
+        }
+        _ => None,
+    };
 
     let offer = pc.create_offer(None).await?;
     let offer_sdp = offer.sdp.clone();
@@ -1667,6 +1712,7 @@ async fn run_peer_attempt(
                     }
                 }
                 PeerEvent::Control(_) => {}
+                PeerEvent::Clipboard(event) => session.clipboard(event),
             },
             Some(pkt) = outbound_rx.recv(), if session.opened => {
                 session.note_stall(input.stalled(), Instant::now());
@@ -2146,7 +2192,10 @@ mod tests {
         let mut session = ControllerSession::new(&stop, tx, slot.clone(), Arc::default());
         let snapshot = || serde_json::from_str::<serde_json::Value>(&slot.lock().unwrap()).unwrap();
         session.opened = true;
-        session.control(ControlMessage::SessionLocked { locked: true });
+        session.control(ControlMessage::SessionLocked {
+            locked: true,
+            controllable: false,
+        });
         session.control(ControlMessage::PathReport {
             relayed: true,
             rtt_ms: 40,
@@ -2159,8 +2208,137 @@ mod tests {
             snapshot(),
             json!({"phase":"locked", "path":"relay", "rttMs":56, "fps":30, "bitrateKbps":4500})
         );
-        session.control(ControlMessage::SessionLocked { locked: false });
+        session.control(ControlMessage::SessionLocked {
+            locked: false,
+            controllable: false,
+        });
         assert_eq!(snapshot()["phase"], "connected");
+    }
+
+    #[test]
+    fn controller_types_on_a_locked_mac_that_takes_input() {
+        let stop = Notify::new();
+        let (events, _events_rx) = mpsc::unbounded_channel();
+        let slot = Arc::new(Mutex::new(String::new()));
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let sender = ControllerSender {
+            tx,
+            gate: Arc::default(),
+        };
+        let mut session = ControllerSession::new(&stop, events, slot.clone(), sender.gate.clone());
+        let snapshot = || serde_json::from_str::<serde_json::Value>(&slot.lock().unwrap()).unwrap();
+        let pointer = || OutboundPacket::Pointer(PointerMessage::MouseMove { x: 0.5, y: 0.5 });
+        let text = || OutboundPacket::Control(ControlMessage::TextCommit { text: "pw".into() });
+        session.opened = true;
+        session.video_ready(true, Instant::now());
+        session.control(ControlMessage::SessionLocked {
+            locked: true,
+            controllable: true,
+        });
+        assert_eq!(snapshot()["phase"], "connected");
+        assert_eq!(snapshot()["lockScreen"], true);
+        sender.send(pointer()).unwrap();
+        sender.send(text()).unwrap();
+        assert!(matches!(rx.try_recv(), Ok(OutboundPacket::Pointer(_))));
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(OutboundPacket::Control(ControlMessage::TextCommit { text })) if text == "pw"
+        ));
+
+        // A host from before only lets its lock screen be watched.
+        session.control(ControlMessage::SessionLocked {
+            locked: true,
+            controllable: false,
+        });
+        assert_eq!(snapshot()["phase"], "locked");
+        assert!(snapshot().get("lockScreen").is_none());
+        assert!(sender.send(pointer()).is_err());
+
+        session.control(ControlMessage::SessionLocked {
+            locked: false,
+            controllable: false,
+        });
+        assert_eq!(snapshot()["phase"], "connected");
+        assert!(snapshot().get("lockScreen").is_none());
+        sender.send(pointer()).unwrap();
+    }
+
+    #[test]
+    fn controller_gives_up_on_a_lock_screen_that_never_shows() {
+        let stop = Notify::new();
+        let (events, _events_rx) = mpsc::unbounded_channel();
+        let mut session = ControllerSession::new(&stop, events, Arc::default(), Arc::default());
+        let now = Instant::now();
+        session.opened = true;
+        session.video_ready(false, now);
+        session.control(ControlMessage::SessionLocked {
+            locked: true,
+            controllable: true,
+        });
+        assert!(session.picture_overdue(now + PICTURE_TIMEOUT));
+        // One that takes no input shows nothing until it is unlocked: the wait does not run.
+        session.control(ControlMessage::SessionLocked {
+            locked: true,
+            controllable: false,
+        });
+        assert!(!session.picture_overdue(now + PICTURE_TIMEOUT));
+    }
+
+    #[test]
+    fn controller_forwards_what_privacy_screen_holds() {
+        let stop = Notify::new();
+        let (events, mut events_rx) = mpsc::unbounded_channel();
+        let mut session = ControllerSession::new(&stop, events, Arc::default(), Arc::default());
+        session.opened = true;
+        for enabled in [true, false] {
+            assert_eq!(
+                session.control(ControlMessage::PrivacyScreen {
+                    enabled,
+                    at_the_mac: false
+                }),
+                None
+            );
+            let event: serde_json::Value =
+                serde_json::from_str(&events_rx.try_recv().unwrap()).unwrap();
+            assert_eq!(event["event"], "app_control");
+            let data: serde_json::Value =
+                serde_json::from_str(event["data"].as_str().unwrap()).unwrap();
+            assert_eq!(data, json!({"type": "privacy_screen", "enabled": enabled}));
+        }
+        // Who lit them decides whether they are asked for again, so the UI hears that too.
+        session.control(ControlMessage::PrivacyScreen {
+            enabled: false,
+            at_the_mac: true,
+        });
+        let event: serde_json::Value =
+            serde_json::from_str(&events_rx.try_recv().unwrap()).unwrap();
+        let data: serde_json::Value =
+            serde_json::from_str(event["data"].as_str().unwrap()).unwrap();
+        assert_eq!(
+            data,
+            json!({"type": "privacy_screen", "enabled": false, "at_the_mac": true})
+        );
+    }
+
+    #[test]
+    fn controller_forwards_what_the_clipboard_sync_says() {
+        use openuu_core::clipboard::Event;
+        let stop = Notify::new();
+        let (events, mut events_rx) = mpsc::unbounded_channel();
+        let session = ControllerSession::new(&stop, events, Arc::default(), Arc::default());
+        for (event, data) in [
+            (Event::Available, json!({"state": "available"})),
+            (
+                Event::Receiving { done: 1, total: 4 },
+                json!({"state": "receiving", "done": 1, "total": 4}),
+            ),
+            (Event::TooBig, json!({"state": "too_big"})),
+        ] {
+            session.clipboard(event);
+            let sent: serde_json::Value =
+                serde_json::from_str(&events_rx.try_recv().unwrap()).unwrap();
+            assert_eq!(sent, json!({"event": "clipboard_sync", "data": data}));
+        }
     }
 
     #[test]
@@ -2189,15 +2367,27 @@ mod tests {
         assert!(session.state_slot.lock().unwrap().contains("waiting_video"));
         assert!(sender.send(pointer()).is_err());
         assert!(sender.send(text()).is_err());
-        session.control(ControlMessage::SessionLocked { locked: true });
+        session.control(ControlMessage::SessionLocked {
+            locked: true,
+            controllable: false,
+        });
         session.video_ready(true, now);
         assert!(sender.send(pointer()).is_err());
-        session.control(ControlMessage::SessionLocked { locked: false });
+        session.control(ControlMessage::SessionLocked {
+            locked: false,
+            controllable: false,
+        });
         assert!(rx.try_recv().is_err());
         sender.send(pointer()).unwrap();
-        session.control(ControlMessage::SessionLocked { locked: true });
+        session.control(ControlMessage::SessionLocked {
+            locked: true,
+            controllable: false,
+        });
         assert!(sender.send(text()).is_err());
-        session.control(ControlMessage::SessionLocked { locked: false });
+        session.control(ControlMessage::SessionLocked {
+            locked: false,
+            controllable: false,
+        });
         sender.send(text()).unwrap();
         session.state("failed", Some(NETWORK_LOST));
         assert!(sender.send(pointer()).is_err());
@@ -2262,9 +2452,15 @@ mod tests {
         // A locked Mac lets go of everything itself and takes nothing.
         session.video_ready(true, now);
         assert!(session.lets_out(&button(KeyAction::Down)));
-        session.control(ControlMessage::SessionLocked { locked: true });
+        session.control(ControlMessage::SessionLocked {
+            locked: true,
+            controllable: false,
+        });
         assert!(sender.send(key(KeyAction::Up)).is_err());
-        session.control(ControlMessage::SessionLocked { locked: false });
+        session.control(ControlMessage::SessionLocked {
+            locked: false,
+            controllable: false,
+        });
         session.video_ready(false, now);
         assert!(!session.lets_out(&button(KeyAction::Up)));
     }
@@ -2360,8 +2556,14 @@ mod tests {
         // A lock lifts everything on the Mac, so a press made blind after it is a new one.
         session.stalled = false;
         assert!(session.lets_out(&key(3, KeyAction::Down)));
-        session.control(ControlMessage::SessionLocked { locked: true });
-        session.control(ControlMessage::SessionLocked { locked: false });
+        session.control(ControlMessage::SessionLocked {
+            locked: true,
+            controllable: false,
+        });
+        session.control(ControlMessage::SessionLocked {
+            locked: false,
+            controllable: false,
+        });
         session.reconnecting = true;
         assert!(!session.lets_out(&key(3, KeyAction::Down)));
         assert!(!session.lets_out(&key(3, KeyAction::Up)));
@@ -2383,7 +2585,10 @@ mod tests {
             );
         }
         assert_eq!(
-            session.control(ControlMessage::SessionLocked { locked: true }),
+            session.control(ControlMessage::SessionLocked {
+                locked: true,
+                controllable: false
+            }),
             None
         );
     }
@@ -2443,7 +2648,10 @@ mod tests {
         let mut current = ControllerSession::new(&stop, tx, slot.clone(), Arc::default());
         current.relayed = true;
         current.state("failed", Some(RELAY_FAILED));
-        old.control(ControlMessage::SessionLocked { locked: true });
+        old.control(ControlMessage::SessionLocked {
+            locked: true,
+            controllable: false,
+        });
         old.state("failed", Some(NETWORK_LOST));
         let event: serde_json::Value = serde_json::from_str(&rx.try_recv().unwrap()).unwrap();
         let state: serde_json::Value = serde_json::from_str(&slot.lock().unwrap()).unwrap();

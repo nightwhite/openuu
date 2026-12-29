@@ -76,6 +76,18 @@ pub enum ControlSocketRequest {
     NetworkRemoveForward {
         local_port: u16,
     },
+    /// Whether every paired Mac may reach the SSH server here.
+    NetworkSetSsh {
+        enabled: bool,
+    },
+    /// A port here that leads to the SSH server of a paired device.
+    NetworkSshForward {
+        peer_id: String,
+    },
+    /// Reach the SSH server of a device although it was removed here.
+    NetworkApproveSsh {
+        peer_id: String,
+    },
 }
 
 fn default_true() -> bool {
@@ -361,13 +373,42 @@ fn dispatch_network(
     ControlSocketResponse::Error { error }
 }
 
+/// Whether the person at this computer is turning on something other devices reach directly, or
+/// that lets them reach each other.
+fn turns_on_direct_access(request: &ControlSocketRequest, data_dir: &Path) -> bool {
+    use ControlSocketRequest as Request;
+    match request {
+        // A private service switches sharing in its settings, which are then read again.
+        Request::ReloadService => {
+            matches!(ServiceSettings::load(data_dir), Ok(Some(service)) if service.sharing)
+        }
+        Request::SetSharingEnabled { enabled }
+        | Request::NetworkSetAuto { enabled }
+        | Request::NetworkSetSsh { enabled } => *enabled,
+        Request::BindAccount {
+            sharing_enabled, ..
+        } => *sharing_enabled,
+        Request::NetworkAllow { .. } => true,
+        _ => false,
+    }
+}
+
 fn dispatch_control_line(
     line: &str,
     daemon: &Arc<Mutex<HostDaemon>>,
     cfg: &HostDaemonConfig,
 ) -> ControlSocketResponse {
-    match serde_json::from_str::<ControlSocketRequest>(line) {
+    let request = serde_json::from_str::<ControlSocketRequest>(line);
+    if let Ok(request) = &request
+        && turns_on_direct_access(request, &cfg.data_dir)
+    {
+        let ask = daemon.lock().unwrap().ask_local_network;
+        ask();
+    }
+    match request {
         Ok(ControlSocketRequest::NetworkStatus) => dispatch_network(daemon, |network| {
+            // The app may have written down a pairing a moment ago.
+            network.refresh();
             Ok(ControlSocketResponse::Network {
                 network: network.status(),
             })
@@ -398,6 +439,24 @@ fn dispatch_control_line(
             let local_port = network.add_forward(&peer_id, remote_port, local_port)?;
             Ok(ControlSocketResponse::NetworkForward { local_port })
         }),
+        Ok(ControlSocketRequest::NetworkSetSsh { enabled }) => {
+            dispatch_network(daemon, |network| {
+                network.set_ssh(enabled)?;
+                Ok(ControlSocketResponse::Ack { ok: true })
+            })
+        }
+        Ok(ControlSocketRequest::NetworkApproveSsh { peer_id }) => {
+            dispatch_network(daemon, |network| {
+                network.approve_ssh(&peer_id)?;
+                Ok(ControlSocketResponse::Ack { ok: true })
+            })
+        }
+        Ok(ControlSocketRequest::NetworkSshForward { peer_id }) => {
+            dispatch_network(daemon, |network| {
+                let local_port = network.add_ssh_forward(&peer_id)?;
+                Ok(ControlSocketResponse::NetworkForward { local_port })
+            })
+        }
         Ok(ControlSocketRequest::NetworkRemoveForward { local_port }) => {
             dispatch_network(daemon, |network| {
                 let ok = network.remove_forward(local_port)?;
@@ -501,7 +560,7 @@ fn dispatch_control_line(
                 accessibility: perms.accessibility,
                 screen_locked: perms.screen_locked,
                 publishing: d.current_pairing.is_some() && !d.pairing_published,
-                controlling: d.active_controller_id.is_some() && d.session.can_inject_input(),
+                controlling: d.active_controller_id.is_some() && d.accepts_input(),
             }
         }
         Ok(ControlSocketRequest::NewServiceCode) => {

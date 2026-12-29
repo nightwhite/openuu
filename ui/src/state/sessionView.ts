@@ -23,13 +23,15 @@ export const connectingText = computed(() => {
 });
 
 /** How the picture travels and how fast. It comes second to whether the Mac can be used. */
-export function routeText(detailed: boolean): string {
-  const { path, rttMs, fps, bitrateKbps } = sessionStats();
-  return [
-    [path === "relay" ? "中转" : "直连", rttMs > 0 ? `${rttMs} ms` : ""].filter(Boolean).join(" "),
-    detailed && fps > 0 ? `${fps} fps` : "",
-    detailed && bitrateKbps > 0 ? `${(bitrateKbps / 1000).toFixed(1)} Mbps` : "",
-  ].filter(Boolean).join(" · ");
+export function routeText(): string {
+  const { path, rttMs } = sessionStats();
+  return [path === "relay" ? "中转" : "直连", rttMs > 0 ? `${rttMs} ms` : ""].filter(Boolean).join(" ");
+}
+
+/** What follows `routeText` where there is room for it. */
+export function routeDetail(): string {
+  const { fps, bitrateKbps } = sessionStats();
+  return [fps > 0 ? `· ${fps} fps` : "", bitrateKbps > 0 ? `· ${(bitrateKbps / 1000).toFixed(1)} Mbps` : ""].filter(Boolean).join(" ");
 }
 
 /** The app is putting a window on screen. The picture is still empty, so say what is coming. */

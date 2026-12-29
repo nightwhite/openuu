@@ -669,6 +669,7 @@ public final class MediaBridge: NSObject, SCStreamOutput, SCStreamDelegate, @unc
         var config: SCStreamConfiguration?
         var encoder: VideoToolboxH264Encoder?
         var windowOnly = false
+        var displayID: CGDirectDisplayID?
         var sound: OpusEncoder?
         var endedBySystem = false
     }
@@ -821,16 +822,43 @@ public final class MediaBridge: NSObject, SCStreamOutput, SCStreamDelegate, @unc
         }
     }
 
-    public func start(displayID: CGDirectDisplayID, encodeWidth: Int, encodeHeight: Int, bitrateBps: Int = 4_000_000, fps: Int32 = 60) async throws {
+    public func start(displayID: CGDirectDisplayID, encodeWidth: Int, encodeHeight: Int, bitrateBps: Int = 4_000_000, fps: Int32 = 60, excludingWindowIDs: [CGWindowID] = []) async throws {
         await stop()
         targetFPS = fps
-        let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: false)
-        guard let display = content.displays.first(where: { $0.displayID == displayID }) else {
-            throw MediaBridgeError.displayNotFound(displayID)
-        }
-        let filter = SCContentFilter(display: display, excludingWindows: [])
+        let filter = try await Self.desktopFilter(displayID: displayID, excludingWindowIDs: excludingWindowIDs)
         let config = makeStreamConfig(width: encodeWidth, height: encodeHeight, fps: fps)
-        try await startCapture(filter: filter, config: config, bitrateBps: bitrateBps)
+        try await startCapture(filter: filter, config: config, bitrateBps: bitrateBps, displayID: displayID)
+    }
+
+    /// The filter for a desktop capture, leaving out the privacy screen covers. ScreenCaptureKit can
+    /// list a new window a moment after it is ordered on screen, so a missing one is looked for
+    /// again briefly; covers that never appear are an error, never a capture with them in it.
+    private static func desktopFilter(displayID: CGDirectDisplayID, excludingWindowIDs: [CGWindowID]) async throws -> SCContentFilter {
+        let coverIDs = excludingWindowIDs
+        let attempts = coverIDs.isEmpty ? 1 : PrivacyWindowListing.listingAttempts
+        let outcome: PrivacyWindowListing.Outcome<(SCDisplay, [SCWindow])> = await PrivacyWindowListing.until(
+            attempts: attempts,
+            pause: { try? await Task.sleep(for: PrivacyWindowListing.listingPause) }
+        ) { () -> PrivacyWindowListing.Outcome<(SCDisplay, [SCWindow])> in
+            do {
+                let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: false)
+                guard let display = content.displays.first(where: { $0.displayID == displayID }) else {
+                    return .again(MediaBridgeError.displayNotFound(displayID))
+                }
+                guard let excluded = PrivacyWindowListing.select(content.windows, covering: coverIDs, windowID: \.windowID) else {
+                    return .again(PrivacyScreenError.windowsNotListed(coverIDs))
+                }
+                return .done((display, excluded))
+            } catch {
+                return .again(coverIDs.isEmpty ? error : PrivacyScreenError.exclusionUnavailable("\(error)"))
+            }
+        }
+        switch outcome {
+        case let .done((display, excluded)):
+            return SCContentFilter(display: display, excludingWindows: excluded)
+        case let .again(error):
+            throw error
+        }
     }
 
     func startWindow(_ window: SCWindow, bitrateBps: Int, fps: Int32 = 60) async throws {
@@ -848,14 +876,14 @@ public final class MediaBridge: NSObject, SCStreamOutput, SCStreamDelegate, @unc
         try await startCapture(filter: filter, config: config, bitrateBps: bitrateBps)
     }
 
-    private func startCapture(filter: SCContentFilter, config: SCStreamConfiguration, bitrateBps: Int) async throws {
+    private func startCapture(filter: SCContentFilter, config: SCStreamConfiguration, bitrateBps: Int, displayID: CGDirectDisplayID? = nil) async throws {
         let encoder = try VideoToolboxH264Encoder(
             width: Int32(config.width), height: Int32(config.height), fps: targetFPS,
             bitrateBps: bitrateBps, metrics: metrics, onFrame: onVideoFrame, onError: onError
         )
         let stream = SCStream(filter: filter, configuration: config, delegate: self)
         try stream.addStreamOutput(self, type: .screen, sampleHandlerQueue: videoQueue)
-        var next = MutableState(stream: stream, config: config, encoder: encoder, windowOnly: filter.style == .window)
+        var next = MutableState(stream: stream, config: config, encoder: encoder, windowOnly: filter.style == .window, displayID: displayID)
         if config.capturesAudio {
             next.sound = OpusEncoder()
             try stream.addStreamOutput(self, type: .audio, sampleHandlerQueue: audioQueue)
@@ -902,14 +930,10 @@ public final class MediaBridge: NSObject, SCStreamOutput, SCStreamDelegate, @unc
         }
     }
 
-    public func reconfigure(displayID: CGDirectDisplayID, encodeWidth: Int, encodeHeight: Int, bitrateBps: Int = 4_000_000, fps: Int32 = 60) async throws {
+    public func reconfigure(displayID: CGDirectDisplayID, encodeWidth: Int, encodeHeight: Int, bitrateBps: Int = 4_000_000, fps: Int32 = 60, excludingWindowIDs: [CGWindowID] = []) async throws {
         guard let existing = state.withLock({ $0.stream }) else { throw MediaBridgeError.captureStopped }
         targetFPS = fps
-        let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: false)
-        guard let display = content.displays.first(where: { $0.displayID == displayID }) else {
-            throw MediaBridgeError.displayNotFound(displayID)
-        }
-        let filter = SCContentFilter(display: display, excludingWindows: [])
+        let filter = try await Self.desktopFilter(displayID: displayID, excludingWindowIDs: excludingWindowIDs)
         let config = makeStreamConfig(width: encodeWidth, height: encodeHeight, fps: fps)
         let nextEncoder = try VideoToolboxH264Encoder(
             width: Int32(config.width),
@@ -927,6 +951,7 @@ public final class MediaBridge: NSObject, SCStreamOutput, SCStreamDelegate, @unc
             current.encoder?.retire()
             current.encoder = nextEncoder
             current.config = config
+            current.displayID = displayID
         }
         nextEncoder.requestKeyframe()
         // Drop the retained buffer promptly; encoder identity tagging on
@@ -936,6 +961,28 @@ public final class MediaBridge: NSObject, SCStreamOutput, SCStreamDelegate, @unc
             self.lastFrame = nil
             self.lastEncodeUptimeNs = DispatchTime.now().uptimeNanoseconds
         }
+    }
+
+    /// Changes which windows the running desktop capture leaves out. Window captures keep their
+    /// own filter and are not touched.
+    func updateExclusion(_ windowIDs: [CGWindowID]) async throws {
+        let current = state.withLock { current -> (SCStream, CGDirectDisplayID)? in
+            guard let stream = current.stream, !current.windowOnly, let displayID = current.displayID else {
+                return nil
+            }
+            return (stream, displayID)
+        }
+        guard let (existing, displayID) = current else { throw MediaBridgeError.captureStopped }
+        let filter = try await Self.desktopFilter(displayID: displayID, excludingWindowIDs: windowIDs)
+        guard state.withLock({ $0.stream === existing && !$0.windowOnly }) else {
+            throw MediaBridgeError.captureStopped
+        }
+        try await existing.updateContentFilter(filter)
+        videoQueue.async {
+            self.lastFrame = nil
+            self.lastEncodeUptimeNs = DispatchTime.now().uptimeNanoseconds
+        }
+        requestKeyframe()
     }
 
     var isCapturing: Bool { state.withLock { $0.stream != nil } }

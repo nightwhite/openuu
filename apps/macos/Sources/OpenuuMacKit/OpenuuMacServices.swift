@@ -4,6 +4,7 @@ import CoreMedia
 import Foundation
 import LocalAuthentication
 import OpenuuMacCore
+import os
 
 @MainActor
 public final class NativeH264DisplayView: NSView {
@@ -445,15 +446,34 @@ public final class ShortcutInterceptor {
 
 public enum MacOwnerBiometrics {
     public static func authorize(reason: String) async -> Bool {
-        let ctx = LAContext()
-        var err: NSError?
-        guard ctx.canEvaluatePolicy(.deviceOwnerAuthentication, error: &err) else {
-            return false
+        // The prompt can open behind another window, and the switch that asked waits for it.
+        nonisolated(unsafe) let prompt = LAContext()
+        return await answer(within: 120, giveUp: { prompt.invalidate() }) { reply in
+            var err: NSError?
+            guard prompt.canEvaluatePolicy(.deviceOwnerAuthentication, error: &err) else { return reply(false) }
+            prompt.evaluatePolicy(.deviceOwnerAuthentication, localizedReason: reason) { ok, _ in reply(ok) }
         }
-        return await withCheckedContinuation { cont in
-            ctx.evaluatePolicy(.deviceOwnerAuthentication, localizedReason: reason) { ok, _ in
-                cont.resume(returning: ok)
+    }
+
+    /// What `ask` replies, or no after `seconds`, when `giveUp` closes the prompt. Both call the
+    /// system's authentication service, so the limit waits for neither.
+    static func answer(within seconds: TimeInterval, giveUp: @escaping @Sendable () -> Void,
+                       ask: @escaping @Sendable (@escaping @Sendable (Bool) -> Void) -> Void) async -> Bool {
+        await withCheckedContinuation { cont in
+            let waiting = OSAllocatedUnfairLock(initialState: CheckedContinuation<Bool, Never>?.some(cont))
+            // Only the first answer counts.
+            let take: @Sendable () -> CheckedContinuation<Bool, Never>? = {
+                waiting.withLock { state in
+                    defer { state = nil }
+                    return state
+                }
             }
+            DispatchQueue.global().asyncAfter(deadline: .now() + seconds) {
+                guard let cont = take() else { return }
+                cont.resume(returning: false)
+                giveUp()
+            }
+            DispatchQueue.global().async { ask { approved in take()?.resume(returning: approved) } }
         }
     }
 }

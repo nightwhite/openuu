@@ -1,5 +1,6 @@
 pub mod account_client;
 mod client;
+mod clipboard;
 mod host_ipc;
 mod input_writer;
 pub mod jbuf;
@@ -8,6 +9,7 @@ pub mod mac_ffi;
 /// Platform-independent owner-verification policy (fail-closed rules).
 pub mod owner_consent;
 pub mod service;
+mod ssh;
 pub mod video_receiver;
 #[cfg(target_os = "macos")]
 mod video_view;
@@ -28,7 +30,7 @@ use openuu_core::protocol::{
 };
 use openuu_core::virtual_display::compute_mode_plan;
 use serde_json::json;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 
 use crate::client::{ClientConnectConfig, ControllerSender, LiveSessionHandle, OutboundPacket};
 
@@ -378,6 +380,56 @@ impl HostControl {
         }
     }
 
+    /// Lets every paired Mac reach the SSH server here, after this Mac's owner has shown who
+    /// they are.
+    pub async fn set_ssh_allowed(enabled: bool) -> Result<bool, String> {
+        let reason = "允许已配对的 Mac 用 SSH 连接这台 Mac";
+        if enabled && !Self::authorize_owner(reason.into()).await? {
+            return Err("没有通过本机身份验证".into());
+        }
+        service::run(async move {
+            ssh::set_allowed(&host_ipc::default_data_dir(), enabled).map(|()| true)
+        })
+        .await
+    }
+
+    /// A way to the SSH server of a paired Mac, and the command that uses it.
+    pub async fn ssh_to(host_id: String) -> Result<String, String> {
+        // Starting the background service can take seconds, which the screen must not wait out.
+        service::run(async move { ssh::forward(&host_ipc::default_data_dir(), &host_id) }).await
+    }
+
+    /// The same for a Mac that was removed here, after this Mac's owner has shown who they are.
+    /// It still may not control this one.
+    pub async fn allow_ssh_to(host_id: String) -> Result<String, String> {
+        let reason = "允许再次连接这台 Mac";
+        if !Self::authorize_owner(reason.into()).await? {
+            return Err("没有通过本机身份验证".into());
+        }
+        service::run(async move {
+            let dir = host_ipc::default_data_dir();
+            ssh::allow_again(&dir, &host_id)?;
+            ssh::forward(&dir, &host_id)
+        })
+        .await
+    }
+
+    /// Opens the page of System Settings that holds "Remote Login".
+    pub async fn open_sharing_settings() -> Result<bool, String> {
+        #[cfg(target_os = "macos")]
+        {
+            std::process::Command::new("/usr/bin/open")
+                .arg("x-apple.systempreferences:com.apple.Sharing-Settings.extension")
+                .status()
+                .map(|status| status.success())
+                .map_err(|e| e.to_string())
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            Err("仅 Mac 支持".into())
+        }
+    }
+
     /// Stops and unregisters the detached macOS host daemon LaunchAgent.
     pub async fn stop_hostd() -> Result<bool, String> {
         #[cfg(target_os = "macos")]
@@ -426,6 +478,8 @@ pub struct OpenuuSession {
     state_json: Arc<Mutex<String>>,
     outbound_queue: Arc<Mutex<Vec<String>>>,
     live: Option<LiveSessionHandle>,
+    /// Kept across connections, and followed by the one that is open.
+    clipboard_switch: watch::Sender<bool>,
     event_tx: mpsc::UnboundedSender<String>,
     event_rx: Arc<tokio::sync::Mutex<mpsc::UnboundedReceiver<String>>>,
     listeners: Vec<Callback<String>>,
@@ -476,6 +530,7 @@ impl OpenuuSession {
             )),
             outbound_queue: Arc::new(Mutex::new(Vec::new())),
             live: None,
+            clipboard_switch: watch::channel(true).0,
             event_tx,
             event_rx: Arc::new(tokio::sync::Mutex::new(event_rx)),
             listeners: Vec::new(),
@@ -531,6 +586,7 @@ impl OpenuuSession {
                 viewport,
                 self.event_tx.clone(),
                 Arc::clone(&self.state_json),
+                self.clipboard_switch.subscribe(),
             );
             register_view_input_sink(&self.stream_id, handle.outbound_tx.clone());
             self.live = Some(handle);
@@ -640,6 +696,11 @@ impl OpenuuSession {
         self.enqueue_control(&ControlMessage::ClipboardText { text });
     }
 
+    /// Syncs what is copied on either computer with the other, or leaves both alone.
+    pub fn set_clipboard_sync(&self, enabled: bool) {
+        self.clipboard_switch.send_replace(enabled);
+    }
+
     /// Toggles remote audio playback on the host peer.
     pub fn set_audio_enabled(&self, enabled: bool) {
         self.enqueue_control(&ControlMessage::AudioControl { enabled });
@@ -655,7 +716,7 @@ impl OpenuuSession {
         let _ = enabled;
     }
 
-    /// Sends an application catalog, launch or window-list request, or the picture mode, to the host.
+    /// Sends an application catalog, launch or window-list request, the picture mode, or the privacy screen, to the host.
     pub fn send_app_control(&self, payload_json: String) -> Result<(), String> {
         let message = ControlMessage::decode_checked(payload_json.as_bytes())
             .map_err(|err| err.to_string())?;
@@ -665,6 +726,7 @@ impl OpenuuSession {
                 | ControlMessage::LaunchApp { .. }
                 | ControlMessage::RequestWindows
                 | ControlMessage::VideoMode { .. }
+                | ControlMessage::PrivacyScreen { .. }
         ) {
             return Err("unsupported application control request".into());
         }

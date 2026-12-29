@@ -502,6 +502,40 @@ test("sharing from the wrong copy of the app says so instead of blaming permissi
   }
 });
 
+test("a shared Mac says where to allow the local network, during setup and afterwards", async () => {
+  let state: typeof configured & { screenRecording?: boolean; accessibility?: boolean } = configured;
+  const app = await open("../App.tsx", {
+    platform: "macos", width: 480, height: 690, clock: { time: 1_900_000_000_000 },
+    modules: { "openuu/native": {
+      "RemoteApplication.currentTarget": null,
+      "OpenuuAccount.loadLocalState": JSON.stringify(signedOut),
+      "OpenuuAuth.serviceSettings": () => JSON.stringify(state),
+      "HostControl.authorizeOwner": true,
+      "OpenuuAuth.setServiceSharing": () => {
+        state = { ...configured, sharing: true, online: true, screenRecording: false, accessibility: false };
+        return JSON.stringify(state);
+      },
+    } },
+  });
+  // macOS has no way to read this permission, so the place is named whether or not it was refused.
+  const where = "text:/系统设置 › 隐私与安全性 › 本地网络/";
+  await app.waitFor(sharing);
+  expect(app.shows(where)).toBe(false);
+  await app.press(sharing);
+  await app.waitFor("label:去开启屏幕录制");
+  expect(app.shows(where)).toBe(true);
+  state.screenRecording = true;
+  state.accessibility = true;
+  await app.wait(4100);
+  await app.waitFor("可以被控制");
+  expect(app.shows(where)).toBe(true);
+  // A private server on the same network stays out of reach until the permission is given.
+  state.online = false;
+  await app.wait(4100);
+  await app.waitFor("正在上线…");
+  expect(app.shows(where)).toBe(true);
+});
+
 test("Mac permissions follow the host check, including unknown status and a return from Settings", async () => {
   const state: typeof configured & { screenRecording?: boolean; accessibility?: boolean } = { ...configured, sharing: true, online: true };
   const app = await open("../App.tsx", {
@@ -1077,4 +1111,160 @@ test("a server save finishing after ServiceScreen unmounts touches none of its l
   applyHomeServerSaved(hs, configured, () => false, goHome);
   expect(applies).toBe(2);
   expect(homeGos).toBe(1);
+});
+
+const sshSwitch = "role:switch[允许已配对的 Mac 用 SSH 连接]";
+
+test("SSH beside a Mac gives the command that reaches it, ready to copy", async () => {
+  const asked: string[] = [];
+  let refuse = false;
+  const app = await open("../App.tsx", {
+    platform: "macos", width: 860, height: 620,
+    modules: { "openuu/native": {
+      "RemoteApplication.currentTarget": null,
+      "OpenuuAuth.serviceSettings": JSON.stringify({ ...configured, hosts: [mac] }),
+      "OpenuuAuth.pairedHostStatus": "online",
+      "HostControl.sshTo": (id: string) => {
+        asked.push(id);
+        if (refuse) throw new Error("设备网络没有启动");
+        return JSON.stringify({ command: "ssh -p 42001 -o HostKeyAlias=openuu-abc 用户名@127.0.0.1" });
+      },
+    } },
+    host: { params: { platform: "mac_os" }, handlers: { "openuu.account.loadLocalState": signedOut } },
+  });
+  await app.waitFor(mac.hostName);
+  const ssh = `role:button[SSH 连接 ${mac.hostName}]`;
+  await app.press(ssh);
+  await app.waitFor("text:/ssh -p 42001/");
+  expect(asked).toEqual([mac.hostId]);
+  await app.press("复制命令");
+  expect(app.clipboard()).toContain("ssh -p 42001");
+  refuse = true;
+  await app.press(ssh);
+  await app.waitFor("设备网络没有启动");
+});
+
+test("SSH says why there is no way, offers the one out of a removal, and owns up to a failed copy", async () => {
+  let refusal = "OpenUU 需要安装到「应用程序」才能共享这台 Mac";
+  const allowed: string[] = [];
+  const app = await open("../App.tsx", {
+    platform: "macos", width: 860, height: 620,
+    modules: {
+      nsh: { "Clipboard.writeText": async () => "failed" },
+      "openuu/native": {
+        "RemoteApplication.currentTarget": null,
+        "OpenuuAuth.serviceSettings": JSON.stringify({ ...configured, hosts: [mac] }),
+        "OpenuuAuth.pairedHostStatus": "online",
+        "HostControl.sshTo": () => { throw new Error(refusal); },
+        "HostControl.allowSshTo": (id: string) => {
+          allowed.push(id);
+          return JSON.stringify({ command: "ssh -p 42002 用户名@127.0.0.1" });
+        },
+      },
+    },
+    host: { params: { platform: "mac_os" }, handlers: { "openuu.account.loadLocalState": signedOut } },
+  });
+  await app.waitFor(mac.hostName);
+  const ssh = `role:button[SSH 连接 ${mac.hostName}]`;
+  await app.press(ssh);
+  // What no restart would fix is said as it is.
+  await app.waitFor(refusal);
+  refusal = "「应用程序」里有另一款同名的 OpenUU，请先给它改名";
+  await app.press(ssh);
+  await app.waitFor(refusal);
+  expect(app.shows("重新允许")).toBe(false);
+  refusal = "这台 Mac 在本机被移除过授权";
+  await app.press(ssh);
+  await app.waitFor("重新允许");
+  await app.press("重新允许");
+  await app.waitFor("text:/ssh -p 42002/");
+  expect(allowed).toEqual([mac.hostId]);
+  expect(app.shows("重新允许")).toBe(false);
+  await app.press("复制命令");
+  await app.waitFor("没能复制，请手动选中命令复制");
+  expect(app.shows("已复制")).toBe(false);
+});
+
+test("why the background service did not start is said in words, never as its diagnostics", async () => {
+  let refusal = "";
+  const app = await open("../App.tsx", {
+    platform: "macos", width: 860, height: 620,
+    modules: {
+      "openuu/native": {
+        "RemoteApplication.currentTarget": null,
+        "OpenuuAuth.serviceSettings": JSON.stringify({ ...configured, hosts: [mac] }),
+        "OpenuuAuth.pairedHostStatus": "online",
+        "HostControl.sshTo": () => { throw new Error(refusal); },
+      },
+    },
+    host: { params: { platform: "mac_os" }, handlers: { "openuu.account.loadLocalState": signedOut } },
+  });
+  await app.waitFor(mac.hostName);
+  // A path or a code in it is no pairing code that is wrong.
+  for (const raw of [
+    "未找到 openuu-hostd 可执行文件：/Users/someone/Applications/openuu.app/Contents/MacOS/openuu-hostd",
+    "launchctl 执行失败（5）：Bootstrap failed: 401",
+    "LaunchAgent install failed",
+    "本机共享服务尚未启动",
+    "共享服务响应无效",
+  ]) {
+    refusal = raw;
+    await app.press(`role:button[SSH 连接 ${mac.hostName}]`);
+    await app.waitFor("本机后台服务没能启动，请重新安装 OpenUU 后再试");
+    expect(app.texts().some((text) => text.includes("授权码") || text.includes("服务密钥无效"))).toBe(false);
+    await app.press("收起");
+  }
+});
+
+test("a copy that fails no longer says that it was made", async () => {
+  const results = ["written", "failed"];
+  const app = await open("../App.tsx", {
+    platform: "macos", width: 860, height: 620,
+    modules: {
+      nsh: { "Clipboard.writeText": async () => results.shift() },
+      "openuu/native": {
+        "RemoteApplication.currentTarget": null,
+        "OpenuuAuth.serviceSettings": JSON.stringify({ ...configured, hosts: [mac] }),
+        "OpenuuAuth.pairedHostStatus": "online",
+        "HostControl.sshTo": JSON.stringify({ command: "ssh -p 42001 用户名@127.0.0.1" }),
+      },
+    },
+    host: { params: { platform: "mac_os" }, handlers: { "openuu.account.loadLocalState": signedOut } },
+  });
+  await app.waitFor(mac.hostName);
+  await app.press(`role:button[SSH 连接 ${mac.hostName}]`);
+  await app.waitFor("复制命令");
+  await app.press("复制命令");
+  await app.waitFor("已复制");
+  await app.press("已复制");
+  await app.waitFor("没能复制，请手动选中命令复制");
+  expect(app.shows("已复制")).toBe(false);
+});
+
+test("a shared Mac lets paired Macs in over SSH and says what else that needs", async () => {
+  let ssh = { allowed: false, remoteLogin: false, user: "wang" };
+  let opened = 0;
+  const shared = { ...configured, sharing: true, online: true, screenRecording: true, accessibility: true };
+  const app = await open("../App.tsx", {
+    platform: "macos", width: 860, height: 900, clock: {},
+    modules: { "openuu/native": {
+      "RemoteApplication.currentTarget": null,
+      "OpenuuAuth.serviceSettings": () => JSON.stringify({ ...shared, ssh }),
+      "HostControl.setSshAllowed": (on: boolean) => { ssh = { ...ssh, allowed: on }; return true; },
+      "HostControl.openSharingSettings": () => { opened++; return true; },
+    } },
+    host: { params: { platform: "mac_os" }, handlers: { "openuu.account.loadLocalState": signedOut } },
+  });
+  await app.waitFor(sshSwitch);
+  expect(app.accessibility(sshSwitch)?.checked).toBe("false");
+  expect(app.shows("打开共享设置")).toBe(false);
+  await app.press(sshSwitch);
+  await app.waitFor("打开共享设置");
+  await app.press("打开共享设置");
+  expect(opened).toBe(1);
+  // Turned on in System Settings meanwhile: it is noticed.
+  ssh = { ...ssh, remoteLogin: true };
+  await app.wait(4100);
+  await app.waitFor("text:/登录名是 wang/");
+  expect(app.shows("打开共享设置")).toBe(false);
 });

@@ -103,6 +103,10 @@ public final class VirtualDisplayManager {
         self.helperURL = helperURL
     }
 
+    public func ownsDisplay(_ displayID: CGDirectDisplayID) -> Bool {
+        displays[displayID] != nil || pendingRetirement.contains(displayID)
+    }
+
     public func createDisplay(
         name: String,
         modesDescending: [DisplayModeSpec],

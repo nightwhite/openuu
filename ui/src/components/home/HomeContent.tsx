@@ -1,4 +1,4 @@
-import { computed, Text, View } from "nsh";
+import { computed, signal, Text, View } from "nsh";
 import { Plus, Settings } from "lucide";
 import type { PairedHost, PairedHostStatus } from "../../state/bridge";
 import type { PairOutcome, Service } from "../../state/service";
@@ -9,6 +9,7 @@ import { Button, Notice } from "../UiPrimitives";
 import { CodeEntry } from "./CodeEntry";
 import { MacList } from "./MacList";
 import { SharingCard } from "./SharingCard";
+import { SshCommand } from "./SshCommand";
 
 export function codeEntryElement(service: Service, onPair: (code: string) => Promise<PairOutcome | null>) {
   return <CodeEntry busy={Boolean(service.pending())} pairing={service.pending() === "pair"} onPair={onPair} />;
@@ -27,6 +28,8 @@ export function HomeContent(props: {
   const now = props.service.settings;
   const busy = () => Boolean(props.service.pending());
   const first = computed(() => !props.macs().length && !now().sharing);
+  /** The Mac whose SSH command was last asked for. A new object each time, so asking again asks again. */
+  const ssh = signal<{ mac: PairedHost } | null>(null);
   return (
     <Page narrow={first() && !props.mac} title={!first() ? "可以控制的 Mac" : props.mac ? "控制另一台 Mac" : "输入 Mac 的授权码"}
       above={!first() ? undefined : props.mac ? "第 2 步，共 2 步：输入授权码，或打开下面的共享" : "第 2 步，共 2 步"}
@@ -41,8 +44,10 @@ export function HomeContent(props: {
             <Text class="text-muted-foreground" style={{ fontSize: 15 }}>还没有。要从这台 Mac 控制别的 Mac，点「添加 Mac」。</Text>
           }>
             <MacList macs={props.macs()} status={props.status()} busy={busy()}
-              opening={props.service.pending().startsWith("open:") ? props.service.pending().slice(5) : ""} onOpen={props.onOpen} />
+              opening={props.service.pending().startsWith("open:") ? props.service.pending().slice(5) : ""} onOpen={props.onOpen}
+              onSsh={props.mac ? (mac) => ssh.set({ mac }) : undefined} />
           </If>
+          <If when={ssh()}><SshCommand asked={() => ssh()!.mac} onClose={() => ssh.set(null)} /></If>
           <Button variant="outline" icon={Plus} disabled={busy()} onPress={() => props.onGo("add")}>添加 Mac</Button>
         </View>
       }>{codeEntryElement(props.service, props.onPair)}</If>

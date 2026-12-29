@@ -25,13 +25,19 @@ import java.time.Duration
 private class FakeChannel(private val name: String) : DataChannel(1L) {
     private lateinit var observer: DataChannel.Observer
     private var state = DataChannel.State.CONNECTING
+    val sent = mutableListOf<String>()
 
     override fun registerObserver(observer: DataChannel.Observer) {
         this.observer = observer
     }
     override fun label() = name
     override fun state() = state
-    override fun send(buffer: DataChannel.Buffer) = true
+    override fun send(buffer: DataChannel.Buffer): Boolean {
+        val bytes = ByteArray(buffer.data.remaining())
+        buffer.data.get(bytes)
+        sent.add(String(bytes, StandardCharsets.UTF_8))
+        return true
+    }
     override fun close() {}
 
     fun open() = become(DataChannel.State.OPEN)
@@ -334,5 +340,35 @@ class ConnectionWiringTest {
         receive(windows, locked)
         assertEquals(listOf("window_list", "session_locked"), messages.map { it["type"] })
         assertEquals(emptyList<Any>(), failures())
+    }
+
+    @Test
+    fun aControllableLockedMacBeforeTheHandshakeIsKept() {
+        client().startDirect()
+        open()
+        receive("""{"type":"session_locked","locked":true,"controllable":true}""")
+        assertEquals(listOf("session_locked"), messages.map { it["type"] })
+        assertEquals(emptyList<Any>(), failures())
+        advance(1)
+        assertEquals("connected", statuses.last()["phase"])
+        assertEquals(true, statuses.last()["lockScreen"])
+        receive("""{"type":"session_locked","locked":false}""")
+        advance(1)
+        assertEquals(false, statuses.last()["lockScreen"])
+    }
+
+    @Test
+    fun privacyScreenRequestsAndAnswersPassThrough() {
+        val client = client()
+        client.startDirect()
+        open()
+        assertEquals(true, client.sendControl(mapOf("type" to "privacy_screen", "enabled" to true)))
+        val request = JSONObject(control().sent.last())
+        assertEquals("privacy_screen", request.getString("type"))
+        assertEquals(true, request.getBoolean("enabled"))
+        receive("""{"type":"privacy_screen","enabled":true}""")
+        assertEquals(1, messages.size)
+        assertEquals("privacy_screen", messages[0]["type"])
+        assertEquals(true, messages[0]["enabled"])
     }
 }

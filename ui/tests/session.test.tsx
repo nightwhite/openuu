@@ -1006,11 +1006,14 @@ test("a Mac paired just now is offered along with the others, and one Mac alone 
 const dropped = { reason: "连接已断开，请检查网络后重试", network: true };
 
 /** A session on a computer, its phases reported as the Mac client reports them. */
-async function connectMac() {
+async function connectMac(options: { prefs?: unknown } = {}) {
   const sessions: any[] = [];
   const sent: any[] = [];
+  /** What the app said about syncing what is copied. */
+  const clipboard: boolean[] = [];
   const app = await open("../App.tsx", {
     platform: "macos", width: 860, height: 620, clock: {},
+    storage: options.prefs ? { "openuu.prefs": JSON.stringify(options.prefs) } : {},
     modules: { "openuu/native": {
       "RemoteApplication.currentTarget": null,
       "OpenuuAuth.serviceSettings": JSON.stringify(settings),
@@ -1022,6 +1025,7 @@ async function connectMac() {
         "openuu.account.loadLocalState": { signedIn: false, state: null },
         "openuu.attachSession": (data: unknown) => { sessions.push(data); return { ok: true }; },
         "openuu.sendControl": (data: unknown) => { sent.push(data); return { ok: true }; },
+        "openuu.setClipboardSync": (data: any) => { clipboard.push(data.enabled); return { ok: true }; },
         "openuu.disconnectSession": { ok: true },
       },
     },
@@ -1030,8 +1034,121 @@ async function connectMac() {
   await app.press(mac.hostName);
   await app.waitFor(leave);
   const phase = (phase: string, more: Record<string, unknown> = {}) => app.host.send("sessionStatus", { phase, path: "direct", ...more });
-  return { app, sessions, sent, phase };
+  const sync = async (state: string, more: Record<string, unknown> = {}) => {
+    await app.host.send("clipboardSync", { state, ...more });
+    await app.wait(30);
+  };
+  return { app, sessions, sent, phase, sync, clipboard };
 }
+
+const clipboardSwitch = "role:button[同步剪贴板]";
+
+test("what is copied is shared with a Mac that syncs it, until switched off", async () => {
+  const first = await connectMac();
+  await first.phase("connected");
+  // Only a Mac that says that it syncs gets the switch.
+  expect(first.app.shows(clipboardSwitch)).toBe(false);
+  await first.sync("available");
+  expect(String(first.app.accessibility(clipboardSwitch)?.pressed)).toBe("true");
+  expect(first.clipboard).toEqual([true]);
+  await first.app.press(clipboardSwitch);
+  expect(String(first.app.accessibility(clipboardSwitch)?.pressed)).toBe("false");
+  expect(first.clipboard).toEqual([true, false]);
+
+  // Remembered, for the next session too.
+  const next = await connectMac({ prefs: JSON.parse(first.app.storage()["openuu.prefs"]) });
+  await next.phase("connected");
+  await next.sync("available");
+  expect(next.clipboard).toEqual([false]);
+});
+
+test("a large copy says how far it is, and one too large says why it did not arrive", async () => {
+  const { app, phase, sync } = await connectMac();
+  await phase("connected");
+  await sync("available");
+  await sync("receiving", { done: 100, total: 400 });
+  expect(app.shows("剪贴板 25%")).toBe(false);
+  await sync("receiving", { done: 50_000_000, total: 100_000_000 });
+  expect(app.shows("接收剪贴板 50%")).toBe(true);
+  await sync("sending", { done: 10_000_000, total: 40_000_000 });
+  expect(app.shows("发送剪贴板 25%")).toBe(true);
+  await sync("idle");
+  expect(app.shows("剪贴板 25%")).toBe(false);
+  await sync("too_big");
+  expect(app.shows("复制的内容太大，没有同步：文件最多 500 MB，文字和图片最多 64 MB")).toBe(true);
+});
+
+test("what the status has no room for is left out whole, never cut off", async () => {
+  const parts = ["可以操作", "接收剪贴板 50%", "直连 42 ms", "· 60 fps · 8.0 Mbps"];
+  /** How wide each part is with all the room there could be. */
+  const full: Record<string, number> = {};
+  for (const width of [1600, 500, 640, 760, 960, 980]) {
+    const { app, phase, sync } = await connectMac();
+    // The app sizes its window itself, so it is resized as a person does.
+    await app.setViewport(width, 620);
+    await phase("connected", { rttMs: 42, fps: 60, bitrateKbps: 8000 });
+    await sync("available");
+    await sync("receiving", { done: 50_000_000, total: 100_000_000 });
+    const shown: string[] = [];
+    for (const text of parts) {
+      const at = app.layout(text);
+      if (!at || at.clipped) continue;
+      full[text] ??= at.width;
+      shown.push(text);
+      expect([width, text, at.width]).toEqual([width, text, full[text]]);
+    }
+    // In the order they matter.
+    expect([width, shown]).toEqual([width, parts.slice(0, shown.length)]);
+    expect([width, shown.length >= (width >= 640 ? 3 : 1)]).toEqual([width, true]);
+    if (width === 1600) expect(shown).toEqual(parts);
+    for (const button of [leave, "role:button[窗口]", clipboardSwitch, "role:button[快捷键发给对方]"]) {
+      const at = app.layout(button)!;
+      expect([width, button, at.x >= 0 && at.x + at.width <= width]).toEqual([width, button, true]);
+    }
+  }
+});
+
+test("a status word with no room for all of it is shortened, not cut through", async () => {
+  const { app, phase } = await connectMac();
+  await app.setViewport(270, 240);
+  await phase("reconnecting");
+  // The status bar's words come before those of the notice over the picture.
+  const words = app.layout("text:网络中断，正在重连… >> nth=0")!;
+  expect([words.clipped, words.x + words.width <= 270]).toEqual([false, true]);
+});
+
+test("a small window on a Mac keeps the switches it has no room for in one menu", async () => {
+  const { app, phase, sync, clipboard } = await connectMac();
+  await app.setViewport(320, 240);
+  await phase("connected");
+  await sync("available");
+  for (const button of [leave, "role:button[窗口]", "role:button[画面和声音]", "role:button[快捷键发给对方]"]) {
+    const at = app.layout(button)!;
+    expect([button, at.x >= 0 && at.x + at.width <= 320]).toEqual([button, true]);
+  }
+  expect(app.layout("可以操作")!.clipped).toBe(false);
+  await app.press("role:button[画面和声音]");
+  await app.waitFor("label:同步剪贴板");
+  await app.press("label:同步剪贴板");
+  expect(clipboard).toEqual([true, false]);
+});
+
+test("only between two Macs is what is copied shared", async () => {
+  for (const hostPlatform of ["windows", "mac_os"]) {
+    const asked: unknown[] = [];
+    const app = await open("../App.tsx", {
+      width: 860, height: 620,
+      host: {
+        params: { platform: "macos", formFactor: "desktop", initialScreen: "control", hostPlatform },
+        handlers: { "openuu.sendControl": () => ({ ok: true }), "openuu.setClipboardSync": (data: unknown) => { asked.push(data); return { ok: true }; } },
+      },
+    });
+    await app.waitFor(leave);
+    await app.host.send("clipboardSync", { state: "available" });
+    await app.wait(30);
+    expect(app.shows(clipboardSwitch)).toBe(hostPlatform === "mac_os");
+  }
+});
 
 test("only a try the app makes by itself says that it resumes", async () => {
   const { app, sessions, phase } = await connect("ios");
@@ -1150,4 +1267,448 @@ test("the Macs listed over a session stay in their places when that session conn
   await app.waitFor(studio.hostName);
   await app.clock!.runFor(600);
   expect(order()).toEqual([mac.hostName, studio.hostName, office.hostName]);
+});
+
+test("a locked Mac that takes input stays usable, shows a short banner, and still cannot switch windows", async () => {
+  const { app, sent, touch } = await connect("ipad_os", { prefs: { macs: {}, keyBar: true } });
+  const banner = "那台 Mac 已锁屏，输入它的登录密码即可解锁";
+  await app.host.send("remoteControl", { type: "session_locked", locked: true, controllable: true });
+  await app.waitFor(`text:/${banner}/`);
+  expect(app.shows("只能看")).toBe(false);
+  expect(app.shows("可以操作")).toBe(true);
+  expect(app.enabled("role:button[键盘]")).toBe(true);
+  expect(app.enabled("role:button[窗口]")).toBe(false);
+
+  // Pointer and keyboard still go to the Mac.
+  await touch(tap(200, 200));
+  expect(buttons(sent)).toEqual(["left down", "left up"]);
+  await app.press("role:button[回车键]");
+  expect(sent.filter((m) => m.type === "key_event").map((m) => m.action)).toEqual(["down", "up"]);
+
+  // A later report from the Mac keeps saying its lock screen takes input.
+  await app.host.send("sessionStatus", { phase: "connected", path: "direct", rttMs: 8, fps: 60, lockScreen: true });
+  await app.waitFor(`text:/${banner}/`);
+  expect(app.shows("可以操作")).toBe(true);
+
+  await app.host.send("remoteControl", { type: "session_locked", locked: false });
+  await app.wait(30);
+  expect(app.shows(banner)).toBe(false);
+  expect(app.enabled("role:button[窗口]")).toBe(true);
+});
+
+test("while the lock screen is up no window opens or display switches, and the first window opens after unlock", async () => {
+  const { app, sent, phase, show } = await connect("ios", { ready: false });
+  await phase("connected");
+  await show(786, 1422);
+  await app.waitFor("可以操作");
+  await app.host.send("remoteControl", { type: "session_locked", locked: true, controllable: true });
+  await app.waitFor("text:/那台 Mac 已锁屏/");
+  expect(app.enabled("role:button[窗口]")).toBe(false);
+  await app.host.send("windows", [editor, { ...editor, window_id: 8, app_name: "终端" }]);
+  await app.wait(50);
+  expect(sent.filter((m) => m.type === "switch_window")).toEqual([]);
+  expect(sent.some((m) => m.type === "restore_physical_display")).toBe(false);
+
+  await app.host.send("remoteControl", { type: "session_locked", locked: false });
+  await app.waitFor("正在打开「编辑器」…");
+  expect(sent.filter((m) => m.type === "switch_window")).toEqual([{ type: "switch_window", window_id: 7, font_delta: 2 }]);
+  expect(app.enabled("role:button[窗口]")).toBe(true);
+});
+
+test("a switch asked for just before the lock is made once unlocked, not while locked", async () => {
+  const { app, sent } = await connect("ipad_os");
+  await app.host.send("windows", [{ ...editor, is_on_virtual_display: true }, { ...editor, window_id: 8, app_name: "终端" }]);
+  await app.press("role:button[窗口]");
+  await app.waitFor("label:终端");
+  await app.press("label:终端");
+  await app.press("label:关闭");
+  const switches = () => sent.filter((m) => m.type === "switch_window");
+  expect(switches()).toEqual([{ type: "switch_window", window_id: 8, font_delta: 0 }]);
+
+  await app.host.send("remoteControl", { type: "session_locked", locked: true, controllable: true });
+  await app.waitFor("text:/那台 Mac 已锁屏/");
+  const beforeLock = sent.length;
+  await app.clock!.runFor(1_100);
+  expect(sent.slice(beforeLock).some((m) => m.type === "switch_window" || m.type === "request_windows")).toBe(false);
+
+  await app.host.send("remoteControl", { type: "session_locked", locked: false });
+  await app.wait(30);
+  expect(switches()).toEqual([
+    { type: "switch_window", window_id: 8, font_delta: 0 },
+    { type: "switch_window", window_id: 8, font_delta: 0 },
+  ]);
+});
+
+test("the clipboard cannot be sent while the Mac is locked", async () => {
+  const { app } = await connect("ipad_os");
+  await app.host.send("remoteControl", { type: "session_locked", locked: true, controllable: true });
+  await app.waitFor("text:/那台 Mac 已锁屏/");
+  await app.press("role:button[更多]");
+  await app.waitFor("label:把剪贴板发给对方");
+  expect(app.accessibility("label:把剪贴板发给对方")?.disabled).toBe(true);
+});
+
+test("a switch held back by the lock is made once the picture is there again after unlocking", async () => {
+  const { app, sent } = await connect("ipad_os");
+  await app.host.send("windows", [{ ...editor, is_on_virtual_display: true }, { ...editor, window_id: 8, app_name: "终端" }]);
+  await app.press("role:button[窗口]");
+  await app.waitFor("label:终端");
+  await app.press("label:终端");
+  await app.press("label:关闭");
+  await app.host.send("remoteControl", { type: "session_locked", locked: true, controllable: true });
+  await app.waitFor("text:/那台 Mac 已锁屏/");
+  // Longer locked than a switch may take.
+  await app.clock!.runFor(25_000);
+  // The capture starts over on unlocking, so the lock is gone before the picture is back.
+  await app.host.send("sessionStatus", { phase: "waiting_video", path: "direct", rttMs: 8, fps: 0, lockScreen: false });
+  await app.clock!.runFor(1_000);
+  await app.host.send("sessionStatus", { phase: "connected", path: "direct", rttMs: 8, fps: 60 });
+  await app.wait(30);
+  expect(sent.filter((m) => m.type === "switch_window").map((m) => m.window_id)).toEqual([8, 8]);
+});
+
+test("the windows are asked for anew after unlocking, as the locked Mac named none", async () => {
+  const { app, sent } = await connect("ipad_os", { prefs: { macs: { [mac.hostId]: { at: 1, desktop: true } } } });
+  await app.host.send("remoteControl", { type: "session_locked", locked: true, controllable: true });
+  await app.host.send("windows", []);
+  await app.waitFor("text:/那台 Mac 已锁屏/");
+  const beforeUnlock = sent.length;
+  await app.host.send("remoteControl", { type: "session_locked", locked: false });
+  await app.wait(30);
+  expect(sent.slice(beforeUnlock).filter((m) => m.type === "request_windows")).toHaveLength(1);
+});
+
+const savedPrivacy = (app: App): unknown =>
+  JSON.parse(app.storage()["openuu.prefs"] ?? "{}").macs?.[mac.hostId]?.privacyScreen;
+
+test("the desktop toolbar switches the privacy screen on only once the Mac confirms", async () => {
+  const { app, sent, phase } = await connectMac();
+  await phase("connected");
+  await app.waitFor("role:button[防窥屏]");
+  expect(app.accessibility("role:button[防窥屏]")?.description).toBe("那台 Mac 的屏幕变黑，只有这里看得到画面");
+  await app.press("role:button[防窥屏]");
+  expect(sent.filter((m) => m.type === "privacy_screen")).toEqual([{ type: "privacy_screen", enabled: true }]);
+  await app.wait(10);
+  expect(savedPrivacy(app)).not.toBe(true);
+  await app.host.send("remoteControl", { type: "privacy_screen", enabled: true });
+  await app.wait(30);
+  expect(savedPrivacy(app)).toBe(true);
+  await app.press("role:button[防窥屏]");
+  expect(sent.filter((m) => m.type === "privacy_screen")).toEqual([
+    { type: "privacy_screen", enabled: true },
+    { type: "privacy_screen", enabled: false },
+  ]);
+});
+
+test("the privacy switch shows on only once the Mac confirms, and remembers the choice for that Mac", async () => {
+  const { app, sent, phase, show } = await connect("ipad_os", { ready: false });
+  await phase("connected");
+  await show(1600, 1000);
+  await app.waitFor("可以操作");
+  const privacy = () => sent.filter((m) => m.type === "privacy_screen").map((m) => m.enabled);
+
+  await app.press("role:button[更多]");
+  await app.waitFor("label:防窥屏");
+  expect(app.shows("text:/那台 Mac 的屏幕变黑，只有这里看得到画面/")).toBe(true);
+  expect(app.accessibility("label:防窥屏")?.checked).toBe("false");
+  await app.press("label:防窥屏");
+  expect(privacy()).toEqual([true]);
+  await app.wait(10);
+  expect(savedPrivacy(app)).not.toBe(true);
+
+  // The switch stays off until the Mac confirms what holds.
+  await app.press("role:button[更多]");
+  await app.waitFor("label:防窥屏");
+  expect(app.accessibility("label:防窥屏")?.checked).toBe("false");
+  await app.host.send("remoteControl", { type: "privacy_screen", enabled: true });
+  await app.wait(30);
+  expect(app.accessibility("label:防窥屏")?.checked).toBe("true");
+  expect(savedPrivacy(app)).toBe(true);
+  await app.press("label:防窥屏");
+  expect(privacy()).toEqual([true, false]);
+  await app.wait(10);
+  expect(savedPrivacy(app)).toBe(false);
+  // A Mac that could not light its screens again still has them black: the choice stays off.
+  await app.host.send("remoteControl", { type: "privacy_screen", enabled: true });
+  await app.wait(30);
+  expect(savedPrivacy(app)).toBe(false);
+
+  // Turning it off waits for the Mac too: it still shows on until the Mac says so.
+  await app.press("role:button[更多]");
+  await app.waitFor("label:防窥屏");
+  expect(app.accessibility("label:防窥屏")?.checked).toBe("true");
+  await app.host.send("remoteControl", { type: "privacy_screen", enabled: false });
+  await app.wait(30);
+  expect(app.accessibility("label:防窥屏")?.checked).toBe("false");
+});
+
+test("a Mac that cannot black out its screens says so, as does one that lights them again by itself", async () => {
+  const { app, phase } = await connectMac();
+  await phase("connected");
+  await app.waitFor("role:button[防窥屏]");
+  await app.press("role:button[防窥屏]");
+  await app.host.send("remoteControl", { type: "privacy_screen", enabled: false });
+  await app.waitFor("text:/开不了防窥屏/");
+
+  await app.press("role:button[防窥屏]");
+  await app.host.send("remoteControl", { type: "privacy_screen", enabled: true });
+  await app.wait(30);
+  await app.host.send("remoteControl", { type: "privacy_screen", enabled: false });
+  await app.waitFor("text:/防窥屏关掉了/");
+  // Someone there lit the screens: the next connection asks for black ones again.
+  expect(savedPrivacy(app)).toBe(true);
+});
+
+test("a Mac that does not answer the privacy request is called too old for it", async () => {
+  const { app } = await connect("ios");
+  await app.press("role:button[更多]");
+  await app.press("label:防窥屏");
+  // A Mac still starting its capture answers late.
+  await app.clock!.runFor(8_000);
+  expect(app.shows("text:/版本太旧/")).toBe(false);
+  await app.clock!.runFor(2_500);
+  await app.waitFor("text:/OpenUU 版本太旧.*防窥屏/");
+  await app.press("role:button[更多]");
+  await app.waitFor("label:防窥屏");
+  expect(app.accessibility("label:防窥屏")?.checked).toBe("false");
+});
+
+test("a privacy screen the Mac refuses or leaves unanswered is not asked for on the next connection", async () => {
+  for (const answer of [false, undefined]) {
+    const prefs = { macs: { [mac.hostId]: { at: 1, privacyScreen: true } } };
+    const { app, sent, phase } = await connect("ios", { ready: false, prefs });
+    await phase("connected");
+    await app.host.send("windows", [editor]);
+    expect(sent.filter((m) => m.type === "privacy_screen")).toHaveLength(1);
+    if (answer === false) await app.host.send("remoteControl", { type: "privacy_screen", enabled: false });
+    else await app.clock!.runFor(10_500);
+    await app.wait(10);
+    expect(savedPrivacy(app)).toBe(false);
+  }
+});
+
+test("a privacy request cut off by a lost link is asked again once it is back", async () => {
+  const prefs = { macs: { [mac.hostId]: { at: 1, privacyScreen: true } } };
+  const { app, sent, phase } = await connect("ios", { ready: false, prefs });
+  const privacy = () => sent.filter((m) => m.type === "privacy_screen").map((m) => m.enabled);
+  await phase("connected");
+  await app.host.send("windows", [editor]);
+  expect(privacy()).toEqual([true]);
+  // Longer out of reach than the Mac has to answer: it has refused nothing.
+  await phase("reconnecting");
+  await app.clock!.runFor(12_000);
+  expect(app.shows("text:/版本太旧/")).toBe(false);
+  await phase("connected");
+  expect(privacy()).toEqual([true, true]);
+  await app.host.send("remoteControl", { type: "privacy_screen", enabled: true });
+  await app.wait(10);
+  expect(savedPrivacy(app)).toBe(true);
+});
+
+test("a privacy screen the Mac only reports is not remembered as the person's choice", async () => {
+  const prefs = { macs: { [mac.hostId]: { at: 1, privacyScreen: false } } };
+  const { app } = await connect("ios", { prefs });
+  // Said on a new connection, as after a request to turn it off that never arrived.
+  await app.host.send("remoteControl", { type: "privacy_screen", enabled: true });
+  await app.wait(30);
+  expect(savedPrivacy(app)).toBe(false);
+});
+
+/** A session whose chosen privacy screen is on, until the link fails and is tried again by itself. */
+async function privacyThroughALostLink(beforeItFails: (app: App) => Promise<void> = async () => {}) {
+  const prefs = { macs: { [mac.hostId]: { at: 1, privacyScreen: true } } };
+  const connected = await connect("ios", { prefs });
+  const { app, sent, phase } = connected;
+  await app.host.send("remoteControl", { type: "privacy_screen", enabled: true });
+  await app.wait(30);
+  await beforeItFails(app);
+  const mark = sent.length;
+  await phase("failed", { reason: "连接已断开，请检查网络后重试", network: true });
+  await app.clock!.runFor(1_500);
+  await phase("connected");
+  const asked = () => sent.slice(mark).filter((m) => m.type === "privacy_screen").map((m) => m.enabled);
+  return { ...connected, asked };
+}
+
+test("screens lit at the Mac while the link was down are not blacked out again", async () => {
+  const { app, sessions, show, asked } = await privacyThroughALostLink();
+  expect(sessions.length).toBe(2);
+  await app.host.send("remoteControl", { type: "privacy_screen", enabled: false, at_the_mac: true });
+  await app.host.send("windows", [editor]);
+  await app.host.send("windows", [{ ...editor, is_on_virtual_display: true }]);
+  await show(786, 1422);
+  await app.waitFor("text:/防窥屏关掉了/");
+  expect(asked()).toEqual([]);
+  // The person still wants one, the next time.
+  expect(savedPrivacy(app)).toBe(true);
+});
+
+test("screens the Mac could not keep black for a returning controller are asked for again", async () => {
+  const { app, show, asked } = await privacyThroughALostLink();
+  await app.host.send("remoteControl", { type: "privacy_screen", enabled: false });
+  await app.host.send("windows", [editor]);
+  await app.host.send("windows", [{ ...editor, is_on_virtual_display: true }]);
+  await show(786, 1422);
+  await app.wait(30);
+  // Nobody at the Mac did anything, so nothing says so.
+  expect(app.count("那台 Mac 的防窥屏关掉了，那边又能看到屏幕了")).toBe(0);
+  expect(asked()).toEqual([true]);
+});
+
+test("someone lighting the screens at the Mac does not answer a request still on its way", async () => {
+  const { app } = await connect("ios");
+  await app.press("role:button[更多]");
+  await app.press("label:防窥屏");
+  await app.host.send("remoteControl", { type: "privacy_screen", enabled: false, at_the_mac: true });
+  await app.host.send("remoteControl", { type: "privacy_screen", enabled: true });
+  await app.wait(30);
+  expect(savedPrivacy(app)).toBe(true);
+});
+
+test("a privacy screen turned off as the link failed is turned off once it is back", async () => {
+  const { app, asked } = await privacyThroughALostLink(async (app) => {
+    await app.press("role:button[更多]");
+    await app.press("label:防窥屏");
+  });
+  // The Mac kept the screens black for the controller it had lost.
+  await app.host.send("remoteControl", { type: "privacy_screen", enabled: true });
+  await app.host.send("windows", [editor]);
+  await app.wait(30);
+  expect(asked()).toEqual([false]);
+  await app.host.send("remoteControl", { type: "privacy_screen", enabled: false });
+  await app.wait(10);
+  expect(savedPrivacy(app)).toBe(false);
+});
+
+test("an answer that comes after the Mac was given up on still counts", async () => {
+  const { app } = await connect("ios");
+  await app.press("role:button[更多]");
+  await app.press("label:防窥屏");
+  await app.clock!.runFor(10_500);
+  await app.waitFor("text:/版本太旧/");
+  await app.host.send("remoteControl", { type: "privacy_screen", enabled: true });
+  await app.wait(30);
+  expect(savedPrivacy(app)).toBe(true);
+});
+
+test("unlocking a Mac that could only be watched asks for nothing again", async () => {
+  const prefs = { macs: { [mac.hostId]: { at: 1, privacyScreen: true } } };
+  const { app, sent } = await connect("ios", { prefs });
+  await app.host.send("remoteControl", { type: "privacy_screen", enabled: true });
+  const before = sent.filter((m) => m.type === "privacy_screen").length;
+  await app.host.send("remoteControl", { type: "session_locked", locked: true });
+  await app.host.send("remoteControl", { type: "session_locked", locked: false });
+  await app.wait(30);
+  expect(sent.filter((m) => m.type === "privacy_screen")).toHaveLength(before);
+});
+
+test("the privacy choice is asked again on connect, and leaving forgets what the Mac confirmed", async () => {
+  const prefs = { macs: { [mac.hostId]: { at: 1, privacyScreen: true } } };
+  const { app, sent, sessions, phase, show } = await connect("ios", { ready: false, prefs });
+  const privacy = () => sent.filter((m) => m.type === "privacy_screen").map((m) => m.enabled);
+  await phase("connected");
+  // Not before the Mac has answered: it may say first that someone there lit its screens.
+  expect(privacy()).toEqual([]);
+  await app.host.send("windows", [editor]);
+  expect(privacy()).toEqual([true]);
+  await show(786, 1422);
+  await app.waitFor("可以操作");
+  await app.press("role:button[更多]");
+  await app.waitFor("label:防窥屏");
+  expect(app.accessibility("label:防窥屏")?.checked).toBe("false");
+  await app.host.send("remoteControl", { type: "privacy_screen", enabled: true });
+  await app.wait(30);
+  expect(app.accessibility("label:防窥屏")?.checked).toBe("true");
+
+  await app.press("label:显示鼠标按钮和快捷键");
+  await app.clock!.runFor(600);
+  await app.press(leave);
+  await app.waitFor("可以控制的 Mac");
+  await app.press(mac.hostName);
+  await app.waitFor(leave);
+  await app.host.send("sessionStatus", { phase: "connected", path: "direct", rttMs: 8, fps: 60 });
+  await app.host.send("windows", [editor, { ...editor, is_on_virtual_display: true }]);
+  expect(privacy()).toEqual([true, true]);
+  const room = app.layout(picture)!;
+  await app.host.send("videoSize", { streamId: sessions.at(-1).streamId, width: room.width * 2, height: room.height * 2 });
+  await app.waitFor("可以操作");
+  await app.press("role:button[更多]");
+  await app.waitFor("label:防窥屏");
+  expect(app.accessibility("label:防窥屏")?.checked).toBe("false");
+});
+
+test("opening another Mac forgets the confirmed privacy screen, and only a Mac that chose it is asked", async () => {
+  const prefs = { macs: { [mac.hostId]: { at: 1, privacyScreen: true }, [studio.hostId]: { at: 2, desktop: true } } };
+  const { app, sent, sessions } = await connect("ipad_os", { ready: false, prefs, macs: [mac, studio] });
+  const privacy = () => sent.filter((m) => m.type === "privacy_screen").map((m) => m.enabled);
+  await app.host.send("sessionStatus", { phase: "connected", path: "direct", rttMs: 8, fps: 60 });
+  await app.host.send("windows", [editor, { ...editor, is_on_virtual_display: true }]);
+  const room = app.layout(picture)!;
+  await app.host.send("videoSize", { streamId: sessions.at(-1).streamId, width: room.width * 2, height: room.height * 2 });
+  await app.waitFor("可以操作");
+  await app.host.send("remoteControl", { type: "privacy_screen", enabled: true });
+  await app.wait(30);
+
+  await switchTo(app, studio.hostName);
+  await app.host.send("sessionStatus", { phase: "connected", path: "direct", rttMs: 8, fps: 60 });
+  expect(privacy()).toEqual([true]);
+  await app.host.send("windows", [editor, { ...editor, is_on_virtual_display: true }]);
+  const room2 = app.layout(picture)!;
+  await app.host.send("videoSize", { streamId: sessions.at(-1).streamId, width: room2.width * 2, height: room2.height * 2 });
+  await app.waitFor("可以操作");
+  await app.press("role:button[更多]");
+  await app.waitFor("label:防窥屏");
+  expect(app.accessibility("label:防窥屏")?.checked).toBe("false");
+  await app.press("label:显示鼠标按钮和快捷键");
+  await app.clock!.runFor(600);
+
+  await switchTo(app, mac.hostName);
+  await app.host.send("sessionStatus", { phase: "connected", path: "direct", rttMs: 8, fps: 60 });
+  await app.host.send("windows", [editor]);
+  expect(privacy()).toEqual([true, true]);
+});
+
+test("the privacy switch is off while two windows are open side by side", async () => {
+  const { app, sent } = await connect("ipad_os");
+  await app.host.send("windows", [{ ...editor, is_on_virtual_display: true }, { ...editor, window_id: 8, app_name: "终端" }]);
+  await app.press("role:button[窗口]");
+  await app.waitFor("label:并排打开 终端");
+  await app.press("label:并排打开 终端");
+  await app.wait(80);
+  await app.press("role:button[更多]");
+  await app.waitFor("label:防窥屏");
+  expect(app.accessibility("label:防窥屏")?.disabled).toBe(true);
+  await app.host.send("windowPairClosed");
+  await app.wait(30);
+  expect(app.accessibility("label:防窥屏")?.disabled).toBe(false);
+  await app.press("label:防窥屏");
+  expect(sent.filter((m) => m.type === "privacy_screen")).toEqual([{ type: "privacy_screen", enabled: true }]);
+});
+
+test("only a Mac is offered the privacy screen", async () => {
+  for (const [hostPlatform, offered] of [["mac_os", true], ["windows", false]] as const) {
+    const phone = await open("../App.tsx", {
+      host: {
+        params: { formFactor: "phone", initialScreen: "control", hostPlatform },
+        handlers: {
+          "openuu.attachSession": () => ({ ok: true }),
+          "openuu.sendControl": () => ({ ok: true }),
+          "openuu.disconnectSession": () => ({ ok: true }),
+        },
+      },
+    });
+    await phone.press("role:button[更多]");
+    await phone.waitFor("label:把剪贴板发给对方");
+    expect(phone.shows("label:防窥屏")).toBe(offered);
+
+    const desktop = await open("../App.tsx", {
+      width: 860, height: 620,
+      host: {
+        params: { formFactor: "desktop", initialScreen: "control", hostPlatform },
+        handlers: { "openuu.sendControl": () => ({ ok: true }) },
+      },
+    });
+    await desktop.waitFor("role:button[断开]");
+    expect(desktop.shows("role:button[防窥屏]")).toBe(offered);
+  }
 });

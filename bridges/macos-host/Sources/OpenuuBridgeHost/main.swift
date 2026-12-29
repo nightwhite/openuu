@@ -3,6 +3,7 @@ import CoreGraphics
 import Foundation
 import os
 import OpenuuBridgeCore
+import OpenuuPasteboard
 import OpenuuSystem
 
 private struct BridgeRequest: Decodable {
@@ -41,6 +42,9 @@ private struct BridgeRequest: Decodable {
     let visible: Bool?
     let mode: String?
     let enabled: Bool?
+    let directory: String?
+    let clip: Clip?
+    let count: Int?
 }
 
 private struct DisplayRectPayload: Encodable {
@@ -58,6 +62,9 @@ private struct BridgeResponse<T: Encodable>: Encodable {
 }
 
 private let stdoutLock = OSAllocatedUnfairLock()
+/// Every use of the pasteboard by this process, one at a time and off the main actor: reading it
+/// waits for the app that copied, or for the person to allow it, and input must not wait with it.
+private let pasteboardQueue = DispatchQueue(label: "dev.openuu.pasteboard")
 
 private func writeJsonLine<T: Encodable>(_ value: T, to handle: FileHandle = .standardOutput) {
     if var data = try? JSONEncoder().encode(value) {
@@ -276,12 +283,14 @@ let decoder = JSONDecoder()
         writeJsonLine(BridgeResponse<Bool>(id: req.id, ok: false, data: nil, error: "pair_input required"))
         return
     }
+    if req.op.hasPrefix("inject_") || req.op == "pair_input" { power.noteRemoteInput() }
 
     switch req.op {
     case "check_permissions":
         // macOS can take a second to answer. Input that arrives meanwhile must not wait behind it.
         let id = req.id, capturing = media.desktopCaptureActive, ended = media.desktopCaptureEndedBySystem
         let pairStopped = media.pairStoppedByUser
+        let covered = media.privacyScreenOn
         DispatchQueue.global().async {
             let status = SecurityAndPermissions.checkStatus()
             let snapshot = [
@@ -291,6 +300,7 @@ let decoder = JSONDecoder()
                 "desktopCaptureActive": capturing,
                 "captureEndedBySystem": ended,
                 "pairStoppedByUser": pairStopped,
+                "privacyScreen": covered,
             ]
             writeJsonLine(BridgeResponse(id: id, ok: true, data: snapshot, error: nil))
         }
@@ -417,6 +427,13 @@ let decoder = JSONDecoder()
     case "stop_media":
         await media.stop()
         writeJsonLine(BridgeResponse(id: req.id, ok: true, data: true, error: nil))
+    case "privacy_screen":
+        do {
+            let now = try await media.setPrivacyScreen(req.enabled ?? false)
+            writeJsonLine(BridgeResponse(id: req.id, ok: true, data: now, error: nil))
+        } catch {
+            writeJsonLine(BridgeResponse<Bool>(id: req.id, ok: false, data: nil, error: "\(error)"))
+        }
     case "media_stats":
         // Additive op (pre-change hostd never sends it): pipeline counters
         // for end-to-end latency decomposition — capture/encode rates, drops,
@@ -453,15 +470,61 @@ let decoder = JSONDecoder()
     case "inject_text":
         await MainActor.run { injector.commitUnicodeText(req.text ?? "") }
     case "set_clipboard":
-        let text = req.text ?? ""
-        await MainActor.run {
+        let id = req.id, text = req.text ?? ""
+        // The daemon stops waiting after 12 seconds: what comes later must not replace what was
+        // copied since.
+        let deadline = Date() + 10
+        pasteboardQueue.async {
+            guard Date() < deadline else {
+                let late = "\(ClipPasteboardError.tooLate)"
+                writeJsonLine(BridgeResponse<Bool>(id: id, ok: false, data: nil, error: late))
+                return
+            }
             NSPasteboard.general.clearContents()
             NSPasteboard.general.setString(text, forType: .string)
+            writeJsonLine(BridgeResponse(id: id, ok: true, data: true, error: nil))
         }
-        writeJsonLine(BridgeResponse(id: req.id, ok: true, data: true, error: nil))
     case "get_clipboard":
-        let text = await MainActor.run { NSPasteboard.general.string(forType: .string) ?? "" }
-        writeJsonLine(BridgeResponse(id: req.id, ok: true, data: text, error: nil))
+        let id = req.id
+        pasteboardQueue.async {
+            let text = NSPasteboard.general.string(forType: .string) ?? ""
+            writeJsonLine(BridgeResponse(id: id, ok: true, data: text, error: nil))
+        }
+    case "clipboard_count":
+        let id = req.id
+        pasteboardQueue.async {
+            writeJsonLine(BridgeResponse(id: id, ok: true, data: NSPasteboard.general.changeCount, error: nil))
+        }
+    case "clipboard_read":
+        let id = req.id, directory = req.directory ?? ""
+        // The daemon stops waiting after 30 seconds, and what comes later must not stay behind.
+        let deadline = Date() + 25
+        pasteboardQueue.async {
+            do {
+                guard !directory.isEmpty else { throw ClipPasteboardError.refused }
+                let into = URL(fileURLWithPath: directory)
+                let clip = try ClipPasteboard.read(of: .general, into: into, by: deadline)
+                writeJsonLine(BridgeResponse(id: id, ok: true, data: clip, error: nil))
+            } catch {
+                writeJsonLine(BridgeResponse<Clip>(id: id, ok: false, data: nil, error: "\(error)"))
+            }
+        }
+    case "clipboard_write":
+        let id = req.id, clip = req.clip, expected = req.count
+        // The daemon stops waiting after 30 seconds, and then tells that it was not put on.
+        let deadline = Date() + 25
+        pasteboardQueue.async {
+            do {
+                guard let clip, let expected else { throw ClipPasteboardError.refused }
+                guard Date() < deadline else { throw ClipPasteboardError.tooLate }
+                let loaded = try ClipPasteboard.load(clip)
+                // No data when something was copied since: it stays.
+                let count = try ClipPasteboard.put(clip, loaded: loaded, on: .general, expecting: expected)
+                writeJsonLine(BridgeResponse(id: id, ok: true, data: count, error: nil))
+            } catch {
+                writeJsonLine(BridgeResponse<Int>(id: id, ok: false, data: nil, error: "\(error)"))
+            }
+        }
     case "release_all_input":
         await MainActor.run { injector.releaseAll() }
     case "release_stuck_inputs":

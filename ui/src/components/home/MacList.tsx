@@ -21,6 +21,8 @@ export function MacList(props: {
   /** The Mac of the session this list is shown over. */
   current?: string;
   onOpen: (mac: PairedHost) => void;
+  /** Offered where the device can use a terminal. */
+  onSsh?: (mac: PairedHost) => void;
 }) {
   const query = signal("");
   // Over a session the order is read once: that session connecting must not move a row.
@@ -54,11 +56,12 @@ export function MacList(props: {
       <If when={shown().length} else={<Text class="text-muted-foreground" style={{ fontSize: 15 }}>没有叫这个名字的 Mac</Text>}>
         <View class="overflow-hidden rounded-(--radius-container) border border-border bg-card">
           <Each of={shown()} key={(mac) => mac.hostId}>{(mac, index) => (
+            <View class={`flex-row items-stretch ${index() ? "border-t border-border" : ""}`}>
             <Pressable accessibilityLabel={mac().hostName} accessibilityHint={mac().hostId === props.current ? undefined : "连接这台 Mac"}
               accessibilityState={{ selected: mac().hostId === props.current }}
               accessibilityValue={{ text: label(mac()) }} disabled={props.busy} onPress={() => props.onOpen(mac())}
-              class={`flex-row items-center gap-3 px-4 py-3 hover:bg-hover focus-visible:bg-hover active:bg-track ${index() ? "border-t border-border" : ""}`}
-              style={{ minHeight: 68 }}>
+              class="flex-row items-center gap-3 px-4 py-3 hover:bg-hover focus-visible:bg-hover active:bg-track"
+              style={{ flex: 1, minWidth: 0, minHeight: 68 }}>
               <View class="size-10 items-center justify-center rounded-(--radius-control) bg-info-tint">
                 <Icon icon={Monitor} size={20} class="tint-info-foreground" />
               </View>
@@ -80,6 +83,14 @@ export function MacList(props: {
                 {mac().hostId === props.current ? "当前" : props.opening === mac().hostId ? "连接中…" : "连接"}
               </Text>
             </Pressable>
+            <If when={props.onSsh}>
+              <Pressable accessibilityLabel={`SSH 连接 ${mac().hostName}`} accessibilityHint="用终端登录这台 Mac"
+                disabled={props.busy} onPress={() => props.onSsh?.(mac())}
+                class="min-w-14 items-center justify-center border-l border-border px-3 hover:bg-hover focus-visible:bg-hover active:bg-track">
+                <Text class="text-muted-foreground" style={{ fontSize: 13, fontWeight: "600" }}>SSH</Text>
+              </Pressable>
+            </If>
+            </View>
           )}</Each>
         </View>
       </If>

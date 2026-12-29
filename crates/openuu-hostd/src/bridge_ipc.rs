@@ -8,6 +8,7 @@ use std::time::Duration;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
+use openuu_core::clipboard::Clip;
 use openuu_core::input::{DisplayRect, InjectedAction};
 use openuu_core::ledger::{PlacedWindowRecord, SavedDisplayModeRecord};
 use openuu_core::protocol::{AppSummary, MouseButtonKind, PairAction, PairWindow, VideoMode};
@@ -17,6 +18,9 @@ use serde_json::{Value, json};
 use tokio::sync::broadcast;
 
 use crate::{BridgePermissions, DaemonError, SystemBridge, WINDOW_INPUT_EXTENT, WindowSnapshot};
+
+/// Reading or putting back a large picture takes longer than other requests.
+const CLIPBOARD_TIMEOUT: Duration = Duration::from_secs(30);
 
 #[derive(Debug, Clone)]
 pub enum MediaEvent {
@@ -87,6 +91,7 @@ pub struct SubprocessSystemBridge {
     capture_lost: AtomicBool,
     /// The person stopped the window pair's pictures, as the last status check saw it.
     pair_stopped: AtomicBool,
+    privacy_dropped: AtomicBool,
     pub media_tx: broadcast::Sender<MediaEvent>,
 }
 
@@ -107,6 +112,7 @@ impl SubprocessSystemBridge {
             keep_awake: AtomicBool::new(false),
             capture_lost: AtomicBool::new(false),
             pair_stopped: AtomicBool::new(false),
+            privacy_dropped: AtomicBool::new(false),
             media_tx,
         })
     }
@@ -348,6 +354,11 @@ impl SystemBridge for SubprocessSystemBridge {
             .call(json!({"op": "check_permissions"}))?
             .ok_or_else(|| DaemonError::Bridge("missing check_permissions data".into()))?;
         let active = val["desktopCaptureActive"].as_bool();
+        // A bridge that says nothing of one has no privacy screen.
+        self.privacy_dropped.store(
+            val["privacyScreen"].as_bool() != Some(true),
+            Ordering::Relaxed,
+        );
         if val["captureEndedBySystem"].as_bool() == Some(true) {
             self.capture_lost.store(true, Ordering::Relaxed);
         }
@@ -587,6 +598,21 @@ impl SystemBridge for SubprocessSystemBridge {
         cfg!(target_os = "windows")
     }
 
+    fn shows_lock_screen(&self) -> bool {
+        // The Windows bridge captures single windows, and its secure desktop is out of reach.
+        !self.captures_windows()
+    }
+
+    fn privacy_screen_dropped(&self) -> bool {
+        self.privacy_dropped.load(Ordering::Relaxed)
+    }
+
+    fn set_privacy_screen(&self, enabled: bool) -> Result<bool, DaemonError> {
+        self.call(json!({"op": "privacy_screen", "enabled": enabled}))?
+            .and_then(|data| data.as_bool())
+            .ok_or_else(|| DaemonError::Bridge("privacy screen not confirmed".into()))
+    }
+
     fn start_window_pair(
         &self,
         display: u32,
@@ -722,6 +748,34 @@ impl SystemBridge for SubprocessSystemBridge {
         self.send_fire_and_forget(json!({"op": "keep_awake", "enabled": true}))
     }
 
+    fn syncs_clipboard(&self) -> bool {
+        // Only the Mac bridge reads a clipboard.
+        !self.captures_windows()
+    }
+
+    fn clipboard_count(&self) -> Result<i64, DaemonError> {
+        let count = self.call(json!({"op": "clipboard_count"}))?;
+        count
+            .and_then(|count| count.as_i64())
+            .ok_or_else(|| DaemonError::Bridge("no clipboard count".into()))
+    }
+
+    fn clipboard_read(&self, directory: &Path) -> Result<Option<Clip>, DaemonError> {
+        let request = json!({"op": "clipboard_read", "directory": directory});
+        self.call_with_timeout(request, CLIPBOARD_TIMEOUT)?
+            .filter(|clip| !clip.is_null())
+            .map(|clip| {
+                serde_json::from_value(clip).map_err(|e| DaemonError::Bridge(e.to_string()))
+            })
+            .transpose()
+    }
+
+    fn clipboard_write(&self, clip: &Clip, count: i64) -> Result<Option<i64>, DaemonError> {
+        let request = json!({"op": "clipboard_write", "clip": clip, "count": count});
+        let written = self.call_with_timeout(request, CLIPBOARD_TIMEOUT)?;
+        Ok(written.and_then(|count| count.as_i64()))
+    }
+
     fn set_clipboard(&self, text: &str) -> Result<(), DaemonError> {
         self.call(json!({"op": "set_clipboard", "text": text}))?;
         Ok(())
@@ -755,7 +809,14 @@ mod tests {
             std::fs::create_dir_all(&dir).unwrap();
             let mut fixture = Self { dir, bridge: None };
             let path = fixture.dir.join("fake-bridge.sh");
-            std::fs::write(&path, script(&fixture.dir)).unwrap();
+            // Copied by another process: had this one written the script, a test
+            // forking on another thread could hold it open and fail the spawn.
+            let draft = fixture.dir.join("fake-bridge.draft");
+            std::fs::write(&draft, script(&fixture.dir)).unwrap();
+            let copied = std::process::Command::new("cp")
+                .args([&draft, &path])
+                .status();
+            assert!(copied.unwrap().success());
             std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
             fixture.bridge = Some(SubprocessSystemBridge::spawn(&path, &path).unwrap());
             fixture
@@ -989,6 +1050,32 @@ mod tests {
         assert!(!bridge.pair_stopped_by_user());
         bridge.check_session_status().unwrap();
         assert!(bridge.pair_stopped_by_user());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_bridge_says_when_nothing_covers_the_screens() {
+        let fixture = FakeBridgeFixture::start(|_| {
+            "#!/bin/sh\nwhile IFS= read -r line; do\n  id=$(printf '%s' \"$line\" | sed -n 's/.*\"id\":\\([0-9]*\\).*/\\1/p')\n  printf '{\"id\":%s,\"ok\":true,\"data\":{\"screenRecording\":true,\"accessibility\":true,\"screenLocked\":false,\"privacyScreen\":false},\"error\":null}\\n' \"$id\"\ndone\n"
+                .into()
+        });
+        let bridge = fixture.bridge.as_ref().unwrap();
+        assert!(!bridge.privacy_screen_dropped());
+        bridge.check_session_status().unwrap();
+        assert!(bridge.privacy_screen_dropped());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_bridge_with_no_privacy_screen_covers_nothing() {
+        // As the Windows bridge answers.
+        let fixture = FakeBridgeFixture::start(|_| {
+            "#!/bin/sh\nwhile IFS= read -r line; do\n  id=$(printf '%s' \"$line\" | sed -n 's/.*\"id\":\\([0-9]*\\).*/\\1/p')\n  printf '{\"id\":%s,\"ok\":true,\"data\":{\"screenRecording\":true,\"accessibility\":true,\"screenLocked\":false},\"error\":null}\\n' \"$id\"\ndone\n"
+                .into()
+        });
+        let bridge = fixture.bridge.as_ref().unwrap();
+        bridge.check_session_status().unwrap();
+        assert!(bridge.privacy_screen_dropped());
     }
 
     #[cfg(unix)]

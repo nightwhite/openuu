@@ -78,6 +78,7 @@ cat > "$APP_DIR/Contents/Resources/dev.openuu.hostd.plist.template" <<'PLIST'
 <plist version="1.0">
 <dict>
   <key>Label</key><string>dev.openuu.hostd</string>
+  <key>AssociatedBundleIdentifiers</key><array><string>dev.openuu.app</string></array>
   <key>ProgramArguments</key>
   <array>
     <string>__OPENUU_HOSTD_PATH__</string>
@@ -116,6 +117,15 @@ fi
 /usr/bin/plutil -replace CFBundleVersion -string "$(date -u +%Y%m%d.%H%M%S)" "$APP_DIR/Contents/Info.plist"
 cp "$ROOT_DIR/apps/macos/Resources/OpenUU.icns" "$APP_DIR/Contents/Resources/OpenUU.icns"
 /usr/bin/plutil -replace CFBundleIconFile -string 'OpenUU.icns' "$APP_DIR/Contents/Info.plist"
+# A shared Mac and the one controlling it connect to each other directly: macOS asks once, in these
+# words. The background service asks in OpenUU's name, as its LaunchAgent belongs to this app.
+/usr/bin/plutil -replace NSLocalNetworkUsageDescription \
+  -string '让同一网络里的设备直接互相连接；不允许的话可能连不上' "$APP_DIR/Contents/Info.plist"
+# A file copied on this Mac is read to be pasted on the other: macOS asks once, in these words.
+for folder in Desktop Documents Downloads; do
+  /usr/bin/plutil -replace "NS${folder}FolderUsageDescription" \
+    -string '复制里面的文件后，要读取它们才能粘贴到另一台电脑上' "$APP_DIR/Contents/Info.plist"
+done
 
 ENTITLEMENTS_FILE=""
 if [[ -n "$PASSKEY_DOMAIN" ]]; then
