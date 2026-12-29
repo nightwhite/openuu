@@ -1864,7 +1864,8 @@ extension MainViewController: WebRtcClientDelegate {
 
     public func webRtcClient(_ client: WebRtcClient, didReceiveControl json: [String: Any]) {
         windowPair?.receive(json)
-        if json["type"] as? String == "session_locked", json["locked"] as? Bool == true {
+        if json["type"] as? String == "session_locked", json["locked"] as? Bool == true,
+           json["controllable"] as? Bool != true {
             imeField.cancelInput()
         }
         if json["type"] as? String == "clipboard_text",

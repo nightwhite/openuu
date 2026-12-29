@@ -501,7 +501,7 @@ fn dispatch_control_line(
                 accessibility: perms.accessibility,
                 screen_locked: perms.screen_locked,
                 publishing: d.current_pairing.is_some() && !d.pairing_published,
-                controlling: d.active_controller_id.is_some() && d.session.can_inject_input(),
+                controlling: d.active_controller_id.is_some() && d.accepts_input(),
             }
         }
         Ok(ControlSocketRequest::NewServiceCode) => {

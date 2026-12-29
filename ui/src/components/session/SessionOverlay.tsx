@@ -1,7 +1,7 @@
 import { effect, type JSX, keyboardFrame, safeArea, signal, Text, View } from "nsh";
-import { Eye, LoaderCircle } from "lucide";
+import { Eye, LoaderCircle, LockKeyhole } from "lucide";
 import { prefs, savePrefs } from "../../state/prefs";
-import { activeHostName, activeSession, canRetryControl, endControlSession, pointerMode, retryControlSession, sessionNote, sessionStats } from "../../state/sessionStore";
+import { activeHostName, activeSession, canRetryControl, endControlSession, lockScreen, pointerMode, retryControlSession, sessionNote, sessionStats } from "../../state/sessionStore";
 import { connectingText, ending, openingText, sessionView } from "../../state/sessionView";
 import { Icon } from "../Icon";
 import { Button } from "../UiPrimitives";
@@ -82,6 +82,13 @@ export function SessionOverlay(props: { touch?: boolean }) {
     <>
       <If when={sessionView() === "connecting"}><Connecting /></If>
       <If when={sessionView() === "ended"}><Ended /></If>
+      <If when={lockScreen()}>
+        <View class="absolute inset-x-0 top-0 flex-row items-center justify-center gap-2 bg-popover px-4 py-2.5" accessibilityLiveRegion="polite"
+          style={{ pointerEvents: "none" }}>
+          <Icon icon={LockKeyhole} size={18} class="tint-warning-foreground" />
+          <Text class="text-popover-foreground" style={{ flexShrink: 1, fontSize: 14 }}>那台 Mac 已锁屏，输入它的登录密码即可解锁</Text>
+        </View>
+      </If>
       <If when={sessionView() === "viewing"}>
         <View class="absolute inset-x-0 top-0 flex-row items-center justify-center gap-2 bg-popover px-4 py-2.5" accessibilityLiveRegion="polite"
           style={{ pointerEvents: "none" }}>

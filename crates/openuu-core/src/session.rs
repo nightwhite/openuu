@@ -205,7 +205,10 @@ impl SessionMachine {
                     controller_id,
                     path,
                 };
-                Some(ControlMessage::SessionLocked { locked: true })
+                Some(ControlMessage::SessionLocked {
+                    locked: true,
+                    controllable: false,
+                })
             }
             SessionState::Locked {
                 controller_id,
@@ -215,7 +218,10 @@ impl SessionMachine {
                     controller_id,
                     path,
                 };
-                Some(ControlMessage::SessionLocked { locked: false })
+                Some(ControlMessage::SessionLocked {
+                    locked: false,
+                    controllable: false,
+                })
             }
             _ => None,
         }
@@ -302,12 +308,18 @@ mod tests {
         // Lock screen emits SessionLocked(true) and disables input injection.
         assert_eq!(
             sm.on_host_lock_changed(true),
-            Some(ControlMessage::SessionLocked { locked: true })
+            Some(ControlMessage::SessionLocked {
+                locked: true,
+                controllable: false
+            })
         );
         assert!(!sm.can_inject_input());
         assert_eq!(
             sm.on_host_lock_changed(false),
-            Some(ControlMessage::SessionLocked { locked: false })
+            Some(ControlMessage::SessionLocked {
+                locked: false,
+                controllable: false
+            })
         );
         assert!(sm.can_inject_input());
 

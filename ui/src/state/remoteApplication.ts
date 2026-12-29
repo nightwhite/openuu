@@ -2,7 +2,7 @@ import { effect, signal } from "nsh";
 import { connectAccountMac } from "../components/DeviceDetailPanel";
 import { accountState, devices, directorySnapshotReady, ensureAccountInitialized } from "./accountStore";
 import { type RemoteApplicationTarget } from "./bridge";
-import { appLaunchStatuses, drawerOpen, launchRemoteApp, sessionStats } from "./sessionStore";
+import { appLaunchStatuses, drawerOpen, launchRemoteApp, sessionStats, windowsLocked } from "./sessionStore";
 
 export const remoteApplicationNotice = signal("");
 
@@ -35,7 +35,7 @@ export function startRemoteApplication(target: RemoteApplicationTarget): void {
       connectAccountMac(device);
       return;
     }
-    if (!launched && stats.phase === "connected") {
+    if (!launched && stats.phase === "connected" && !windowsLocked()) {
       launched = true;
       launchRemoteApp(target.appId, target.appName);
       return;

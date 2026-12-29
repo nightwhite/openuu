@@ -36,9 +36,9 @@ function SessionStatus(props: { detailed: boolean }) {
 }
 
 /** A control of the session toolbar: always an icon with a name, and the name in words where there is room. */
-export function BarButton(props: { icon: IconNode; label: string; named?: boolean; on?: boolean; disabled?: boolean; onPress?: () => void }) {
+export function BarButton(props: { icon: IconNode; label: string; detail?: string; named?: boolean; on?: boolean; disabled?: boolean; onPress?: () => void }) {
   return (
-    <Pressable accessibilityLabel={props.label} accessibilityState={{ pressed: props.on }} disabled={props.disabled}
+    <Pressable accessibilityLabel={props.label} accessibilityDescription={props.detail} accessibilityState={{ pressed: props.on }} disabled={props.disabled}
       onPress={() => props.onPress?.()}
       class={`h-11 min-w-11 items-center justify-center rounded-(--radius-control) px-2.5 transition-colors duration-120 motion-reduce:transition-none hover:bg-hover focus-visible:bg-hover active:bg-track ${props.on ? "bg-info-tint" : ""}`}
       style={{ opacity: props.disabled ? 0.4 : 1 }}>

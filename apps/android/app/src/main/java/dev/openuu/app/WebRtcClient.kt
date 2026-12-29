@@ -93,6 +93,8 @@ class WebRtcClient(
     private var hostRelayed: Boolean? = null
     /** hostd has answered the handshake with its windows. */
     private var handshakeAccepted = false
+    /** The Mac's lock screen is in the picture and takes input, so the session is still usable. */
+    private var lockScreen = false
     /** Offers hostd has yet to answer. It answers them in the order they were sent. */
     private var unansweredOffers = AtomicInteger()
 
@@ -373,6 +375,7 @@ class WebRtcClient(
         cancelDeadline()
         hostRelayed = null
         handshakeAccepted = false
+        lockScreen = false
         unansweredOffers = AtomicInteger()
         statsRunnable?.let { mainHandler.removeCallbacks(it) }
         statsRunnable = null
@@ -660,6 +663,7 @@ class WebRtcClient(
                                 "rttMs" to rttMs,
                                 "fps" to fps,
                                 "bitrateKbps" to kbps,
+                                "lockScreen" to lockScreen,
                             )
                         )
                     }
@@ -710,7 +714,16 @@ class WebRtcClient(
         cancelDeadline()
         startStatsPolling(gen)
         val path = route(iceController?.current?.policy == AndroidIcePolicy.RELAY)
-        onStatusJson(mapOf("phase" to "connected", "path" to path, "rttMs" to 0, "fps" to 0, "bitrateKbps" to 0))
+        onStatusJson(
+            mapOf(
+                "phase" to "connected",
+                "path" to path,
+                "rttMs" to 0,
+                "fps" to 0,
+                "bitrateKbps" to 0,
+                "lockScreen" to lockScreen,
+            )
+        )
     }
 
     /** hostd's word on the route, or this side's own until it has said. */
@@ -732,9 +745,15 @@ class WebRtcClient(
             }
         }
         if (type == "window_list") handshakeAccepted = true
-        // A refused handshake: hostd says nothing when that Mac is unlocked, so end here with the reason.
-        if (type == "session_locked" && message["locked"] == true && !handshakeAccepted) {
-            return failConnection("请先在远端 Mac 上解锁，再重新连接")
+        if (type == "session_locked") {
+            val locked = message["locked"] == true
+            val controllable = message["controllable"] == true
+            // A refused handshake: hostd says nothing when that Mac is unlocked, so end here with the reason.
+            // A lock screen that takes input is not a refusal: the person can sign in from here.
+            if (locked && !controllable && !handshakeAccepted) {
+                return failConnection("请先在远端 Mac 上解锁，再重新连接")
+            }
+            lockScreen = locked && controllable
         }
         onControlJson(message)
     }

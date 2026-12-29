@@ -29,7 +29,8 @@ import Testing
     let blind = [("mouse_move", nil), ("wheel", nil), ("text_commit", nil), ("pair_input", nil),
                  ("mouse_button", "down"), ("key_event", "down")]
     let others = [("mouse_button", "up"), ("key_event", "up"), ("handshake", nil), ("switch_window", nil),
-                  ("clipboard_text", nil), ("video_mode", nil), ("close_window_pair", nil)]
+                  ("clipboard_text", nil), ("video_mode", nil), ("close_window_pair", nil),
+                  ("privacy_screen", nil)]
     #expect(link.phase == "connected")
     for (type, action) in blind + others { #expect(sent(type, action), "\(type)") }
 
@@ -97,6 +98,40 @@ import Testing
     #expect(link.phase == "locked")
     link.locked = false
     #expect(link.phase == "connected")
+}
+
+@Test func aLockScreenThatTakesInputLeavesTheMacUsable() {
+    var link = IOSSessionLink()
+    let watched = link.applyLock(["type": "session_locked", "locked": true])
+    #expect(watched)
+    #expect(link.phase == "locked")
+    #expect(!link.lockScreen)
+
+    let controllable = link.applyLock(["type": "session_locked", "locked": true, "controllable": true])
+    #expect(controllable)
+    #expect(link.phase == "connected")
+    #expect(link.lockScreen)
+    let keyDropped = link.drops(["type": "key_event", "key_code": 0, "action": "down"])
+    let buttonDropped = link.drops(["type": "mouse_button", "button": "left", "action": "down"])
+    let privacyDropped = link.drops(["type": "privacy_screen", "enabled": true])
+    #expect(!keyDropped)
+    #expect(!buttonDropped)
+    #expect(!privacyDropped)
+
+    // A lost network still says it reconnects, and the lock screen is there again once it is back.
+    _ = link.changed(lost: true)
+    #expect(link.phase == "reconnecting")
+    #expect(link.lockScreen)
+    _ = link.changed(lost: false)
+    #expect(link.phase == "connected")
+    #expect(link.lockScreen)
+
+    let unlocked = link.applyLock(["type": "session_locked", "locked": false])
+    #expect(unlocked)
+    #expect(link.phase == "connected")
+    #expect(!link.lockScreen)
+    let other = link.applyLock(["type": "window_list", "windows": []])
+    #expect(!other)
 }
 
 @Test func onlyAPromptTheSystemTookDownCountsAsInterrupted() {

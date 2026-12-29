@@ -2,7 +2,7 @@ import { type JSX, Text, View } from "nsh";
 import { Menu, MenuItem, MenuSeparator } from "nsh/base";
 import { Check, ClipboardCopy, Ellipsis, Gauge, type IconNode } from "lucide";
 import { type PointerMode, prefs, savePrefs, type VideoMode } from "../../state/prefs";
-import { activeHostPlatform, audioEnabled, chooseVideoMode, formFactor, hardwareKeyboard, pointerMode, sendDeviceClipboard, setImeOpen, toggleRemoteAudio, videoMode } from "../../state/sessionStore";
+import { activeHostPlatform, audioEnabled, chooseVideoMode, formFactor, hardwareKeyboard, pairOpen, pointerMode, privacyScreen, sendDeviceClipboard, setImeOpen, togglePrivacyScreen, toggleRemoteAudio, videoMode, windowsLocked } from "../../state/sessionStore";
 import { Icon } from "../Icon";
 
 const row = "flex-row items-center gap-3 rounded-(--radius-control) px-3 py-2.5 min-h-11 hover:bg-hover focus:bg-hover active:bg-track disabled:opacity-40";
@@ -92,12 +92,16 @@ export function MoreMenu(props: { disabled: boolean; trigger: (icon: IconNode, l
       <MenuSeparator class={line} />
       <Option title="显示鼠标按钮和快捷键" checked={prefs().keyBar === true} onSelect={() => savePrefs({ keyBar: !prefs().keyBar })} />
       <Option title="播放对方的声音" checked={audioEnabled()} disabled={props.disabled} onSelect={toggleRemoteAudio} />
+      <If when={activeHostPlatform() !== "windows"}>
+        <Option title="防窥屏" detail="那台 Mac 的屏幕变黑，只有这里看得到画面" checked={privacyScreen()}
+          disabled={props.disabled || pairOpen()} onSelect={togglePrivacyScreen} />
+      </If>
       <MenuSeparator class={line} />
       <If when={activeHostPlatform() !== "windows"}>
         <VideoModes disabled={props.disabled} />
         <MenuSeparator class={line} />
       </If>
-      <Action icon={ClipboardCopy} title="把剪贴板发给对方" disabled={props.disabled} onSelect={() => void sendDeviceClipboard()} />
+      <Action icon={ClipboardCopy} title="把剪贴板发给对方" disabled={props.disabled || windowsLocked()} onSelect={() => void sendDeviceClipboard()} />
     </Menu>
   );
 }
