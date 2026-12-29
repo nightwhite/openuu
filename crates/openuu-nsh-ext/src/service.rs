@@ -112,7 +112,7 @@ fn uses_login_item(dir: &Path) -> bool {
 }
 
 /// Starting, replacing and stopping the service must not overlap.
-fn lock_host() -> MutexGuard<'static, ()> {
+pub(crate) fn lock_host() -> MutexGuard<'static, ()> {
     static HOST: Mutex<()> = Mutex::new(());
     HOST.lock().unwrap_or_else(PoisonError::into_inner)
 }
@@ -140,6 +140,9 @@ fn public_settings(dir: &Path, profile: &ServiceSettings) -> Value {
         result["screenLocked"] = status["screen_locked"].clone();
         result["publishing"] = status["publishing"].clone();
         result["controlling"] = status["controlling"].clone();
+        if let Some(ssh) = crate::ssh::state(dir) {
+            result["ssh"] = ssh;
+        }
         if status["online"] == true
             && status["screen_recording"] == true
             && status["accessibility"] == true
@@ -402,7 +405,7 @@ pub(crate) fn update_host(dir: &Path) {
 }
 
 #[cfg(target_os = "macos")]
-fn ensure_host(dir: &Path) -> Result<(), String> {
+pub(crate) fn ensure_host(dir: &Path) -> Result<(), String> {
     if ipc(dir, "service_status").is_err() {
         crate::mac_ffi::install_launch_agent()?;
         let deadline = std::time::Instant::now() + Duration::from_secs(8);
@@ -417,7 +420,7 @@ fn ensure_host(dir: &Path) -> Result<(), String> {
 }
 
 #[cfg(not(target_os = "macos"))]
-fn ensure_host(_dir: &Path) -> Result<(), String> {
+pub(crate) fn ensure_host(_dir: &Path) -> Result<(), String> {
     Err("仅 Mac 支持被控共享".into())
 }
 
@@ -485,8 +488,10 @@ pub async fn set_sharing(dir: &Path, enabled: bool) -> Result<String, String> {
             // closes sharing while leaving connections to other devices open.
             ensure_host(dir)?;
             reload_host(dir)?;
-        } else {
-            stop_host()?;
+        } else if let Err(err) = stop_host() {
+            // It may still run, and then it has to learn that sharing is off.
+            let _ = ipc(dir, "reload_service");
+            return Err(err);
         }
     } else if enabled || host_ipc::is_hostd_listening_in_dir(dir) {
         // This also ends a running session, so that the controlling device learns about it.
@@ -508,9 +513,9 @@ pub fn new_code(dir: &Path) -> Result<String, String> {
     summary(dir)
 }
 
-pub async fn run(
-    task: impl std::future::Future<Output = Result<String, String>> + Send + 'static,
-) -> Result<String, String> {
+pub async fn run<T: Send + 'static>(
+    task: impl std::future::Future<Output = Result<T, String>> + Send + 'static,
+) -> Result<T, String> {
     let (tx, rx) = tokio::sync::oneshot::channel();
     std::thread::spawn(move || {
         let _ = tx.send(client::block_on_future(task));

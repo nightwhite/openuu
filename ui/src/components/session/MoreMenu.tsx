@@ -2,7 +2,7 @@ import { type JSX, Text, View } from "nsh";
 import { Menu, MenuItem, MenuSeparator } from "nsh/base";
 import { Check, ClipboardCopy, Ellipsis, Gauge, type IconNode } from "lucide";
 import { type PointerMode, prefs, savePrefs, type VideoMode } from "../../state/prefs";
-import { activeHostPlatform, audioEnabled, chooseVideoMode, formFactor, hardwareKeyboard, pairOpen, pointerMode, privacyScreen, sendDeviceClipboard, setImeOpen, togglePrivacyScreen, toggleRemoteAudio, videoMode, windowsLocked } from "../../state/sessionStore";
+import { activeHostPlatform, audioEnabled, chooseVideoMode, clipboardOffered, clipboardSync, formFactor, hardwareKeyboard, pairOpen, pointerMode, privacyScreen, sendDeviceClipboard, setImeOpen, toggleClipboardSync, togglePrivacyScreen, toggleRemoteAudio, videoMode, windowsLocked } from "../../state/sessionStore";
 import { Icon } from "../Icon";
 
 const row = "flex-row items-center gap-3 rounded-(--radius-control) px-3 py-2.5 min-h-11 hover:bg-hover focus:bg-hover active:bg-track disabled:opacity-40";
@@ -62,11 +62,23 @@ function VideoModes(props: { disabled: boolean }) {
   );
 }
 
-/** The picture choice alone, for a toolbar with room for a button of its own. */
-export function VideoModeMenu(props: { disabled: boolean; trigger: (icon: IconNode, label: string) => JSX.Element; onOpen: (open: boolean) => void }) {
+export const CLIPBOARD_DETAIL = "一台电脑上复制的文字、图片和文件，到另一台上直接粘贴";
+
+/** The picture choice, for a toolbar with room for a button of its own. A window too narrow for
+ * every button keeps the switches it has no room for in here too. */
+export function VideoModeMenu(props: { disabled: boolean; folded?: boolean; trigger: (icon: IconNode, label: string) => JSX.Element; onOpen: (open: boolean) => void }) {
   return (
-    <Menu align="end" offset={6} trigger={props.trigger(Gauge, "画面")} onOpenChange={({ open }) => props.onOpen(open)}
+    <Menu align="end" offset={6} trigger={props.trigger(props.folded ? Ellipsis : Gauge, props.folded ? "画面和声音" : "画面")}
+      onOpenChange={({ open }) => props.onOpen(open)}
       popupClass="rounded-(--radius-container) border border-border bg-popover p-1.5 shadow-lg" popupStyle={{ width: 320 }}>
+      <If when={props.folded}>
+        <Option title="防窥屏" checked={privacyScreen()} disabled={props.disabled || pairOpen()} onSelect={togglePrivacyScreen} />
+        <Option title="播放对方的声音" checked={audioEnabled()} disabled={props.disabled} onSelect={toggleRemoteAudio} />
+        <If when={clipboardOffered()}>
+          <Option title="同步剪贴板" detail={CLIPBOARD_DETAIL} checked={clipboardSync()} onSelect={toggleClipboardSync} />
+        </If>
+        <MenuSeparator class="my-1.5 h-px bg-border" />
+      </If>
       <VideoModes disabled={props.disabled} />
     </Menu>
   );

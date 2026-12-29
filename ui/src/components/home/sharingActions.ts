@@ -22,7 +22,15 @@ export interface SharingContext {
   showing: Signal<boolean>;
   triedPrivacy: Signal<boolean>;
   opening: Signal<"screenRecording" | "accessibility" | null>;
+  /** The system is asking who is at the Mac. */
+  verifying: Signal<boolean>;
   flow: SharingFlow;
+}
+
+/** While the system asks who is at the Mac, the card says what it waits for. */
+export function whileVerifying<T>(ctx: SharingContext, prompt: Promise<T>): Promise<T> {
+  ctx.verifying.set(true);
+  return prompt.finally(() => ctx.verifying.set(false));
 }
 
 export function sharingState(now: ServiceSettings): Sharing {
@@ -32,8 +40,9 @@ export function sharingState(now: ServiceSettings): Sharing {
   return now.online ? "ready" : "offline";
 }
 
-export function sharingBadge(service: Service, state: Sharing): string {
+export function sharingBadge(service: Service, state: Sharing, verifying: boolean): string {
   const now = service.settings();
+  if (verifying) return "等待验证…";
   if (service.pending() === "enable") return "正在打开…";
   if (service.pending() === "disable") return "正在关闭…";
   switch (state) {
@@ -61,9 +70,12 @@ export function turnSharing(ctx: SharingContext, on: boolean): void {
     ctx.showing.set(false);
     ctx.flow.approvedUntil = 0;
     try {
-      if (on && await openuuBridge.authorizeOwner("允许其他设备控制这台 Mac") !== true) {
-        ctx.error.set("没有通过本机身份验证，共享还没打开");
-        return;
+      if (on) {
+        const approved = await whileVerifying(ctx, openuuBridge.authorizeOwner("允许其他设备控制这台 Mac"));
+        if (approved !== true) {
+          ctx.error.set("没有通过本机身份验证，共享还没打开");
+          return;
+        }
       }
       if (ctx.flow.disposed) return;
       const next = await openuuBridge.setServiceSharing(on);
@@ -97,7 +109,7 @@ export function showSharingCode(ctx: SharingContext, approved = false): void {
   void ctx.service.run("code", async () => {
     ctx.error.set("");
     try {
-      if (!approved && await openuuBridge.authorizeOwner("显示这台 Mac 的授权码") !== true) {
+      if (!approved && await whileVerifying(ctx, openuuBridge.authorizeOwner("显示这台 Mac 的授权码")) !== true) {
         ctx.error.set("没有通过本机身份验证");
         return;
       }

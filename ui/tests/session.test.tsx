@@ -1006,11 +1006,14 @@ test("a Mac paired just now is offered along with the others, and one Mac alone 
 const dropped = { reason: "连接已断开，请检查网络后重试", network: true };
 
 /** A session on a computer, its phases reported as the Mac client reports them. */
-async function connectMac() {
+async function connectMac(options: { prefs?: unknown } = {}) {
   const sessions: any[] = [];
   const sent: any[] = [];
+  /** What the app said about syncing what is copied. */
+  const clipboard: boolean[] = [];
   const app = await open("../App.tsx", {
     platform: "macos", width: 860, height: 620, clock: {},
+    storage: options.prefs ? { "openuu.prefs": JSON.stringify(options.prefs) } : {},
     modules: { "openuu/native": {
       "RemoteApplication.currentTarget": null,
       "OpenuuAuth.serviceSettings": JSON.stringify(settings),
@@ -1022,6 +1025,7 @@ async function connectMac() {
         "openuu.account.loadLocalState": { signedIn: false, state: null },
         "openuu.attachSession": (data: unknown) => { sessions.push(data); return { ok: true }; },
         "openuu.sendControl": (data: unknown) => { sent.push(data); return { ok: true }; },
+        "openuu.setClipboardSync": (data: any) => { clipboard.push(data.enabled); return { ok: true }; },
         "openuu.disconnectSession": { ok: true },
       },
     },
@@ -1030,8 +1034,121 @@ async function connectMac() {
   await app.press(mac.hostName);
   await app.waitFor(leave);
   const phase = (phase: string, more: Record<string, unknown> = {}) => app.host.send("sessionStatus", { phase, path: "direct", ...more });
-  return { app, sessions, sent, phase };
+  const sync = async (state: string, more: Record<string, unknown> = {}) => {
+    await app.host.send("clipboardSync", { state, ...more });
+    await app.wait(30);
+  };
+  return { app, sessions, sent, phase, sync, clipboard };
 }
+
+const clipboardSwitch = "role:button[同步剪贴板]";
+
+test("what is copied is shared with a Mac that syncs it, until switched off", async () => {
+  const first = await connectMac();
+  await first.phase("connected");
+  // Only a Mac that says that it syncs gets the switch.
+  expect(first.app.shows(clipboardSwitch)).toBe(false);
+  await first.sync("available");
+  expect(String(first.app.accessibility(clipboardSwitch)?.pressed)).toBe("true");
+  expect(first.clipboard).toEqual([true]);
+  await first.app.press(clipboardSwitch);
+  expect(String(first.app.accessibility(clipboardSwitch)?.pressed)).toBe("false");
+  expect(first.clipboard).toEqual([true, false]);
+
+  // Remembered, for the next session too.
+  const next = await connectMac({ prefs: JSON.parse(first.app.storage()["openuu.prefs"]) });
+  await next.phase("connected");
+  await next.sync("available");
+  expect(next.clipboard).toEqual([false]);
+});
+
+test("a large copy says how far it is, and one too large says why it did not arrive", async () => {
+  const { app, phase, sync } = await connectMac();
+  await phase("connected");
+  await sync("available");
+  await sync("receiving", { done: 100, total: 400 });
+  expect(app.shows("剪贴板 25%")).toBe(false);
+  await sync("receiving", { done: 50_000_000, total: 100_000_000 });
+  expect(app.shows("接收剪贴板 50%")).toBe(true);
+  await sync("sending", { done: 10_000_000, total: 40_000_000 });
+  expect(app.shows("发送剪贴板 25%")).toBe(true);
+  await sync("idle");
+  expect(app.shows("剪贴板 25%")).toBe(false);
+  await sync("too_big");
+  expect(app.shows("复制的内容太大，没有同步：文件最多 500 MB，文字和图片最多 64 MB")).toBe(true);
+});
+
+test("what the status has no room for is left out whole, never cut off", async () => {
+  const parts = ["可以操作", "接收剪贴板 50%", "直连 42 ms", "· 60 fps · 8.0 Mbps"];
+  /** How wide each part is with all the room there could be. */
+  const full: Record<string, number> = {};
+  for (const width of [1600, 500, 640, 760, 960, 980]) {
+    const { app, phase, sync } = await connectMac();
+    // The app sizes its window itself, so it is resized as a person does.
+    await app.setViewport(width, 620);
+    await phase("connected", { rttMs: 42, fps: 60, bitrateKbps: 8000 });
+    await sync("available");
+    await sync("receiving", { done: 50_000_000, total: 100_000_000 });
+    const shown: string[] = [];
+    for (const text of parts) {
+      const at = app.layout(text);
+      if (!at || at.clipped) continue;
+      full[text] ??= at.width;
+      shown.push(text);
+      expect([width, text, at.width]).toEqual([width, text, full[text]]);
+    }
+    // In the order they matter.
+    expect([width, shown]).toEqual([width, parts.slice(0, shown.length)]);
+    expect([width, shown.length >= (width >= 640 ? 3 : 1)]).toEqual([width, true]);
+    if (width === 1600) expect(shown).toEqual(parts);
+    for (const button of [leave, "role:button[窗口]", clipboardSwitch, "role:button[快捷键发给对方]"]) {
+      const at = app.layout(button)!;
+      expect([width, button, at.x >= 0 && at.x + at.width <= width]).toEqual([width, button, true]);
+    }
+  }
+});
+
+test("a status word with no room for all of it is shortened, not cut through", async () => {
+  const { app, phase } = await connectMac();
+  await app.setViewport(270, 240);
+  await phase("reconnecting");
+  // The status bar's words come before those of the notice over the picture.
+  const words = app.layout("text:网络中断，正在重连… >> nth=0")!;
+  expect([words.clipped, words.x + words.width <= 270]).toEqual([false, true]);
+});
+
+test("a small window on a Mac keeps the switches it has no room for in one menu", async () => {
+  const { app, phase, sync, clipboard } = await connectMac();
+  await app.setViewport(320, 240);
+  await phase("connected");
+  await sync("available");
+  for (const button of [leave, "role:button[窗口]", "role:button[画面和声音]", "role:button[快捷键发给对方]"]) {
+    const at = app.layout(button)!;
+    expect([button, at.x >= 0 && at.x + at.width <= 320]).toEqual([button, true]);
+  }
+  expect(app.layout("可以操作")!.clipped).toBe(false);
+  await app.press("role:button[画面和声音]");
+  await app.waitFor("label:同步剪贴板");
+  await app.press("label:同步剪贴板");
+  expect(clipboard).toEqual([true, false]);
+});
+
+test("only between two Macs is what is copied shared", async () => {
+  for (const hostPlatform of ["windows", "mac_os"]) {
+    const asked: unknown[] = [];
+    const app = await open("../App.tsx", {
+      width: 860, height: 620,
+      host: {
+        params: { platform: "macos", formFactor: "desktop", initialScreen: "control", hostPlatform },
+        handlers: { "openuu.sendControl": () => ({ ok: true }), "openuu.setClipboardSync": (data: unknown) => { asked.push(data); return { ok: true }; } },
+      },
+    });
+    await app.waitFor(leave);
+    await app.host.send("clipboardSync", { state: "available" });
+    await app.wait(30);
+    expect(app.shows(clipboardSwitch)).toBe(hostPlatform === "mac_os");
+  }
+});
 
 test("only a try the app makes by itself says that it resumes", async () => {
   const { app, sessions, phase } = await connect("ios");
@@ -1585,6 +1702,7 @@ test("only a Mac is offered the privacy screen", async () => {
     expect(phone.shows("label:防窥屏")).toBe(offered);
 
     const desktop = await open("../App.tsx", {
+      width: 860, height: 620,
       host: {
         params: { formFactor: "desktop", initialScreen: "control", hostPlatform },
         handlers: { "openuu.sendControl": () => ({ ok: true }) },

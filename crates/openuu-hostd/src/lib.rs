@@ -1,16 +1,18 @@
 pub mod bridge_ipc;
+mod clipboard;
 pub mod network;
 mod rate_control;
 pub mod runtime;
 pub mod webrtc_peer;
 
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use openuu_core::auth::{HostIdentity, PairingToken};
+use openuu_core::clipboard::Clip;
 use openuu_core::input::{DisplayRect, InjectedAction, InputStateTracker};
 use openuu_core::ledger::{
     LedgerError, LedgerStore, PlacedWindowRecord, RecoveryStep, SavedDisplayModeRecord,
@@ -242,6 +244,23 @@ pub trait SystemBridge: Send + Sync {
         Ok(())
     }
     fn set_clipboard(&self, text: &str) -> Result<(), DaemonError>;
+    /// What is copied here can be synced with the controller's clipboard.
+    fn syncs_clipboard(&self) -> bool {
+        false
+    }
+    /// Changes whenever something is copied here.
+    fn clipboard_count(&self) -> Result<i64, DaemonError> {
+        Err(DaemonError::Bridge("clipboard sync unavailable".into()))
+    }
+    /// What is on the clipboard now, the data of its forms written below `directory`.
+    fn clipboard_read(&self, _directory: &Path) -> Result<Option<Clip>, DaemonError> {
+        Err(DaemonError::Bridge("clipboard sync unavailable".into()))
+    }
+    /// Puts `clip` on the clipboard if its count is still `count`, and returns the one it then has.
+    /// `None`: something was copied meanwhile.
+    fn clipboard_write(&self, _clip: &Clip, _count: i64) -> Result<Option<i64>, DaemonError> {
+        Err(DaemonError::Bridge("clipboard sync unavailable".into()))
+    }
     fn release_stuck_inputs_on_recovery(&self) -> Result<(), DaemonError>;
 }
 
@@ -295,6 +314,8 @@ pub struct HostDaemon {
     pub session: SessionMachine,
     pub input: InputStateTracker,
     pub bridge: Arc<dyn SystemBridge>,
+    /// Where what is copied to this computer, and from it, is written.
+    pub clipboard_dir: PathBuf,
     pub active_virtual_display: Option<u32>,
     pub active_rect: Option<DisplayRect>,
     virtual_display_plan: Option<DisplayModePlan>,
@@ -349,6 +370,7 @@ impl HostDaemon {
             session: SessionMachine::new(),
             input: InputStateTracker::new(),
             bridge,
+            clipboard_dir: openuu_core::clipboard::cache_dir(),
             active_virtual_display: None,
             active_rect: None,
             virtual_display_plan: None,
@@ -510,6 +532,11 @@ impl HostDaemon {
     pub fn accepts_input(&self) -> bool {
         self.session.can_inject_input()
             || self.lock_view && matches!(self.session.state(), SessionState::Locked { .. })
+    }
+
+    /// `device` holds a session in which this computer's clipboard may be read and written.
+    pub fn shares_clipboard_with(&self, device: &str) -> bool {
+        self.active_controller_id.as_deref() == Some(device) && self.session.can_inject_input()
     }
 
     /// The peer whose handshake was just taken is up. Returns what it has to be told at once.
