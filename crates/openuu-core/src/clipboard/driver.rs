@@ -76,6 +76,10 @@ const KEPT: Duration = Duration::from_secs(24 * 3600);
 /// The file beside the transfers that names the one last put on the pasteboard.
 const PASTED: &str = "pasted";
 
+/// An app clears the pasteboard, which moves the count, and writes to it up to this much later,
+/// which does not.
+const WRITTEN_WITHIN: Duration = Duration::from_secs(2);
+
 struct State<E> {
     pasteboard: Arc<dyn Pasteboard>,
     dir: PathBuf,
@@ -86,6 +90,8 @@ struct State<E> {
     on: bool,
     /// The last change dealt with. `None` while the pasteboard may not or cannot be looked at.
     seen: Option<i64>,
+    /// A change dealt with that had nothing to read, and until when it is looked at again.
+    unwritten: Option<(i64, Instant)>,
     /// The change count when the transfer now arriving was offered.
     offered_at: Option<i64>,
     /// The last offer of the other side that had arrived when what is here was copied.
@@ -125,6 +131,7 @@ impl<E: FnMut(Event)> State<E> {
 
     /// Takes what is on the pasteboard by now as dealt with: it is not sent.
     async fn skip(&mut self) {
+        self.unwritten = None;
         match self.count().await {
             Count::Open(count) => self.seen = Some(count),
             Count::Closed(at) => self.seen = at,
@@ -186,6 +193,7 @@ impl<E: FnMut(Event)> State<E> {
             // Not to be touched any more, as on a locked computer: nothing is finished.
             Count::Closed(at) => {
                 self.seen = at;
+                self.unwritten = None;
                 self.stop();
                 return;
             }
@@ -197,7 +205,12 @@ impl<E: FnMut(Event)> State<E> {
         }
         let before = self.seen.replace(count);
         let newly = before.is_some_and(|seen| seen != count);
-        if !(newly && self.on && self.available) {
+        // What has been written since a change that had nothing to read is new as well.
+        let late = !newly
+            && self
+                .unwritten
+                .is_some_and(|(at, until)| at == count && Instant::now() < until);
+        if !((newly || late) && self.on && self.available) {
             return;
         }
         self.learn(count);
@@ -220,6 +233,18 @@ impl<E: FnMut(Event)> State<E> {
             Count::Closed(_) => true,
             Count::Unknown => false,
         };
+        let found = match &read {
+            Some(Ok(Some(_))) => after != Count::Unknown,
+            Some(Err(_)) => true,
+            _ => false,
+        };
+        if found && !moved {
+            self.unwritten = None;
+            // It was not there when what is arriving was taken on: it stays.
+            if late {
+                self.offered_at = None;
+            }
+        }
         let failed = match read {
             // Locked or copied over while it was read: nothing of it is sent or told. What is there
             // now is dealt with at the next look.
@@ -254,7 +279,16 @@ impl<E: FnMut(Event)> State<E> {
                 let _ = std::fs::remove_dir_all(dir);
                 Reason::Failed
             }
-            Some(Ok(None)) | None => {
+            // Cleared and not written to yet, perhaps: it is looked at again for a while. It counts
+            // as dealt with all the same, so that what arrives may still take its place.
+            Some(Ok(None)) => {
+                let _ = std::fs::remove_dir_all(dir);
+                if newly {
+                    self.unwritten = Some((count, Instant::now() + WRITTEN_WITHIN));
+                }
+                return;
+            }
+            None => {
                 let _ = std::fs::remove_dir_all(dir);
                 return;
             }
@@ -385,6 +419,10 @@ impl<E: FnMut(Event)> State<E> {
     /// Puts what arrived, written to `landed`, on the pasteboard, unless something was copied
     /// here meanwhile. Otherwise why it could not.
     async fn put(&mut self, clip: Clip, landed: Option<&Path>) -> Result<(), Reason> {
+        // Something may have been written here since the last look, under a count that shows none.
+        if self.unwritten.is_some() {
+            self.look().await;
+        }
         let Some(count) = self.offered_at else {
             return Ok(());
         };
@@ -542,6 +580,7 @@ pub async fn sync<S, F>(
         available: role == Role::Host,
         on: role == Role::Host || *enabled.borrow_and_update(),
         seen: None,
+        unwritten: None,
         offered_at: None,
         known: 0,
         arrived: None,
@@ -641,13 +680,27 @@ mod tests {
         locks_on_write: Mutex<bool>,
         /// It takes nothing while it says it is open, as one locked and unlocked meanwhile.
         closed_on_write: Mutex<bool>,
+        /// Cleared under a new count and not written to yet.
+        empty: Mutex<bool>,
+        reads: Mutex<usize>,
     }
 
     impl Board {
         fn copy(&self, text: &str) {
+            *self.empty.lock().unwrap() = false;
             self.files.lock().unwrap().clear();
             let mut board = self.count.lock().unwrap();
             *board = (board.0 + 1, text.into(), board.2);
+        }
+        /// The first half of a copy as apps make it: the count moves here, not when [`fill`] does.
+        fn clear(&self) {
+            *self.empty.lock().unwrap() = true;
+            self.files.lock().unwrap().clear();
+            self.count.lock().unwrap().0 += 1;
+        }
+        fn fill(&self, text: &str) {
+            self.count.lock().unwrap().1 = text.into();
+            *self.empty.lock().unwrap() = false;
         }
         fn copy_file(&self, path: PathBuf) {
             *self.files.lock().unwrap() = vec![path];
@@ -679,6 +732,10 @@ mod tests {
             }
         }
         fn read(&self, dir: &Path) -> Result<Option<Clip>, String> {
+            *self.reads.lock().unwrap() += 1;
+            if *self.empty.lock().unwrap() {
+                return Ok(None);
+            }
             let files = self.files.lock().unwrap().clone();
             if !files.is_empty() {
                 return Ok(Some(Clip {
@@ -860,6 +917,98 @@ mod tests {
         settle().await;
         assert_eq!((p.host.change_count(), p.controller.change_count()), counts);
         assert_eq!(p.controller.text(), "from the controller");
+    }
+
+    #[tokio::test]
+    async fn a_copy_written_a_moment_after_the_pasteboard_was_cleared_still_arrives() {
+        let p = pair(true);
+        settle().await;
+        for (from, to, text) in [
+            (&p.host, &p.controller, "from the host"),
+            (&p.controller, &p.host, "from the controller"),
+        ] {
+            from.clear();
+            tokio::time::sleep(POLL * 5).await;
+            from.fill(text);
+            settle().await;
+            assert_eq!(to.text(), text);
+        }
+    }
+
+    #[tokio::test]
+    async fn what_is_written_after_the_sync_was_off_or_the_host_locked_is_not_sent() {
+        let p = pair(true);
+        settle().await;
+        p.controller.clear();
+        tokio::time::sleep(POLL * 5).await;
+        p.switch.send(false).unwrap();
+        settle().await;
+        p.switch.send(true).unwrap();
+        p.controller.fill("written after a switch off and on");
+        settle().await;
+        assert_eq!(p.host.text(), "");
+
+        p.host.clear();
+        tokio::time::sleep(POLL * 5).await;
+        p.host.lock(true);
+        settle().await;
+        p.host.fill("written while locked");
+        p.host.lock(false);
+        settle().await;
+        assert_eq!(p.controller.text(), "written after a switch off and on");
+    }
+
+    #[tokio::test]
+    async fn what_arrives_at_a_pasteboard_with_nothing_to_send_is_taken() {
+        let p = pair(true);
+        settle().await;
+        // Cleared, or given something that is not synced, as a password manager does.
+        p.controller.clear();
+        tokio::time::sleep(POLL * 5).await;
+        p.host.copy("from the host");
+        settle().await;
+        assert_eq!(p.controller.text(), "from the host");
+    }
+
+    #[tokio::test]
+    async fn a_copy_still_being_written_is_not_overwritten_by_what_is_arriving() {
+        let p = pair_over(true, Duration::from_millis(100));
+        settle().await;
+        p.controller.clear();
+        tokio::time::sleep(POLL * 5).await;
+        p.host.copy("from the host");
+        // The offer is here, its data still on the way.
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        p.controller.fill("from the controller");
+        tokio::time::sleep(Duration::from_millis(800)).await;
+        assert_eq!(p.controller.text(), "from the controller");
+        assert_eq!(p.host.text(), "from the host");
+    }
+
+    #[tokio::test]
+    async fn what_was_written_since_the_last_look_is_not_overwritten() {
+        // The controller looks rarely.
+        let p = joined(true, [Duration::ZERO; 2], [POLL, Duration::from_secs(1)]);
+        settle().await;
+        p.controller.clear();
+        // It has looked once since, and will not again for a while.
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        p.controller.fill("from the controller");
+        p.host.copy("from the host");
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(p.controller.text(), "from the controller");
+    }
+
+    #[tokio::test]
+    async fn an_emptied_pasteboard_is_not_read_for_ever() {
+        let p = pair(true);
+        settle().await;
+        p.host.clear();
+        tokio::time::sleep(WRITTEN_WITHIN + POLL * 20).await;
+        let reads = *p.host.reads.lock().unwrap();
+        assert!(reads > 1, "{reads}");
+        settle().await;
+        assert_eq!(*p.host.reads.lock().unwrap(), reads);
     }
 
     #[tokio::test]
