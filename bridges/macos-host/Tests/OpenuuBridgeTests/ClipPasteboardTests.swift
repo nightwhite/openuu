@@ -1,21 +1,19 @@
 import AppKit
 import OpenuuPasteboard
-import XCTest
+import Testing
 
 /// Each test has a pasteboard of its own: the one the person uses is never read or written.
 @MainActor
-final class ClipPasteboardTests: XCTestCase {
-    private var board: NSPasteboard!
-    private var directory: URL!
+final class ClipPasteboardTests {
+    private let board = NSPasteboard.withUniqueName()
+    private let directory = FileManager.default.temporaryDirectory
+        .appendingPathComponent("openuu-clip-\(UUID().uuidString)")
 
-    override func setUp() async throws {
-        board = NSPasteboard.withUniqueName()
-        directory = FileManager.default.temporaryDirectory
-            .appendingPathComponent("openuu-clip-\(UUID().uuidString)")
+    init() throws {
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
     }
 
-    override func tearDown() async throws {
+    private func finish() {
         board.releaseGlobally()
         try? FileManager.default.removeItem(at: directory)
     }
@@ -29,58 +27,65 @@ final class ClipPasteboardTests: XCTestCase {
         board.clearContents()
         let count = board.changeCount
         let written = try ClipPasteboard.put(clip, loaded: ClipPasteboard.load(clip), on: board, expecting: count)
-        XCTAssertNotNil(written)
+        #expect(written != nil)
     }
 
-    func testTextAndItsFormattingTravelTogether() throws {
+    @Test func textAndItsFormattingTravelTogether() throws {
+        defer { finish() }
         board.clearContents()
         board.setString("标题", forType: .string)
         board.setString("<b>标题</b>", forType: .html)
-        let clip = try XCTUnwrap(copy())
-        XCTAssertEqual(clip.reps.map(\.uti), ["public.html", "public.utf8-plain-text"])
-        XCTAssertFalse(clip.concealed)
+        let clip = try #require(try copy())
+        #expect(clip.reps.map(\.uti) == ["public.html", "public.utf8-plain-text"])
+        #expect(!clip.concealed)
 
         board.clearContents()
         let count = board.changeCount
         try paste(clip)
-        XCTAssertEqual(board.string(forType: .string), "标题")
-        XCTAssertEqual(board.string(forType: .html), "<b>标题</b>")
-        XCTAssertGreaterThan(board.changeCount, count)
+        #expect(board.string(forType: .string) == "标题")
+        #expect(board.string(forType: .html) == "<b>标题</b>")
+        #expect(board.changeCount > count)
     }
 
-    func testNothingIsLeftForACallerThatStoppedWaiting() throws {
+    @Test func nothingIsLeftForACallerThatStoppedWaiting() throws {
+        defer { finish() }
         board.clearContents()
         board.setString("late", forType: .string)
         let late = directory.appendingPathComponent("late")
-        XCTAssertThrowsError(try ClipPasteboard.read(of: board, into: late, by: Date() - 1))
-        XCTAssertFalse(FileManager.default.fileExists(atPath: late.path))
+        #expect(throws: (any Error).self) { try ClipPasteboard.read(of: board, into: late, by: Date() - 1) }
+        #expect(!FileManager.default.fileExists(atPath: late.path))
         let inTime = directory.appendingPathComponent("in-time")
-        XCTAssertNotNil(try ClipPasteboard.read(of: board, into: inTime, by: Date() + 30))
-        XCTAssertTrue(FileManager.default.fileExists(atPath: inTime.path))
+        #expect(try ClipPasteboard.read(of: board, into: inTime, by: Date() + 30) != nil)
+        #expect(FileManager.default.fileExists(atPath: inTime.path))
     }
 
-    func testNothingIsClearedForFilesThatAreGone() throws {
+    @Test func nothingIsClearedForFilesThatAreGone() {
+        defer { finish() }
         board.clearContents()
         board.setString("here", forType: .string)
         let gone = Clip(files: [directory.appendingPathComponent("gone").path])
         let count = board.changeCount
-        XCTAssertThrowsError(try ClipPasteboard.put(gone, loaded: [], on: board, expecting: count))
-        XCTAssertEqual(board.string(forType: .string), "here")
+        #expect(throws: (any Error).self) {
+            try ClipPasteboard.put(gone, loaded: [], on: board, expecting: count)
+        }
+        #expect(board.string(forType: .string) == "here")
     }
 
-    func testAPictureThatIsOnlyATiffTravelsAsPng() throws {
-        let image = try XCTUnwrap(NSBitmapImageRep(
+    @Test func aPictureThatIsOnlyATiffTravelsAsPng() throws {
+        defer { finish() }
+        let image = try #require(NSBitmapImageRep(
             bitmapDataPlanes: nil, pixelsWide: 4, pixelsHigh: 4, bitsPerSample: 8, samplesPerPixel: 4,
             hasAlpha: true, isPlanar: false, colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0))
         board.clearContents()
-        board.setData(try XCTUnwrap(image.tiffRepresentation), forType: .tiff)
-        let clip = try XCTUnwrap(copy())
-        XCTAssertEqual(clip.reps.map(\.uti), ["public.png"])
+        board.setData(try #require(image.tiffRepresentation), forType: .tiff)
+        let clip = try #require(try copy())
+        #expect(clip.reps.map(\.uti) == ["public.png"])
         let png = try Data(contentsOf: URL(fileURLWithPath: clip.reps[0].path))
-        XCTAssertEqual(NSBitmapImageRep(data: png)?.pixelsWide, 4)
+        #expect(NSBitmapImageRep(data: png)?.pixelsWide == 4)
     }
 
-    func testCopiedFilesGoByTheirPathsAlone() throws {
+    @Test func copiedFilesGoByTheirPathsAlone() throws {
+        defer { finish() }
         let files = try ["a.txt", "子目录"].map { name -> URL in
             let url = directory.appendingPathComponent(name)
             if name == "a.txt" {
@@ -91,56 +96,59 @@ final class ClipPasteboardTests: XCTestCase {
             return url
         }
         board.clearContents()
-        XCTAssertTrue(board.writeObjects(files.map { $0 as NSURL }))
-        let clip = try XCTUnwrap(copy())
-        XCTAssertEqual(clip.reps, [])
-        XCTAssertEqual(clip.files.map { ($0 as NSString).lastPathComponent }, ["a.txt", "子目录"])
+        #expect(board.writeObjects(files.map { $0 as NSURL }))
+        let clip = try #require(try copy())
+        #expect(clip.reps == [])
+        #expect(clip.files.map { ($0 as NSString).lastPathComponent } == ["a.txt", "子目录"])
 
         board.clearContents()
         try paste(clip)
         let pasted = board.readObjects(forClasses: [NSURL.self]) as? [URL]
-        XCTAssertEqual(pasted?.map(\.lastPathComponent), ["a.txt", "子目录"])
+        #expect(pasted?.map(\.lastPathComponent) == ["a.txt", "子目录"])
     }
 
-    func testAPasswordStaysMarkedAndAPassingCopyIsLeftAlone() throws {
+    @Test func aPasswordStaysMarkedAndAPassingCopyIsLeftAlone() throws {
+        defer { finish() }
         let concealed = NSPasteboard.PasteboardType("org.nspasteboard.ConcealedType")
         board.clearContents()
         board.declareTypes([.string, concealed], owner: nil)
         board.setString("secret", forType: .string)
         board.setData(Data(), forType: concealed)
-        let clip = try XCTUnwrap(copy())
-        XCTAssertTrue(clip.concealed)
+        let clip = try #require(try copy())
+        #expect(clip.concealed)
         board.clearContents()
         try paste(clip)
-        XCTAssertNotNil(board.types?.first { $0 == concealed })
+        #expect(board.types?.first { $0 == concealed } != nil)
 
         let transient = NSPasteboard.PasteboardType("org.nspasteboard.TransientType")
         board.declareTypes([.string, transient], owner: nil)
         board.setString("for a moment", forType: .string)
         board.setData(Data(), forType: transient)
-        XCTAssertNil(try copy())
+        #expect(try copy() == nil)
         board.clearContents()
-        XCTAssertNil(try copy())
+        #expect(try copy() == nil)
     }
 
-    func testAFileThatIsASecretStaysMarked() throws {
+    @Test func aFileThatIsASecretStaysMarked() throws {
+        defer { finish() }
         let concealed = NSPasteboard.PasteboardType("org.nspasteboard.ConcealedType")
         let file = directory.appendingPathComponent("recovery.key")
         try Data("k".utf8).write(to: file)
         board.clearContents()
-        XCTAssertTrue(board.writeObjects([file as NSURL]))
+        #expect(board.writeObjects([file as NSURL]))
         board.addTypes([concealed], owner: nil)
         board.setData(Data(), forType: concealed)
-        let clip = try XCTUnwrap(copy())
-        XCTAssertTrue(clip.concealed)
+        let clip = try #require(try copy())
+        #expect(clip.concealed)
         board.clearContents()
         try paste(clip)
-        XCTAssertNotNil(board.types?.first { $0 == concealed })
+        #expect(board.types?.first { $0 == concealed } != nil)
         let pasted = board.readObjects(forClasses: [NSURL.self]) as? [URL]
-        XCTAssertEqual(pasted?.map(\.lastPathComponent), ["recovery.key"])
+        #expect(pasted?.map(\.lastPathComponent) == ["recovery.key"])
     }
 
-    func testAPasswordMarkedAsPassingStillTravels() throws {
+    @Test func aPasswordMarkedAsPassingStillTravels() throws {
+        defer { finish() }
         let marks = ["org.nspasteboard.ConcealedType", "org.nspasteboard.TransientType"]
             .map(NSPasteboard.PasteboardType.init(rawValue:))
         board.clearContents()
@@ -149,42 +157,45 @@ final class ClipPasteboardTests: XCTestCase {
         for mark in marks {
             board.setData(Data(), forType: mark)
         }
-        XCTAssertEqual(try copy()?.concealed, true)
+        #expect(try copy()?.concealed == true)
     }
 
-    func testNothingIsPutOverWhatWasCopiedSince() throws {
+    @Test func nothingIsPutOverWhatWasCopiedSince() throws {
+        defer { finish() }
         board.clearContents()
         board.setString("old", forType: .string)
-        let clip = try XCTUnwrap(copy())
+        let clip = try #require(try copy())
         let seen = board.changeCount
         board.clearContents()
         board.setString("copied since", forType: .string)
-        XCTAssertNil(try ClipPasteboard.put(clip, loaded: ClipPasteboard.load(clip), on: board, expecting: seen))
-        XCTAssertEqual(board.string(forType: .string), "copied since")
+        #expect(try ClipPasteboard.put(clip, loaded: ClipPasteboard.load(clip), on: board, expecting: seen) == nil)
+        #expect(board.string(forType: .string) == "copied since")
     }
 
-    func testWhatCameFromAnotherComputerIsNotPassedOn() throws {
+    @Test func whatCameFromAnotherComputerIsNotPassedOn() throws {
+        defer { finish() }
         let file = directory.appendingPathComponent("a.txt")
         try Data("a".utf8).write(to: file)
         for copyOne in [{ self.board.setString("from there", forType: .string) },
                         { self.board.writeObjects([file as NSURL]) }] {
             board.clearContents()
-            XCTAssertTrue(copyOne())
-            let there = try XCTUnwrap(copy())
+            #expect(copyOne())
+            let there = try #require(try copy())
             board.clearContents()
             try paste(there)
-            XCTAssertNil(try copy())
+            #expect(try copy() == nil)
             // Copying it again here makes it this computer's.
             board.clearContents()
-            XCTAssertTrue(copyOne())
-            XCTAssertNotNil(try copy())
+            #expect(copyOne())
+            #expect(try copy() != nil)
         }
     }
 
-    func testOnlyTheFormsThatAreCarriedAreEverPutOn() throws {
+    @Test func onlyTheFormsThatAreCarriedAreEverPutOn() throws {
+        defer { finish() }
         let file = directory.appendingPathComponent("0")
         try Data("file:///etc/hosts".utf8).write(to: file)
         let clip = Clip(reps: [.init(uti: "public.file-url", path: file.path)])
-        XCTAssertThrowsError(try paste(clip))
+        #expect(throws: (any Error).self) { try paste(clip) }
     }
 }
