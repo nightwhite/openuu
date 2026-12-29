@@ -6,12 +6,14 @@ let package = Package(
     platforms: [.macOS(.v14)],
     products: [
         .library(name: "OpenuuSystem", targets: ["OpenuuSystem"]),
+        .library(name: "OpenuuPasteboard", targets: ["OpenuuPasteboard"]),
         .executable(name: "openuu-helper", targets: ["OpenuuHelper"]),
         .executable(name: "openuu-bridge-host", targets: ["OpenuuBridgeHost"]),
     ],
     targets: [
         .target(name: "CGVirtualDisplayBridge"),
         .target(name: "OpenuuBridgeCore"),
+        .target(name: "OpenuuPasteboard"),
         .target(
             name: "OpenuuSystem",
             dependencies: ["OpenuuBridgeCore", "CGVirtualDisplayBridge"]
@@ -22,11 +24,11 @@ let package = Package(
         ),
         .executableTarget(
             name: "OpenuuBridgeHost",
-            dependencies: ["OpenuuBridgeCore", "OpenuuSystem"]
+            dependencies: ["OpenuuBridgeCore", "OpenuuSystem", "OpenuuPasteboard"]
         ),
         .testTarget(
             name: "OpenuuBridgeTests",
-            dependencies: ["OpenuuBridgeCore", "OpenuuSystem"]
+            dependencies: ["OpenuuBridgeCore", "OpenuuSystem", "OpenuuPasteboard"]
         ),
     ]
 )

@@ -3,7 +3,10 @@
 //! this file. The daemon reads an atomic snapshot on startup or explicit reload.
 use crate::file_lock::FileLock;
 use crate::ledger::{LedgerStore, TrustedDeviceRecord};
-use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+use base64::{
+    Engine as _,
+    engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD},
+};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::fs::{self, OpenOptions};
@@ -229,9 +232,11 @@ pub fn trusted_devices(
 }
 
 /// Whether the trusted-device network still has anything to do on this
-/// computer: the switch for all paired devices is on, or a device was allowed on
-/// its own. Sharing being off does not stop it, only in the direction of this
-/// computer reaching others; so the background service has to stay running.
+/// computer: the switch for all paired devices is on, a device was allowed on
+/// its own, a fixed port leads to one's SSH server, or the SSH switch is on
+/// while sharing. Sharing being off does not stop the rest, only in the
+/// direction of this computer reaching others; so the background service has to
+/// stay running.
 /// When the settings cannot be read or cannot be understood it counts as in use,
 /// because stopping would be the choice that cannot be undone.
 pub fn network_in_use(dir: &Path, ledger: &LedgerStore) -> bool {
@@ -241,13 +246,21 @@ pub fn network_in_use(dir: &Path, ledger: &LedgerStore) -> bool {
         Err(_) => return true,
     };
     let scope = profile.trust_prefix();
-    let (Ok(all), Ok(specific)) = (
+    let hosts: Vec<_> = profile
+        .hosts
+        .iter()
+        .filter_map(|host| STANDARD.decode(&host.host_pubkey_b64).ok())
+        .collect();
+    let (Ok(all), Ok(specific), Ok(ssh), Ok(reaches)) = (
         ledger.network_allows_all(&scope),
         ledger.network_allows_specific(&scope),
+        ledger.network_allows_ssh(&scope),
+        ledger.network_reaches_ssh(&scope, &hosts),
     ) else {
         return true;
     };
-    all || specific
+    // The SSH switch is a way in, and no way in is open while sharing is off.
+    all || specific || (ssh && profile.sharing) || reaches
 }
 
 /// Revokes a device by the ID that [`trusted_devices`] gave it.
@@ -279,10 +292,18 @@ mod tests {
             std::env::temp_dir().join(format!("openuu-net-in-use-{}-{stamp}", std::process::id()));
         let mut profile = ServiceSettings::new("https://192.0.2.7:9443", &"k".repeat(32)).unwrap();
         profile.sharing = false;
+        let keys = vec![b"one".to_vec()];
+        profile.hosts.push(PairedHost {
+            host_id: "mac-one".into(),
+            host_name: "Mac".into(),
+            host_pubkey_b64: STANDARD.encode(&keys[0]),
+            fingerprint: String::new(),
+            signal_url: profile.signal_url.clone(),
+            device_id: "this".into(),
+        });
         ServiceSettings::update(&dir, |_| Ok(profile.clone())).unwrap();
         let mut ledger = LedgerStore::open_in_memory().unwrap();
         let scope = profile.trust_prefix();
-        let keys = vec![b"one".to_vec()];
         ledger.sync_network_devices(&scope, &keys).unwrap();
         // Merely being paired is not using the network.
         assert!(!network_in_use(&dir, &ledger));
@@ -309,6 +330,55 @@ mod tests {
                 None,
             )
             .unwrap();
+        assert!(!network_in_use(&dir, &ledger));
+
+        // Waiting to be reached over SSH takes sharing, as every way in does.
+        ledger.set_network_allows_ssh(&scope, true).unwrap();
+        assert!(!network_in_use(&dir, &ledger));
+        let sharing = |sharing| {
+            let mut profile = profile.clone();
+            profile.sharing = sharing;
+            ServiceSettings::update(&dir, |_| Ok(profile)).unwrap();
+        };
+        sharing(true);
+        assert!(network_in_use(&dir, &ledger));
+        sharing(false);
+        ledger.set_network_allows_ssh(&scope, false).unwrap();
+
+        // Reaching another one over SSH. A way to a revoked device stays written down, unused.
+        let peer = crate::network::peer_id(&keys[0]);
+        let forward = |local_port, remote_port| crate::ledger::NetworkForwardRecord {
+            local_port,
+            peer_id: peer.clone(),
+            remote_port,
+        };
+        ledger
+            .add_network_forward(&scope, &forward(42001, 22))
+            .unwrap();
+        assert!(!network_in_use(&dir, &ledger));
+        ledger
+            .set_network_access(&scope, &peer, NetworkAccess::Automatic, None)
+            .unwrap();
+        assert!(network_in_use(&dir, &ledger));
+        ledger.remove_network_forward(&scope, 42001).unwrap();
+        // Any other port takes a permission for the device, which nothing gives it here.
+        ledger
+            .add_network_forward(&scope, &forward(42002, 445))
+            .unwrap();
+        assert!(!network_in_use(&dir, &ledger));
+        ledger.remove_network_forward(&scope, 42002).unwrap();
+        // Let out to a removed device: in use while it is still paired, as only then is it served.
+        ledger
+            .set_network_access(&scope, &peer, NetworkAccess::Revoked, None)
+            .unwrap();
+        ledger.approve_network_ssh_out(&scope, &peer).unwrap();
+        ledger
+            .add_network_forward(&scope, &forward(42001, 22))
+            .unwrap();
+        assert!(network_in_use(&dir, &ledger));
+        let mut unpaired = profile.clone();
+        unpaired.hosts.clear();
+        ServiceSettings::update(&dir, |_| Ok(unpaired)).unwrap();
         assert!(!network_in_use(&dir, &ledger));
         // Settings that cannot be read never stop the background service.
         std::fs::write(dir.join(SERVICE_FILE), "damaged").unwrap();

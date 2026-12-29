@@ -1063,6 +1063,21 @@ fn a_window_pair_on_a_locked_mac_stays_view_only_when_its_screen_is_turned() {
 }
 
 #[test]
+fn only_the_controller_of_an_unlocked_session_shares_the_clipboard() {
+    let (mut daemon, bridge) = mac_that_shows_its_lock_screen(false);
+    assert!(!daemon.shares_clipboard_with("ipad"));
+    connect_tablet(&mut daemon, "ipad", false);
+    assert!(daemon.shares_clipboard_with("ipad"));
+    assert!(!daemon.shares_clipboard_with("phone"));
+    lock(&mut daemon, &bridge, true);
+    assert!(!daemon.shares_clipboard_with("ipad"));
+    lock(&mut daemon, &bridge, false);
+    assert!(daemon.shares_clipboard_with("ipad"));
+    daemon.end_session_and_restore().unwrap();
+    assert!(!daemon.shares_clipboard_with("ipad"));
+}
+
+#[test]
 fn the_privacy_screen_lasts_as_long_as_the_session_it_was_asked_in() {
     let (mut daemon, bridge) = mac_that_shows_its_lock_screen(false);
     let on = Some(ControlMessage::PrivacyScreen {
@@ -3147,9 +3162,11 @@ async fn control_socket_manages_the_trusted_device_network() {
             "proxy",
             "proxy_error",
             "relay",
-            "sharing"
+            "sharing",
+            "ssh"
         ]
     );
+    assert_eq!(network["ssh"], false);
     assert_eq!(
         (&network["relay"], &network["sharing"]),
         (&json!("off"), &json!(true))
@@ -3190,6 +3207,23 @@ async fn control_socket_manages_the_trusted_device_network() {
     let id = peer["peer_id"].clone();
 
     let ok = json!({"ok": true});
+    // SSH needs no permission to be asked for here, and only the other side's to work.
+    let reply = request(socket, json!({"op": "network_ssh_forward", "peer_id": id})).await;
+    let ssh_port = reply["local_port"].as_u64().unwrap();
+    let peer = request(socket, status.clone()).await["network"]["peers"][0].clone();
+    assert_eq!(peer["allowed"], false);
+    assert_eq!(
+        peer["forwards"],
+        json!([{"local_port": ssh_port, "remote_port": 22, "error": null}])
+    );
+    let remove = json!({"op": "network_remove_forward", "local_port": ssh_port});
+    assert_eq!(request(socket, remove).await, ok);
+    for enabled in [true, false] {
+        let set_ssh = json!({"op": "network_set_ssh", "enabled": enabled});
+        assert_eq!(request(socket, set_ssh).await, ok);
+        let network = request(socket, status.clone()).await["network"].clone();
+        assert_eq!(network["ssh"], enabled);
+    }
     let forward = json!({"op": "network_add_forward", "peer_id": id, "remote_port": 445});
     assert_eq!(
         request(socket, forward.clone()).await,
@@ -3237,8 +3271,29 @@ async fn control_socket_manages_the_trusted_device_network() {
     assert_eq!(network["peers"][0]["allowed"], true);
     let revoke = json!({"op": "revoke_device", "device_id": "studio"});
     assert_eq!(request(socket, revoke).await, ok);
-    let network = request(socket, status).await["network"].clone();
+    let network = request(socket, status.clone()).await["network"].clone();
     assert_eq!(network["peers"], json!([]));
+
+    // A pairing that the app has just written down is there at the next question.
+    let key = HostIdentity::generate().public_key_bytes();
+    ServiceSettings::update(&dir, |old| {
+        let mut settings = old.unwrap();
+        settings.hosts.push(openuu_core::service::PairedHost {
+            host_id: openuu_core::service::private_host_id(&key),
+            host_name: "Studio".into(),
+            host_pubkey_b64: base64::Engine::encode(
+                &base64::engine::general_purpose::STANDARD,
+                key,
+            ),
+            fingerprint: openuu_core::auth::PinnedHost::from_pubkey(key).fingerprint,
+            signal_url: settings.signal_url.clone(),
+            device_id: "this".into(),
+        });
+        Ok(settings)
+    })
+    .unwrap();
+    let network = request(socket, status).await["network"].clone();
+    assert_eq!(network["peers"].as_array().map(Vec::len), Some(1));
 
     server.abort();
     std::fs::remove_dir_all(dir).unwrap();

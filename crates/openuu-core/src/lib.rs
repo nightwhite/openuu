@@ -1,5 +1,6 @@
 pub mod account;
 pub mod auth;
+pub mod clipboard;
 pub mod env;
 pub mod file_lock;
 pub mod host_ipc;

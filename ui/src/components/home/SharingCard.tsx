@@ -3,6 +3,7 @@ import type { Service } from "../../state/service";
 import { Badge, Card, Notice, Switch } from "../UiPrimitives";
 import { sharingBadge, sharingState, syncSharingApproval, turnSharing, OPENING_MS, type SharingContext } from "./sharingActions";
 import { SharingManageFooter, SharingStateSections } from "./SharingSections";
+import { SshAccess } from "./SshAccess";
 
 /** Lets other devices control this Mac. Off, it asks for nothing and checks nothing. */
 export function SharingCard(props: { service: Service; onManage: () => void }) {
@@ -10,8 +11,9 @@ export function SharingCard(props: { service: Service; onManage: () => void }) {
   const showing = signal(false);
   const triedPrivacy = signal(false);
   const opening = signal<"screenRecording" | "accessibility" | null>(null);
+  const verifying = signal(false);
   const ctx: SharingContext = {
-    service: props.service, error, showing, triedPrivacy, opening,
+    service: props.service, error, showing, triedPrivacy, opening, verifying,
     flow: { approvedUntil: 0, disposed: false },
   };
   const state = computed(() => sharingState(ctx.service.settings()));
@@ -38,12 +40,18 @@ export function SharingCard(props: { service: Service; onManage: () => void }) {
         <View style={{ flexDirection: "row", alignItems: "center", gap: 12 }}>
           <View style={{ flex: 1, minWidth: 0, flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 8 }}>
             <Text role="header" class="text-foreground" style={{ fontSize: 18, fontWeight: "700" }}>共享这台 Mac</Text>
-            <If when={sharingBadge(ctx.service, state())}>{(text) => <Badge variant={state() === "ready" ? "success" : "warning"}>{text()}</Badge>}</If>
+            <If when={sharingBadge(ctx.service, state(), verifying())}>{(text) => <Badge variant={state() === "ready" ? "success" : "warning"}>{text()}</Badge>}</If>
           </View>
           <Switch checked={ctx.service.settings().sharing} label="共享这台 Mac" disabled={Boolean(ctx.service.pending())} onChange={(on) => turnSharing(ctx, on)} />
         </View>
 
+        <If when={verifying()}>
+          <Text class="text-muted-foreground" style={{ fontSize: 14 }}>请在系统弹出的验证框里确认。看不到验证框？它可能被别的窗口挡住了。</Text>
+        </If>
+
         <SharingStateSections ctx={ctx} state={state} />
+
+        <If when={ctx.service.settings().ssh}><SshAccess ctx={ctx} /></If>
 
         <If when={ctx.error()}>{(text) => <Notice>{text()}</Notice>}</If>
 

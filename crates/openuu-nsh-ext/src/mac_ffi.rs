@@ -28,6 +28,10 @@ pub type ViewInputFn = extern "C" fn(
 pub type ViewTextFn = extern "C" fn(text: *const c_char, len: usize, user_data: *mut c_void);
 
 unsafe extern "C" {
+    pub fn openuu_mac_clipboard_count() -> i64;
+    pub fn openuu_mac_clipboard_read(directory: *const c_char) -> *mut c_char;
+    pub fn openuu_mac_clipboard_write(json: *const c_char, expected: i64) -> i64;
+    pub fn openuu_mac_string_free(string: *mut c_char);
     pub fn openuu_mac_video_view_create() -> *mut c_void;
     pub fn openuu_mac_video_view_get_nsview(ptr: *mut c_void) -> *mut c_void;
     pub fn openuu_mac_video_view_feed_annex_b(

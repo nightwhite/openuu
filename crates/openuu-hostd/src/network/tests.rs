@@ -5,6 +5,7 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use openuu_core::ledger::{MAX_DEVICE_KEYS, NetworkForwardRecord, TrustedDeviceRecord};
 use openuu_core::service::{PairedHost, private_host_id};
 use std::net::TcpListener;
+use std::ops::RangeInclusive;
 
 const NOWHERE: &str = "http://127.0.0.1:1";
 
@@ -160,6 +161,66 @@ impl Other {
             ],
         )
     }
+}
+
+#[tokio::test]
+async fn the_ssh_switch_opens_port_22_to_paired_macs_and_nothing_else() {
+    let desk = Desk::new();
+    let other = Other::new(10);
+    let id = desk.pair_controller(&other, DevicePlatform::MacOs);
+    let phone = desk.pair_controller(&Other::new(11), DevicePlatform::Ios);
+    let key = other.card().verify().unwrap().transport_key();
+    desk.network.set_ssh(true).unwrap();
+    assert!(desk.network.status().ssh);
+    let shared = &desk.network.shared;
+    // It has to reach this Mac, so the service is told about it.
+    assert!(shared.state().target().unwrap().roster.contains(&id));
+    shared.introduce(&[other.card()]);
+    assert!(shared.admits(&key, 22));
+    assert!(!shared.admits(&key, 80));
+    // What was decided about the device is untouched.
+    assert!(!desk.peer(&id).allowed);
+    assert_eq!(desk.peer(&id).state, PeerState::Connecting);
+    assert_eq!(desk.peer(&phone).state, PeerState::Unsupported);
+
+    desk.network.revoke(&id).unwrap();
+    assert!(!shared.admits(&key, 22));
+    let other = Other::new(12);
+    desk.pair_controller(&other, DevicePlatform::MacOs);
+    shared.introduce(&[other.card()]);
+    let key = other.card().verify().unwrap().transport_key();
+    assert!(shared.admits(&key, 22), "paired later");
+    desk.network.set_ssh(false).unwrap();
+    assert!(!shared.admits(&key, 22));
+    assert!(!desk.network.status().ssh);
+}
+
+#[tokio::test]
+async fn an_ssh_forward_needs_no_other_permission_and_opens_nothing_here() {
+    let desk = Desk::new();
+    let other = Other::new(10);
+    let id = desk.pair_host(&other);
+    assert_eq!(
+        desk.network.add_forward(&id, 22, None),
+        Err(NetworkError::NotAllowed)
+    );
+    let port = desk.network.add_ssh_forward(&id).unwrap();
+    assert_eq!(desk.network.add_ssh_forward(&id), Ok(port));
+    assert_eq!(desk.peer(&id).forwards[0].remote_port, 22);
+    assert_eq!(desk.peer(&id).forwards[0].error, None);
+    let shared = &desk.network.shared;
+    assert!(shared.state().target().unwrap().roster.contains(&id));
+    shared.introduce(&[other.card()]);
+    let key = other.card().verify().unwrap().transport_key();
+    assert!(!shared.admits(&key, 22));
+    assert!(!desk.peer(&id).allowed);
+
+    desk.network.revoke(&id).unwrap();
+    assert!(desk.peer(&id).forwards.is_empty());
+    assert_eq!(
+        desk.network.add_ssh_forward(&id),
+        Err(NetworkError::NotAllowed)
+    );
 }
 
 #[tokio::test]
@@ -339,6 +400,11 @@ async fn a_fixed_port_never_changes_and_reports_when_it_is_taken() {
     };
     assert_eq!(forward(&desk).error.as_deref(), Some("port_in_use"));
     assert_eq!(forward(&desk).remote_port, 445);
+    // Whoever asks for it again is not sent to the other program.
+    assert_eq!(
+        desk.network.add_forward(&id, 445, None),
+        Err(NetworkError::PortInUse)
+    );
     drop(holder);
     desk.network.refresh();
     assert_eq!(forward(&desk).error, None);
@@ -478,6 +544,136 @@ async fn hiding_a_key_does_not_help_a_revoked_device() {
     // The owner brings back the one that was a different device after all.
     desk.network.allow(&bystander, None).unwrap();
     assert!(desk.peer(&bystander).allowed && !desk.peer(&host).allowed);
+}
+
+#[tokio::test]
+async fn hiding_a_key_does_not_get_a_revoked_device_to_ssh() {
+    let desk = Desk::new();
+    let other = Other::new(10);
+    desk.pair_controller(&other, DevicePlatform::MacOs);
+    desk.pair_host(&other);
+    desk.network.set_ssh(true).unwrap();
+    // Revoked before it has shown a card: any computer this one controls could be that device.
+    let id = desk.controller_id(&other);
+    desk.ledger.lock().unwrap().revoke_device(&id).unwrap();
+    desk.network.refresh();
+    // It comes back with the key of the other pairing, and one that nobody has ever seen.
+    let disguised = Other {
+        controller: MasterIdentity::from_seed([99; 32]),
+        ..Other::new(10)
+    };
+    let shared = &desk.network.shared;
+    shared.introduce(&[disguised.card()]);
+    let key = disguised.card().verify().unwrap().transport_key();
+    assert!(!shared.admits(&key, 22));
+    assert!(shared.state().peers.is_empty());
+}
+
+#[tokio::test]
+async fn a_removed_mac_can_be_reached_by_ssh_again_and_gets_no_way_in() {
+    // Paired both ways and never shown a card: two entries until it does, in either order.
+    for host_first in [true, false] {
+        let desk = Desk::new();
+        let other = Other::new(10);
+        let host = if host_first {
+            let host = desk.pair_host(&other);
+            desk.pair_controller(&other, DevicePlatform::MacOs);
+            host
+        } else {
+            desk.pair_controller(&other, DevicePlatform::MacOs);
+            desk.pair_host(&other)
+        };
+        desk.network.set_ssh(true).unwrap();
+        let controller = desk.controller_id(&other);
+        desk.ledger
+            .lock()
+            .unwrap()
+            .revoke_device(&controller)
+            .unwrap();
+        desk.network.refresh();
+        let ssh = desk.network.add_ssh_forward(&host);
+        assert_eq!(ssh, Err(NetworkError::NotAllowed));
+
+        desk.network.approve_ssh(&host).unwrap();
+        let port = desk.network.add_ssh_forward(&host).unwrap();
+        // It shows its card: the two entries turn out to be the removed device.
+        let shared = &desk.network.shared;
+        shared.introduce(&[other.card()]);
+        let host_id = private_host_id(&other.host.public_key_bytes());
+        let peers = desk.network.status().peers;
+        let merged = peers
+            .iter()
+            .find(|peer| peer.host_id.as_deref() == Some(&host_id))
+            .unwrap();
+        assert_eq!(merged.forwards[0].local_port, port, "{host_first}");
+        assert_eq!(merged.forwards[0].error, None, "{host_first}");
+        assert!(
+            shared
+                .state()
+                .target()
+                .unwrap()
+                .roster
+                .contains(&merged.peer_id)
+        );
+        let key = other.card().verify().unwrap().transport_key();
+        // Reached from here, it still has no way in here.
+        assert!(!shared.admits(&key, 22));
+        assert!(shared.state().proxy.is_none());
+        assert_eq!(desk.network.add_ssh_forward(&merged.peer_id), Ok(port));
+
+        // Removed once more, it takes another yes.
+        desk.network.revoke(&merged.peer_id).unwrap();
+        let again = desk.network.add_ssh_forward(&merged.peer_id);
+        assert_eq!(again, Err(NetworkError::NotAllowed));
+    }
+}
+
+#[tokio::test]
+async fn a_port_from_before_the_range_does_not_keep_a_device_connected() {
+    let desk = Desk::new();
+    let other = Other::new(10);
+    let id = desk.pair_host(&other);
+    let legacy = NetworkForwardRecord {
+        local_port: 50_000,
+        peer_id: id.clone(),
+        remote_port: 22,
+    };
+    desk.ledger
+        .lock()
+        .unwrap()
+        .add_network_forward(&desk.scope(), &legacy)
+        .unwrap();
+    desk.network.refresh();
+    let target = desk.network.shared.state().target();
+    assert!(target.is_none_or(|target| !target.roster.contains(&id)));
+    let scope = desk.scope();
+    let hosts = [other.host.public_key_bytes().to_vec()];
+    let reaches = desk
+        .ledger
+        .lock()
+        .unwrap()
+        .network_reaches_ssh(&scope, &hosts);
+    assert!(!reaches.unwrap());
+}
+
+#[tokio::test]
+async fn the_ssh_switch_does_nothing_while_sharing_is_off() {
+    let desk = Desk::new();
+    let id = desk.pair_controller(&Other::new(10), DevicePlatform::MacOs);
+    desk.network.set_ssh(true).unwrap();
+    ServiceSettings::update(&desk.dir, |settings| {
+        let mut settings = settings.unwrap();
+        settings.sharing = false;
+        Ok(settings)
+    })
+    .unwrap();
+    desk.network.refresh();
+    let state = desk.network.shared.state();
+    assert!(
+        state
+            .target()
+            .is_none_or(|target| !target.roster.contains(&id))
+    );
 }
 
 #[tokio::test]

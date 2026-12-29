@@ -16,7 +16,7 @@ use rand::RngCore as _;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use tokio::runtime::Runtime;
-use tokio::sync::{Notify, futures::Notified, mpsc, oneshot};
+use tokio::sync::{Notify, futures::Notified, mpsc, oneshot, watch};
 use tokio::time::{interval, timeout};
 use tokio_tungstenite::tungstenite::{Error as WsError, Message};
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
@@ -405,6 +405,7 @@ pub fn spawn_controller_session(
     viewport: ViewportSpec,
     event_tx: mpsc::UnboundedSender<String>,
     state_slot: Arc<Mutex<String>>,
+    clipboard_switch: watch::Receiver<bool>,
 ) -> LiveSessionHandle {
     let stop_notify = Arc::new(Notify::new());
     let (tx, outbound_rx) = mpsc::unbounded_channel();
@@ -417,6 +418,7 @@ pub fn spawn_controller_session(
 
     runtime().spawn(async move {
         let mut session = ControllerSession::new(&stop_clone, event_tx, state_slot, gate);
+        session.clipboard_switch = clipboard_switch;
         if let Err(reason) = run_controller_task(
             &host_id,
             &stream_id,
@@ -490,6 +492,8 @@ struct ControllerSession<'a> {
     stalled: bool,
     /// A press was dropped since the link last answered.
     press_dropped: bool,
+    /// Whether what is copied is to be synced, as the window last said.
+    clipboard_switch: watch::Receiver<bool>,
 }
 
 impl<'a> ControllerSession<'a> {
@@ -519,6 +523,7 @@ impl<'a> ControllerSession<'a> {
             heard: Instant::now(),
             stalled: false,
             press_dropped: false,
+            clipboard_switch: watch::channel(true).1,
         }
     }
 
@@ -535,6 +540,11 @@ impl<'a> ControllerSession<'a> {
         let _ = self
             .event_tx
             .send(json!({ "event": event, "data": data }).to_string());
+    }
+
+    /// How the sync of what is copied stands.
+    fn clipboard(&self, event: openuu_core::clipboard::Event) {
+        self.emit("clipboard_sync", crate::clipboard::told(event));
     }
 
     fn state(&self, phase: &str, reason: Option<&'static str>) {
@@ -1379,6 +1389,7 @@ enum PeerEvent {
     VideoReady(bool),
     Closed,
     Control(ControlMessage),
+    Clipboard(openuu_core::clipboard::Event),
 }
 
 fn ice_changed(
@@ -1606,12 +1617,34 @@ async fn run_peer_attempt(
     let input = InputWriter::spawn(Arc::clone(&ctrl_dc), Arc::clone(&ptr_dc), move || {
         let _ = tx.send(PeerEvent::Closed);
     });
+    let tx = peer_tx.clone();
     ctrl_dc.on_message(Box::new(move |msg| {
         if let Ok(ctrl) = ControlMessage::decode_checked(&msg.data) {
-            let _ = peer_tx.send(PeerEvent::Control(ctrl));
+            let _ = tx.send(PeerEvent::Control(ctrl));
         }
         Box::pin(async {})
     }));
+
+    // What is copied travels on a channel of its own, between Macs, and stops with the attempt.
+    let _clipboard = match crate::clipboard::system_pasteboard() {
+        Some(pasteboard)
+            if config.target_platform == Some(openuu_core::protocol::DevicePlatform::MacOs) =>
+        {
+            let label = openuu_core::clipboard::CHANNEL;
+            let channel = pc.create_data_channel(label, None).await?;
+            let tx = peer_tx.clone();
+            Some(crate::clipboard::serve(
+                &channel,
+                pasteboard,
+                openuu_core::clipboard::cache_dir(),
+                session.clipboard_switch.clone(),
+                move |event| {
+                    let _ = tx.send(PeerEvent::Clipboard(event));
+                },
+            ))
+        }
+        _ => None,
+    };
 
     let offer = pc.create_offer(None).await?;
     let offer_sdp = offer.sdp.clone();
@@ -1679,6 +1712,7 @@ async fn run_peer_attempt(
                     }
                 }
                 PeerEvent::Control(_) => {}
+                PeerEvent::Clipboard(event) => session.clipboard(event),
             },
             Some(pkt) = outbound_rx.recv(), if session.opened => {
                 session.note_stall(input.stalled(), Instant::now());
@@ -2284,6 +2318,27 @@ mod tests {
             data,
             json!({"type": "privacy_screen", "enabled": false, "at_the_mac": true})
         );
+    }
+
+    #[test]
+    fn controller_forwards_what_the_clipboard_sync_says() {
+        use openuu_core::clipboard::Event;
+        let stop = Notify::new();
+        let (events, mut events_rx) = mpsc::unbounded_channel();
+        let session = ControllerSession::new(&stop, events, Arc::default(), Arc::default());
+        for (event, data) in [
+            (Event::Available, json!({"state": "available"})),
+            (
+                Event::Receiving { done: 1, total: 4 },
+                json!({"state": "receiving", "done": 1, "total": 4}),
+            ),
+            (Event::TooBig, json!({"state": "too_big"})),
+        ] {
+            session.clipboard(event);
+            let sent: serde_json::Value =
+                serde_json::from_str(&events_rx.try_recv().unwrap()).unwrap();
+            assert_eq!(sent, json!({"event": "clipboard_sync", "data": data}));
+        }
     }
 
     #[test]

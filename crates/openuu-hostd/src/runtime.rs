@@ -76,6 +76,18 @@ pub enum ControlSocketRequest {
     NetworkRemoveForward {
         local_port: u16,
     },
+    /// Whether every paired Mac may reach the SSH server here.
+    NetworkSetSsh {
+        enabled: bool,
+    },
+    /// A port here that leads to the SSH server of a paired device.
+    NetworkSshForward {
+        peer_id: String,
+    },
+    /// Reach the SSH server of a device although it was removed here.
+    NetworkApproveSsh {
+        peer_id: String,
+    },
 }
 
 fn default_true() -> bool {
@@ -368,6 +380,8 @@ fn dispatch_control_line(
 ) -> ControlSocketResponse {
     match serde_json::from_str::<ControlSocketRequest>(line) {
         Ok(ControlSocketRequest::NetworkStatus) => dispatch_network(daemon, |network| {
+            // The app may have written down a pairing a moment ago.
+            network.refresh();
             Ok(ControlSocketResponse::Network {
                 network: network.status(),
             })
@@ -398,6 +412,24 @@ fn dispatch_control_line(
             let local_port = network.add_forward(&peer_id, remote_port, local_port)?;
             Ok(ControlSocketResponse::NetworkForward { local_port })
         }),
+        Ok(ControlSocketRequest::NetworkSetSsh { enabled }) => {
+            dispatch_network(daemon, |network| {
+                network.set_ssh(enabled)?;
+                Ok(ControlSocketResponse::Ack { ok: true })
+            })
+        }
+        Ok(ControlSocketRequest::NetworkApproveSsh { peer_id }) => {
+            dispatch_network(daemon, |network| {
+                network.approve_ssh(&peer_id)?;
+                Ok(ControlSocketResponse::Ack { ok: true })
+            })
+        }
+        Ok(ControlSocketRequest::NetworkSshForward { peer_id }) => {
+            dispatch_network(daemon, |network| {
+                let local_port = network.add_ssh_forward(&peer_id)?;
+                Ok(ControlSocketResponse::NetworkForward { local_port })
+            })
+        }
         Ok(ControlSocketRequest::NetworkRemoveForward { local_port }) => {
             dispatch_network(daemon, |network| {
                 let ok = network.remove_forward(local_port)?;

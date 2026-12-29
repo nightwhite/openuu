@@ -28,6 +28,10 @@ pub const NETWORK_DOMAIN: &str = "openuu.internal";
 /// Most peer IDs on one roster. A device normally has two, so this is enough
 /// for 128 devices.
 pub const MAX_ROSTER: usize = 256;
+/// Where a Mac's SSH server answers.
+pub const SSH_PORT: u16 = 22;
+/// The loopback ports that may lead to other devices. Records outside them open nothing.
+pub const FORWARD_PORTS: std::ops::RangeInclusive<u16> = 42_001..=42_999;
 
 const CARD_DOMAIN: &[u8] = b"openuu-network-card-v1\0";
 const PROOF_DOMAIN: &[u8] = b"openuu-network-proof-v1\0";

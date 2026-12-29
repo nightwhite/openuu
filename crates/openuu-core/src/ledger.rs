@@ -141,6 +141,8 @@ pub struct NetworkDeviceRecord {
     pub ports: Option<Vec<u16>>,
     /// All identity keys known to belong to this device.
     pub keys: Vec<Vec<u8>>,
+    /// The owner reaches its SSH server from here although it was removed.
+    pub ssh_out: bool,
 }
 
 /// A fixed loopback port that leads to one port of another device.
@@ -235,6 +237,7 @@ fn read_network_devices(
             keys: keys
                 .query_map(params![scope, peer_id], |row| row.get(0))?
                 .collect::<Result<_, _>>()?,
+            ssh_out: reached_by_ssh(conn, scope, &peer_id)?,
             peer_id,
             hostname,
             access: access_from_str(&access)?,
@@ -259,12 +262,39 @@ fn write_network_access(
         params![scope, peer_id, access_to_str(access), ports],
     )?;
     if access == NetworkAccess::Revoked {
+        // The way to its SSH server stays where the owner said so.
+        let kept = reached_by_ssh(conn, scope, peer_id)?.then_some(crate::network::SSH_PORT);
         conn.execute(
-            "DELETE FROM network_forwards WHERE scope = ?1 AND peer_id = ?2",
-            params![scope, peer_id],
+            "DELETE FROM network_forwards
+             WHERE scope = ?1 AND peer_id = ?2 AND remote_port IS NOT ?3",
+            params![scope, peer_id, kept],
         )?;
     }
     Ok(known > 0)
+}
+
+/// Whether the owner lets this computer reach the SSH server of a removed device.
+fn reached_by_ssh(conn: &Connection, scope: &str, peer_id: &str) -> Result<bool, LedgerError> {
+    let found: Option<i64> = conn
+        .query_row(
+            "SELECT 1 FROM network_keys k JOIN network_ssh_out a
+                 ON a.scope = k.scope AND a.public_key = k.public_key
+             WHERE k.scope = ?1 AND k.peer_id = ?2 LIMIT 1",
+            params![scope, peer_id],
+            |row| row.get(0),
+        )
+        .optional()?;
+    Ok(found.is_some())
+}
+
+/// What the owner lets out ends with the device being removed.
+fn forget_ssh_out(conn: &Connection, scope: &str, peer_id: &str) -> Result<(), LedgerError> {
+    conn.execute(
+        "DELETE FROM network_ssh_out WHERE scope = ?1 AND public_key IN
+             (SELECT public_key FROM network_keys WHERE scope = ?1 AND peer_id = ?2)",
+        params![scope, peer_id],
+    )?;
+    Ok(())
 }
 
 fn write_network_key(
@@ -295,6 +325,17 @@ fn allows_all(conn: &Connection, scope: &str) -> Result<bool, LedgerError> {
     Ok(conn
         .query_row(
             "SELECT allow_all FROM network_settings WHERE scope = ?1",
+            params![scope],
+            |row| row.get(0),
+        )
+        .optional()?
+        .unwrap_or(false))
+}
+
+fn allows_ssh(conn: &Connection, scope: &str) -> Result<bool, LedgerError> {
+    Ok(conn
+        .query_row(
+            "SELECT allow FROM network_ssh WHERE scope = ?1",
             params![scope],
             |row| row.get(0),
         )
@@ -421,6 +462,15 @@ impl LedgerStore {
                 scope TEXT PRIMARY KEY,
                 allow_all INT NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS network_ssh (
+                scope TEXT PRIMARY KEY,
+                allow INT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS network_ssh_out (
+                scope TEXT NOT NULL,
+                public_key BLOB NOT NULL,
+                PRIMARY KEY (scope, public_key)
+            );
             ",
         )?;
         Ok(Self { conn })
@@ -519,6 +569,7 @@ impl LedgerStore {
             .collect::<Result<_, _>>()?;
         for (scope, revoked, platform) in services {
             if let Some(peer_id) = &revoked {
+                forget_ssh_out(&tx, &scope, peer_id)?;
                 write_network_access(&tx, &scope, peer_id, Revoked, None)?;
             }
             let devices = read_network_devices(&tx, &scope)?;
@@ -534,11 +585,14 @@ impl LedgerStore {
                 continue;
             }
             let controllers = controller_keys(&tx, &scope)?;
-            let automatic = allows_all(&tx, &scope)?;
+            // Either switch lets in every device that nothing was decided about.
+            let automatic = allows_all(&tx, &scope)? || allows_ssh(&tx, &scope)?;
             for device in devices {
                 let open = device.access == Allowed || device.access == Automatic && automatic;
                 let is_controller = |key: &Vec<u8>| controllers.contains(&(key.clone(), true));
-                if open && !device.keys.iter().any(is_controller) {
+                // What was let out to one removed before goes as well, as this may be it again.
+                if (open || device.ssh_out) && !device.keys.iter().any(is_controller) {
+                    forget_ssh_out(&tx, &scope, &device.peer_id)?;
                     // Its fixed ports stay, in case it was another device.
                     tx.execute(
                         "UPDATE network_devices SET access = ?3, ports = NULL
@@ -579,6 +633,70 @@ impl LedgerStore {
             "INSERT INTO network_settings (scope, allow_all) VALUES (?1, ?2)
              ON CONFLICT(scope) DO UPDATE SET allow_all = excluded.allow_all",
             params![scope, allow_all],
+        )?;
+        Ok(())
+    }
+
+    /// Whether the owner lets every paired Mac reach this one's SSH server.
+    pub fn network_allows_ssh(&self, scope: &str) -> Result<bool, LedgerError> {
+        allows_ssh(&self.conn, scope)
+    }
+
+    /// Whether a fixed port leads to the SSH server of a paired device that was not revoked, which
+    /// takes no further permission here, or that the owner lets this computer reach all the same.
+    /// `hosts` are the keys of the devices this one may control, which the ledger does not store.
+    pub fn network_reaches_ssh(&self, scope: &str, hosts: &[Vec<u8>]) -> Result<bool, LedgerError> {
+        let controllers = controller_keys(&self.conn, scope)?;
+        let mut stmt = self.conn.prepare(
+            "SELECT p.public_key FROM network_forwards f
+                 JOIN network_devices d ON d.scope = f.scope AND d.peer_id = f.peer_id
+                 JOIN network_keys p ON p.scope = f.scope AND p.peer_id = f.peer_id
+             WHERE f.scope = ?1 AND f.remote_port = ?2
+                 AND f.local_port BETWEEN ?4 AND ?5 AND (d.access != ?3 OR EXISTS (
+                 SELECT 1 FROM network_keys k JOIN network_ssh_out a
+                     ON a.scope = k.scope AND a.public_key = k.public_key
+                 WHERE k.scope = f.scope AND k.peer_id = f.peer_id))",
+        )?;
+        let keys = stmt.query_map(
+            params![
+                scope,
+                crate::network::SSH_PORT,
+                access_to_str(NetworkAccess::Revoked),
+                crate::network::FORWARD_PORTS.start(),
+                crate::network::FORWARD_PORTS.end(),
+            ],
+            |row| row.get::<_, Vec<u8>>(0),
+        )?;
+        // A record whose pairings are all gone only keeps the decision: nothing is opened for it.
+        for key in keys {
+            let key = key?;
+            if hosts.contains(&key) || controllers.contains(&(key, true)) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// Let this computer reach the SSH server of a device although it was removed. It opens
+    /// nothing here, and ends when the device is removed again.
+    pub fn approve_network_ssh_out(
+        &mut self,
+        scope: &str,
+        peer_id: &str,
+    ) -> Result<(), LedgerError> {
+        self.conn.execute(
+            "INSERT OR IGNORE INTO network_ssh_out (scope, public_key)
+             SELECT scope, public_key FROM network_keys WHERE scope = ?1 AND peer_id = ?2",
+            params![scope, peer_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn set_network_allows_ssh(&mut self, scope: &str, allow: bool) -> Result<(), LedgerError> {
+        self.conn.execute(
+            "INSERT INTO network_ssh (scope, allow) VALUES (?1, ?2)
+             ON CONFLICT(scope) DO UPDATE SET allow = excluded.allow",
+            params![scope, allow],
         )?;
         Ok(())
     }
@@ -648,6 +766,9 @@ impl LedgerStore {
         ports: Option<&[u16]>,
     ) -> Result<bool, LedgerError> {
         let tx = self.conn.transaction()?;
+        if access == NetworkAccess::Revoked {
+            forget_ssh_out(&tx, scope, peer_id)?;
+        }
         let known = write_network_access(&tx, scope, peer_id, access, ports)?;
         tx.commit()?;
         Ok(known)
@@ -1594,6 +1715,22 @@ mod tests {
         let after = access(&mut store, &[b"host", b"later"]);
         assert!(after.contains(&entry("later", Revoked)));
         assert!(after.contains(&entry("quick", Revoked)));
+    }
+
+    #[test]
+    fn removing_a_computer_again_takes_back_what_was_let_out_to_it() {
+        let mut store = LedgerStore::open_in_memory().unwrap();
+        store.set_network_allows_all("a:", true).unwrap();
+        paired(&mut store, "a:", "mac", b"ctrl");
+        access(&mut store, &[b"host"]);
+        store.revoke_device("a:mac").unwrap();
+        let host = crate::network::peer_id(b"host");
+        store.approve_network_ssh_out("a:", &host).unwrap();
+        // It pairs again with new keys, and is removed again.
+        paired(&mut store, "a:", "mac2", b"ctrl2");
+        store.revoke_device("a:mac2").unwrap();
+        let devices = store.sync_network_devices("a:", &[b"host".to_vec()]);
+        assert!(devices.unwrap().iter().all(|device| !device.ssh_out));
     }
 
     #[test]
