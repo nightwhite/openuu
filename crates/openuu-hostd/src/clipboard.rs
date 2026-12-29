@@ -112,6 +112,8 @@ pub(crate) fn serve(
         alive,
     });
     let sending = Arc::clone(&channel);
+    // An older controller opens the channel without the protocol that queues it apart.
+    let window = clipboard::window(channel.protocol());
     channel.on_open(Box::new(move || {
         tokio::spawn(async move {
             // The switch is the controller's: it says so on the channel.
@@ -120,6 +122,7 @@ pub(crate) fn serve(
                 role: Role::Host,
                 dir: directory,
                 poll: POLL,
+                window,
             };
             let send = move |frame: Vec<u8>| {
                 let channel = Arc::clone(&sending);
@@ -129,7 +132,8 @@ pub(crate) fn serve(
                         let channel = Arc::clone(&channel);
                         async move { channel.buffered_amount().await }
                     };
-                    clipboard::room(open, queued).await && channel.send(&frame.into()).await.is_ok()
+                    clipboard::room(open, queued, window).await
+                        && channel.send(&frame.into()).await.is_ok()
                 }
             };
             let report = |event| {

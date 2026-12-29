@@ -28,6 +28,7 @@ pub(crate) fn serve(
         })
     }));
     let sending = Arc::clone(channel);
+    let window = clipboard::window(channel.protocol());
     let send = move |frame: Vec<u8>| {
         let channel = Arc::clone(&sending);
         async move {
@@ -36,13 +37,14 @@ pub(crate) fn serve(
                 let channel = Arc::clone(&channel);
                 async move { channel.buffered_amount().await }
             };
-            clipboard::room(open, queued).await && channel.send(&frame.into()).await.is_ok()
+            clipboard::room(open, queued, window).await && channel.send(&frame.into()).await.is_ok()
         }
     };
     let config = Config {
         role: Role::Controller,
         dir,
         poll: POLL,
+        window,
     };
     clipboard::spawn(config, pasteboard, frames, switch, send, events)
 }
@@ -124,6 +126,7 @@ mod tests {
     use std::path::Path;
     use std::sync::Mutex;
     use webrtc::api::APIBuilder;
+    use webrtc::data_channel::data_channel_init::RTCDataChannelInit;
     use webrtc::peer_connection::RTCPeerConnection;
 
     /// A pasteboard holding one text.
@@ -205,8 +208,12 @@ mod tests {
         let (theirs, ours) = (Arc::new(Board::default()), Arc::new(Board::default()));
         let root = std::env::temp_dir().join(format!("openuu-clip-{}", uuid::Uuid::new_v4()));
 
+        let init = RTCDataChannelInit {
+            protocol: Some(clipboard::PROTOCOL.to_owned()),
+            ..Default::default()
+        };
         let channel = viewer
-            .create_data_channel(clipboard::CHANNEL, None)
+            .create_data_channel(clipboard::CHANNEL, Some(init))
             .await
             .unwrap();
         let (_switch, on) = watch::channel(true);
@@ -234,12 +241,14 @@ mod tests {
                 })
             }));
             let sending = Arc::clone(&channel);
+            let window = clipboard::window(channel.protocol());
             channel.on_open(Box::new(move || {
                 let (_switch, on) = watch::channel(true);
                 let config = Config {
                     role: Role::Host,
                     dir,
                     poll: Duration::from_millis(10),
+                    window,
                 };
                 let send = move |frame: Vec<u8>| {
                     let channel = Arc::clone(&sending);

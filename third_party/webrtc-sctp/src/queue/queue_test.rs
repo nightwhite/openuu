@@ -1,3 +1,5 @@
+use std::time::Duration;
+
 use bytes::{Bytes, BytesMut};
 
 ///////////////////////////////////////////////////////////////////
@@ -288,7 +290,7 @@ async fn test_pending_queue_push_and_pop() -> Result<()> {
         assert_eq!(c.tsn, i, "TSN should match");
         let (beginning_fragment, unordered) = (c.beginning_fragment, c.unordered);
 
-        let result = pq.pop(beginning_fragment, unordered);
+        let result = pq.pop(beginning_fragment, unordered, false);
         assert!(result.is_some(), "should not error: {i}");
     }
 
@@ -306,7 +308,7 @@ async fn test_pending_queue_push_and_pop() -> Result<()> {
         assert_eq!(c.tsn, i, "TSN should match");
         let (beginning_fragment, unordered) = (c.beginning_fragment, c.unordered);
 
-        let result = pq.pop(beginning_fragment, unordered);
+        let result = pq.pop(beginning_fragment, unordered, false);
         assert!(result.is_some(), "should not error: {i}");
     }
 
@@ -333,7 +335,7 @@ async fn test_pending_queue_unordered_wins() -> Result<()> {
     let c = c.unwrap();
     assert_eq!(c.tsn, 1, "TSN should match");
     let (beginning_fragment, unordered) = (c.beginning_fragment, c.unordered);
-    let result = pq.pop(beginning_fragment, unordered);
+    let result = pq.pop(beginning_fragment, unordered, false);
     assert!(result.is_some(), "should not error");
 
     let c = pq.peek();
@@ -341,7 +343,7 @@ async fn test_pending_queue_unordered_wins() -> Result<()> {
     let c = c.unwrap();
     assert_eq!(c.tsn, 3, "TSN should match");
     let (beginning_fragment, unordered) = (c.beginning_fragment, c.unordered);
-    let result = pq.pop(beginning_fragment, unordered);
+    let result = pq.pop(beginning_fragment, unordered, false);
     assert!(result.is_some(), "should not error");
 
     let c = pq.peek();
@@ -349,7 +351,7 @@ async fn test_pending_queue_unordered_wins() -> Result<()> {
     let c = c.unwrap();
     assert_eq!(c.tsn, 0, "TSN should match");
     let (beginning_fragment, unordered) = (c.beginning_fragment, c.unordered);
-    let result = pq.pop(beginning_fragment, unordered);
+    let result = pq.pop(beginning_fragment, unordered, false);
     assert!(result.is_some(), "should not error");
 
     let c = pq.peek();
@@ -357,7 +359,7 @@ async fn test_pending_queue_unordered_wins() -> Result<()> {
     let c = c.unwrap();
     assert_eq!(c.tsn, 2, "TSN should match");
     let (beginning_fragment, unordered) = (c.beginning_fragment, c.unordered);
-    let result = pq.pop(beginning_fragment, unordered);
+    let result = pq.pop(beginning_fragment, unordered, false);
     assert!(result.is_some(), "should not error");
 
     assert_eq!(pq.get_num_bytes(), 0, "total bytes mismatch");
@@ -383,7 +385,7 @@ async fn test_pending_queue_fragments() -> Result<()> {
         let c = c.unwrap();
         assert_eq!(c.tsn, exp, "TSN should match");
         let (beginning_fragment, unordered) = (c.beginning_fragment, c.unordered);
-        let result = pq.pop(beginning_fragment, unordered);
+        let result = pq.pop(beginning_fragment, unordered, false);
         assert!(result.is_some(), "should not error: {exp}");
     }
 
@@ -402,7 +404,7 @@ async fn test_pending_queue_selection_persistence() -> Result<()> {
     let c = c.unwrap();
     assert_eq!(c.tsn, 0, "TSN should match");
     let (beginning_fragment, unordered) = (c.beginning_fragment, c.unordered);
-    let result = pq.pop(beginning_fragment, unordered);
+    let result = pq.pop(beginning_fragment, unordered, false);
     assert!(result.is_some(), "should not error: {}", 0);
 
     pq.push(make_data_chunk(1, true, NO_FRAGMENT)).await;
@@ -417,7 +419,7 @@ async fn test_pending_queue_selection_persistence() -> Result<()> {
         let c = c.unwrap();
         assert_eq!(c.tsn, exp, "TSN should match");
         let (beginning_fragment, unordered) = (c.beginning_fragment, c.unordered);
-        let result = pq.pop(beginning_fragment, unordered);
+        let result = pq.pop(beginning_fragment, unordered, false);
         assert!(result.is_some(), "should not error: {exp}");
     }
 
@@ -436,6 +438,62 @@ async fn test_pending_queue_append() -> Result<()> {
     assert_eq!(pq.get_num_bytes(), 30, "total bytes mismatch");
     assert_eq!(pq.len(), 3, "len mismatch");
 
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_pending_queue_bulk_goes_last_and_is_not_parted() -> Result<()> {
+    let pq = PendingQueue::new();
+    let bulk = |tsn, frag| ChunkPayloadData {
+        bulk: true,
+        ..make_data_chunk(tsn, false, frag)
+    };
+    pq.append(vec![bulk(0, FRAG_BEGIN), bulk(1, FRAG_END)]).await;
+    pq.append(vec![bulk(2, NO_FRAGMENT)]).await;
+    // Queued after the bulk, sent before it.
+    pq.push(make_data_chunk(3, false, NO_FRAGMENT)).await;
+
+    let take = |expected: u32| {
+        let c = pq.peek().expect("something waits");
+        assert_eq!(c.tsn, expected);
+        pq.pop(c.beginning_fragment, c.unordered, c.bulk)
+            .expect("as peeked");
+    };
+    take(3);
+    // Half out, the first bulk message goes on even though something else now waits.
+    take(0);
+    pq.push(make_data_chunk(4, true, NO_FRAGMENT)).await;
+    take(1);
+    take(4);
+    take(2);
+    assert_eq!(pq.get_num_bytes(), 0);
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_pending_queue_bulk_has_room_of_its_own() -> Result<()> {
+    let pq = Arc::new(PendingQueue::new());
+    let bulk = |tsn| ChunkPayloadData {
+        bulk: true,
+        user_data: Bytes::from(vec![0; 64 * 1024]),
+        ..make_data_chunk(tsn, false, NO_FRAGMENT)
+    };
+    // As much as fits.
+    for tsn in 0..16 {
+        pq.push(bulk(tsn)).await;
+    }
+    let waiting = Arc::clone(&pq);
+    let full = tokio::spawn(async move { waiting.push(bulk(16)).await });
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(!full.is_finished(), "bulk has no limit");
+    // Nobody else waits for it.
+    tokio::time::timeout(
+        Duration::from_millis(50),
+        pq.push(make_data_chunk(17, false, NO_FRAGMENT)),
+    )
+    .await
+    .expect("held up by bulk");
+    full.abort();
     Ok(())
 }
 

@@ -2,6 +2,8 @@
 mod association_test;
 #[cfg(test)]
 mod outage_test;
+#[cfg(test)]
+mod priority_test;
 
 mod association_internal;
 mod association_stats;

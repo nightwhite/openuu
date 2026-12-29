@@ -20,7 +20,25 @@ and through `ui/.cargo/config.toml` for the workspace nsh writes to build the ap
 - `src/association/association_internal.rs`: a chunk that only timeouts have resent may still be
   fast retransmitted, once. Upstream left it to the next timeout, so keys typed during an outage
   waited seconds after the network was back.
-- `src/association/outage_test.rs` (new), with `dtls` as a dev-dependency.
+- `src/queue/pending_queue.rs`, `src/stream/mod.rs`, `src/association/association_internal.rs`: a
+  channel opened with the protocol "bulk" (both ends see it in the DATA_CHANNEL_OPEN) queues apart,
+  with 1 MiB of its own, behind everything else. Other messages may go 16 KiB beyond the congestion
+  window, and are resent first; bulk goes out 32 KiB at a time. Upstream had one 128 KiB queue for
+  all, so a large transfer made what was typed wait for it.
+- `src/association/association_internal.rs`: the congestion window grows when the SACK found it full,
+  not only while data waits to be sent, which a paced sender rarely has at that moment.
+- `src/association/association_internal.rs`: until all that was sent by a timeout is acknowledged,
+  what is found missing is resent without cutting the window again (RFC 6582 3.2). A second timeout
+  does not lower the slow-start threshold again (RFC 5681 3.1). Upstream left the window at a few
+  packets after every outage, and a transfer took minutes to get its speed back.
+- `src/association/association_internal.rs`: what a timeout marked is resent only as far as the
+  window has room beyond what is already on the way (RFC 4960 6.3.3). Upstream sent a window's worth
+  for each acknowledgement, several windows a round trip.
+- `src/association/association_internal.rs`: what one fast retransmission packet has no room for is
+  sent as what a timeout marked is, the oldest and what is not bulk right away. Upstream sent it only
+  as long as fast recovery went on; otherwise it waited for a timeout.
+- `src/association/outage_test.rs` (new), with `dtls` as a dev-dependency, and
+  `src/association/priority_test.rs` (new).
 
 Test with `cargo test --manifest-path third_party/webrtc-sctp/Cargo.toml --lib`. The two
 `fuzz_artifact_test` cases fail: the release does not ship their input files. On a busy machine

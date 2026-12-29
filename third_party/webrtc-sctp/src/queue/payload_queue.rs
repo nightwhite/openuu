@@ -15,6 +15,8 @@ pub(crate) struct PayloadQueue {
     pub(crate) sorted: VecDeque<u32>,
     pub(crate) dup_tsn: Vec<u32>,
     pub(crate) n_bytes: usize,
+    /// Of `n_bytes`, those of chunks marked urgent.
+    urgent_bytes: usize,
 }
 
 impl PayloadQueue {
@@ -33,6 +35,9 @@ impl PayloadQueue {
     pub(crate) fn push_no_check(&mut self, p: ChunkPayloadData) {
         let tsn = p.tsn;
         self.n_bytes += p.user_data.len();
+        if p.urgent {
+            self.urgent_bytes += p.user_data.len();
+        }
         self.chunk_map.insert(tsn, p);
         self.length.fetch_add(1, Ordering::SeqCst);
 
@@ -81,6 +86,9 @@ impl PayloadQueue {
             if let Some(c) = self.chunk_map.remove(&tsn) {
                 self.length.fetch_sub(1, Ordering::SeqCst);
                 self.n_bytes -= c.user_data.len();
+                if c.urgent {
+                    self.urgent_bytes -= c.user_data.len();
+                }
                 return Some(c);
             }
         }
@@ -147,6 +155,9 @@ impl PayloadQueue {
             c.retransmit = false;
             let n = c.user_data.len();
             self.n_bytes -= n;
+            if c.urgent {
+                self.urgent_bytes -= n;
+            }
             c.user_data.clear();
             n
         } else {
@@ -171,6 +182,10 @@ impl PayloadQueue {
 
     pub(crate) fn get_num_bytes(&self) -> usize {
         self.n_bytes
+    }
+
+    pub(crate) fn get_urgent_bytes(&self) -> usize {
+        self.urgent_bytes
     }
 
     pub(crate) fn len(&self) -> usize {

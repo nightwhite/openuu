@@ -1631,7 +1631,12 @@ async fn run_peer_attempt(
             if config.target_platform == Some(openuu_core::protocol::DevicePlatform::MacOs) =>
         {
             let label = openuu_core::clipboard::CHANNEL;
-            let channel = pc.create_data_channel(label, None).await?;
+            // Queued apart from input, which goes first.
+            let init = RTCDataChannelInit {
+                protocol: Some(openuu_core::clipboard::PROTOCOL.to_owned()),
+                ..Default::default()
+            };
+            let channel = pc.create_data_channel(label, Some(init)).await?;
             let tx = peer_tx.clone();
             Some(crate::clipboard::serve(
                 &channel,
