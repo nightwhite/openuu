@@ -35,18 +35,27 @@ impl Outgoing {
         }
     }
 
-    /// Moves on to the next entry that has contents.
-    fn advance(&mut self) {
-        let from = if self.entry == MANIFEST {
+    /// Moves on to the next entry that has contents. An empty file is passed over, but one that was
+    /// written to since it was listed is not what was promised.
+    fn advance(&mut self) -> Result<(), Error> {
+        let mut index = if self.entry == MANIFEST {
             0
         } else {
             self.entry + 1
         };
-        self.entry = (from..self.entries.len() as u32)
-            .find(|&index| self.entries[index as usize].0.size > 0)
-            .unwrap_or(self.entries.len() as u32);
+        while let Some((entry, source)) = self.entries.get(index as usize) {
+            if entry.size > 0 {
+                break;
+            }
+            if let Some(source) = source {
+                named_as_listed(&source.path, &source.stamp)?;
+            }
+            index += 1;
+        }
+        self.entry = index.min(self.entries.len() as u32);
         self.offset = 0;
         self.file = None;
+        Ok(())
     }
 }
 
@@ -133,6 +142,7 @@ impl Sender {
                 let source = out.entries[out.entry as usize].1.as_ref();
                 let source =
                     source.ok_or_else(|| Error::Invalid("an entry with no file".into()))?;
+                named_as_listed(&source.path, &source.stamp)?;
                 let file = open_plain(&source.path)?;
                 unchanged(&file, &source.stamp)?;
                 out.file = Some((file, source.stamp));
@@ -157,7 +167,7 @@ impl Sender {
             if let Some((file, listed)) = &out.file {
                 unchanged(file, listed)?;
             }
-            out.advance();
+            out.advance()?;
         }
         Ok(Some(frame))
     }
@@ -417,6 +427,16 @@ fn open_plain(path: &Path) -> std::io::Result<File> {
 #[cfg(not(unix))]
 fn open_plain(path: &Path) -> std::io::Result<File> {
     File::open(path)
+}
+
+/// Whether the path still names the file that was listed, as `listed` says. It is looked at before
+/// the file is opened: opening a named pipe that has taken the file's place waits for a writer.
+fn named_as_listed(path: &Path, listed: &Stamp) -> Result<(), Error> {
+    if Stamp::of(&std::fs::symlink_metadata(path)?) == *listed {
+        Ok(())
+    } else {
+        Err(Error::Changed)
+    }
 }
 
 /// Whether `file` is still the file that was listed, as `listed` says.
@@ -897,6 +917,98 @@ mod tests {
             .unwrap();
         std::fs::remove_file(&file).unwrap();
         std::os::unix::fs::symlink(&secret, &file).unwrap();
-        assert!(drain(&mut sender, |_| {}).is_err());
+        let result = drain(&mut sender, |_| {});
+        assert!(matches!(result, Err(Error::Changed)), "{result:?}");
+    }
+
+    /// Where `O_NOFOLLOW` is known, the open itself refuses a link, with ELOOP.
+    #[cfg(any(
+        target_os = "macos",
+        all(
+            target_os = "linux",
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        )
+    ))]
+    #[test]
+    fn open_plain_refuses_a_link_where_the_flag_is_known() {
+        let from = Scratch::new();
+        let (file, secret) = (from.0.join("note"), from.0.join("secret"));
+        std::fs::write(&secret, "HELLO").unwrap();
+        std::os::unix::fs::symlink(&secret, &file).unwrap();
+        let error = open_plain(&file).unwrap_err();
+        // ELOOP is 62 on macOS and 40 on Linux.
+        let eloop = if cfg!(target_os = "macos") { 62 } else { 40 };
+        assert_eq!(error.raw_os_error(), Some(eloop), "{error:?}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_file_swapped_for_a_named_pipe_after_it_was_listed_fails_the_copy_without_waiting() {
+        let from = Scratch::new();
+        let file = from.0.join("note");
+        std::fs::write(&file, "hello").unwrap();
+        let mut sender = Sender::new(16 << 20);
+        sender
+            .start(
+                &Clip {
+                    files: vec![file.clone()],
+                    ..Clip::default()
+                },
+                0,
+            )
+            .unwrap();
+        std::fs::remove_file(&file).unwrap();
+        let made = std::process::Command::new("mkfifo").arg(&file).status();
+        assert!(made.unwrap().success());
+        // Opening a named pipe waits for a writer that does not come, so the copy must refuse it first.
+        let (done, outcome) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = done.send(drain(&mut sender, |_| {}));
+        });
+        match outcome.recv_timeout(Duration::from_secs(10)) {
+            Ok(result) => assert!(matches!(result, Err(Error::Changed)), "{result:?}"),
+            Err(_) => panic!("the copy waits for a named pipe that took the place of the file"),
+        }
+    }
+
+    #[test]
+    fn an_empty_file_that_is_not_written_to_is_sent_as_it_was_listed() {
+        let from = Scratch::new();
+        let (empty, text) = (from.0.join("empty"), from.0.join("text"));
+        std::fs::write(&empty, "").unwrap();
+        std::fs::write(&text, "hello").unwrap();
+        let mut sender = Sender::new(16 << 20);
+        sender
+            .start(
+                &Clip {
+                    files: vec![empty, text],
+                    ..Clip::default()
+                },
+                0,
+            )
+            .unwrap();
+        let result = drain(&mut sender, |_| {});
+        assert!(result.is_ok(), "{result:?}");
+    }
+
+    #[test]
+    fn an_empty_file_written_to_after_it_was_listed_fails_the_copy() {
+        let from = Scratch::new();
+        let (empty, text) = (from.0.join("empty"), from.0.join("text"));
+        std::fs::write(&empty, "").unwrap();
+        std::fs::write(&text, "hello").unwrap();
+        let mut sender = Sender::new(16 << 20);
+        sender
+            .start(
+                &Clip {
+                    files: vec![empty.clone(), text],
+                    ..Clip::default()
+                },
+                0,
+            )
+            .unwrap();
+        std::fs::write(&empty, "written meanwhile").unwrap();
+        let result = drain(&mut sender, |_| {});
+        assert!(matches!(result, Err(Error::Changed)), "{result:?}");
     }
 }
