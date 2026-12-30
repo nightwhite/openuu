@@ -218,6 +218,11 @@ pub trait SystemBridge: Send + Sync {
     fn capture_lost(&self) -> bool {
         false
     }
+    /// The person at this computer stopped the window pair's pictures, as the last
+    /// [`SystemBridge::check_session_status`] saw it.
+    fn pair_stopped_by_user(&self) -> bool {
+        false
+    }
     fn request_keyframe(&self) -> Result<(), DaemonError>;
     /// A new controller starts on auto, and what was learnt about the link to the last one is forgotten.
     fn reset_video(&self) -> Result<(), DaemonError> {
@@ -485,19 +490,22 @@ impl HostDaemon {
         Ok(executed)
     }
 
-    /// `expected`: a desktop capture is there to be running.
+    /// `expected`: a desktop capture is there to be running. A window pair takes its place.
     fn check_desktop_capture(
         &self,
         expected: bool,
         active: Option<bool>,
     ) -> Result<(), DaemonError> {
-        // A resize can temporarily clear input bounds. The last successful
-        // desktop handshake remains valid until switching to a window pair.
-        if active == Some(false)
-            && expected
-            && self.window_pair.is_none()
-            && !self.bridge.captures_windows()
-        {
+        let stopped = if self.window_pair.is_some() {
+            // A pair's pictures also end when a window is closed, and then the controller goes
+            // back to the desktop. Only the person's own stop ends the session.
+            self.bridge.pair_stopped_by_user()
+        } else {
+            // A resize can temporarily clear input bounds. The last successful
+            // desktop handshake remains valid until switching to a window pair.
+            active == Some(false) && expected && !self.bridge.captures_windows()
+        };
+        if stopped {
             return Err(DaemonError::CaptureStopped);
         }
         Ok(())
@@ -1289,11 +1297,21 @@ impl HostDaemon {
         self.restore_after_pair(controller)
     }
 
+    /// Stops the pair's pictures. `Err(CaptureStopped)`: the person stopped them first, so nothing
+    /// is to be captured again, and the pair stays for the next status check to end the session.
+    fn stop_pair_media(&mut self) -> Result<(), DaemonError> {
+        // Down first, so that nothing ends them between the answer and the restart.
+        self.bridge.stop_media()?;
+        let (_, desktop) = self.bridge.check_session_status()?;
+        self.check_desktop_capture(false, desktop)
+    }
+
     fn restore_after_pair(&mut self, controller: &str) -> Result<(), DaemonError> {
         let (platform, viewport) = self
             .last_viewport
             .clone()
             .ok_or_else(|| DaemonError::InvalidViewport("missing viewport".into()))?;
+        self.stop_pair_media()?;
         self.restore_desktop_and_stop_media()?;
         // The desktop is intentionally stopped while leaving a window pair.
         self.last_viewport = None;
@@ -1486,7 +1504,14 @@ impl HostDaemon {
         // The new peer subscribes to the same broadcast channel. Stop the old
         // pair before subscribing, not when the new handshake eventually arrives.
         if self.window_pair.is_some() {
-            self.restore_desktop_and_stop_media()?;
+            match self.stop_pair_media() {
+                // The new handshake is refused too, and the next status check ends the session.
+                Err(DaemonError::CaptureStopped) => {}
+                stopped => {
+                    stopped?;
+                    self.restore_desktop_and_stop_media()?;
+                }
+            }
         }
         Ok(self.peer_generation)
     }

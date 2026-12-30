@@ -38,6 +38,7 @@ struct MockBridge {
     lock_screen: Mutex<bool>,
     privacy_ok: Mutex<bool>,
     privacy_dropped: Mutex<bool>,
+    pair_stopped: Mutex<bool>,
 }
 
 impl MockBridge {
@@ -87,6 +88,7 @@ impl MockBridge {
             lock_screen: Mutex::new(false),
             privacy_ok: Mutex::new(true),
             privacy_dropped: Mutex::new(false),
+            pair_stopped: Mutex::new(false),
         }
     }
 
@@ -114,6 +116,10 @@ impl SystemBridge for MockBridge {
             self.check_permissions()?,
             *self.desktop_active.lock().unwrap(),
         ))
+    }
+
+    fn pair_stopped_by_user(&self) -> bool {
+        *self.pair_stopped.lock().unwrap()
     }
 
     fn list_display_modes(&self) -> Result<Vec<SavedDisplayModeRecord>, DaemonError> {
@@ -1570,6 +1576,36 @@ fn ipad_pair_requires_a_fresh_tap_after_unlock_and_stops_during_grace() {
     for id in [101, 102] {
         assert!(calls.contains(&format!("restore_window:{id}")));
     }
+}
+
+#[test]
+fn a_pair_the_person_stopped_is_not_cleared_away_by_the_next_peer() {
+    let (mut d, bridge, targets) = ipad_session();
+    d.open_window_pair("ipad", 6, targets).unwrap();
+    // The person stops sharing, and a new offer arrives before any status check.
+    *bridge.pair_stopped.lock().unwrap() = true;
+    bridge.calls.lock().unwrap().clear();
+    d.begin_peer().unwrap();
+    let viewport = ViewportSpec {
+        width: 2388,
+        height: 1668,
+        scale: 2.0,
+        orientation: Orientation::Landscape,
+        virtual_display: true,
+    };
+    assert!(matches!(
+        d.handle_handshake("ipad".into(), DevicePlatform::IpadOs, viewport, 3000, true),
+        Err(DaemonError::CaptureStopped)
+    ));
+    assert!(matches!(
+        d.poll_lock_state(),
+        Err(DaemonError::CaptureStopped)
+    ));
+    let calls = bridge.calls.lock().unwrap();
+    assert!(
+        !calls.iter().any(|c| c.starts_with("start_media")),
+        "{calls:?}"
+    );
 }
 
 #[test]

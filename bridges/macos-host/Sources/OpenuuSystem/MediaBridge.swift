@@ -1057,6 +1057,13 @@ public final class MediaBridge: NSObject, SCStreamOutput, SCStreamDelegate, @unc
         return [-3804, -3805, -3811, -3814, -3815, -3821].contains(error.code)
     }
 
+    /// The person's own stop. A window pair's stream also ends when its window does, so unlike a
+    /// desktop capture it takes no other code to be meant.
+    static func stoppedByUser(_ error: Error) -> Bool {
+        let error = error as NSError
+        return error.domain == SCStreamErrorDomain && error.code == SCStreamError.Code.userStopped.rawValue
+    }
+
     public func stream(_ stream: SCStream, didOutputSampleBuffer sample: CMSampleBuffer, of type: SCStreamOutputType) {
         switch type {
         case .screen:
