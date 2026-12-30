@@ -1814,9 +1814,10 @@ impl UdpCut {
         let host_face = Arc::new(UdpSocket::bind("0.0.0.0:0").await.unwrap());
         let controller_face = Arc::new(UdpSocket::bind("0.0.0.0:0").await.unwrap());
         let down = Arc::new(AtomicBool::new(false));
-        let host_at = Arc::new(Mutex::new(None));
-        let controller_at = Arc::new(Mutex::new(None));
-        // Each way learns where its sender is from the packets it carries, and sends to the other end's.
+        let host_at = Arc::new(Mutex::new(Vec::new()));
+        let controller_at = Arc::new(Mutex::new(Vec::new()));
+        // Each way learns its senders from the packets it carries, and sends to all of the other end's: an end sends
+        // from every address of the machine, and one whose source is rewritten on the way hears nothing.
         for (from, out, seen, reached) in [
             (
                 Arc::clone(&host_face),
@@ -1835,12 +1836,18 @@ impl UdpCut {
             tokio::spawn(async move {
                 let mut buffer = vec![0u8; 65536];
                 while let Ok((len, source)) = from.recv_from(&mut buffer).await {
-                    *seen.lock().unwrap() = Some(source);
-                    let to = *reached.lock().unwrap();
-                    if let Some(to) = to
-                        && !down.load(Ordering::SeqCst)
                     {
-                        let _ = out.send_to(&buffer[..len], to).await;
+                        let mut known = seen.lock().unwrap();
+                        if !known.contains(&source) {
+                            known.push(source);
+                        }
+                    }
+                    if down.load(Ordering::SeqCst) {
+                        continue;
+                    }
+                    let to = reached.lock().unwrap().clone();
+                    for at in to {
+                        let _ = out.send_to(&buffer[..len], at).await;
                     }
                 }
             });
