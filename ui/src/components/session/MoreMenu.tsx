@@ -1,8 +1,8 @@
 import { type JSX, Text, View } from "nsh";
 import { Menu, MenuItem, MenuSeparator } from "nsh/base";
-import { Check, ClipboardCopy, Ellipsis, Gauge, type IconNode } from "lucide";
+import { Check, ClipboardCopy, Ellipsis, Gauge, type IconNode, LockKeyholeOpen } from "lucide";
 import { type PointerMode, prefs, savePrefs, type VideoMode } from "../../state/prefs";
-import { activeHostPlatform, audioEnabled, chooseVideoMode, clipboardOffered, clipboardSync, formFactor, hardwareKeyboard, pairOpen, pointerMode, privacyScreen, sendDeviceClipboard, setImeOpen, toggleClipboardSync, togglePrivacyScreen, toggleRemoteAudio, videoMode, windowsLocked } from "../../state/sessionStore";
+import { activeHostPlatform, audioEnabled, chooseVideoMode, clipboardOffered, clipboardSync, formFactor, hardwareKeyboard, pairOpen, pointerMode, privacyScreen, sendDeviceClipboard, setImeOpen, toggleClipboardSync, togglePrivacyScreen, toggleRemoteAudio, unlockOffered, unlockSheetOpen, videoMode, windowsLocked } from "../../state/sessionStore";
 import { Icon } from "../Icon";
 
 const row = "flex-row items-center gap-3 rounded-(--radius-control) px-3 py-2.5 min-h-11 hover:bg-hover focus:bg-hover active:bg-track disabled:opacity-40";
@@ -64,8 +64,8 @@ function VideoModes(props: { disabled: boolean }) {
 
 export const CLIPBOARD_DETAIL = "一台电脑上复制的文字、图片和文件，到另一台上直接粘贴";
 
-/** The picture choice, for a toolbar with room for a button of its own. A window too narrow for
- * every button keeps the switches it has no room for in here too. */
+/** The picture choice, for a toolbar with room for a button of its own, and how the Mac is unlocked,
+ * for which it has none. A window too narrow for every button keeps those switches in here too. */
 export function VideoModeMenu(props: { disabled: boolean; folded?: boolean; trigger: (icon: IconNode, label: string) => JSX.Element; onOpen: (open: boolean) => void }) {
   return (
     <Menu align="end" offset={6} trigger={props.trigger(props.folded ? Ellipsis : Gauge, props.folded ? "画面和声音" : "画面")}
@@ -80,6 +80,10 @@ export function VideoModeMenu(props: { disabled: boolean; folded?: boolean; trig
         <MenuSeparator class="my-1.5 h-px bg-border" />
       </If>
       <VideoModes disabled={props.disabled} />
+      <If when={unlockOffered()}>
+        <MenuSeparator class="my-1.5 h-px bg-border" />
+        <Action icon={LockKeyholeOpen} title="自动解锁…" onSelect={() => unlockSheetOpen.set(true)} />
+      </If>
     </Menu>
   );
 }

@@ -19,7 +19,11 @@ export interface NativeHostControl {
   authorizeOwner(reason: string): Promise<boolean>;
   setSshAllowed(enabled: boolean): Promise<boolean>;
   sshTo(hostId: string): Promise<string>;
+  sshToAs(hostId: string, user: string): Promise<string>;
   allowSshTo(hostId: string): Promise<string>;
+  saveUnlockSecret(hostId: string, secret: string): Promise<boolean>;
+  unlockSecretSaved(hostId: string): Promise<boolean>;
+  clearUnlockSecret(hostId: string): Promise<boolean>;
   openSharingSettings(): Promise<boolean>;
 }
 
@@ -37,6 +41,7 @@ export interface NativeOpenuuSession {
   sendKey(keyCode: number, modifiers: number, down: boolean): void;
   sendTextCommit(text: string): void;
   sendClipboard(text: string): void;
+  typeUnlockSecret(): Promise<boolean>;
   setClipboardSync(enabled: boolean): void;
   setAudioEnabled(enabled: boolean): void;
   setShortcutPassthrough(enabled: boolean): void;
@@ -284,6 +289,9 @@ export interface SessionBridge {
   sendKey(keyCode: number, modifiers: number): void;
   sendTextCommit(text: string): void;
   sendClipboard(text: string): Promise<boolean>;
+  /** Types the login password kept for the Mac on its lock screen. The password never comes here. False: the
+   * Keychain gave none. It rejects while the Mac cannot be reached. */
+  typeUnlockSecret(): Promise<boolean>;
   /** Whether what is copied on this computer and on the Mac are kept the same. */
   setClipboardSync(enabled: boolean): void;
   setAudioEnabled(enabled: boolean): void;
@@ -529,14 +537,32 @@ export const openuuBridge = {
     return getNative().HostControl.setSshAllowed(enabled);
   },
 
-  /** The command that reaches a paired Mac over SSH, through a port here. */
-  async sshCommand(hostId: string): Promise<string> {
-    return (JSON.parse(await getNative().HostControl.sshTo(hostId)) as { command: string }).command;
+  /** The command that reaches a paired Mac over SSH, through a port here. Without the login name there, it leaves a place for it. */
+  async sshCommand(hostId: string, username = ""): Promise<string> {
+    const { HostControl } = getNative();
+    const way = await (username ? HostControl.sshToAs(hostId, username) : HostControl.sshTo(hostId));
+    return (JSON.parse(way) as { command: string }).command;
   },
 
   /** Allows a paired Mac again that was removed here, once the owner has said who they are. */
-  async allowSshCommand(hostId: string): Promise<string> {
-    return (JSON.parse(await getNative().HostControl.allowSshTo(hostId)) as { command: string }).command;
+  async allowSshCommand(hostId: string, username = ""): Promise<string> {
+    const way = await getNative().HostControl.allowSshTo(hostId);
+    // Asked for again, the way is the same one: only the name in the command is new.
+    return username ? this.sshCommand(hostId, username) : (JSON.parse(way) as { command: string }).command;
+  },
+
+  /** Keeps the login password of a paired Mac in the Keychain of this one, in place of the one before. */
+  async saveUnlockSecret(hostId: string, secret: string): Promise<void> {
+    await getNative().HostControl.saveUnlockSecret(hostId, secret);
+  },
+
+  /** Whether a login password is kept for a paired Mac. The password itself is never read out here. */
+  async unlockSaved(hostId: string): Promise<boolean> {
+    return getNative().HostControl.unlockSecretSaved(hostId);
+  },
+
+  async clearUnlockSecret(hostId: string): Promise<void> {
+    await getNative().HostControl.clearUnlockSecret(hostId);
   },
 
   async openSharingSettings(): Promise<boolean> {
@@ -618,6 +644,10 @@ export const openuuBridge = {
           for (const piece of text.match(/[^]{1,128}/gu) ?? []) {
             void host.call("openuu.sendControl", { type: "text_commit", text: piece }).catch(() => {});
           }
+        },
+        async typeUnlockSecret() {
+          const typed = await host.call<{ ok?: boolean } | null>("openuu.typeUnlockSecret", {});
+          return typed?.ok === true;
         },
         async sendClipboard(text: string) {
           try {
@@ -709,6 +739,9 @@ export const openuuBridge = {
       },
       sendTextCommit(text: string) {
         nativeSess.sendTextCommit(text);
+      },
+      typeUnlockSecret() {
+        return nativeSess.typeUnlockSecret();
       },
       async sendClipboard(text: string) {
         try {

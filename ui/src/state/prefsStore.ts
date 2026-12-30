@@ -17,9 +17,15 @@ export interface RecentMac {
   video?: VideoMode;
   /** The screens of this Mac stay black while looking at it. */
   privacyScreen?: boolean;
+  /** The login name there, for the SSH command. */
+  username?: string;
+  /** Off: its lock screen is left alone, also with its password in the Keychain. On unless switched off. */
+  autoUnlock?: boolean;
+  /** How often the saved password was typed on its lock screen and did not unlock it. */
+  unlockTries?: number;
 }
 
-/** Conveniences only: never a service key, a pairing code or a server address. */
+/** Conveniences only: never a service key, a pairing code, a server address or a login password, which only the Keychain keeps. */
 export interface Prefs {
   macs: Record<string, RecentMac>;
   pointer?: PointerMode;

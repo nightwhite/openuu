@@ -461,15 +461,15 @@ test("a session lost to the network is brought back by itself, waiting longer ea
   await phase("failed", { reason: "连接已断开，请检查网络后重试", network: true });
   await app.waitFor("网络中断，正在重连…");
   // A little over the wait each time: a busy machine may take the report in a frame late.
-  await app.wait(1_100);
+  await app.wait(100);
   expect(sessions.length).toBe(2);
   await phase("probing_direct");
   await app.waitFor("网络中断，正在重连…");
   // Still no way through.
   await phase("failed", { reason: "无法连接信令服务，请检查网络后重试", network: true });
-  await app.wait(1_100);
+  await app.wait(800);
   expect(sessions.length).toBe(2);
-  await app.wait(1_000);
+  await app.wait(300);
   expect(sessions.length).toBe(3);
   await phase("connected");
   await show(1600, 1000);
@@ -542,10 +542,14 @@ test("a session that never got through, or that was left, is not tried again by 
   expect(first.sessions.length).toBe(1);
 
   const left = await connect("ipad_os");
-  await left.phase("failed", { reason: "连接已断开，请检查网络后重试", network: true });
+  const lost = { reason: "连接已断开，请检查网络后重试", network: true };
+  await left.phase("failed", lost);
+  await left.app.waitUntil(() => left.sessions.length === 2);
+  // Left while the next try waits.
+  await left.phase("failed", lost);
   await left.app.press(leave);
   await left.app.wait(60_000);
-  expect(left.sessions.length).toBe(1);
+  expect(left.sessions.length).toBe(2);
 });
 
 test("a Mac that locks just as the session starts hears the sound choice once it is unlocked", async () => {
@@ -1067,19 +1071,105 @@ test("a large copy says how far it is, and one too large says why it did not arr
   await phase("connected");
   await sync("available");
   await sync("receiving", { done: 100, total: 400 });
-  expect(app.shows("剪贴板 25%")).toBe(false);
+  expect(app.shows("接收剪贴板")).toBe(false);
   await sync("receiving", { done: 50_000_000, total: 100_000_000 });
-  expect(app.shows("接收剪贴板 50%")).toBe(true);
+  expect(app.shows("接收剪贴板")).toBe(true);
+  expect(app.shows("text:/50\\.0 MB \\/ 100\\.0 MB · 50%/")).toBe(true);
   await sync("sending", { done: 10_000_000, total: 40_000_000 });
-  expect(app.shows("发送剪贴板 25%")).toBe(true);
+  expect(app.shows("发送剪贴板")).toBe(true);
+  expect(app.shows("接收剪贴板")).toBe(false);
   await sync("idle");
-  expect(app.shows("剪贴板 25%")).toBe(false);
+  expect(app.shows("发送剪贴板")).toBe(false);
   await sync("too_big");
   expect(app.shows("复制的内容太大，没有同步：文件最多 500 MB，文字和图片最多 64 MB")).toBe(true);
 });
 
+test("a copy too small to matter shows nothing, and one still under way after half a second gets its card", async () => {
+  const { app, phase, sync } = await connectMac();
+  await phase("connected");
+  await sync("available");
+  await sync("receiving", { done: 100_000, total: 500_000 });
+  // The helper waits 30 ms after each event itself.
+  await app.clock!.runFor(469);
+  expect(app.shows("接收剪贴板")).toBe(false);
+  await app.clock!.runFor(1);
+  expect(app.shows("接收剪贴板")).toBe(true);
+  await sync("idle");
+  expect(app.shows("接收剪贴板")).toBe(false);
+  // Over before the half second: nothing is said, not even that it arrived.
+  await sync("receiving", { done: 100_000, total: 500_000 });
+  await sync("done", { sending: false });
+  await sync("idle");
+  await app.clock!.runFor(1_000);
+  expect(app.shows("可以粘贴了")).toBe(false);
+});
+
+test("a copy that arrives says so with the card, which fades away by itself", async () => {
+  const { app, phase, sync } = await connectMac();
+  await phase("connected");
+  await sync("available");
+  await sync("receiving", { done: 99_500_000, total: 100_000_000 });
+  await sync("done", { sending: false });
+  await sync("idle");
+  expect(app.shows("可以粘贴了")).toBe(true);
+  expect(app.shows("在这台电脑上粘贴就行。")).toBe(true);
+  await app.clock!.runFor(2_500);
+  await app.clock!.runFor(300);
+  expect(app.shows("可以粘贴了")).toBe(false);
+  await sync("sending", { done: 1_000_000, total: 100_000_000 });
+  await sync("done", { sending: true });
+  await sync("idle");
+  expect(app.shows("在那台 Mac 上粘贴就行。")).toBe(true);
+});
+
+test("a copy that ends without having arrived promises nothing, however far it got", async () => {
+  const { app, phase, sync } = await connectMac();
+  await phase("connected");
+  await sync("available");
+  // Something newer was copied on the other computer, which keeps that.
+  await sync("sending", { done: 100_000_000, total: 100_000_000 });
+  expect(app.shows("发送剪贴板")).toBe(true);
+  await sync("idle");
+  expect(app.shows("可以粘贴了")).toBe(false);
+  expect(app.shows("发送剪贴板")).toBe(false);
+});
+
+test("a copy that begins while the last one's card is still up keeps its own card", async () => {
+  const { app, phase, sync } = await connectMac();
+  await phase("connected");
+  await sync("available");
+  await sync("receiving", { done: 99_500_000, total: 100_000_000 });
+  await sync("done", { sending: false });
+  await sync("idle");
+  expect(app.shows("可以粘贴了")).toBe(true);
+  await app.clock!.runFor(1_000);
+  await sync("sending", { done: 10_000_000, total: 40_000_000 });
+  // The first card would have faded and gone by now.
+  await app.clock!.runFor(2_000);
+  expect(app.shows("发送剪贴板")).toBe(true);
+  expect(app.shows("可以粘贴了")).toBe(false);
+});
+
+test("a copy the other Mac is asked to allow is said so, and its refusal named", async () => {
+  const { app, phase, sync } = await connectMac();
+  await phase("connected");
+  await sync("available");
+  await sync("failed");
+  expect(app.shows("复制的内容没有同步过去")).toBe(true);
+  await sync("idle");
+  await sync("waiting");
+  expect(app.shows("等待对方允许粘贴")).toBe(true);
+  await sync("failed");
+  expect(app.shows("等待对方允许粘贴")).toBe(false);
+  expect(app.shows("对方没有允许粘贴，复制的内容没有同步过去")).toBe(true);
+  // Once the wait is over, a failure is the plain one again.
+  await sync("idle");
+  await sync("failed");
+  expect(app.shows("复制的内容没有同步过去")).toBe(true);
+});
+
 test("what the status has no room for is left out whole, never cut off", async () => {
-  const parts = ["可以操作", "接收剪贴板 50%", "直连 42 ms", "· 60 fps · 8.0 Mbps"];
+  const parts = ["可以操作", "直连 42 ms", "· 60 fps · 8.0 Mbps"];
   /** How wide each part is with all the room there could be. */
   const full: Record<string, number> = {};
   for (const width of [1600, 500, 640, 760, 960, 980]) {
@@ -1088,7 +1178,6 @@ test("what the status has no room for is left out whole, never cut off", async (
     await app.setViewport(width, 620);
     await phase("connected", { rttMs: 42, fps: 60, bitrateKbps: 8000 });
     await sync("available");
-    await sync("receiving", { done: 50_000_000, total: 100_000_000 });
     const shown: string[] = [];
     for (const text of parts) {
       const at = app.layout(text);
@@ -1099,7 +1188,7 @@ test("what the status has no room for is left out whole, never cut off", async (
     }
     // In the order they matter.
     expect([width, shown]).toEqual([width, parts.slice(0, shown.length)]);
-    expect([width, shown.length >= (width >= 640 ? 3 : 1)]).toEqual([width, true]);
+    expect([width, shown.length >= (width >= 640 ? 2 : 1)]).toEqual([width, true]);
     if (width === 1600) expect(shown).toEqual(parts);
     for (const button of [leave, "role:button[窗口]", clipboardSwitch, "role:button[快捷键发给对方]"]) {
       const at = app.layout(button)!;
@@ -1159,6 +1248,22 @@ test("only a try the app makes by itself says that it resumes", async () => {
   expect(sessions.map((session) => session.resume)).toEqual([false, true, false]);
 });
 
+test("a lost link is tried again at once, and then every two seconds at the most", async () => {
+  const { app, sessions, phase } = await connectMac();
+  await phase("connected");
+  const waits: number[] = [];
+  for (let tries = 1; tries <= 5; tries++) {
+    await phase("failed", dropped);
+    let waited = 0;
+    while (sessions.length === tries) {
+      await app.clock!.runFor(100);
+      waited += 100;
+    }
+    waits.push(waited);
+  }
+  expect(waits).toEqual([0, 1_000, 2_000, 2_000, 2_000]);
+});
+
 test("a computer that slept past the window does not take the Mac back by itself", async () => {
   // A short nap is within it.
   const napped = await connectMac();
@@ -1172,9 +1277,11 @@ test("a computer that slept past the window does not take the Mac back by itself
   const waiting = await connectMac();
   await waiting.phase("connected");
   await waiting.phase("failed", dropped);
+  await waiting.app.wait(100);
+  await waiting.phase("failed", dropped);
   await waiting.app.clock!.fastForward(3_600_000);
   await waiting.app.wait(60_000);
-  expect(waiting.sessions.length).toBe(1);
+  expect(waiting.sessions.length).toBe(2);
   expect(waiting.app.shows("role:button[重新连接]")).toBe(true);
 
   // Asleep while connected: what is heard on waking opens no window.
