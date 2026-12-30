@@ -45,8 +45,12 @@ is in `src/`; the released behaviour is what `cargo test` on the pristine copy s
   the first was, and the socket stayed deaf. On Windows a datagram socket reads the ICMP answers to what it sent as
   errors, and every opening packet of step 4 draws one from the router it dies at.
 - `give_up_socket`: a socket that is gone takes its candidate and pairs with it. If the selected pair was one of them,
-  another that works takes over (marked peers), or the connection fails at once instead of after 30 s of silence. A
-  relay over TCP ends this way when its connection does.
+  the connection fails at once instead of after 30 s of silence when no other pair is left. While there is one (marked
+  peers), it gets 3 s to take over, also when no check has gone over it yet: the controlled side then checks its pairs
+  as before a selection, and the controlling side chooses. A relay over TCP ends this way when its connection does.
+- `send_stun`: what goes over a relay is sent in a task of its own, for at most 4 s. The first packet to a peer waits
+  until the TURN server lets that peer in, a round trip and far longer when a datagram is lost, and the checks of all
+  other pairs came after it in the same loop.
 
 ## Step 3: checks and nomination (both sides)
 
@@ -176,10 +180,12 @@ is in `src/`; the released behaviour is what `cargo test` on the pristine copy s
 
 ## Tests
 
-- `agent_socket_test` (10): usable-address filter; own-socket decision; two host sockets with their own
+- `agent_socket_test` (14): usable-address filter; own-socket decision; two host sockets with their own
   srflx (vnet, two-homed LAN); a shared srflx forms no pairs; a socket that fails some reads is read on; one that is
   gone gives way to another, or fails the connection at once; what is not STUN counts only from a checked address,
-  also when the peer tells of it later; a clock set back does not stop the silence.
+  also when the peer tells of it later; a clock set back does not stop the silence; a check that waits for the relay server holds up no
+  other; a way not checked yet takes over on either side when the socket in use is gone, and one that leads nowhere
+  keeps the connection up for seconds only.
 - `agent_path_test` (6): relay first, then direct, both sides move within 2 s, and the stats name the new pair
   alone and its round trip; an unmarked controller that
   nominates A then B moves the controlled side; the selected pair dying moves to the spare; relayed
@@ -204,7 +210,8 @@ is in `src/`; the released behaviour is what `cargo test` on the pristine copy s
   path works; every pair is tried again when the selected one is lost; what is kept warm; a told candidate
   replaces the revealed one; a stranger's packets are not remembered; the sockets are let go at the close, also
   those of candidates that come after it. Each failed before the change it is for.
-- Lib tests: 144 pass, 2 ignored. The 98 released tests all pass. `test_relay_only_connection` moved from
+- Lib tests: on Linux 142 pass and 1 is ignored, three rounds of three; on macOS those of `port_map` come on top.
+  `test_udp_mux` needs a machine with IPv6. The 98 released tests all pass. `test_relay_only_connection` moved from
   loopback to vnet (Step 5); the shared helper `gather_and_exchange_candidates` forwards candidates
   announced after the exchange (Step 4).
 

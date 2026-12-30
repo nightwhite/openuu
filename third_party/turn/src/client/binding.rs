@@ -88,16 +88,26 @@ impl BindingManager {
         self.addr_map.get(&addr.to_string())
     }
 
-    /// The ready bindings bound at least `age` ago, with their channel numbers.
-    pub(crate) fn ready_older_than(&self, age: Duration) -> Vec<(SocketAddr, u16)> {
+    /// Takes the bindings that a refresh binds again, with their channel numbers. A ready binding
+    /// older than `age` is marked as refreshing. A refused binding is marked as requested, since the
+    /// server does not hold it bound, so that a send does not start a second bind for it either.
+    pub(crate) fn take_due_for_refresh(&mut self, age: Duration) -> Vec<(SocketAddr, u16)> {
         let now = Instant::now();
-        self.addr_map
-            .values()
-            .filter(|b| {
-                b.st == BindingState::Ready && now.saturating_duration_since(b.refreshed_at) > age
-            })
-            .map(|b| (b.addr, b.number))
-            .collect()
+        let mut due = vec![];
+        for b in self.addr_map.values_mut() {
+            match b.st {
+                BindingState::Ready if now.saturating_duration_since(b.refreshed_at) > age => {
+                    b.set_state(BindingState::Refresh);
+                    due.push((b.addr, b.number));
+                }
+                BindingState::Failed => {
+                    b.set_state(BindingState::Request);
+                    due.push((b.addr, b.number));
+                }
+                _ => {}
+            }
+        }
+        due
     }
 
     pub(crate) fn find_by_addr(&self, addr: &SocketAddr) -> Option<&Binding> {

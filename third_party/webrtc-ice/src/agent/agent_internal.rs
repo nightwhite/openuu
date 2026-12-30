@@ -6,6 +6,7 @@ use arc_swap::ArcSwapOption;
 use tokio::sync::oneshot;
 use util::sync::Mutex as SyncMutex;
 
+use super::agent_selector::ANSWER_WITHIN;
 use super::agent_transport::*;
 use super::agent_ttl::SocketPath;
 use super::*;
@@ -1245,18 +1246,29 @@ impl AgentInternal {
         Ok(())
     }
 
+    /// The first packet to a peer over a relay waits until the server has let that peer in, which takes a round trip and
+    /// far longer when a datagram is lost. It waits in a task of its own, for no longer than an answer to it would count.
     pub(crate) async fn send_stun(
         &self,
         msg: &Message,
         local: &Arc<dyn Candidate + Send + Sync>,
         remote: &Arc<dyn Candidate + Send + Sync>,
     ) {
-        if let Err(err) = local.write_to(&msg.raw, &**remote).await {
-            log::trace!(
-                "[{}]: failed to send STUN message: {}",
-                self.get_name(),
-                err
-            );
+        let name = self.get_name().to_owned();
+        let (raw, relayed) = (
+            msg.raw.clone(),
+            local.candidate_type() == CandidateType::Relay,
+        );
+        let (local, remote) = (Arc::clone(local), Arc::clone(remote));
+        let sending = async move {
+            if let Err(err) = local.write_to(&raw, &*remote).await {
+                log::trace!("[{name}]: failed to send STUN message: {err}");
+            }
+        };
+        if relayed {
+            tokio::spawn(tokio::time::timeout(MAX_BINDING_REQUEST_TIMEOUT, sending));
+        } else {
+            sending.await;
         }
     }
 
@@ -1294,22 +1306,24 @@ impl AgentInternal {
         }
     }
 
-    /// Nothing will come over the pairs of `lost` any more. When the selected one is among them, another that works
-    /// takes over, or the connection has failed. Only a marked peer follows to another pair.
+    /// Nothing will come over the pairs of `lost` any more. When the selected one is among them, another takes over, or
+    /// the connection has failed: at once when no other is left, and after a while when none of those left answers. Only
+    /// a marked peer follows to another pair.
     async fn give_up_socket(&self, lost: &Arc<dyn Candidate + Send + Sync>) {
         for cands in self.local_candidates.lock().await.values_mut() {
             cands.retain(|c| !Arc::ptr_eq(c, lost));
         }
-        let another_works = {
+        let another_left = {
             let mut checklist = self.agent_conn.checklist.lock().await;
             checklist.retain(|p| !p.local.equal(&**lost));
             checklist
                 .iter()
-                .any(|p| p.state.load(Ordering::SeqCst) == CandidatePairState::Succeeded as u8)
+                .any(|p| p.state.load(Ordering::SeqCst) != CandidatePairState::Failed as u8)
         };
         let selected = self.agent_conn.get_selected_pair();
-        if let Some(selected) = selected.filter(|p| p.local.equal(&**lost)) {
-            if another_works && self.remote_openuu.load(Ordering::SeqCst) {
+        let selected = selected.filter(|p| p.local.equal(&**lost));
+        if let Some(selected) = &selected {
+            if another_left && self.remote_openuu.load(Ordering::SeqCst) {
                 selected
                     .state
                     .store(CandidatePairState::Failed as u8, Ordering::SeqCst);
@@ -1319,6 +1333,15 @@ impl AgentInternal {
             }
         }
         let _ = lost.close().await;
+
+        let Some(selected) = selected else { return };
+        tokio::time::sleep(ANSWER_WITHIN).await;
+        let still_selected = self.agent_conn.get_selected_pair();
+        if still_selected.is_some_and(|p| Arc::ptr_eq(&p, &selected))
+            && self.connection_state.load(Ordering::SeqCst) != ConnectionState::Closed as u8
+        {
+            self.update_connection_state(ConnectionState::Failed).await;
+        }
     }
 
     pub(super) fn start_on_connection_state_change_routine(

@@ -11,7 +11,7 @@ use async_trait::async_trait;
 use log::*;
 use portable_atomic::{AtomicBool, AtomicU16};
 use tokio::sync::{mpsc, oneshot, Mutex};
-use tokio::time::Duration;
+use tokio::time::{Duration, Instant};
 use util::replay_detector::*;
 use util::Conn;
 
@@ -56,6 +56,9 @@ pub static INVALID_KEYING_LABELS: &[&str] = &[
 
 type PacketSendRequest = (Vec<Packet>, Option<mpsc::Sender<Result<()>>>);
 
+/// A flight and the time it last went out.
+type SentFlight = (Vec<Packet>, Instant);
+
 struct ConnReaderContext {
     is_client: bool,
     replay_protection_window: usize,
@@ -70,7 +73,8 @@ struct ConnReaderContext {
     handshake_tx: mpsc::Sender<(oneshot::Sender<()>, mpsc::Sender<()>)>,
     handshake_done_rx: mpsc::Receiver<()>,
     packet_tx: Arc<mpsc::Sender<PacketSendRequest>>,
-    last_flight: Arc<Mutex<Option<Vec<Packet>>>>,
+    last_flight: Arc<Mutex<Option<SentFlight>>>,
+    answer_interval: Duration,
 }
 
 // Conn represents a DTLS connection
@@ -101,8 +105,8 @@ pub struct DTLSConn {
     pub(crate) cfg: HandshakeConfig,
     pub(crate) retransmit: bool,
     pub(crate) retransmit_timeout: tokio::time::Duration,
-    /// Sent again when the peer retransmits one of its flights (RFC 6347 Section 4.2.4).
-    pub(crate) last_flight: Arc<Mutex<Option<Vec<Packet>>>>,
+    /// Our last flight and when it last went out, for answering the peer's repeats (RFC 6347 Section 4.2.4).
+    pub(crate) last_flight: Arc<Mutex<Option<SentFlight>>>,
     // use additional oneshot sender to mimic rendezvous channel behavior
     pub(crate) handshake_rx: mpsc::Receiver<(oneshot::Sender<()>, mpsc::Sender<()>)>,
 
@@ -187,6 +191,8 @@ impl DTLSConn {
         } else {
             INITIAL_TICKER_INTERVAL
         };
+        // A repeat that arrives this soon after our flight went out most likely crossed it.
+        let answer_interval = retransmit_interval / 2;
 
         /*
            loggerFactory := config.LoggerFactory
@@ -384,6 +390,7 @@ impl DTLSConn {
                 handshake_done_rx,
                 packet_tx: packet_tx2,
                 last_flight,
+                answer_interval,
             };
 
             //trace!("before enter read_and_buffer: {}] ", srv_cli_str(is_client));
@@ -803,8 +810,11 @@ impl DTLSConn {
         let n = next_conn.recv(buf).await?;
         let pkts = unpack_datagram(&buf[..n])?;
         let mut has_handshake = false;
+        // The repeats in one datagram draw at most one answer, however many of its records repeat.
+        let mut answered = false;
         for pkt in pkts {
-            let (hs, alert, mut err) = DTLSConn::handle_incoming_packet(ctx, pkt, true).await;
+            let (hs, alert, mut err) =
+                DTLSConn::handle_incoming_packet(ctx, pkt, true, &mut answered).await;
             if let Some(alert) = alert {
                 let alert_err = ctx
                     .packet_tx
@@ -888,8 +898,10 @@ impl DTLSConn {
         handshake_completed_successfully: &Arc<AtomicBool>,
         pkts: Vec<Vec<u8>>,
     ) -> Result<()> {
+        let mut answered = false;
         for p in pkts {
-            let (_, alert, mut err) = DTLSConn::handle_incoming_packet(ctx, p, false).await; // don't re-enqueue
+            let (_, alert, mut err) =
+                DTLSConn::handle_incoming_packet(ctx, p, false, &mut answered).await; // don't re-enqueue
             if let Some(alert) = alert {
                 let alert_err = ctx
                     .packet_tx
@@ -934,6 +946,7 @@ impl DTLSConn {
         ctx: &mut ConnReaderContext,
         mut pkt: Vec<u8>,
         enqueue: bool,
+        answered: &mut bool,
     ) -> (bool, Option<Alert>, Option<Error>) {
         let mut reader = BufReader::new(pkt.as_slice());
         let h = match RecordLayerHeader::unmarshal(&mut reader) {
@@ -1087,10 +1100,13 @@ impl DTLSConn {
                     .await;
             }
 
-            if repeated {
-                // The peer sent a message again, so it did not get our flight: send it now.
-                let flight = ctx.last_flight.lock().await.clone();
-                if let Some(flight) = flight {
+            if repeated && !*answered {
+                *answered = true;
+                // The peer sent a message again, so it did not get our flight: send it now, unless it went
+                // out too recently for the peer to have missed it.
+                if let Some(flight) =
+                    DTLSConn::flight_to_resend(&ctx.last_flight, ctx.answer_interval).await
+                {
                     if ctx.packet_tx.send((flight, None)).await.is_err() {
                         return (false, None, Some(Error::ErrAlertFatalOrClose));
                     }
@@ -1201,6 +1217,20 @@ impl DTLSConn {
         };
 
         (false, None, None)
+    }
+
+    /// Our last flight, if it went out at least `answer_interval` ago. It then counts as sent now.
+    async fn flight_to_resend(
+        last_flight: &Mutex<Option<SentFlight>>,
+        answer_interval: Duration,
+    ) -> Option<Vec<Packet>> {
+        let mut last_flight = last_flight.lock().await;
+        let (flight, sent_at) = last_flight.as_mut()?;
+        if sent_at.elapsed() < answer_interval {
+            return None;
+        }
+        *sent_at = Instant::now();
+        Some(flight.clone())
     }
 
     fn is_connection_closed(&self) -> bool {

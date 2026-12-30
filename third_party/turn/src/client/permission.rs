@@ -4,6 +4,7 @@ use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
 use portable_atomic::AtomicU8;
+use tokio::sync::{Mutex, MutexGuard};
 
 #[derive(Default, Copy, Clone, PartialEq, Debug)]
 pub(crate) enum PermState {
@@ -24,6 +25,7 @@ impl From<u8> for PermState {
 #[derive(Default)]
 pub(crate) struct Permission {
     st: AtomicU8, //PermState,
+    creation: Mutex<()>,
 }
 
 impl Permission {
@@ -33,6 +35,11 @@ impl Permission {
 
     pub(crate) fn state(&self) -> PermState {
         self.st.load(Ordering::SeqCst).into()
+    }
+
+    /// Held by the send that creates the permission, so that the other sends to the peer wait for it.
+    pub(crate) async fn lock_creation(&self) -> MutexGuard<'_, ()> {
+        self.creation.lock().await
     }
 }
 

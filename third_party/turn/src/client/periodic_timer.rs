@@ -14,10 +14,11 @@ pub enum TimerIdRefresh {
     Perms,
 }
 
-/// `PeriodicTimerTimeoutHandler` is a handler called on timeout.
+/// `PeriodicTimerTimeoutHandler` is a handler called on timeout. The timer does not lock it, so it
+/// keeps its own state behind locks, which it holds only briefly.
 #[async_trait]
 pub trait PeriodicTimerTimeoutHandler {
-    async fn on_timeout(&mut self, id: TimerIdRefresh);
+    async fn on_timeout(&self, id: TimerIdRefresh);
 }
 
 /// `PeriodicTimer` is a periodic timer.
@@ -39,9 +40,9 @@ impl PeriodicTimer {
     }
 
     /// Starts the timer.
-    pub async fn start<T: 'static + PeriodicTimerTimeoutHandler + std::marker::Send>(
+    pub async fn start<T: 'static + PeriodicTimerTimeoutHandler + Send + Sync>(
         &self,
-        timeout_handler: Arc<Mutex<T>>,
+        timeout_handler: Arc<T>,
     ) -> bool {
         // this is a noop if the timer is always running
         {
@@ -62,8 +63,7 @@ impl PeriodicTimer {
 
                 tokio::select! {
                     _ = timer.as_mut() => {
-                        let mut handler = timeout_handler.lock().await;
-                        handler.on_timeout(id).await;
+                        timeout_handler.on_timeout(id).await;
                     }
                     _ = close_rx.recv() => break,
                 }

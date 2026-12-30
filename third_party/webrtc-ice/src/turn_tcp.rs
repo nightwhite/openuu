@@ -254,8 +254,8 @@ async fn connect_tcp(host: &str, port: u16) -> io::Result<TcpStream> {
     Ok(stream)
 }
 
-/// Connects to the first of `addrs` that takes the connection. One that leads nowhere does not use up the time of the
-/// next.
+/// Connects to the first of `addrs` that takes the connection. One that leads nowhere has at most `ADDRESS_LIMIT` of the
+/// time that `dial` gives them all.
 async fn first_to_connect<T, F>(
     addrs: &[SocketAddr],
     connect: impl Fn(SocketAddr) -> F,

@@ -5,7 +5,7 @@ struct DummyPeriodicTimerTimeoutHandler;
 
 #[async_trait]
 impl PeriodicTimerTimeoutHandler for DummyPeriodicTimerTimeoutHandler {
-    async fn on_timeout(&mut self, id: TimerIdRefresh) {
+    async fn on_timeout(&self, id: TimerIdRefresh) {
         assert_eq!(id, TimerIdRefresh::Perms);
     }
 }
@@ -14,7 +14,7 @@ impl PeriodicTimerTimeoutHandler for DummyPeriodicTimerTimeoutHandler {
 async fn test_periodic_timer() -> Result<()> {
     let timer_id = TimerIdRefresh::Perms;
     let rt = PeriodicTimer::new(timer_id, Duration::from_millis(50));
-    let dummy1 = Arc::new(Mutex::new(DummyPeriodicTimerTimeoutHandler {}));
+    let dummy1 = Arc::new(DummyPeriodicTimerTimeoutHandler {});
     let dummy2 = Arc::clone(&dummy1);
 
     assert!(!rt.is_running().await, "should not be running yet");

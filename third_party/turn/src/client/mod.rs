@@ -27,6 +27,7 @@ use stun::xoraddr::*;
 use tokio::pin;
 use tokio::select;
 use tokio::sync::{mpsc, Mutex};
+use tokio::time::Duration;
 use tokio_util::sync::CancellationToken;
 use transaction::*;
 use util::conn::*;
@@ -44,6 +45,8 @@ use crate::proto::PROTO_UDP;
 const DEFAULT_RTO_IN_MS: u16 = 200;
 const MAX_DATA_BUFFER_SIZE: usize = u16::MAX as usize; // message size limit for Chromium
 const MAX_READ_QUEUE_SIZE: usize = 1024;
+const MAX_FAILED_READS: u32 = 10;
+const FAILED_READ_RETRY_INTERVAL: Duration = Duration::from_millis(20);
 
 //              interval [msec]
 // 0: 0 ms      +500
@@ -74,14 +77,15 @@ struct ClientInternal {
     turn_serv_addr: String,
     username: Username,
     password: String,
-    realm: Realm,
-    integrity: MessageIntegrity,
+    realm: Mutex<Realm>,
     software: Software,
     tr_map: Arc<Mutex<TransactionMap>>,
     binding_mgr: Arc<Mutex<BindingManager>>,
     rto_in_ms: u16,
     read_ch_tx: Arc<Mutex<Option<mpsc::Sender<InboundData>>>>,
     close_notify: CancellationToken,
+    /// Held for the whole of an allocate, so that only one allocate runs at a time.
+    allocating: Mutex<()>,
 }
 
 #[async_trait]
@@ -97,8 +101,8 @@ impl RelayConnObserver for ClientInternal {
     }
 
     /// Return the `realm`.
-    fn realm(&self) -> Realm {
-        self.realm.clone()
+    async fn realm(&self) -> Realm {
+        self.realm.lock().await.clone()
     }
 
     /// Sends data to the specified destination using the base socket.
@@ -109,12 +113,13 @@ impl RelayConnObserver for ClientInternal {
 
     /// Performs STUN transaction.
     async fn perform_transaction(
-        &mut self,
+        &self,
         msg: &Message,
         to: &str,
         ignore_result: bool,
     ) -> Result<TransactionResult> {
         let tr_key = BASE64_STANDARD.encode(msg.transaction_id.0);
+        let dst = SocketAddr::from_str(to)?;
 
         let mut tr = Transaction::new(TransactionConfig {
             key: tr_key.clone(),
@@ -131,9 +136,10 @@ impl RelayConnObserver for ClientInternal {
             tm.insert(tr_key.clone(), tr);
         }
 
-        self.conn
-            .send_to(&msg.raw, SocketAddr::from_str(to)?)
-            .await?;
+        if let Err(err) = self.conn.send_to(&msg.raw, dst).await {
+            self.tr_map.lock().await.delete(&tr_key);
+            return Err(err.into());
+        }
 
         let conn2 = Arc::clone(&self.conn);
         let tr_map2 = Arc::clone(&self.tr_map);
@@ -201,7 +207,7 @@ impl ClientInternal {
             turn_serv_addr,
             username: Username::new(ATTR_USERNAME, config.username),
             password: config.password,
-            realm: Realm::new(ATTR_REALM, config.realm),
+            realm: Mutex::new(Realm::new(ATTR_REALM, config.realm)),
             software: Software::new(ATTR_SOFTWARE, config.software),
             tr_map: Arc::new(Mutex::new(TransactionMap::new())),
             binding_mgr: Arc::new(Mutex::new(BindingManager::new())),
@@ -210,9 +216,9 @@ impl ClientInternal {
             } else {
                 DEFAULT_RTO_IN_MS
             },
-            integrity: MessageIntegrity::new_short_term_integrity(String::new()),
             read_ch_tx: Arc::new(Mutex::new(None)),
             close_notify: CancellationToken::new(),
+            allocating: Mutex::new(()),
         })
     }
 
@@ -236,6 +242,7 @@ impl ClientInternal {
             let mut buf = vec![0u8; MAX_DATA_BUFFER_SIZE];
             let wait_cancel = close_notify.cancelled();
             pin!(wait_cancel);
+            let mut failed_reads = 0;
 
             loop {
                 let (n, from) = select! {
@@ -246,10 +253,20 @@ impl ClientInternal {
                         break;
                     },
                     result = conn.recv_from(&mut buf) => match result {
-                        Ok((n, from)) => (n, from),
+                        Ok((n, from)) => {
+                            failed_reads = 0;
+                            (n, from)
+                        }
                         Err(err) => {
-                            log::debug!("exiting read loop: {err}");
-                            break;
+                            failed_reads += 1;
+                            if failed_reads >= MAX_FAILED_READS {
+                                log::debug!("exiting read loop: {err}");
+                                break;
+                            }
+                            // One failed read is not the end. On Windows, a datagram socket reports an
+                            // ICMP error of an earlier send as a failed read.
+                            tokio::time::sleep(FAILED_READ_RETRY_INTERVAL).await;
+                            continue;
                         }
                     }
                 };
@@ -271,12 +288,14 @@ impl ClientInternal {
                         &binding_mgr,
                     ) => {
                         if let Err(err) = result {
-                            log::debug!("exiting read loop: {err}");
-                            break;
+                            log::debug!("dropped datagram from {from}: {err}");
                         }
                     }
                 }
             }
+
+            // Without a read loop, recv_from of the relayed connections must fail rather than wait.
+            read_ch_tx.lock().await.take();
         });
 
         Ok(())
@@ -450,7 +469,7 @@ impl ClientInternal {
     }
 
     /// Closes this client.
-    async fn close(&mut self) {
+    async fn close(&self) {
         self.close_notify.cancel();
         {
             let mut read_ch_tx = self.read_ch_tx.lock().await;
@@ -463,7 +482,7 @@ impl ClientInternal {
     }
 
     /// Sends a new STUN request to the given transport address.
-    async fn send_binding_request_to(&mut self, to: &str) -> Result<SocketAddr> {
+    async fn send_binding_request_to(&self, to: &str) -> Result<SocketAddr> {
         let msg = {
             let attrs: Vec<Box<dyn Setter>> = if !self.software.text.is_empty() {
                 vec![
@@ -490,7 +509,7 @@ impl ClientInternal {
     }
 
     /// Sends a new STUN request to the STUN server.
-    async fn send_binding_request(&mut self) -> Result<SocketAddr> {
+    async fn send_binding_request(&self) -> Result<SocketAddr> {
         if self.stun_serv_addr.is_empty() {
             Err(Error::ErrStunserverAddressNotSet)
         } else {
@@ -510,7 +529,8 @@ impl ClientInternal {
     }
 
     /// Sends a TURN allocation request to the given transport address.
-    async fn allocate(&mut self) -> Result<RelayConnConfig> {
+    async fn allocate(&self) -> Result<RelayConnConfig> {
+        let _allocating = self.allocating.lock().await;
         {
             let read_ch_tx = self.read_ch_tx.lock().await;
             log::debug!("allocate check: read_ch_tx_opt = {}", read_ch_tx.is_some());
@@ -537,13 +557,14 @@ impl ClientInternal {
 
         // Anonymous allocate failed, trying to authenticate.
         let nonce = Nonce::get_from_as(&res, ATTR_NONCE)?;
-        self.realm = Realm::get_from_as(&res, ATTR_REALM)?;
+        let realm = Realm::get_from_as(&res, ATTR_REALM)?;
 
-        self.integrity = MessageIntegrity::new_long_term_integrity(
+        let integrity = MessageIntegrity::new_long_term_integrity(
             self.username.text.clone(),
-            self.realm.text.clone(),
+            realm.text.clone(),
             self.password.clone(),
         );
+        *self.realm.lock().await = realm.clone();
 
         // Trying to authorize.
         msg.build(&[
@@ -553,9 +574,9 @@ impl ClientInternal {
                 protocol: PROTO_UDP,
             }),
             Box::new(self.username.clone()),
-            Box::new(self.realm.clone()),
+            Box::new(realm),
             Box::new(nonce.clone()),
-            Box::new(self.integrity.clone()),
+            Box::new(integrity.clone()),
             Box::new(FINGERPRINT),
         ])?;
 
@@ -593,7 +614,7 @@ impl ClientInternal {
 
         Ok(RelayConnConfig {
             relayed_addr,
-            integrity: self.integrity.clone(),
+            integrity,
             nonce,
             lifetime: lifetime.0,
             binding_mgr: Arc::clone(&self.binding_mgr),
@@ -605,46 +626,39 @@ impl ClientInternal {
 /// Client is a STUN server client.
 #[derive(Clone)]
 pub struct Client {
-    client_internal: Arc<Mutex<ClientInternal>>,
+    client_internal: Arc<ClientInternal>,
 }
 
 impl Client {
     pub async fn new(config: ClientConfig) -> Result<Self> {
         let ci = ClientInternal::new(config).await?;
         Ok(Client {
-            client_internal: Arc::new(Mutex::new(ci)),
+            client_internal: Arc::new(ci),
         })
     }
 
     pub async fn listen(&self) -> Result<()> {
-        let ci = self.client_internal.lock().await;
-        ci.listen().await
+        self.client_internal.listen().await
     }
 
     pub async fn allocate(&self) -> Result<impl Conn> {
-        let config = {
-            let mut ci = self.client_internal.lock().await;
-            ci.allocate().await?
-        };
+        let config = self.client_internal.allocate().await?;
 
         Ok(RelayConn::new(Arc::clone(&self.client_internal), config).await)
     }
 
     pub async fn close(&self) -> Result<()> {
-        let mut ci = self.client_internal.lock().await;
-        ci.close().await;
+        self.client_internal.close().await;
         Ok(())
     }
 
     /// Sends a new STUN request to the given transport address.
     pub async fn send_binding_request_to(&self, to: &str) -> Result<SocketAddr> {
-        let mut ci = self.client_internal.lock().await;
-        ci.send_binding_request_to(to).await
+        self.client_internal.send_binding_request_to(to).await
     }
 
     /// Sends a new STUN request to the STUN server.
     pub async fn send_binding_request(&self) -> Result<SocketAddr> {
-        let mut ci = self.client_internal.lock().await;
-        ci.send_binding_request().await
+        self.client_internal.send_binding_request().await
     }
 }

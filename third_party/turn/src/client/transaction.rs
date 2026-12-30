@@ -21,29 +21,14 @@ async fn on_rtx_timeout(
     tr_key: &str,
     n_rtx: u16,
 ) -> bool {
-    let mut tm = tr_map.lock().await;
-    let (tr_raw, tr_to) = match tm.find(tr_key) {
+    let (tr_raw, tr_to) = match tr_map.lock().await.find(tr_key) {
         Some(tr) => (tr.raw.clone(), tr.to.clone()),
         None => return true, // already gone
     };
 
     if n_rtx == MAX_RTX_COUNT {
         // all retransmisstions failed
-        if let Some(tr) = tm.delete(tr_key) {
-            if !tr
-                .write_result(TransactionResult {
-                    err: Some(Error::Other(format!(
-                        "{:?} {}",
-                        Error::ErrAllRetransmissionsFailed,
-                        tr_key
-                    ))),
-                    ..Default::default()
-                })
-                .await
-            {
-                log::debug!("no listener for transaction");
-            }
-        }
+        fail_transaction(tr_map, tr_key).await;
         return true;
     }
 
@@ -54,26 +39,33 @@ async fn on_rtx_timeout(
         Err(_) => return false,
     };
 
+    // The datagram goes out without the lock, which the read loop needs for every response.
     if conn.send_to(&tr_raw, dst).await.is_err() {
-        if let Some(tr) = tm.delete(tr_key) {
-            if !tr
-                .write_result(TransactionResult {
-                    err: Some(Error::Other(format!(
-                        "{:?} {}",
-                        Error::ErrAllRetransmissionsFailed,
-                        tr_key
-                    ))),
-                    ..Default::default()
-                })
-                .await
-            {
-                log::debug!("no listener for transaction");
-            }
-        }
+        fail_transaction(tr_map, tr_key).await;
         return true;
     }
 
     false
+}
+
+/// Ends a transaction with an error, unless a response has ended it already.
+async fn fail_transaction(tr_map: &Arc<Mutex<TransactionMap>>, tr_key: &str) {
+    let removed = tr_map.lock().await.delete(tr_key);
+    if let Some(tr) = removed {
+        if !tr
+            .write_result(TransactionResult {
+                err: Some(Error::Other(format!(
+                    "{:?} {}",
+                    Error::ErrAllRetransmissionsFailed,
+                    tr_key
+                ))),
+                ..Default::default()
+            })
+            .await
+        {
+            log::debug!("no listener for transaction");
+        }
+    }
 }
 
 /// `TransactionResult` is a bag of result values of a transaction.

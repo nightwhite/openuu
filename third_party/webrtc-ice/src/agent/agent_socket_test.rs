@@ -20,6 +20,7 @@ use super::*;
 use crate::candidate::candidate_base::CandidateBaseConfig;
 use crate::candidate::candidate_host::CandidateHostConfig;
 use crate::candidate::candidate_peer_reflexive::CandidatePeerReflexiveConfig;
+use crate::candidate::candidate_relay::CandidateRelayConfig;
 use crate::candidate::CandidateType;
 use crate::error::{Error, Result};
 use crate::util::{is_usable_interface_ip, needs_own_srflx_socket};
@@ -285,10 +286,61 @@ impl util::Conn for ScriptedConn {
     }
 }
 
-/// A socket of the virtual network that the test can break for good.
+/// A relayed socket whose server never says whether it lets the peer in, which is what the first packet waits for.
+struct WaitingConn;
+
+#[async_trait]
+impl util::Conn for WaitingConn {
+    async fn connect(&self, _: SocketAddr) -> util::Result<()> {
+        Ok(())
+    }
+
+    async fn recv(&self, _: &mut [u8]) -> util::Result<usize> {
+        std::future::pending().await
+    }
+
+    async fn recv_from(&self, _: &mut [u8]) -> util::Result<(usize, SocketAddr)> {
+        std::future::pending().await
+    }
+
+    async fn send(&self, _: &[u8]) -> util::Result<usize> {
+        std::future::pending().await
+    }
+
+    async fn send_to(&self, _: &[u8], _: SocketAddr) -> util::Result<usize> {
+        std::future::pending().await
+    }
+
+    fn local_addr(&self) -> util::Result<SocketAddr> {
+        Ok(SocketAddr::new(ip("203.0.113.1"), 5000))
+    }
+
+    fn remote_addr(&self) -> Option<SocketAddr> {
+        None
+    }
+
+    async fn close(&self) -> util::Result<()> {
+        Ok(())
+    }
+
+    fn as_any(&self) -> &(dyn std::any::Any + Send + Sync) {
+        self
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Socket {
+    Works,
+    /// What is sent gets lost.
+    Mute,
+    /// It is gone for good.
+    Broken,
+}
+
+/// A socket of the virtual network whose state the test sets.
 struct BreakableConn {
     inner: Arc<dyn util::Conn + Send + Sync>,
-    broken: watch::Receiver<bool>,
+    state: watch::Receiver<Socket>,
 }
 
 impl BreakableConn {
@@ -308,10 +360,10 @@ impl util::Conn for BreakableConn {
     }
 
     async fn recv_from(&self, buf: &mut [u8]) -> util::Result<(usize, SocketAddr)> {
-        let mut broken = self.broken.clone();
+        let mut state = self.state.clone();
         tokio::select! {
             biased;
-            _ = broken.wait_for(|broken| *broken) => Err(Self::gone()),
+            _ = state.wait_for(|state| *state == Socket::Broken) => Err(Self::gone()),
             read = self.inner.recv_from(buf) => read,
         }
     }
@@ -321,10 +373,12 @@ impl util::Conn for BreakableConn {
     }
 
     async fn send_to(&self, buf: &[u8], to: SocketAddr) -> util::Result<usize> {
-        if *self.broken.borrow() {
-            return Err(Self::gone());
+        let state = *self.state.borrow();
+        match state {
+            Socket::Works => self.inner.send_to(buf, to).await,
+            Socket::Mute => Ok(buf.len()),
+            Socket::Broken => Err(Self::gone()),
         }
-        self.inner.send_to(buf, to).await
     }
 
     fn local_addr(&self) -> util::Result<SocketAddr> {
@@ -362,16 +416,21 @@ fn host_at(
     Ok(Arc::new(config.new_candidate_host()?))
 }
 
-/// A connected pair whose first side has one breakable socket for each address of `ips`.
+/// A connected pair whose side `a` has one breakable socket for each address of `ips`.
 struct Breakable {
     v: VNet,
     a: Arc<Agent>,
     b: Arc<Agent>,
-    sockets: Vec<(SocketAddr, watch::Sender<bool>)>,
+    sockets: Vec<(SocketAddr, watch::Sender<Socket>)>,
     _started: Started,
 }
 
 async fn breakable_pair(ips: &[&str]) -> Result<Breakable> {
+    breakable_pair_led_by_a(true, ips).await
+}
+
+/// `a_leads`: the side with the breakable sockets is the one that chooses the pair.
+async fn breakable_pair_led_by_a(a_leads: bool, ips: &[&str]) -> Result<Breakable> {
     let v = two_homed_vnet(full_cone()).await?;
     let a = agent_on(&v.net0, vec![], None).await?;
     let b = agent_on(&v.net1, vec![stun_url()], None).await?;
@@ -382,14 +441,15 @@ async fn breakable_pair(ips: &[&str]) -> Result<Breakable> {
     for address in ips {
         let inner = v.net0.bind(SocketAddr::new(ip(address), 0)).await?;
         let addr = inner.local_addr()?;
-        let (breaks, broken) = watch::channel(false);
-        let conn = Arc::new(BreakableConn { inner, broken });
+        let (sets, state) = watch::channel(Socket::Works);
+        let conn = Arc::new(BreakableConn { inner, state });
         a.internal
             .add_candidate(&host_at(addr, Some(conn))?)
             .await?;
-        sockets.push((addr, breaks));
+        sockets.push((addr, sets));
     }
-    let started = start_pair(&a, &b).await;
+    let (dialer, acceptor) = if a_leads { (&a, &b) } else { (&b, &a) };
+    let started = start_pair(dialer, acceptor).await;
     wait_until(Duration::from_secs(15), "the pair", || {
         selected(&a).is_some() && selected(&b).is_some()
     })
@@ -405,6 +465,49 @@ async fn breakable_pair(ips: &[&str]) -> Result<Breakable> {
 
 fn state_of(agent: &Arc<Agent>) -> u8 {
     agent.internal.connection_state.load(Ordering::SeqCst)
+}
+
+/// The relay is first in the list of pairs, so its check goes out before the direct one in every round.
+#[tokio::test]
+async fn test_a_check_that_waits_for_the_relay_server_holds_up_no_other() -> Result<()> {
+    let agent = Arc::new(Agent::new(AgentConfig::default()).await?);
+    let waiting = Arc::new(WaitingConn);
+    let relay = CandidateRelayConfig {
+        base_config: CandidateBaseConfig {
+            network: "udp".to_owned(),
+            address: "203.0.113.1".to_owned(),
+            port: 5000,
+            component: 1,
+            conn: Some(waiting),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let relay: Arc<dyn Candidate + Send + Sync> = Arc::new(relay.new_candidate_relay()?);
+    agent.internal.add_candidate(&relay).await?;
+    let (_reads, reads_rx) = mpsc::unbounded_channel();
+    let (writes, mut direct) = mpsc::unbounded_channel();
+    let conn: Arc<dyn util::Conn + Send + Sync> = Arc::new(ScriptedConn {
+        reads: Mutex::new(reads_rx),
+        writes,
+    });
+    let host = host_at(conn.local_addr()?, Some(conn))?;
+    agent.internal.add_candidate(&host).await?;
+    agent
+        .internal
+        .start_connectivity_checks(true, "remote".to_owned(), "password".to_owned())
+        .await?;
+    let peer = host_at("8.8.8.8:4000".parse().unwrap(), None)?;
+    agent.add_remote_candidate(&peer)?;
+
+    for round in 1..=3 {
+        let check = tokio::time::timeout(Duration::from_secs(2), direct.recv()).await;
+        assert!(check.is_ok(), "check {round} of the direct path waits");
+    }
+    let relayed = agent.internal.find_pair(&relay, &peer).await;
+    let checked = relayed.map(|p| p.binding_request_count.load(Ordering::SeqCst));
+    assert!(checked > Some(0), "the relay is checked as well");
+    agent.close().await
 }
 
 /// On Windows a datagram socket reads the ICMP answers to what it sent as errors, and every check with a low TTL draws
@@ -460,7 +563,7 @@ async fn test_a_socket_that_fails_some_reads_is_read_on() -> Result<()> {
 #[tokio::test]
 async fn test_the_only_socket_gone_is_a_failed_connection_at_once() -> Result<()> {
     let pair = breakable_pair(&["192.168.0.1"]).await?;
-    pair.sockets[0].1.send_replace(true);
+    pair.sockets[0].1.send_replace(Socket::Broken);
     // By silence alone it takes thirty seconds.
     wait_until(Duration::from_secs(5), "the connection to fail", || {
         state_of(&pair.a) == ConnectionState::Failed as u8
@@ -480,9 +583,9 @@ async fn test_a_socket_gone_gives_way_to_another_and_nothing_fails() -> Result<(
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
     let used = selected(&pair.a).expect("a pair is selected").local.addr();
-    for (addr, breaks) in &pair.sockets {
+    for (addr, sets) in &pair.sockets {
         if *addr == used {
-            breaks.send_replace(true);
+            sets.send_replace(Socket::Broken);
         }
     }
     let mut failed = false;
@@ -497,6 +600,64 @@ async fn test_a_socket_gone_gives_way_to_another_and_nothing_fails() -> Result<(
         left.iter().all(|c| c.addr() != used),
         "the socket is given up"
     );
+    pair.a.close().await?;
+    pair.b.close().await?;
+    pair.v.close().await?;
+    Ok(())
+}
+
+/// No check has got through on the other way when the socket in use is gone, so neither side knows yet that it works.
+async fn a_way_not_checked_yet_takes_over(a_leads: bool) -> Result<()> {
+    let pair = breakable_pair_led_by_a(a_leads, &["192.168.0.1"]).await?;
+    let address = SocketAddr::new(ip("192.168.0.2"), 0);
+    let inner = pair.v.net0.bind(address).await?;
+    let other = inner.local_addr()?;
+    let (sets, state) = watch::channel(Socket::Mute);
+    let candidate = host_at(other, Some(Arc::new(BreakableConn { inner, state })))?;
+    pair.a.internal.add_candidate(&candidate).await?;
+    pair.sockets[0].1.send_replace(Socket::Broken);
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    sets.send_replace(Socket::Works);
+    let mut failed = false;
+    wait_until(Duration::from_secs(10), "the other way", || {
+        failed |= state_of(&pair.a) == ConnectionState::Failed as u8;
+        selected(&pair.a).is_some_and(|p| p.local.addr() == other)
+    })
+    .await?;
+    assert!(!failed);
+    pair.a.close().await?;
+    pair.b.close().await?;
+    pair.v.close().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_a_way_not_checked_yet_takes_over_on_the_side_that_leads() -> Result<()> {
+    a_way_not_checked_yet_takes_over(true).await
+}
+
+#[tokio::test]
+async fn test_a_way_not_checked_yet_takes_over_on_the_side_that_follows() -> Result<()> {
+    a_way_not_checked_yet_takes_over(false).await
+}
+
+#[tokio::test]
+async fn test_a_way_that_leads_nowhere_keeps_a_connection_up_for_seconds_only() -> Result<()> {
+    let pair = breakable_pair(&["192.168.0.1"]).await?;
+    let (_reads, reads_rx) = mpsc::unbounded_channel();
+    let (writes, _written) = mpsc::unbounded_channel();
+    let conn: Arc<dyn util::Conn + Send + Sync> = Arc::new(ScriptedConn {
+        reads: Mutex::new(reads_rx),
+        writes,
+    });
+    let candidate = host_at(conn.local_addr()?, Some(conn))?;
+    pair.a.internal.add_candidate(&candidate).await?;
+    pair.sockets[0].1.send_replace(Socket::Broken);
+    // By silence alone it takes thirty seconds.
+    wait_until(Duration::from_secs(8), "the connection to fail", || {
+        state_of(&pair.a) == ConnectionState::Failed as u8
+    })
+    .await?;
     pair.a.close().await?;
     pair.b.close().await?;
     pair.v.close().await?;

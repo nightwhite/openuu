@@ -19,7 +19,7 @@ impl RelayConnObserver for DummyRelayConnObserver {
         self.username.clone()
     }
 
-    fn realm(&self) -> Realm {
+    async fn realm(&self) -> Realm {
         self.realm.clone()
     }
 
@@ -28,7 +28,7 @@ impl RelayConnObserver for DummyRelayConnObserver {
     }
 
     async fn perform_transaction(
-        &mut self,
+        &self,
         _msg: &Message,
         _to: &str,
         _dont_wait: bool,
@@ -56,9 +56,9 @@ async fn test_relay_conn() -> Result<()> {
         read_ch_rx: Arc::new(Mutex::new(read_ch_rx)),
     };
 
-    let rc = RelayConn::new(Arc::new(Mutex::new(obs)), config).await;
+    let rc = RelayConn::new(Arc::new(obs), config).await;
 
-    let rci = rc.relay_conn.lock().await;
+    let rci = &rc.relay_conn;
     let (bind_addr, bind_number) = {
         let mut bm = rci.binding_mgr.lock().await;
         let b = bm
@@ -69,7 +69,7 @@ async fn test_relay_conn() -> Result<()> {
 
     //let binding_mgr = Arc::clone(&rci.binding_mgr);
     let rc_obs = Arc::clone(&rci.obs);
-    let nonce = rci.nonce.clone();
+    let nonce = rci.nonce.lock().await.clone();
     let integrity = rci.integrity.clone();
 
     if let Err(err) =

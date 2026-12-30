@@ -23,7 +23,7 @@ use crate::use_candidate::*;
 const SILENT_AFTER: Duration = Duration::from_secs(1);
 /// So is one that answered no check for this long. The peer can be heard all the while when the way there is the one
 /// that is cut: the picture then goes on, and no click arrives.
-const ANSWER_WITHIN: Duration = Duration::from_secs(3);
+pub(crate) const ANSWER_WITHIN: Duration = Duration::from_secs(3);
 /// The selected pair is probed once it has been silent for PROBE_AFTER, or its last answer is CONSENT_EVERY old, and
 /// then every PROBE_EVERY.
 const PROBE_AFTER: Duration = Duration::from_millis(500);
@@ -666,10 +666,15 @@ impl ControlledSelector for AgentInternal {
         // A lite selector should not contact candidates
         if self.lite.load(Ordering::SeqCst) {
             self.validate_selected_pair().await;
-        } else if self.agent_conn.get_selected_pair().is_some() {
+        } else if let Some(selected) = self.agent_conn.get_selected_pair() {
             if self.validate_selected_pair().await {
-                log::trace!("[{}]: checking keepalive", self.get_name());
-                self.check_keepalive().await;
+                if selected.state.load(Ordering::SeqCst) == CandidatePairState::Failed as u8 {
+                    // Its socket is gone. The peer chooses among the ways that these checks show it.
+                    self.ping_all_candidates(false).await;
+                } else {
+                    log::trace!("[{}]: checking keepalive", self.get_name());
+                    self.check_keepalive().await;
+                }
             }
         } else {
             self.ping_all_candidates(false).await;
