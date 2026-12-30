@@ -9,9 +9,11 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use futures_util::{FutureExt as _, SinkExt as _, Stream, StreamExt as _, future::Shared};
 use openuu_core::auth::{MasterIdentity, PinnedHost, device_auth_transcript};
+#[cfg(any(target_os = "macos", test))]
+use openuu_core::protocol::text_commit_chunks;
 use openuu_core::protocol::{
     ControlMessage, EndReason, KeyAction, MouseButtonKind, PairAction, PointerMessage,
-    SignalMessage, ViewportSpec, text_commit_chunks,
+    SignalMessage, ViewportSpec,
 };
 use openuu_core::service::ServiceSettings;
 use openuu_screen::{ScreenSay, ScreenSide, ScreenTurn};
@@ -289,16 +291,19 @@ pub struct ClientConnectConfig {
 pub enum OutboundPacket {
     Control(ControlMessage),
     Pointer(PointerMessage),
+    #[cfg(any(target_os = "macos", test))]
     Unlock(Unlock),
 }
 
 /// The login password of the other Mac, for its lock screen and nothing else.
+#[cfg(any(target_os = "macos", test))]
 pub struct Unlock {
     secret: String,
     /// Hears whether it was typed.
     typed: oneshot::Sender<bool>,
 }
 
+#[cfg(any(target_os = "macos", test))]
 impl Unlock {
     /// What types it, each within the size that one commit may have.
     fn commits(&self) -> impl Iterator<Item = ControlMessage> {
@@ -309,6 +314,7 @@ impl Unlock {
 }
 
 // Never the password.
+#[cfg(any(target_os = "macos", test))]
 impl std::fmt::Debug for Unlock {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("Unlock")
@@ -357,6 +363,7 @@ impl ControllerSender {
 
     /// Types `secret` on the lock screen of the other Mac. False when no lock screen is up there that
     /// takes it now, and nothing was typed.
+    #[cfg(any(target_os = "macos", test))]
     pub async fn unlock(&self, secret: String) -> bool {
         let (typed, answer) = oneshot::channel();
         self.send(OutboundPacket::Unlock(Unlock { secret, typed }))
@@ -576,6 +583,7 @@ impl<'a> ControllerSession<'a> {
         if !passes(gate, packet) {
             return false;
         }
+        #[cfg(any(target_os = "macos", test))]
         if matches!(packet, OutboundPacket::Unlock(_)) {
             // On the desktop it could be read, and what waits for the link may only be typed there.
             return self.locked && self.controllable && !self.stalled && !self.reconnecting;
@@ -2295,6 +2303,7 @@ async fn run_attempt(
                 match pkt {
                     OutboundPacket::Control(c) => input.control(c),
                     OutboundPacket::Pointer(p) => input.pointer(p),
+                    #[cfg(any(target_os = "macos", test))]
                     OutboundPacket::Unlock(unlock) => {
                         unlock.commits().for_each(|commit| input.control(commit));
                         let _ = unlock.typed.send(true);

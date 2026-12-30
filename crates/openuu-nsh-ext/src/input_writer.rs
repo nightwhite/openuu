@@ -220,6 +220,7 @@ async fn write(
                     }
                 }
                 // The session loop hands over the messages that type it.
+                #[cfg(any(target_os = "macos", test))]
                 Some(OutboundPacket::Unlock(_)) => {}
                 Some(OutboundPacket::Control(message)) => {
                     // The move happened first, so a click or key must follow it.

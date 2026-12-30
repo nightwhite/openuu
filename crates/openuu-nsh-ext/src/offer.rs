@@ -41,6 +41,6 @@ mod tests {
             .trim_end();
         assert_eq!(STANDARD.decode(attribute).unwrap(), &handshake[..]);
         assert_eq!(sent.matches("openuu-handshake").count(), 1);
-        assert_eq!(sent.replace(&lines[4], ""), OFFER);
+        assert_eq!(sent.replace(lines[4], ""), OFFER);
     }
 }
