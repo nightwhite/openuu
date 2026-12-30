@@ -2706,7 +2706,9 @@ async fn accept_webrtc_offer(
     )?;
 
     let registry = register_default_interceptors(Registry::new(), &mut engine)?;
+    let settings = (daemon.lock().unwrap().peer_settings)();
     let api = APIBuilder::new()
+        .with_setting_engine(settings)
         .with_media_engine(engine)
         .with_interceptor_registry(registry)
         .build();
@@ -3331,7 +3333,11 @@ fn end_peer(
 
 #[cfg(test)]
 mod tests {
+    use std::net::{IpAddr, Ipv4Addr};
     use std::sync::atomic::{AtomicI64, AtomicUsize};
+    use webrtc::api::setting_engine::SettingEngine;
+    use webrtc::ice::mdns::MulticastDnsMode;
+    use webrtc::ice::network_type::NetworkType;
 
     use openuu_core::input::{DisplayRect, InjectedAction};
     use openuu_core::ledger::{LedgerStore, PlacedWindowRecord, SavedDisplayModeRecord};
@@ -3958,9 +3964,22 @@ mod tests {
         ice: Vec<RTCIceServer>,
         /// Time the capture takes to start.
         capture: Duration,
+        /// The peers gather on loopback only, the host too, so that they touch no network of the machine.
+        loopback: bool,
     }
 
-    fn client_api() -> anyhow::Result<webrtc::api::API> {
+    /// Loopback only, over IPv4 UDP and without multicast DNS, as the clipboard tests use: the peer gathers no address
+    /// of the machine, and the host asks no router for a port.
+    fn loopback_settings() -> SettingEngine {
+        let mut settings = SettingEngine::default();
+        settings.set_ice_multicast_dns_mode(MulticastDnsMode::Disabled);
+        settings.set_include_loopback_candidate(true);
+        settings.set_ip_filter(Box::new(|ip| ip == IpAddr::V4(Ipv4Addr::LOCALHOST)));
+        settings.set_network_types(vec![NetworkType::Udp4]);
+        settings
+    }
+
+    fn client_api(loopback: bool) -> anyhow::Result<webrtc::api::API> {
         // Build a client PeerConnection matching openuu-nsh-ext's H.264/Opus offer.
         let mut engine = MediaEngine::default();
         engine.register_codec(
@@ -4010,7 +4029,13 @@ mod tests {
             None,
         )?;
         let registry = register_default_interceptors(Registry::new(), &mut engine)?;
+        let settings = if loopback {
+            loopback_settings()
+        } else {
+            SettingEngine::default()
+        };
         Ok(APIBuilder::new()
+            .with_setting_engine(settings)
             .with_media_engine(engine)
             .with_interceptor_registry(registry)
             .build())
@@ -4078,9 +4103,10 @@ mod tests {
         pair: bool,
         shake: bool,
         handshake: Option<&ControlMessage>,
+        loopback: bool,
     ) -> anyhow::Result<(String, ClientSide)> {
         let pc = Arc::new(
-            client_api()?
+            client_api(loopback)?
                 .new_peer_connection(RTCConfiguration::default())
                 .await?,
         );
@@ -4304,15 +4330,20 @@ mod tests {
             locked,
             ice,
             capture,
+            loopback,
         } = options;
         let (media_tx, _) = broadcast::channel::<MediaEvent>(64);
         let (bridge, daemon) = host_state(&media_tx, capture, locked)?;
+        if loopback {
+            daemon.lock().unwrap().peer_settings = loopback_settings;
+        }
         let (out_tx, mut out_rx) = mpsc::channel::<String>(32);
         let peer_alive = Arc::new(AtomicBool::new(true));
         let audio_enabled = Arc::new(AtomicBool::new(false));
         let telemetry = Arc::new(MediaTelemetry::default());
 
-        let (offer_sdp, mut client) = client_offer(pair, shake, handshake.as_ref()).await?;
+        let (offer_sdp, mut client) =
+            client_offer(pair, shake, handshake.as_ref(), loopback).await?;
         let client_addr = match flaky {
             true => Some(direct_host_candidate(&offer_sdp).await?),
             false => None,
@@ -5958,7 +5989,10 @@ mod tests {
         let silent = tokio::net::UdpSocket::bind("127.0.0.1:0").await?;
         let mut engine = MediaEngine::default();
         engine.register_default_codecs()?;
-        let api = APIBuilder::new().with_media_engine(engine).build();
+        let api = APIBuilder::new()
+            .with_setting_engine(loopback_settings())
+            .with_media_engine(engine)
+            .build();
         let client = api.new_peer_connection(RTCConfiguration::default()).await?;
         client
             .add_transceiver_from_kind(RTPCodecType::Video, None)
@@ -5975,6 +6009,7 @@ mod tests {
             HostIdentity::from_seed([7u8; 32]),
             Arc::clone(&bridge) as Arc<dyn SystemBridge>,
         )));
+        daemon.lock().unwrap().peer_settings = loopback_settings;
         let started = Instant::now();
         let (host, ..) = accept_webrtc_offer(
             offer.sdp,
@@ -6131,7 +6166,7 @@ mod tests {
             device_sig_b64: STANDARD.encode(controller.sign(&transcript)),
         }))
         .await?;
-        let (sdp, client) = client_offer(false, false, Some(&viewport_handshake())).await?;
+        let (sdp, client) = client_offer(false, false, Some(&viewport_handshake()), false).await?;
         ws.send(text(&SignalMessage::Offer {
             host_id: "host-test".into(),
             device_id: "dev-test".into(),
@@ -6752,6 +6787,7 @@ mod tests {
                     link: Duration::from_millis(25),
                     shake: true,
                     ice: ice.clone(),
+                    loopback: true,
                     capture: Duration::from_millis(300),
                     ..Default::default()
                 })

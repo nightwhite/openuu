@@ -389,6 +389,9 @@ pub struct HostDaemon {
     /// Raises the local network question while someone is here to answer it. Does nothing unless
     /// the running service sets it, so that tests leave the network alone.
     pub ask_local_network: fn(),
+    /// The settings of the WebRTC peers the host answers with. A test gives loopback ones, so that the host
+    /// gathers no address of the machine it runs on.
+    pub peer_settings: fn() -> webrtc::api::setting_engine::SettingEngine,
 }
 
 impl HostDaemon {
@@ -428,6 +431,7 @@ impl HostDaemon {
             audio_enabled: Arc::new(AtomicBool::new(true)),
             network: None,
             ask_local_network: || {},
+            peer_settings: webrtc::api::setting_engine::SettingEngine::default,
         }
     }
 

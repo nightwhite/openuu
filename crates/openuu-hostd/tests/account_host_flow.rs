@@ -1,6 +1,6 @@
 mod common;
 
-use std::net::SocketAddr;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -39,9 +39,12 @@ use tokio::net::{TcpListener, UdpSocket};
 use tokio::sync::broadcast;
 use tokio_tungstenite::tungstenite::Message;
 use webrtc::api::media_engine::MediaEngine;
+use webrtc::api::setting_engine::SettingEngine;
 use webrtc::api::{API, APIBuilder};
 use webrtc::data_channel::RTCDataChannel;
 use webrtc::data_channel::data_channel_init::RTCDataChannelInit;
+use webrtc::ice::mdns::MulticastDnsMode;
+use webrtc::ice::network_type::NetworkType;
 use webrtc::ice_transport::ice_candidate::RTCIceCandidateInit;
 use webrtc::peer_connection::RTCPeerConnection;
 use webrtc::peer_connection::configuration::RTCConfiguration;
@@ -282,6 +285,9 @@ impl SystemBridge for MockBridge {
         Ok(())
     }
 }
+
+/// What a test waits for that something else is about. It takes a second, and longer on a busy machine.
+const HANGS: Duration = Duration::from_secs(30);
 
 /// Poll an async condition until it holds or the timeout elapses.
 /// Storage-backed signal operations cross a real network boundary now (PostgreSQL),
@@ -547,7 +553,7 @@ async fn next_non_directory_msg(
     >,
 ) -> SignalMessage {
     for _ in 0..8 {
-        let txt = tokio::time::timeout(Duration::from_secs(4), ws.next())
+        let txt = tokio::time::timeout(HANGS, ws.next())
             .await
             .unwrap()
             .unwrap()
@@ -684,7 +690,9 @@ async fn account_bound_host_authenticates_autonomously_and_accepts_certified_con
         .unwrap();
 
     // Send WebRTC Offer -> host accepts and returns Answer without QR pairing
-    let api = APIBuilder::new().build();
+    let api = APIBuilder::new()
+        .with_setting_engine(loopback_settings())
+        .build();
     let pc = Arc::new(
         api.new_peer_connection(RTCConfiguration::default())
             .await
@@ -929,7 +937,9 @@ async fn live_revocation_sync_aborts_active_session_and_restores_windows() {
         .await
         .unwrap();
 
-    let api = APIBuilder::new().build();
+    let api = APIBuilder::new()
+        .with_setting_engine(loopback_settings())
+        .build();
     let pc = Arc::new(
         api.new_peer_connection(RTCConfiguration::default())
             .await
@@ -979,7 +989,7 @@ async fn live_revocation_sync_aborts_active_session_and_restores_windows() {
         .await
         .unwrap();
 
-    let deadline = tokio::time::sleep(Duration::from_secs(8));
+    let deadline = tokio::time::sleep(HANGS);
     tokio::pin!(deadline);
     let mut got_ans = false;
     loop {
@@ -1628,14 +1638,23 @@ impl Phone {
 
     /// A new peer whose control channel is open. It has not sent its handshake.
     async fn connect(&mut self) -> Connection {
-        self.connect_receiving(APIBuilder::new().build(), &[]).await
+        self.connect_receiving(
+            APIBuilder::new()
+                .with_setting_engine(loopback_settings())
+                .build(),
+            &[],
+        )
+        .await
     }
 
     /// A peer as the iPad offers it, which can take two pictures side by side.
     async fn connect_for_pairs(&mut self) -> Connection {
         let mut engine = MediaEngine::default();
         engine.register_default_codecs().unwrap();
-        let api = APIBuilder::new().with_media_engine(engine).build();
+        let api = APIBuilder::new()
+            .with_setting_engine(loopback_settings())
+            .with_media_engine(engine)
+            .build();
         let video = RTPCodecType::Video;
         self.connect_receiving(api, &[video, RTPCodecType::Audio, video])
             .await
@@ -1647,8 +1666,15 @@ impl Phone {
 
     /// A controller that opens the "screen" channel as a Mac does, with its packets through `relay`.
     async fn connect_over(&mut self, relay: &UdpCut) -> Connection {
-        self.connect_by(APIBuilder::new().build(), &[], Some(relay), true)
-            .await
+        self.connect_by(
+            APIBuilder::new()
+                .with_setting_engine(loopback_settings())
+                .build(),
+            &[],
+            Some(relay),
+            true,
+        )
+        .await
     }
 
     async fn connect_by(
@@ -1742,7 +1768,7 @@ impl Phone {
         }
         // The answer comes first; anything the host trickles after it is added too. Through a relay the
         // host's candidates are its address alone, the relay's.
-        let deadline = tokio::time::sleep(Duration::from_secs(10));
+        let deadline = tokio::time::sleep(HANGS);
         tokio::pin!(deadline);
         loop {
             tokio::select! {
@@ -1878,6 +1904,17 @@ impl UdpCut {
             username_fragment: None,
         }
     }
+}
+
+/// The settings of a controller in these tests: loopback only, over UDP and IPv4, without multicast DNS. The same
+/// as the clipboard tests use.
+fn loopback_settings() -> SettingEngine {
+    let mut settings = SettingEngine::default();
+    settings.set_ice_multicast_dns_mode(MulticastDnsMode::Disabled);
+    settings.set_include_loopback_candidate(true);
+    settings.set_ip_filter(Box::new(|ip| ip == IpAddr::V4(Ipv4Addr::LOCALHOST)));
+    settings.set_network_types(vec![NetworkType::Udp4]);
+    settings
 }
 
 fn candidate_at(port: u16) -> String {
