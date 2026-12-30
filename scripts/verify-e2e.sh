@@ -237,6 +237,11 @@ step_ext_lint() {
 
 step_rust_unit() {
   cargo test --manifest-path "$ROOT_DIR/Cargo.toml" --locked --workspace
+  # Not a workspace member. The two fuzz_artifact_test cases need input files the release does not
+  # ship, and test_assoc_unreliable_rexmit_unordered_fragment flakes on a busy runner
+  # (third_party/webrtc-sctp/OPENUU.md).
+  cargo test --manifest-path "$ROOT_DIR/third_party/webrtc-sctp/Cargo.toml" --lib \
+    -- --skip fuzz_artifact_test --skip test_assoc_unreliable_rexmit_unordered_fragment
 }
 
 step_account_signal_e2e() {

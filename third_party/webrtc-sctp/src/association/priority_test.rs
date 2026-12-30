@@ -1,6 +1,9 @@
 //! What OpenUU changed in this crate (OPENUU.md): what a channel opened with the protocol "bulk"
 //! carries queues apart and goes behind everything else, so a large transfer does not make what is
 //! typed meanwhile wait.
+//!
+//! Time is paused: it moves only when nothing can run, so what arrives when does not depend on how
+//! busy the machine is.
 
 use std::net::SocketAddr;
 use std::sync::atomic::AtomicUsize;
@@ -252,14 +255,14 @@ async fn all_of(count: &AtomicUsize, messages: u32) {
     .unwrap_or_else(|_| panic!("got {} of {total}", count.load(Ordering::SeqCst)));
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn what_the_peer_opened_as_bulk_is_bulk_on_both_sides() {
     let ends = establish().await;
     assert!(ends.bulk.0.is_bulk() && ends.bulk.1.is_bulk());
     assert!(!ends.keys.0.is_bulk() && !ends.keys.1.is_bulk());
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn what_is_typed_during_a_transfer_arrives_at_once() {
     let ends = establish().await;
     let count = Arc::new(AtomicUsize::new(0));
@@ -281,7 +284,7 @@ async fn what_is_typed_during_a_transfer_arrives_at_once() {
     reader.abort();
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn what_is_typed_during_an_outage_does_not_wait_for_the_transfer_to_be_resent() {
     let ends = establish().await;
     let count = Arc::new(AtomicUsize::new(0));
@@ -317,7 +320,7 @@ async fn what_is_typed_during_an_outage_does_not_wait_for_the_transfer_to_be_res
     reader.abort();
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn a_transfer_gets_back_up_to_speed_after_an_outage() {
     let ends = establish().await;
     let count = Arc::new(AtomicUsize::new(0));
@@ -358,7 +361,7 @@ async fn a_transfer_gets_back_up_to_speed_after_an_outage() {
     reader.abort();
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn a_window_kept_full_grows_though_nothing_waits_for_it() {
     let ends = establish().await;
     let there = Arc::clone(&ends.bulk.1);
@@ -383,7 +386,7 @@ async fn a_window_kept_full_grows_though_nothing_waits_for_it() {
     reader.abort();
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn a_key_lost_with_a_piece_of_the_transfer_does_not_keep_the_piece_from_coming_again() {
     let ends = establish().await;
     // Lose a packet full of the transfer, and the packet with a key that follows it.
@@ -428,7 +431,7 @@ async fn a_key_lost_with_a_piece_of_the_transfer_does_not_keep_the_piece_from_co
     }
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn more_lost_keys_than_one_packet_holds_are_all_sent_again_at_once() {
     let ends = establish().await;
     // The way goes down and a timeout passes; what is typed after it goes into the same outage.
@@ -456,7 +459,7 @@ async fn more_lost_keys_than_one_packet_holds_are_all_sent_again_at_once() {
     }
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn what_a_timeout_left_is_sent_again_no_faster_than_the_window_grows() {
     let ends = establish().await;
     let count = Arc::new(AtomicUsize::new(0));
@@ -489,7 +492,7 @@ async fn what_a_timeout_left_is_sent_again_no_faster_than_the_window_grows() {
     reader.abort();
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn a_transfer_goes_a_burst_at_a_time() {
     let ends = establish().await;
     // No acknowledgement gets back from here on to call for more.
@@ -529,7 +532,7 @@ async fn a_transfer_goes_a_burst_at_a_time() {
     }
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn a_window_held_below_its_size_does_not_grow() {
     // A short way, so that acknowledgements come back while the pace still holds data.
     let ends = establish_after(Duration::from_millis(2)).await;
@@ -543,7 +546,7 @@ async fn a_window_held_below_its_size_does_not_grow() {
     assert_eq!(cwnd, 200 * 1024, "grew to {cwnd} bytes");
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn a_transfer_keeps_no_more_than_its_share_of_the_send_queue() {
     // Bulk has a queue of its own: filling it holds nobody else up.
     let ends = establish().await;

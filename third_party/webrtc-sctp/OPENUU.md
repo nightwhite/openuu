@@ -38,9 +38,10 @@ and through `ui/.cargo/config.toml` for the workspace nsh writes to build the ap
   10 MB/s.
 - `src/association/association_internal.rs`: the congestion window grows when the SACK found it full,
   not when data waits to be sent: a paced sender rarely has any at that moment, and bulk held back
-  by the pause above has some with the window half empty. Bytes acknowledged while the window is
-  not full are no longer added to `partial_bytes_acked`, which would otherwise grow for a whole
-  transfer, and a timeout resets it.
+  by the pause above has some with the window half empty. A bulk message half out goes beyond the
+  window by its remaining fragments while something else waits behind it, which cannot go between
+  them. Bytes acknowledged while the window is not full are no longer added to
+  `partial_bytes_acked`, which would otherwise grow for a whole transfer, and a timeout resets it.
 - `src/association/association_internal.rs`: until all that was sent by a timeout is acknowledged,
   what is found missing is resent without cutting the window again (RFC 6582 3.2). A second timeout
   does not lower the slow-start threshold again (RFC 5681 3.1). Upstream left the window at a few
@@ -58,5 +59,7 @@ Test with `cargo test --manifest-path third_party/webrtc-sctp/Cargo.toml --lib`.
 `fuzz_artifact_test` cases fail: the release does not ship their input files. On a busy machine
 `test_assoc_unreliable_rexmit_unordered_fragment` now and then panics in the fake network it drives:
 the release does the same (2 of 60 full runs on 24 cores, 4 of 60 with these changes).
+`priority_test.rs` runs on tokio's paused clock (`test-util`, a dev-dependency), so what arrives
+when does not depend on how busy the machine is.
 
 When `webrtc` is upgraded, a Cargo warning that the patch was not used means these changes are gone.
