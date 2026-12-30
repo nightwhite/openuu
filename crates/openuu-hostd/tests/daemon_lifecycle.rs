@@ -940,7 +940,10 @@ const UNLOCKED: ControlMessage = ControlMessage::SessionLocked {
 #[test]
 fn a_locked_mac_is_controlled_through_its_lock_screen_until_it_is_unlocked() {
     let (mut daemon, bridge) = mac_that_shows_its_lock_screen(true);
-    assert_eq!(connect_tablet(&mut daemon, "ipad", false), [LOCKED]);
+    assert_eq!(
+        connect_tablet(&mut daemon, "ipad", false),
+        [LOCKED, ControlMessage::TakesUnlock]
+    );
     // A virtual display is black while the Mac is locked.
     assert_eq!(
         calls_starting_with(&bridge, "start_media:"),
@@ -991,7 +994,10 @@ fn a_locked_mac_is_controlled_through_its_lock_screen_until_it_is_unlocked() {
 #[test]
 fn locking_a_shared_mac_moves_the_picture_to_its_lock_screen_and_back() {
     let (mut daemon, bridge) = mac_that_shows_its_lock_screen(false);
-    assert_eq!(connect_tablet(&mut daemon, "ipad", false), []);
+    assert_eq!(
+        connect_tablet(&mut daemon, "ipad", false),
+        [ControlMessage::TakesUnlock]
+    );
     assert_eq!(calls_starting_with(&bridge, "start_media:99:").len(), 1);
 
     // The stream of the virtual display can end with the lock: nobody stopped it.
@@ -1042,11 +1048,17 @@ fn a_mac_that_locks_while_its_controller_is_away_keeps_the_session() {
     assert_eq!(daemon.poll_lock_state().unwrap(), None);
     assert!(calls_starting_with(&bridge, "start_media:").is_empty());
 
-    assert_eq!(connect_tablet(&mut daemon, "ipad", false), [LOCKED]);
+    assert_eq!(
+        connect_tablet(&mut daemon, "ipad", false),
+        [LOCKED, ControlMessage::TakesUnlock]
+    );
     assert_eq!(calls_starting_with(&bridge, "start_media:0:").len(), 1);
 
     // Another device that takes over is told as much.
-    assert_eq!(connect_tablet(&mut daemon, "phone", false), [LOCKED]);
+    assert_eq!(
+        connect_tablet(&mut daemon, "phone", false),
+        [LOCKED, ControlMessage::TakesUnlock]
+    );
     assert!(daemon.accepts_input());
 }
 
@@ -1063,7 +1075,10 @@ fn a_window_pair_on_a_locked_mac_stays_view_only_when_its_screen_is_turned() {
             controllable: false
         })
     );
-    assert_eq!(connect_tablet(&mut d, "ipad", true), []);
+    assert_eq!(
+        connect_tablet(&mut d, "ipad", true),
+        [ControlMessage::TakesUnlock]
+    );
     assert!(!d.accepts_input());
     assert_eq!(d.poll_lock_state().unwrap(), None);
 }
@@ -1100,14 +1115,20 @@ fn the_privacy_screen_lasts_as_long_as_the_session_it_was_asked_in() {
     let ready = connect_tablet(&mut daemon, "ipad", false);
     assert_eq!(
         ready,
-        [ControlMessage::PrivacyScreen {
-            enabled: true,
-            at_the_mac: false
-        }]
+        [
+            ControlMessage::TakesUnlock,
+            ControlMessage::PrivacyScreen {
+                enabled: true,
+                at_the_mac: false
+            }
+        ]
     );
 
     // Another device starts with them lit.
-    assert_eq!(connect_tablet(&mut daemon, "phone", false), []);
+    assert_eq!(
+        connect_tablet(&mut daemon, "phone", false),
+        [ControlMessage::TakesUnlock]
+    );
     assert_eq!(
         calls_starting_with(&bridge, "privacy:").last().unwrap(),
         "privacy:false"
@@ -1163,7 +1184,10 @@ fn a_handshake_that_sees_the_lock_change_first_still_tells_the_controller() {
     connect_tablet(&mut daemon, "ipad", false);
     // Unlocked, and the controller turns its screen before the next status check.
     bridge.permissions.lock().unwrap().screen_locked = false;
-    assert_eq!(connect_tablet(&mut daemon, "ipad", true), [UNLOCKED]);
+    assert_eq!(
+        connect_tablet(&mut daemon, "ipad", true),
+        [UNLOCKED, ControlMessage::TakesUnlock]
+    );
     assert_eq!(daemon.poll_lock_state().unwrap(), None);
 
     let (mut d, bridge, targets) = ipad_session();
@@ -1172,10 +1196,13 @@ fn a_handshake_that_sees_the_lock_change_first_still_tells_the_controller() {
     bridge.permissions.lock().unwrap().screen_locked = true;
     assert_eq!(
         connect_tablet(&mut d, "ipad", true),
-        [ControlMessage::SessionLocked {
-            locked: true,
-            controllable: false
-        }]
+        [
+            ControlMessage::SessionLocked {
+                locked: true,
+                controllable: false
+            },
+            ControlMessage::TakesUnlock,
+        ]
     );
     assert!(!d.accepts_input());
     assert_eq!(d.poll_lock_state().unwrap(), None);
@@ -1280,10 +1307,13 @@ fn unlocking_at_the_mac_while_its_controller_is_away_lights_its_screens() {
     );
     assert_eq!(
         connect_tablet(&mut daemon, "ipad", false),
-        [ControlMessage::PrivacyScreen {
-            enabled: false,
-            at_the_mac: true
-        }]
+        [
+            ControlMessage::TakesUnlock,
+            ControlMessage::PrivacyScreen {
+                enabled: false,
+                at_the_mac: true
+            }
+        ]
     );
     assert_eq!(daemon.restore_privacy_screen(), None);
 }
@@ -1325,10 +1355,13 @@ fn screens_not_covered_again_for_a_returning_controller_are_blamed_on_nobody() {
     *bridge.privacy_ok.lock().unwrap() = false;
     assert_eq!(
         connect_tablet(&mut daemon, "ipad", false),
-        [ControlMessage::PrivacyScreen {
-            enabled: false,
-            at_the_mac: false
-        }]
+        [
+            ControlMessage::TakesUnlock,
+            ControlMessage::PrivacyScreen {
+                enabled: false,
+                at_the_mac: false
+            }
+        ]
     );
 }
 

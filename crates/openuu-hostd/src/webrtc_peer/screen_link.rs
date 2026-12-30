@@ -1,12 +1,13 @@
 //! The lossless screen stream beside the video (contract C3): the way the controller agreed to
 //! read it, and the "screen" data channel that carries it when that is the way.
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use bytes::Bytes;
 use openuu_screen::channel::{CHUNK, messages};
+use tokio::sync::{mpsc, watch};
 use webrtc::data_channel::RTCDataChannel;
 use webrtc::data_channel::data_channel_state::RTCDataChannelState;
 
@@ -58,6 +59,8 @@ pub(super) struct ScreenLink {
     /// Held while the messages of one frame go out. The controller puts only a few frames together at a time, so the
     /// messages of many must not come mixed.
     sending: tokio::sync::Mutex<()>,
+    /// Bytes of the frames taken for the session's screen task that are not on their way yet.
+    waiting: AtomicUsize,
 }
 
 #[derive(Default)]
@@ -80,8 +83,8 @@ impl ScreenLink {
         way
     }
 
-    /// Takes the "screen" channel that the controller opened. Frames go over it from then on, and
-    /// what the controller lacks is asked of the bridge once the channel is open or has drained.
+    /// Takes the "screen" channel that the controller opened. Frames go over it from then on, and what the
+    /// controller lacks is asked of the bridge once the channel is open.
     pub(super) async fn attach(
         self: &Arc<Self>,
         channel: Arc<RTCDataChannel>,
@@ -89,20 +92,14 @@ impl ScreenLink {
         alive: Arc<AtomicBool>,
     ) {
         self.state.lock().unwrap().channel = Some(Arc::clone(&channel));
-        channel.set_buffered_amount_low_threshold(BACKLOG / 2).await;
-        let (link, asked_by, asked_while) =
-            (Arc::clone(self), Arc::clone(&bridge), Arc::clone(&alive));
+        // The channel keeps its handlers: a strong link in one would keep the link and the channel alive for ever.
+        let link = Arc::downgrade(self);
         channel.on_open(Box::new(move || {
-            ask_for_lacking(&link, &asked_by, &asked_while);
+            if let Some(link) = link.upgrade() {
+                ask_for_lacking(&link, &bridge, &alive);
+            }
             Box::pin(async {})
         }));
-        let (link, asked_by, asked_while) = (Arc::clone(self), bridge, alive);
-        channel
-            .on_buffered_amount_low(Box::new(move || {
-                ask_for_lacking(&link, &asked_by, &asked_while);
-                Box::pin(async {})
-            }))
-            .await;
     }
 
     /// Notes that the controller lacks the frame numbered `seq`, which was not sent.
@@ -146,20 +143,67 @@ fn ask_for_lacking(link: &ScreenLink, bridge: &Arc<dyn SystemBridge>, alive: &At
     });
 }
 
-/// Sends one frame of the stream over the channel, counted by `rate` among the pictures of `ssrc`.
-/// A frame that cannot go is noted as lacking, so the bridge can send it again once the channel
-/// takes messages.
-pub(super) async fn send(
-    link: Arc<ScreenLink>,
+/// Takes a frame for the session's screen task, which sends the frames in the order they are taken. A frame that is
+/// taken while more than `BACKLOG` bytes wait is noted as lacking instead.
+pub(super) fn enqueue(
+    link: &ScreenLink,
+    frames: &mpsc::UnboundedSender<(u32, Vec<u8>)>,
     frame: Vec<u8>,
-    telemetry: Arc<MediaTelemetry>,
-    rate: Arc<Mutex<RateControl>>,
-    ssrc: u32,
 ) {
     let Some(seq) = openuu_screen::seq_of(&frame) else {
         eprintln!("[openuu-hostd] screen stream: a frame without its number was dropped");
         return;
     };
+    if link.waiting.load(Ordering::SeqCst) > BACKLOG {
+        link.lack(seq);
+        return;
+    }
+    let len = frame.len();
+    link.waiting.fetch_add(len, Ordering::SeqCst);
+    if frames.send((seq, frame)).is_err() {
+        // The session's task has ended, so the session has too.
+        link.waiting.fetch_sub(len, Ordering::SeqCst);
+    }
+}
+
+/// Sends the frames of one session over its channel, one after another in the order they were taken, until the
+/// session ends.
+pub(super) async fn send_frames(
+    link: Arc<ScreenLink>,
+    mut frames: mpsc::UnboundedReceiver<(u32, Vec<u8>)>,
+    alive: Arc<AtomicBool>,
+    mut ended: watch::Receiver<bool>,
+    telemetry: Arc<MediaTelemetry>,
+    rate: Arc<Mutex<RateControl>>,
+    ssrc: u32,
+) {
+    loop {
+        let (seq, frame) = tokio::select! {
+            taken = frames.recv() => match taken {
+                Some(taken) => taken,
+                None => break,
+            },
+            _ = ended.wait_for(|done| *done) => break,
+        };
+        link.waiting.fetch_sub(frame.len(), Ordering::SeqCst);
+        if !alive.load(Ordering::Acquire) {
+            break;
+        }
+        send_one(&link, seq, frame, &alive, &telemetry, &rate, ssrc).await;
+    }
+}
+
+/// Sends one frame, counted by `rate` among the pictures of `ssrc`. A frame that cannot go is noted as lacking, so the
+/// bridge can send it again once the channel takes messages.
+async fn send_one(
+    link: &ScreenLink,
+    seq: u32,
+    frame: Vec<u8>,
+    alive: &AtomicBool,
+    telemetry: &MediaTelemetry,
+    rate: &Mutex<RateControl>,
+    ssrc: u32,
+) {
     let channel = link.state.lock().unwrap().channel.clone();
     let Some(channel) = channel else {
         link.lack(seq);
@@ -177,6 +221,10 @@ pub(super) async fn send(
         .unwrap()
         .sent_screen(Instant::now(), ssrc, frame.len(), 0);
     for message in messages(&frame, CHUNK) {
+        // Checked before each chunk, so nothing goes out once the session has ended.
+        if !alive.load(Ordering::Acquire) {
+            return;
+        }
         if channel.send(&Bytes::from(message)).await.is_err() {
             link.lack(seq);
             return;

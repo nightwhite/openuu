@@ -61,6 +61,11 @@ and through `ui/.cargo/config.toml` for the workspace nsh writes to build the ap
 - `src/association/association_internal.rs`: what one fast retransmission packet has no room for is
   sent as what a timeout marked is, the oldest and what is not bulk right away. Upstream sent it only
   as long as fast recovery went on; otherwise it waited for a timeout.
+- `src/queue/pending_queue.rs`, `src/stream/mod.rs`, `src/association/association_internal.rs`,
+  `src/error.rs`: closing the association closes the pending queue, so a write that waits for room
+  fails, and so does every later one. Upstream never closed it: a write waiting on a path that is
+  gone waited for ever, and so did whatever awaited it. `push` and `append` return that result, and
+  `src/queue/queue_test.rs` takes it.
 - `src/association/outage_test.rs` (new), with `dtls` as a dev-dependency, and
   `src/association/priority_test.rs` (new).
 

@@ -4,7 +4,7 @@
 
 use std::future::Future;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use tokio::task::JoinHandle;
 use webrtc::ice_transport::ice_server::RTCIceServer;
@@ -19,6 +19,9 @@ pub(super) const MARGIN: Duration = Duration::from_secs(120);
 pub(super) const REFRESH_LEAD: Duration = Duration::from_secs(30);
 /// A fetch that failed is tried again no sooner than this.
 pub(super) const RETRY_EVERY: Duration = Duration::from_secs(10);
+/// After a background fetch fails, no other starts for this long. A hello that finds no answer starts one, and any
+/// device can send a hello, so a service that keeps failing is asked at most this often.
+pub(super) const FETCH_EVERY: Duration = Duration::from_secs(1);
 
 /// How long an answer given at `now_unix` is kept: the TURN credentials last until the expiry at
 /// the start of their username, less the margin.
@@ -52,6 +55,8 @@ pub(super) struct IceCache {
     kept: Arc<Mutex<Option<Kept>>>,
     fetching: Option<JoinHandle<Result<Vec<RTCIceServer>, IceFetchError>>>,
     attempted: Option<u64>,
+    /// When a background fetch last failed.
+    failed: Arc<Mutex<Option<Instant>>>,
 }
 
 struct Kept {
@@ -112,22 +117,32 @@ impl IceCache {
         }
     }
 
-    /// Fetches in the background, unless a fetch is already in flight. The answer is kept.
+    /// Fetches in the background, unless a fetch is already in flight or one failed within `FETCH_EVERY`. The answer
+    /// is kept.
     pub(super) fn prefetch<F, Fut>(&mut self, now: u64, fetch: F)
     where
         F: FnOnce() -> Fut + Send + 'static,
         Fut: Future<Output = Result<Vec<RTCIceServer>, IceFetchError>> + Send + 'static,
     {
-        if self.fetch_in_flight() {
+        let recently_failed = self
+            .failed
+            .lock()
+            .unwrap()
+            .is_some_and(|at| at.elapsed() < FETCH_EVERY);
+        if self.fetch_in_flight() || recently_failed {
             return;
         }
         self.attempted = Some(now);
         let kept = Arc::clone(&self.kept);
+        let failed = Arc::clone(&self.failed);
         self.fetching = Some(tokio::spawn(async move {
             let result = fetch().await;
             match &result {
                 Ok(servers) => keep(&kept, servers, now),
-                Err(err) => eprintln!("[openuu-hostd] ice-config fetch failed: {err:?}"),
+                Err(err) => {
+                    *failed.lock().unwrap() = Some(Instant::now());
+                    eprintln!("[openuu-hostd] ice-config fetch failed: {err:?}");
+                }
             }
             result
         }));
@@ -330,5 +345,33 @@ mod service_tests {
             .unwrap();
         assert_eq!(servers.len(), 1);
         assert_eq!(asked.load(Ordering::SeqCst), 1);
+    }
+
+    /// Hellos that find no answer ask in the background, one after another as each fails: the service is asked
+    /// once, and again only a second later.
+    #[tokio::test]
+    async fn hellos_ask_a_failing_service_at_most_once_a_second() {
+        let asked = Arc::new(AtomicUsize::new(0));
+        let mut cache = IceCache::default();
+        let hello = |cache: &mut IceCache| {
+            let asked = Arc::clone(&asked);
+            cache.prefetch(now_unix(), move || async move {
+                asked.fetch_add(1, Ordering::SeqCst);
+                Err(IceFetchError::Other(anyhow::anyhow!("the service is down")))
+            });
+        };
+        for _ in 0..5 {
+            hello(&mut cache);
+            while cache.fetch_in_flight() {
+                tokio::task::yield_now().await;
+            }
+        }
+        assert_eq!(asked.load(Ordering::SeqCst), 1);
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        hello(&mut cache);
+        while cache.fetch_in_flight() {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(asked.load(Ordering::SeqCst), 2);
     }
 }

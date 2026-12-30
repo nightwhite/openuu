@@ -385,6 +385,15 @@ pub enum ControlMessage {
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         controllable: bool,
     },
+    /// From the host, once its session is up: it knows `Unlock`. Without this no password is sent, as a
+    /// host from before would leave it unread.
+    TakesUnlock,
+    /// From the controller: the login password of the host, for its lock screen and nothing else. The
+    /// host looks at its screen first, types this and Return on a lock screen that takes input, and
+    /// types nothing on a desktop.
+    Unlock {
+        password: Password,
+    },
     /// Blacks out the screens of the controlled Mac while the picture still shows its desktop. The
     /// host sends back what now holds. A host that does not know this answers nothing.
     PrivacyScreen {
@@ -409,6 +418,17 @@ pub enum ControlMessage {
 pub enum PointerMessage {
     MouseMove { x: f64, y: f64 },
     Wheel { dx: f64, dy: f64, precise: bool },
+}
+
+/// A login password on its way. It never shows in what is logged.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct Password(pub String);
+
+impl std::fmt::Debug for Password {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Password")
+    }
 }
 
 #[derive(Debug, Error, PartialEq, Eq)]
@@ -500,6 +520,12 @@ impl ControlMessage {
             } if text.len() > MAX_TEXT_COMMIT_BYTES => {
                 return Err(ProtocolError::TextCommitTooLarge {
                     len: text.len(),
+                    max: MAX_TEXT_COMMIT_BYTES,
+                });
+            }
+            Self::Unlock { password } if password.0.len() > MAX_TEXT_COMMIT_BYTES => {
+                return Err(ProtocolError::TextCommitTooLarge {
+                    len: password.0.len(),
                     max: MAX_TEXT_COMMIT_BYTES,
                 });
             }
@@ -628,6 +654,33 @@ mod tests {
             );
             assert_eq!(serde_json::to_string(&message).unwrap(), wire);
         }
+    }
+
+    #[test]
+    fn a_password_for_the_lock_screen_goes_over_whole_and_never_shows() {
+        let unlock = |password: &str| ControlMessage::Unlock {
+            password: Password(password.into()),
+        };
+        let wire = r#"{"type":"unlock","password":"päss \"wörd\""}"#;
+        assert_eq!(
+            serde_json::to_string(&unlock("päss \"wörd\"")).unwrap(),
+            wire
+        );
+        assert_eq!(
+            ControlMessage::decode_checked(wire.as_bytes()).unwrap(),
+            unlock("päss \"wörd\"")
+        );
+        assert!(!format!("{:?}", unlock("hunter2")).contains("hunter2"));
+        let longest = "a".repeat(MAX_TEXT_COMMIT_BYTES);
+        let decoded = |password: &str| {
+            ControlMessage::decode_checked(&serde_json::to_vec(&unlock(password)).unwrap())
+        };
+        assert_eq!(decoded(&longest), Ok(unlock(&longest)));
+        assert!(decoded(&(longest + "a")).is_err());
+        assert_eq!(
+            ControlMessage::decode_checked(br#"{"type":"takes_unlock"}"#).unwrap(),
+            ControlMessage::TakesUnlock
+        );
     }
 
     #[test]

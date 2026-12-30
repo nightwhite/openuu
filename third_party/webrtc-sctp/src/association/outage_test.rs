@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use tokio::sync::mpsc;
-use tokio::time::{Instant, sleep, sleep_until, timeout};
+use tokio::time::{sleep, sleep_until, timeout, Instant};
 use util::conn::conn_pipe::pipe;
 
 use super::*;
@@ -40,7 +40,9 @@ fn forward_tsns(packet: &[u8]) -> usize {
     let (mut at, mut count) = (12, 0);
     while let Some(&[kind, _, high, low]) = packet.get(at..at + 4) {
         count += usize::from(kind == 192);
-        at += usize::from(u16::from_be_bytes([high, low])).next_multiple_of(4).max(4);
+        at += usize::from(u16::from_be_bytes([high, low]))
+            .next_multiple_of(4)
+            .max(4);
     }
     count
 }
@@ -323,6 +325,42 @@ async fn a_closed_connection_still_ends_the_association() {
         .await
         .unwrap_or_else(|_| panic!("still open after error {closed}"));
     }
+}
+
+#[tokio::test]
+async fn a_write_waiting_for_room_fails_once_the_association_is_closed() {
+    let ends = establish().await;
+    // Nothing is acknowledged, and the bulk lane is full: the next write waits for room.
+    ends.link.store(SILENT, Ordering::SeqCst);
+    ends.up.bulk.store(true, Ordering::SeqCst);
+    let chunk = Bytes::from(vec![0u8; 64 * 1024]);
+    for _ in 0..16 {
+        ends.up
+            .write_sctp(&chunk, PayloadProtocolIdentifier::Binary)
+            .await
+            .unwrap();
+    }
+    let (up, again) = (Arc::clone(&ends.up), chunk.clone());
+    let waiting = tokio::spawn(async move {
+        up.write_sctp(&again, PayloadProtocolIdentifier::Binary)
+            .await
+    });
+    sleep(Duration::from_millis(100)).await;
+    assert!(!waiting.is_finished(), "the write did not wait for room");
+
+    ends.client.close().await.unwrap();
+    let result = timeout(Duration::from_secs(2), waiting)
+        .await
+        .expect("the write still waits after the association closed")
+        .unwrap();
+    assert!(result.is_err(), "a write that waited was reported as sent");
+    assert!(
+        ends.up
+            .write_sctp(&chunk, PayloadProtocolIdentifier::Binary)
+            .await
+            .is_err(),
+        "a write after the close was accepted"
+    );
 }
 
 #[test]

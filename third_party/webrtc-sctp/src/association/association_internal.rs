@@ -267,6 +267,8 @@ impl AssociationInternal {
             log::debug!("[{}] closing association..", self.name);
 
             self.close_all_timers().await;
+            // Whatever waits for room in the queue would wait for good on a path that is gone.
+            self.pending_queue.close();
 
             // awake read/write_loop to exit
             self.close_loop_ch_tx.take();
@@ -1835,7 +1837,7 @@ impl AssociationInternal {
             ..Default::default()
         };
 
-        self.pending_queue.push(c).await;
+        self.pending_queue.push(c).await?;
         self.awake_write_loop();
 
         Ok(())

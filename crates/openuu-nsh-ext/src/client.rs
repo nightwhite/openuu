@@ -9,12 +9,12 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use futures_util::{FutureExt as _, SinkExt as _, Stream, StreamExt as _, future::Shared};
 use openuu_core::auth::{MasterIdentity, PinnedHost, device_auth_transcript};
-#[cfg(any(target_os = "macos", test))]
-use openuu_core::protocol::text_commit_chunks;
 use openuu_core::protocol::{
     ControlMessage, EndReason, KeyAction, MouseButtonKind, PairAction, PointerMessage,
     SignalMessage, ViewportSpec,
 };
+#[cfg(any(target_os = "macos", test))]
+use openuu_core::protocol::{MAX_TEXT_COMMIT_BYTES, Password};
 use openuu_core::service::ServiceSettings;
 use openuu_screen::{ScreenSay, ScreenSide, ScreenTurn};
 use rand::RngCore as _;
@@ -305,11 +305,14 @@ pub struct Unlock {
 
 #[cfg(any(target_os = "macos", test))]
 impl Unlock {
-    /// What types it, each within the size that one commit may have.
-    fn commits(&self) -> impl Iterator<Item = ControlMessage> {
-        text_commit_chunks(&self.secret).map(|piece| ControlMessage::TextCommit {
-            text: piece.to_owned(),
-        })
+    /// The one message that types it on the lock screen, and the sender that hears that it went over.
+    fn take(self) -> (ControlMessage, oneshot::Sender<bool>) {
+        (
+            ControlMessage::Unlock {
+                password: Password(self.secret),
+            },
+            self.typed,
+        )
     }
 }
 
@@ -362,9 +365,12 @@ impl ControllerSender {
     }
 
     /// Types `secret` on the lock screen of the other Mac. False when no lock screen is up there that
-    /// takes it now, and nothing was typed.
+    /// takes it now, and nothing was typed. A password one message cannot carry is not sent at all.
     #[cfg(any(target_os = "macos", test))]
     pub async fn unlock(&self, secret: String) -> bool {
+        if secret.len() > MAX_TEXT_COMMIT_BYTES {
+            return false;
+        }
         let (typed, answer) = oneshot::channel();
         self.send(OutboundPacket::Unlock(Unlock { secret, typed }))
             .is_ok()
@@ -469,6 +475,8 @@ struct ControllerSession<'a> {
     locked: bool,
     /// The Mac's lock screen takes input, so being locked does not hold input back.
     controllable: bool,
+    /// The Mac said on this connection that it knows the password message.
+    takes_unlock: bool,
     waiting_video_since: Option<Instant>,
     relayed: bool,
     rtt_ms: u32,
@@ -509,6 +517,7 @@ impl<'a> ControllerSession<'a> {
             opened: false,
             locked: false,
             controllable: false,
+            takes_unlock: false,
             waiting_video_since: None,
             relayed: false,
             rtt_ms: 0,
@@ -559,6 +568,7 @@ impl<'a> ControllerSession<'a> {
             "rttMs": self.rtt_ms,
             "fps": self.fps,
             "bitrateKbps": self.bitrate_kbps,
+            "takesUnlock": self.takes_unlock,
         });
         // Its lock screen is in the picture and takes typing, so the session stays useful.
         if self.locked && self.controllable && matches!(phase, "connected" | "waiting_video") {
@@ -584,9 +594,15 @@ impl<'a> ControllerSession<'a> {
             return false;
         }
         #[cfg(any(target_os = "macos", test))]
-        if matches!(packet, OutboundPacket::Unlock(_)) {
-            // On the desktop it could be read, and what waits for the link may only be typed there.
-            return self.locked && self.controllable && !self.stalled && !self.reconnecting;
+        if let OutboundPacket::Unlock(unlock) = packet {
+            // On the desktop it could be read, and what waits for the link may only be typed there. A Mac
+            // that does not know the message takes nothing, and nothing goes for a caller that has gone.
+            return self.takes_unlock
+                && self.locked
+                && self.controllable
+                && !self.stalled
+                && !self.reconnecting
+                && !unlock.typed.is_closed();
         }
         if self.holds_back(packet) {
             match packet {
@@ -803,6 +819,10 @@ impl<'a> ControllerSession<'a> {
                     self.held_keys.clear();
                 }
                 self.emit("locked", locked);
+                self.report();
+            }
+            ControlMessage::TakesUnlock => {
+                self.takes_unlock = true;
                 self.report();
             }
             // Of the path this Mac knows more itself: the other one does not measure the round trip.
@@ -2243,6 +2263,8 @@ async fn run_attempt(
                 }
                 PeerEvent::Open => {
                     let Some(ready) = ready_tx.take() else { continue };
+                    // Whether this Mac takes the password is said again on each connection.
+                    session.takes_unlock = false;
                     ctrl_dc.send(&handshake.clone().into()).await?;
                     // This Mac shows the lossless screen stream and asks again for what is lost of
                     // it. Other controllers take video only.
@@ -2305,8 +2327,9 @@ async fn run_attempt(
                     OutboundPacket::Pointer(p) => input.pointer(p),
                     #[cfg(any(target_os = "macos", test))]
                     OutboundPacket::Unlock(unlock) => {
-                        unlock.commits().for_each(|commit| input.control(commit));
-                        let _ = unlock.typed.send(true);
+                        let (message, typed) = unlock.take();
+                        input.control(message);
+                        let _ = typed.send(true);
                     }
                 }
             }
@@ -3155,7 +3178,7 @@ mod tests {
         session.update_path(true, 56);
         assert_eq!(
             snapshot(),
-            json!({"phase":"locked", "path":"relay", "rttMs":56, "fps":30, "bitrateKbps":4500})
+            json!({"phase":"locked", "path":"relay", "rttMs":56, "fps":30, "bitrateKbps":4500, "takesUnlock":false})
         );
         session.control(ControlMessage::SessionLocked {
             locked: false,
@@ -3182,7 +3205,7 @@ mod tests {
         });
         assert_eq!(
             snapshot(),
-            json!({"phase":"connected", "path":"relay", "rttMs":56, "fps":30, "bitrateKbps":4500})
+            json!({"phase":"connected", "path":"relay", "rttMs":56, "fps":30, "bitrateKbps":4500, "takesUnlock":false})
         );
     }
 
@@ -3197,17 +3220,26 @@ mod tests {
                 controllable,
             });
         };
-        let password = || {
-            let (typed, _) = oneshot::channel();
-            OutboundPacket::Unlock(Unlock {
-                secret: "pw".into(),
-                typed,
-            })
+        let mut password = {
+            let mut answers = Vec::new();
+            move || {
+                let (typed, answer) = oneshot::channel();
+                answers.push(answer);
+                OutboundPacket::Unlock(Unlock {
+                    secret: "pw".into(),
+                    typed,
+                })
+            }
         };
         session.opened = true;
         session.video_ready(true, Instant::now());
         assert!(!session.lets_out(&password()), "typed on the desktop");
         locked(&mut session, true, true);
+        assert!(
+            !session.lets_out(&password()),
+            "typed on a Mac that does not know the message"
+        );
+        session.control(ControlMessage::TakesUnlock);
         assert!(session.lets_out(&password()));
         // It would wait on the way until that Mac is perhaps unlocked.
         session.stalled = true;
@@ -3221,31 +3253,98 @@ mod tests {
         assert!(!session.lets_out(&password()), "typed on the desktop");
     }
 
-    #[tokio::test]
-    async fn the_password_is_typed_whole_and_never_shown() {
+    #[test]
+    fn the_password_goes_over_as_one_unlock_message_and_never_shows() {
+        let secret = "密码".repeat(80);
         let (typed, _) = oneshot::channel();
-        let secret = "密码".repeat(100);
         let unlock = Unlock {
             secret: secret.clone(),
             typed,
         };
-        let pieces: Vec<String> = unlock
-            .commits()
-            .map(|commit| match commit {
-                ControlMessage::TextCommit { text } => text,
-                _ => panic!("only text is typed"),
-            })
-            .collect();
-        assert!(pieces.len() > 1);
-        assert_eq!(pieces.concat(), secret);
         assert!(!format!("{:?}", OutboundPacket::Unlock(unlock)).contains('密'));
 
-        // Nobody takes it: the one who waits hears that it was not typed.
+        let (typed, _) = oneshot::channel();
+        let (message, _) = Unlock {
+            secret: secret.clone(),
+            typed,
+        }
+        .take();
+        assert_eq!(
+            message,
+            ControlMessage::Unlock {
+                password: Password(secret)
+            }
+        );
+        assert!(!format!("{message:?}").contains('密'));
+    }
+
+    #[tokio::test]
+    async fn a_password_longer_than_one_message_is_not_sent() {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let sender = ControllerSender {
+            tx,
+            gate: Arc::new(AtomicU8::new(EVERYTHING)),
+        };
+        let longer = "a".repeat(MAX_TEXT_COMMIT_BYTES + 1);
+        assert_eq!(
+            timeout(Duration::from_secs(1), sender.unlock(longer)).await,
+            Ok(false)
+        );
+        assert!(rx.try_recv().is_err(), "queued");
+    }
+
+    #[tokio::test]
+    async fn nobody_taking_the_password_is_said_to_the_one_who_waits() {
         let (tx, mut rx) = mpsc::unbounded_channel();
         let gate = Arc::new(AtomicU8::new(EVERYTHING));
         let sender = ControllerSender { tx, gate };
-        let (typed, _) = tokio::join!(sender.unlock(secret), async { drop(rx.recv().await) });
+        let (typed, _) = tokio::join!(sender.unlock("pw".into()), async { drop(rx.recv().await) });
         assert!(!typed);
+    }
+
+    #[test]
+    fn an_unlock_whose_caller_has_gone_is_not_typed() {
+        let stop = Notify::new();
+        let (events, _events_rx) = mpsc::unbounded_channel();
+        let mut session = ControllerSession::new(&stop, events, Arc::default(), Arc::default());
+        session.opened = true;
+        session.video_ready(true, Instant::now());
+        session.control(ControlMessage::SessionLocked {
+            locked: true,
+            controllable: true,
+        });
+        session.control(ControlMessage::TakesUnlock);
+        let (typed, answer) = oneshot::channel();
+        drop(answer);
+        assert!(
+            !session.lets_out(&OutboundPacket::Unlock(Unlock {
+                secret: "pw".into(),
+                typed,
+            })),
+            "typed for a caller that is gone"
+        );
+    }
+
+    /// The payload of the last state the screen was given.
+    fn last_state(events: &mut mpsc::UnboundedReceiver<String>) -> serde_json::Value {
+        let mut last = None;
+        while let Ok(event) = events.try_recv() {
+            last = Some(event);
+        }
+        let event: serde_json::Value = serde_json::from_str(&last.expect("a state")).unwrap();
+        serde_json::from_str(event["data"].as_str().unwrap()).unwrap()
+    }
+
+    #[test]
+    fn the_screen_is_told_whether_the_mac_takes_the_password() {
+        let stop = Notify::new();
+        let (events, mut events_rx) = mpsc::unbounded_channel();
+        let mut session = ControllerSession::new(&stop, events, Arc::default(), Arc::default());
+        session.opened = true;
+        session.report();
+        assert_eq!(last_state(&mut events_rx)["takesUnlock"], json!(false));
+        session.control(ControlMessage::TakesUnlock);
+        assert_eq!(last_state(&mut events_rx)["takesUnlock"], json!(true));
     }
 
     #[test]

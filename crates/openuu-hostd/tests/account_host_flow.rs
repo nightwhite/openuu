@@ -35,12 +35,13 @@ use openuu_server::testsupport::TestDatabase;
 use openuu_server::webauthn::WebAuthnConfig;
 use openuu_server::{AppState, SignalConfig, build_router};
 use serde_json::{Value, json};
-use tokio::net::TcpListener;
+use tokio::net::{TcpListener, UdpSocket};
 use tokio::sync::broadcast;
 use tokio_tungstenite::tungstenite::Message;
 use webrtc::api::media_engine::MediaEngine;
 use webrtc::api::{API, APIBuilder};
 use webrtc::data_channel::RTCDataChannel;
+use webrtc::data_channel::data_channel_init::RTCDataChannelInit;
 use webrtc::ice_transport::ice_candidate::RTCIceCandidateInit;
 use webrtc::peer_connection::RTCPeerConnection;
 use webrtc::peer_connection::configuration::RTCConfiguration;
@@ -1641,6 +1642,22 @@ impl Phone {
     }
 
     async fn connect_receiving(&mut self, api: API, kinds: &[RTPCodecType]) -> Connection {
+        self.connect_by(api, kinds, None, false).await
+    }
+
+    /// A controller that opens the "screen" channel as a Mac does, with its packets through `relay`.
+    async fn connect_over(&mut self, relay: &UdpCut) -> Connection {
+        self.connect_by(APIBuilder::new().build(), &[], Some(relay), true)
+            .await
+    }
+
+    async fn connect_by(
+        &mut self,
+        api: API,
+        kinds: &[RTPCodecType],
+        relay: Option<&UdpCut>,
+        screen: bool,
+    ) -> Connection {
         let pc = Arc::new(
             api.new_peer_connection(RTCConfiguration::default())
                 .await
@@ -1656,6 +1673,22 @@ impl Phone {
                 .unwrap();
         }
         let control = pc.create_data_channel("control", None).await.unwrap();
+        let screen_frames = Arc::new(AtomicUsize::new(0));
+        if screen {
+            let unordered = RTCDataChannelInit {
+                ordered: Some(false),
+                ..Default::default()
+            };
+            let channel = pc
+                .create_data_channel("screen", Some(unordered))
+                .await
+                .unwrap();
+            let counted = Arc::clone(&screen_frames);
+            channel.on_message(Box::new(move |_| {
+                counted.fetch_add(1, Ordering::SeqCst);
+                Box::pin(async {})
+            }));
+        }
         let (open_tx, mut opened) = tokio::sync::mpsc::channel::<()>(2);
         control.on_open(Box::new(move || {
             let _ = open_tx.try_send(());
@@ -1675,15 +1708,40 @@ impl Phone {
         let mut gathered = pc.gathering_complete_promise().await;
         pc.set_local_description(offer).await.unwrap();
         let _ = tokio::time::timeout(Duration::from_secs(8), gathered.recv()).await;
-        self.ws
-            .send(signal(SignalMessage::Offer {
-                host_id: "dev_mac_host".into(),
-                device_id: self.device_id.into(),
-                sdp: pc.local_description().await.unwrap().sdp,
-            }))
-            .await
-            .unwrap();
-        // The answer comes first; anything the host trickles after it is added too.
+        let sdp = pc.local_description().await.unwrap().sdp;
+        match relay {
+            Some(relay) => {
+                self.ws
+                    .send(signal(SignalMessage::Offer {
+                        host_id: "dev_mac_host".into(),
+                        device_id: self.device_id.into(),
+                        sdp: without_candidates(&sdp),
+                    }))
+                    .await
+                    .unwrap();
+                self.ws
+                    .send(signal(SignalMessage::IceCandidate {
+                        host_id: "dev_mac_host".into(),
+                        device_id: self.device_id.into(),
+                        candidate: relay.candidate_for_host(),
+                        sdp_mid: Some("0".into()),
+                        sdp_mline_index: Some(0),
+                    }))
+                    .await
+                    .unwrap();
+            }
+            None => self
+                .ws
+                .send(signal(SignalMessage::Offer {
+                    host_id: "dev_mac_host".into(),
+                    device_id: self.device_id.into(),
+                    sdp,
+                }))
+                .await
+                .unwrap(),
+        }
+        // The answer comes first; anything the host trickles after it is added too. Through a relay the
+        // host's candidates are its address alone, the relay's.
         let deadline = tokio::time::sleep(Duration::from_secs(10));
         tokio::pin!(deadline);
         loop {
@@ -1691,11 +1749,23 @@ impl Phone {
                 _ = &mut deadline => panic!("the control channel did not open"),
                 _ = opened.recv() => break,
                 Some(Ok(Message::Text(text))) = self.ws.next() => match serde_json::from_str(&text).unwrap() {
-                    SignalMessage::Answer { sdp, .. } => pc
-                        .set_remote_description(RTCSessionDescription::answer(sdp).unwrap())
-                        .await
-                        .unwrap(),
-                    SignalMessage::IceCandidate { candidate, sdp_mid, sdp_mline_index, .. } => {
+                    SignalMessage::Answer { sdp, .. } => {
+                        let sdp = match relay {
+                            Some(_) => without_candidates(&sdp),
+                            None => sdp,
+                        };
+                        pc.set_remote_description(RTCSessionDescription::answer(sdp).unwrap())
+                            .await
+                            .unwrap();
+                        if let Some(relay) = relay {
+                            pc.add_ice_candidate(relay.candidate_for_controller())
+                                .await
+                                .unwrap();
+                        }
+                    }
+                    SignalMessage::IceCandidate { candidate, sdp_mid, sdp_mline_index, .. }
+                        if relay.is_none() =>
+                    {
                         let _ = pc
                             .add_ice_candidate(RTCIceCandidateInit {
                                 candidate,
@@ -1714,6 +1784,7 @@ impl Phone {
             pc,
             control,
             heard,
+            screen_frames,
         }
     }
 }
@@ -1724,6 +1795,95 @@ struct Connection {
     control: Arc<RTCDataChannel>,
     /// What the control channel hears, and `None` when the host has closed it.
     heard: tokio::sync::mpsc::UnboundedReceiver<Option<ControlMessage>>,
+    /// How many messages the "screen" channel has heard, when the controller opened one.
+    screen_frames: Arc<AtomicUsize>,
+}
+
+/// The way between a controller and the host, through a relay of two sockets that a test can cut. Each end is
+/// given the relay's address for the other, so no packet goes around it.
+struct UdpCut {
+    /// The socket the host sends to, and the controller's packets come out of.
+    host_face: Arc<UdpSocket>,
+    /// The socket the controller sends to, and the host's packets come out of.
+    controller_face: Arc<UdpSocket>,
+    down: Arc<AtomicBool>,
+}
+
+impl UdpCut {
+    async fn new() -> Self {
+        let host_face = Arc::new(UdpSocket::bind("0.0.0.0:0").await.unwrap());
+        let controller_face = Arc::new(UdpSocket::bind("0.0.0.0:0").await.unwrap());
+        let down = Arc::new(AtomicBool::new(false));
+        let host_at = Arc::new(Mutex::new(None));
+        let controller_at = Arc::new(Mutex::new(None));
+        // Each way learns where its sender is from the packets it carries, and sends to the other end's.
+        for (from, out, seen, reached) in [
+            (
+                Arc::clone(&host_face),
+                Arc::clone(&controller_face),
+                Arc::clone(&host_at),
+                Arc::clone(&controller_at),
+            ),
+            (
+                Arc::clone(&controller_face),
+                Arc::clone(&host_face),
+                Arc::clone(&controller_at),
+                Arc::clone(&host_at),
+            ),
+        ] {
+            let down = Arc::clone(&down);
+            tokio::spawn(async move {
+                let mut buffer = vec![0u8; 65536];
+                while let Ok((len, source)) = from.recv_from(&mut buffer).await {
+                    *seen.lock().unwrap() = Some(source);
+                    let to = *reached.lock().unwrap();
+                    if let Some(to) = to
+                        && !down.load(Ordering::SeqCst)
+                    {
+                        let _ = out.send_to(&buffer[..len], to).await;
+                    }
+                }
+            });
+        }
+        Self {
+            host_face,
+            controller_face,
+            down,
+        }
+    }
+
+    /// Drops every packet both ways, as a network that has gone does without a word.
+    fn cut(&self) {
+        self.down.store(true, Ordering::SeqCst);
+    }
+
+    /// The candidate that puts the controller at the relay, as the host is told it.
+    fn candidate_for_host(&self) -> String {
+        candidate_at(self.host_face.local_addr().unwrap().port())
+    }
+
+    /// The candidate that puts the host at the relay, as the controller is told it.
+    fn candidate_for_controller(&self) -> RTCIceCandidateInit {
+        RTCIceCandidateInit {
+            candidate: candidate_at(self.controller_face.local_addr().unwrap().port()),
+            sdp_mid: Some("0".into()),
+            sdp_mline_index: Some(0),
+            username_fragment: None,
+        }
+    }
+}
+
+fn candidate_at(port: u16) -> String {
+    format!("candidate:1 1 udp 2130706431 127.0.0.1 {port} typ host")
+}
+
+/// The offer or answer with its candidates taken out: the relay's are added instead.
+fn without_candidates(sdp: &str) -> String {
+    sdp.split_inclusive('\n')
+        .filter(|line| {
+            !line.starts_with("a=candidate:") && !line.starts_with("a=end-of-candidates")
+        })
+        .collect()
 }
 
 impl Connection {
@@ -2692,6 +2852,121 @@ async fn an_account_mac_is_kept_awake_while_it_is_shared() {
         d.account_reload_notify.notify_waiters();
     }
     wait_for_calls(&rig, "keep_awake:false", 1).await;
+
+    host.abort();
+    rig.signal_task.abort();
+}
+
+/// A status query takes a while, and a hello that comes meanwhile is answered without a wait for it.
+#[tokio::test]
+async fn a_hello_is_answered_while_a_slow_status_query_is_out() {
+    let rig = setup_rig(true).await;
+    let host = run_host(&rig);
+    wait_host_online(&rig).await;
+    let mut phone = Phone::sign_in(&rig, &rig.owner, "dev_slow_status_phone").await;
+    let connection = phone.connect().await;
+    connection.handshake().await;
+    wait_for_calls(&rig, "create_virtual_display:", 1).await;
+    let mut other = Phone::sign_in(&rig, &rig.owner, "dev_hello_during_query").await;
+
+    // The session is asked about on each tick, and every answer takes three seconds.
+    rig.bridge.status_delay_ms.store(3_000, Ordering::SeqCst);
+    let asked = rig.bridge.status_queries.load(Ordering::SeqCst);
+    assert!(
+        wait_condition(Duration::from_secs(5), || {
+            rig.bridge.status_queries.load(Ordering::SeqCst) > asked
+        })
+        .await,
+        "the host did not ask for the status"
+    );
+    tokio::time::timeout(Duration::from_secs(1), other.prove(false))
+        .await
+        .expect("the hello waited for the status query");
+
+    rig.bridge.status_delay_ms.store(0, Ordering::SeqCst);
+    host.abort();
+    rig.signal_task.abort();
+}
+
+/// A picture of noise, which does not compress, as the frames of the screen stream are made from.
+fn screen_frame(encoder: &mut openuu_screen::Encoder, seed: u32) -> Vec<u8> {
+    // Distinct seeds make distinct pictures, as an encoder has nothing to send for a picture it has already sent.
+    let mut state = seed.wrapping_mul(0x9E37_79B9).wrapping_add(1);
+    let picture: Vec<u8> = (0..128 * 128 * 4)
+        .map(|_| {
+            state ^= state << 13;
+            state ^= state >> 17;
+            state ^= state << 5;
+            state as u8
+        })
+        .collect();
+    encoder
+        .encode(&picture, 128 * 4, usize::MAX)
+        .expect("a frame")
+        .data
+        .to_vec()
+}
+
+fn send_frame(rig: &TestRig, frame: Vec<u8>) {
+    let _ = rig.media_tx.send(MediaEvent::Screen { pts_us: 0, frame });
+}
+
+/// The network of a controller dies without a word while the host has screen frames queued for it. The
+/// controller comes back at once, and the host answers its hello and takes the new connection.
+#[tokio::test]
+async fn a_controller_whose_network_died_with_screen_frames_queued_is_answered_at_once() {
+    let rig = setup_rig(true).await;
+    let host = run_host(&rig);
+    wait_host_online(&rig).await;
+    let mut phone = Phone::sign_in(&rig, &rig.owner, "dev_dead_network").await;
+
+    let relay = UdpCut::new().await;
+    let mut connection = phone.connect_over(&relay).await;
+    connection.handshake().await;
+    wait_for_calls(&rig, "create_virtual_display:", 1).await;
+    // The screen stream goes over its channel, as a phone reads it.
+    connection
+        .say(&ControlMessage::ScreenCodec {
+            version: openuu_screen::CHANNEL_EXCHANGE,
+        })
+        .await;
+    in_time("the host did not agree to the screen channel", async {
+        while !matches!(
+            connection.hear().await,
+            Some(ControlMessage::ScreenCodec {
+                version: openuu_screen::CHANNEL_EXCHANGE
+            })
+        ) {}
+    })
+    .await;
+    let mut encoder = openuu_screen::Encoder::new(128, 128);
+    send_frame(&rig, screen_frame(&mut encoder, 1));
+    in_time("no screen frame reached the controller", async {
+        while connection.screen_frames.load(Ordering::SeqCst) == 0 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await;
+
+    // The network is gone. The frames the host sends now wait in its channel, with nothing to acknowledge them.
+    relay.cut();
+    for seed in 2..8 {
+        send_frame(&rig, screen_frame(&mut encoder, seed));
+    }
+    tokio::time::sleep(Duration::from_secs(2)).await;
+
+    // The controller comes back over signaling, and is answered without a wait for the dead connection.
+    tokio::time::timeout(Duration::from_secs(3), phone.prove(false))
+        .await
+        .expect("no answer to the hello");
+
+    let back_relay = UdpCut::new().await;
+    let mut back = phone.connect_over(&back_relay).await;
+    back.handshake().await;
+    in_time("the controller got no desktop", async {
+        while !matches!(back.hear().await, Some(ControlMessage::WindowList { .. })) {}
+    })
+    .await;
 
     host.abort();
     rig.signal_task.abort();

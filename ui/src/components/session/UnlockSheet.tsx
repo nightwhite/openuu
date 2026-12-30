@@ -2,7 +2,7 @@ import { cleanup, Scroll, signal, Text, View } from "nsh";
 import { Sheet } from "nsh/base";
 import { X } from "lucide";
 import { prefs } from "../../state/prefs";
-import { activeHostId, activeHostName, forgetUnlockCredentials, saveUnlockCredentials, setAutoUnlock, unlockPasswordSaved, unlockRefused, unlockSheetOpen } from "../../state/sessionStore";
+import { activeHostId, activeHostName, forgetUnlockCredentials, saveUnlockCredentials, setAutoUnlock, unlockPasswordSaved, unlockRefused, unlockSheetOpen, unlockUnknown } from "../../state/sessionStore";
 import { Button, Field, FieldLabel, IconButton, Notice, Switch, ThemedInput } from "../UiPrimitives";
 
 /** What the SSH command takes as a login name: the short names macOS gives its accounts. */
@@ -71,6 +71,9 @@ function Credentials() {
         </Text>
         <If when={unlockRefused()}>
           <Notice>上次自动输入两次都没解开这台 Mac，已经停下。确认密码没错，再保存一次就会恢复自动解锁。</Notice>
+        </If>
+        <If when={unlockUnknown()}>
+          <Notice>那台 Mac 还是旧版本，要先把它更新到最新版本，才能自动输入密码。</Notice>
         </If>
       </Field>
       <View style={{ flexDirection: "row", alignItems: "center", gap: 12 }}>

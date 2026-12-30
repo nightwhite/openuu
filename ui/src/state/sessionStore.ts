@@ -72,6 +72,8 @@ export interface SessionStats {
   network?: boolean;
   /** The Mac's lock screen is in the picture and takes input, so the session is still usable. */
   lockScreen?: boolean;
+  /** The Mac knows the password message. One from before does not, and nothing is typed on its lock screen. */
+  takesUnlock?: boolean;
 }
 
 export interface HostStatus {
@@ -595,12 +597,9 @@ export function changeTextSize(windowId: number, steps: 1 | -1): void {
   sendWindowSwitch(windowId, steps);
 }
 
-const RETURN_KEY = 0x24;
-/** Between the password and its Return: the lock screen has taken in all of it by then. */
-const UNLOCK_RETURN_MS = 300;
-/** An unlock this soon after our Return comes of it. The slowest of a hundred on two Macs took 4 s. */
+/** An unlock this soon after our password went over comes of it. The slowest of a hundred on two Macs took 4 s. */
 const UNLOCK_OURS_MS = 6_000;
-/** From a Return to the next try. Well past its answer, or that password would be typed on the desktop. */
+/** From one try to the next. Well past any answer to the last one, or that password would be typed on the desktop. */
 const UNLOCK_AGAIN_MS = 10_000;
 /** The first try may only have woken the display there. A wrong password typed on and on locks the account. */
 const UNLOCK_TRIES = 2;
@@ -615,23 +614,25 @@ export const unlocking = signal<boolean>(false);
 const unlockTries = () => prefs().macs[activeHostId()]?.unlockTries ?? 0;
 /** Every try was made and that Mac stayed locked. Nothing is typed again until the password is saved once more. */
 export const unlockRefused = computed<boolean>(() => unlockTries() >= UNLOCK_TRIES && !unlocking());
+/** The Mac of this session is from before the password message: nothing can be typed on its lock screen. */
+export const unlockUnknown = computed<boolean>(() => sessionStats().phase === "connected" && sessionStats().takesUnlock !== true);
 export const autoUnlockEnabled = computed<boolean>(() =>
   unlockPasswordSaved() && !unlockRefused() && prefs().macs[activeHostId()]?.autoUnlock !== false);
 export const unlockSheetOpen = signal<boolean>(false);
-/** How far that got on the lock screen that is up. The next lock screen starts anew. */
-let unlockRun: { typed: boolean; waiting: boolean; returnedAt?: number } = { typed: false, waiting: false };
+/** What was done on the lock screen that is up: when the password went over. The next lock screen starts anew. */
+let unlockRun: { waiting: boolean; typedAt?: number } = { waiting: false };
 /** Counts what was learned about the Keychain: an answer that came late does not undo a newer one. */
 let unlockLookup = 0;
 
 function restartUnlocking(): void {
-  unlockRun = { typed: false, waiting: false };
+  unlockRun = { waiting: false };
   unlocking.set(false);
 }
 
-/** That Mac is unlocked. If our Return did it the password is right, and its tries are counted anew. */
+/** That Mac is unlocked. If the password that went over just before did it, it is right, and its tries are counted anew. */
 function noteUnlocked(): void {
-  const { returnedAt } = unlockRun;
-  if (returnedAt !== undefined && Date.now() - returnedAt <= UNLOCK_OURS_MS) rememberMac(activeHostId(), { unlockTries: undefined });
+  const { typedAt } = unlockRun;
+  if (typedAt !== undefined && Date.now() - typedAt <= UNLOCK_OURS_MS) rememberMac(activeHostId(), { unlockTries: undefined });
   restartUnlocking();
 }
 
@@ -642,7 +643,7 @@ async function recheckUnlockPassword(hostId: string): Promise<void> {
   if (lookup === unlockLookup) unlockPasswordSaved.set(saved);
 }
 
-/** Does the next thing on the lock screen: types the saved password, presses Return after it, or gives up. */
+/** Does the next thing on the lock screen: types the saved password, or gives up. */
 async function unlockByItself(): Promise<void> {
   const run = unlockRun;
   const session = activeSession();
@@ -651,45 +652,34 @@ async function unlockByItself(): Promise<void> {
   // Looked at again right before anything is sent: a password must not end up on an unlocked desktop,
   // and what is sent while the picture is away gets lost.
   const able = () => run === unlockRun && session === activeSession() && lockScreen()
-    && sessionStats().phase === "connected" && autoUnlockEnabled();
+    && sessionStats().phase === "connected" && sessionStats().takesUnlock === true && autoUnlockEnabled();
   if (!session || run.waiting || !able()) return;
-  run.waiting = true;
-  let rest = UNLOCK_AGAIN_MS;
-  if (run.typed) {
-    run.typed = false;
-    run.returnedAt = Date.now();
-    session.sendKey(RETURN_KEY, 0);
-  } else if (tries < UNLOCK_TRIES) {
-    unlocking.set(true);
-    // The password goes from the Keychain to the Mac inside the session, and never through this screen.
-    const typed = await session.typeUnlockSecret().catch(() => null);
-    if (typed) rememberMac(hostId, { unlockTries: tries + 1 });
-    if (run !== unlockRun) return;
-    if (!typed) unlocking.set(false);
-    if (typed === null) {
-      // The link was gone: typed once it is back.
-      run.waiting = false;
-      return;
-    }
-    if (!typed) {
-      // Still waiting, so that this lock screen asks no more: each time macOS might ask the person.
-      say("没能从钥匙串读出保存的密码，这次请手动解锁");
-      void recheckUnlockPassword(hostId);
-      return;
-    }
-    run.typed = true;
-    rest = UNLOCK_RETURN_MS;
-  } else {
+  if (tries >= UNLOCK_TRIES) {
     // Every try was made and the Mac is still locked: that password is not the one of the Mac.
-    run.waiting = false;
     unlocking.set(false);
     say("自动解锁失败，请检查保存的密码");
     return;
   }
+  run.waiting = true;
+  unlocking.set(true);
+  // The password goes from the Keychain to the Mac inside the session, and never through this screen.
+  const typed = await session.typeUnlockSecret().catch(() => null);
+  if (typed) rememberMac(hostId, { unlockTries: tries + 1 });
+  if (run !== unlockRun) return;
+  if (typed === false) {
+    // Still waiting, so that this lock screen asks no more: each time macOS might ask the person.
+    unlocking.set(false);
+    say("没能从钥匙串读出保存的密码，这次请手动解锁");
+    void recheckUnlockPassword(hostId);
+    return;
+  }
+  if (typed) run.typedAt = Date.now();
+  else unlocking.set(false);
+  // Taken or not, the next try waits for this one, and not for the next state report.
   setTimeout(() => {
     run.waiting = false;
     void unlockByItself();
-  }, rest);
+  }, UNLOCK_AGAIN_MS);
 }
 
 function unlockPasswordIs(saved: boolean): void {
@@ -1702,6 +1692,7 @@ function receiveHostStatus(next: SessionStats): void {
       reason: next.reason,
       network: next.network === true,
       lockScreen,
+      takesUnlock: next.takesUnlock === true,
     });
     if (next.phase === "failed" || next.phase === "ended") {
       abortActiveControlWork();
@@ -1728,9 +1719,12 @@ host.on<Record<string, unknown>>("remoteControl", (msg) => {
     const prev = sessionStats();
     if (typeof msg.locked !== "boolean" || prev.phase === "ended" || prev.phase === "failed") return;
     const controllable = msg.controllable === true;
+    // A lock screen that takes input is not a picture: while the picture of the session is still on its way,
+    // the phase stays "waiting_video", and what is typed before it is there would be lost.
+    const waitingPicture = msg.locked && controllable && prev.phase === "waiting_video";
     reportConnection({
       ...prev,
-      phase: msg.locked && !controllable ? "locked" : "connected",
+      phase: msg.locked && !controllable ? "locked" : waitingPicture ? "waiting_video" : "connected",
       lockScreen: msg.locked && controllable,
     });
   } else if (msg.type === "privacy_screen") {

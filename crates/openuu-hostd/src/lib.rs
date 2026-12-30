@@ -589,6 +589,10 @@ impl HostDaemon {
         } else {
             messages.extend(changed);
         }
+        // Said once a session is up, so that a controller sends its password only to a host that types it.
+        if self.bridge.shows_lock_screen() {
+            messages.push(ControlMessage::TakesUnlock);
+        }
         if self.privacy_screen {
             // A bridge started since it was set knows nothing of it.
             self.cover_screens();
@@ -907,6 +911,48 @@ impl HostDaemon {
             // The next status check finds no capture and tries again.
             Err(e) => eprintln!("openuu-hostd could not show the lock screen: {e}"),
         }
+    }
+
+    /// Applies a lock status read for an unlock from `device`, while that peer is still the one with the session.
+    /// Returns what the controller hears at once, and whether the Mac is locked with its lock screen in the picture.
+    pub(crate) fn look_at_lock(
+        &mut self,
+        generation: u64,
+        device: &str,
+        status: SessionStatus,
+    ) -> Result<(Option<ControlMessage>, bool), DaemonError> {
+        if !self.is_current_peer(generation) || self.active_controller_id.as_deref() != Some(device)
+        {
+            return Ok((None, false));
+        }
+        let locked = status
+            .as_ref()
+            .is_ok_and(|(permissions, _)| permissions.screen_locked);
+        let heard = self.apply_status(status)?;
+        let at_lock =
+            locked && self.lock_view && matches!(self.session.state(), SessionState::Locked { .. });
+        Ok((heard, at_lock))
+    }
+
+    /// Types the password as a `TextCommit` is typed, on the lock screen.
+    pub(crate) fn type_at_lock_screen(&mut self, password: &str) -> Result<(), DaemonError> {
+        self.typed_since_unlocked = true;
+        self.inject_current_action(&InjectedAction::UnicodeText(password.to_owned()))
+    }
+
+    /// Presses Return on the lock screen, down and up.
+    pub(crate) fn press_return_at_lock_screen(&mut self) -> Result<(), DaemonError> {
+        const RETURN_KEY: u16 = 0x24;
+        self.typed_since_unlocked = true;
+        let press = |down| InjectedAction::Key {
+            key_code: RETURN_KEY,
+            modifiers: 0,
+            down,
+            text: None,
+        };
+        let pressed = self.inject_current_action(&press(true));
+        let released = self.inject_current_action(&press(false));
+        pressed.and(released)
     }
 
     /// The session goes to `device_id`. Another device that had it before has been replaced.
