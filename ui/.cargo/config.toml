@@ -2,3 +2,6 @@
 # crates/openuu-nsh-ext/Cargo.toml does not reach it. Cargo reads this file when nsh runs from ui/.
 [patch.crates-io]
 webrtc-sctp = { path = "../third_party/webrtc-sctp" }
+webrtc-ice = { path = "../third_party/webrtc-ice" }
+dtls = { path = "../third_party/dtls" }
+turn = { path = "../third_party/turn" }

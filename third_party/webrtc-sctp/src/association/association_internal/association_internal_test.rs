@@ -1,7 +1,9 @@
 use std::io;
 use std::net::SocketAddr;
+use std::time::Duration;
 
 use super::*;
+use crate::chunk::chunk_selective_ack::GapAckBlock;
 
 type Result<T> = std::result::Result<T, util::Error>;
 
@@ -588,6 +590,76 @@ async fn test_assoc_max_message_size_explicit() -> Result<()> {
             panic!("should be error");
         }
     }
+
+    Ok(())
+}
+
+/// An association with `count` chunks on their way, each sent `ahead` of what the clock says now.
+/// That is how they look once the clock has been set back.
+fn association_sending_ahead_of_the_clock(count: u32, ahead: Duration) -> AssociationInternal {
+    let mut a = create_association_internal(Config {
+        net_conn: Arc::new(DumbConn {}),
+        max_receive_buffer_size: 0,
+        max_message_size: 0,
+        name: "client".to_owned(),
+        local_port: 5000,
+        remote_port: 5000,
+    });
+    a.set_state(AssociationState::Established);
+    a.cumulative_tsn_ack_point = 9;
+    a.min_tsn2measure_rtt = 10;
+    a.my_next_tsn = 10 + count;
+    for tsn in 10..10 + count {
+        let mut c = ChunkPayloadData {
+            beginning_fragment: true,
+            ending_fragment: true,
+            tsn,
+            stream_identifier: 1,
+            user_data: Bytes::from_static(b"ABC"),
+            nsent: 1,
+            ..Default::default()
+        };
+        c.since += ahead;
+        a.inflight_queue.push_no_check(c);
+    }
+    a
+}
+
+fn sack(cumulative_tsn_ack: u32, gap_ack_blocks: Vec<GapAckBlock>) -> ChunkSelectiveAck {
+    ChunkSelectiveAck {
+        cumulative_tsn_ack,
+        advertised_receiver_window_credit: 1 << 20,
+        gap_ack_blocks,
+        duplicate_tsn: vec![],
+    }
+}
+
+/// macOS sets its clock back by some 50 to 450 ms several times a day. The acknowledgement that
+/// came right after used to fail half way, and with it every later one: nothing sent was ever
+/// acknowledged again, while the other direction went on as if all was well.
+#[tokio::test]
+async fn test_handle_sack_after_the_clock_was_set_back() -> Result<()> {
+    let mut a = association_sending_ahead_of_the_clock(3, Duration::from_millis(450));
+
+    a.handle_sack(&sack(10, vec![])).await?;
+    assert_eq!(a.cumulative_tsn_ack_point, 10);
+    a.handle_sack(&sack(12, vec![])).await?;
+    assert_eq!(a.cumulative_tsn_ack_point, 12);
+    assert!(a.inflight_queue.is_empty(), "nothing waits any more");
+
+    Ok(())
+}
+
+/// The same for an acknowledgement of what came after a gap.
+#[tokio::test]
+async fn test_handle_sack_with_a_gap_after_the_clock_was_set_back() -> Result<()> {
+    let mut a = association_sending_ahead_of_the_clock(3, Duration::from_millis(450));
+
+    a.handle_sack(&sack(9, vec![GapAckBlock { start: 2, end: 3 }]))
+        .await?;
+    assert_eq!(a.inflight_queue.get_num_bytes(), 3, "only the first waits");
+    a.handle_sack(&sack(12, vec![])).await?;
+    assert_eq!(a.cumulative_tsn_ack_point, 12);
 
     Ok(())
 }
