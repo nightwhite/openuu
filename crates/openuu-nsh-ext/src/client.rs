@@ -1901,18 +1901,32 @@ const PROBE_EVERY: Duration = Duration::from_millis(200);
 struct Closing(Option<Arc<RTCPeerConnection>>);
 
 impl Closing {
-    /// Closes it and waits for that, but not for long: a slow close goes on by itself.
-    async fn now(mut self) {
-        if let Some(close) = self.start() {
-            let _ = timeout(Duration::from_secs(2), close).await;
+    /// Closes it and waits for that, but not for long: a slow close goes on by itself. True when it was
+    /// closed in time.
+    async fn now(mut self) -> bool {
+        match self.start() {
+            Some(close) => matches!(timeout(Duration::from_secs(2), close).await, Ok(Ok(()))),
+            None => true,
         }
     }
 
     fn start(&mut self) -> Option<tokio::task::JoinHandle<()>> {
         let pc = self.0.take()?;
-        Some(runtime().spawn(async move {
-            let _ = pc.close().await;
-        }))
+        Some(runtime().spawn(close_for_good(pc)))
+    }
+}
+
+/// Closes a peer connection, its channels first. A send that waits for room on a dead path never gets it,
+/// so its channel never closes: after a second the transport is taken away, which ends the association and
+/// wakes that send. The close is given two seconds more after that, and then let go.
+async fn close_for_good(pc: Arc<RTCPeerConnection>) {
+    let mut close = std::pin::pin!(pc.close());
+    if timeout(Duration::from_secs(1), close.as_mut())
+        .await
+        .is_err()
+    {
+        let _ = pc.dtls_transport().stop().await;
+        let _ = timeout(Duration::from_secs(2), close).await;
     }
 }
 
@@ -4013,5 +4027,86 @@ mod tests {
         let guard = AudioPlayerGuard::null();
         guard.feed_opus(&[]);
         guard.feed_opus(&[0xf8, 0xff, 0xfe]);
+    }
+
+    /// A send that waits for room on a dead path keeps its channel from closing. The close of the peer
+    /// connection still ends: the transport is taken away after a second, and that send is let go.
+    #[test]
+    fn a_close_ends_while_a_send_waits_for_room_on_a_dead_path() {
+        block_on_future(async {
+            let api = APIBuilder::new().build();
+            let a = Arc::new(
+                api.new_peer_connection(RTCConfiguration::default())
+                    .await
+                    .unwrap(),
+            );
+            let b = Arc::new(
+                api.new_peer_connection(RTCConfiguration::default())
+                    .await
+                    .unwrap(),
+            );
+            let dc = a.create_data_channel("bulk", None).await.unwrap();
+            let mut gather = a.gathering_complete_promise().await;
+            let offer = a.create_offer(None).await.unwrap();
+            a.set_local_description(offer).await.unwrap();
+            timeout(Duration::from_secs(10), gather.recv())
+                .await
+                .unwrap();
+            b.set_remote_description(a.local_description().await.unwrap())
+                .await
+                .unwrap();
+            let answer = b.create_answer(None).await.unwrap();
+            let mut gather = b.gathering_complete_promise().await;
+            b.set_local_description(answer).await.unwrap();
+            timeout(Duration::from_secs(10), gather.recv())
+                .await
+                .unwrap();
+            a.set_remote_description(b.local_description().await.unwrap())
+                .await
+                .unwrap();
+            timeout(Duration::from_secs(15), async {
+                while dc.ready_state() != RTCDataChannelState::Open {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            })
+            .await
+            .unwrap();
+
+            // The path of b goes dead: nothing it gets is answered, so what a sends stays queued.
+            b.sctp().transport().ice_transport().stop().await.unwrap();
+            let sent = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let sending = {
+                let (dc, sent) = (Arc::clone(&dc), Arc::clone(&sent));
+                tokio::spawn(async move {
+                    let message = bytes::Bytes::from(vec![7u8; 16 * 1024]);
+                    while dc.send(&message).await.is_ok() {
+                        sent.fetch_add(1, Ordering::SeqCst);
+                    }
+                })
+            };
+            // Parked once nothing more is queued for half a second.
+            let (mut seen, mut still) = (0, 0);
+            while still < 5 {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                let now = sent.load(Ordering::SeqCst);
+                if now == seen {
+                    still += 1;
+                } else {
+                    seen = now;
+                    still = 0;
+                }
+            }
+            assert!(seen > 0, "nothing was queued before the path went dead");
+
+            let closed = Closing(Some(Arc::clone(&a))).now().await;
+            assert!(
+                closed,
+                "the close of a waits for a send that never gets room"
+            );
+            timeout(Duration::from_secs(5), sending)
+                .await
+                .unwrap()
+                .unwrap();
+        });
     }
 }
