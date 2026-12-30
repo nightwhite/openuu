@@ -3,12 +3,14 @@
 
 use super::tree::{Error, restrict};
 use super::{Clip, Frame, Reason, Receiver, Sender};
+use std::collections::VecDeque;
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 use tokio::sync::{mpsc, oneshot, watch};
+use tokio::task::{JoinError, JoinHandle};
 use tokio::time::{Instant, MissedTickBehavior};
 
 /// What a pasteboard says of itself when asked.
@@ -96,6 +98,38 @@ const WRITTEN_WITHIN: Duration = Duration::from_secs(2);
 /// long, is told to the other side: it is waiting for the paste to be allowed.
 const READING_AFTER: Duration = Duration::from_secs(1);
 
+/// A read of the pasteboard that is under way, and what its result is applied to.
+struct Look {
+    /// The read, and the change count taken straight after it.
+    read: JoinHandle<(Result<Option<Clip>, String>, Count)>,
+    /// The change count the read was started for, and the one before it.
+    count: i64,
+    before: Option<i64>,
+    newly: bool,
+    late: bool,
+    /// The last offer of the other side that had arrived when what is read was copied.
+    known: u32,
+    dir: PathBuf,
+    /// The state the read was started in. A switch or a lock since then makes its result stale.
+    epoch: u64,
+    /// When the other side is told that the read takes long, if the person may be asked about it.
+    told_at: Instant,
+    /// Whether the other side has been told so.
+    announced: bool,
+    /// Whether the read was started for a copy that waits for the pasteboard to be looked at.
+    for_put: bool,
+}
+
+/// A copy from the other side that has arrived whole, and waits for the pasteboard to be looked at
+/// before it is put on it.
+struct Waiting {
+    id: u32,
+    clip: Clip,
+    landed: Option<PathBuf>,
+    /// The answer to the last chunk, which goes out once the copy is on the pasteboard.
+    reply: Option<Vec<u8>>,
+}
+
 struct State<E> {
     pasteboard: Arc<dyn Pasteboard>,
     dir: PathBuf,
@@ -122,6 +156,14 @@ struct State<E> {
     asking: Arc<AtomicBool>,
     /// False once the sync has ended: a read still under way then cleans up after itself.
     alive: Arc<AtomicBool>,
+    /// The read of the pasteboard under way, if any.
+    look: Option<Look>,
+    /// A copy that waits for the pasteboard to be looked at before it is put.
+    waiting: Option<Waiting>,
+    /// Frames held back while a read is out, in the order they came.
+    held: VecDeque<Vec<u8>>,
+    /// Counts the switches and the clears that make what a read found stale.
+    epoch: u64,
     /// Frames to send before the next chunk.
     outbox: Vec<Vec<u8>>,
     events: E,
@@ -149,6 +191,7 @@ impl<E: FnMut(Event)> State<E> {
 
     /// Takes what is on the pasteboard by now as dealt with: it is not sent.
     async fn skip(&mut self) {
+        self.epoch += 1;
         self.unwritten = None;
         match self.count().await {
             Count::Open(count) => self.seen = Some(count),
@@ -195,17 +238,33 @@ impl<E: FnMut(Event)> State<E> {
 
     /// Ends what is under way, both ways.
     fn stop(&mut self) {
+        self.epoch += 1;
         if let Some(id) = self.receiver.drop_current() {
             self.say(Frame::Reject {
                 id,
                 reason: Reason::Stopped,
             });
         }
+        if let Some(Waiting { id, landed, .. }) = self.waiting.take() {
+            self.say(Frame::Reject {
+                id,
+                reason: Reason::Stopped,
+            });
+            if let Some(landed) = landed {
+                let _ = std::fs::remove_dir_all(landed);
+            }
+        }
         self.stop_sending();
     }
 
-    /// Looks for something newly copied here, and offers it.
-    async fn look(&mut self) {
+    /// Whether a read is out, or a copy waits for the pasteboard to be looked at.
+    fn busy(&self) -> bool {
+        self.look.is_some() || self.waiting.is_some()
+    }
+
+    /// Looks for something newly copied here, and starts reading it when it must be offered. The
+    /// read runs in a task of its own; [`Self::finish_look`] applies what it finds once it is there.
+    async fn start_look(&mut self, for_put: bool) -> Option<Look> {
         let count = match self.count().await {
             Count::Open(count) => count,
             // Not to be touched any more, as on a locked computer: nothing is finished.
@@ -213,9 +272,9 @@ impl<E: FnMut(Event)> State<E> {
                 self.seen = at;
                 self.unwritten = None;
                 self.stop();
-                return;
+                return None;
             }
-            Count::Unknown => return,
+            Count::Unknown => return None,
         };
         // The first count to be had since something arrived: what was copied up to now came before.
         if let Some((_, at @ None)) = &mut self.arrived {
@@ -229,26 +288,67 @@ impl<E: FnMut(Event)> State<E> {
                 .unwritten
                 .is_some_and(|(at, until)| at == count && Instant::now() < until);
         if !((newly || late) && self.on && self.available) {
-            return;
+            return None;
         }
         self.learn(count);
         let dir = self.dir.join(format!("out-{:016x}", rand::random::<u64>()));
         self.reading = Some(dir.clone());
         let (into, alive) = (dir.clone(), self.alive.clone());
         let asking = self.asking.clone();
-        let read = blocking(&self.pasteboard, move |p| {
-            asking.store(p.asks(), Ordering::Release);
-            let read = p.read(&into);
+        let pasteboard = self.pasteboard.clone();
+        let read = tokio::task::spawn_blocking(move || {
+            asking.store(pasteboard.asks(), Ordering::Release);
+            let read = pasteboard.read(&into);
             asking.store(false, Ordering::Release);
             if !alive.load(Ordering::Acquire) {
                 let _ = std::fs::remove_dir_all(&into);
             }
-            read
+            (read, pasteboard.change_count())
+        });
+        Some(Look {
+            read,
+            count,
+            before,
+            newly,
+            late,
+            known: self.known,
+            dir,
+            epoch: self.epoch,
+            told_at: Instant::now() + READING_AFTER,
+            announced: false,
+            for_put,
         })
-        .await;
-        let after = self.count().await;
-        // Only now: should the sync end while it was asked, the directory is cleared away with it.
+    }
+
+    /// Applies what a read found, once it is there. A read that was started before a switch or a
+    /// lock finds nothing that is sent. The other side is told the read is over after all of it.
+    async fn finish_look(
+        &mut self,
+        look: Look,
+        joined: Result<(Result<Option<Clip>, String>, Count), JoinError>,
+    ) {
         self.reading = None;
+        if look.epoch != self.epoch || !(self.on && self.available) {
+            let _ = std::fs::remove_dir_all(&look.dir);
+        } else {
+            self.decide(&look, joined.ok());
+        }
+        if look.announced {
+            self.outbox.push(Frame::Reading { on: false }.encode());
+        }
+        if look.for_put {
+            self.finish_waiting().await;
+        }
+    }
+
+    /// Decides what a read found: sends it, tells of a failure, or leaves it be.
+    fn decide(&mut self, look: &Look, outcome: Option<(Result<Option<Clip>, String>, Count)>) {
+        let (read, after) = match outcome {
+            Some((read, after)) => (Some(read), after),
+            None => (None, Count::Unknown),
+        };
+        let count = look.count;
+        let dir = &look.dir;
         let moved = match after {
             Count::Open(now) => now != count,
             Count::Closed(_) => true,
@@ -262,7 +362,7 @@ impl<E: FnMut(Event)> State<E> {
         if found && !moved {
             self.unwritten = None;
             // It was not there when what is arriving was taken on: it stays.
-            if late {
+            if look.late {
                 self.offered_at = None;
             }
         }
@@ -275,7 +375,7 @@ impl<E: FnMut(Event)> State<E> {
             }
             // Nobody can say what is there: it is not sent, and read again.
             Some(Ok(Some(_))) if after == Count::Unknown => {
-                self.seen = before;
+                self.seen = look.before;
                 let _ = std::fs::remove_dir_all(dir);
                 return;
             }
@@ -283,8 +383,8 @@ impl<E: FnMut(Event)> State<E> {
                 // Whatever was on its way, there is something newer. What is not synced, such as
                 // an emptied pasteboard, leaves it be.
                 self.stop_sending();
-                self.written = Some(dir);
-                match self.sender.start(&clip, self.known) {
+                self.written = Some(dir.clone());
+                match self.sender.start(&clip, look.known) {
                     Ok(offer) => return self.outbox.push(offer),
                     Err(e) => {
                         eprintln!("openuu clipboard: {e}");
@@ -304,7 +404,7 @@ impl<E: FnMut(Event)> State<E> {
             // as dealt with all the same, so that what arrives may still take its place.
             Some(Ok(None)) => {
                 let _ = std::fs::remove_dir_all(dir);
-                if newly {
+                if look.newly {
                     self.unwritten = Some((count, Instant::now() + WRITTEN_WITHIN));
                 }
                 return;
@@ -322,10 +422,44 @@ impl<E: FnMut(Event)> State<E> {
         self.say(Frame::Unsent { id, reason: failed });
     }
 
+    /// Carries on with what waited, for as long as no read is out: the copy that needs the
+    /// pasteboard looked at first, then what was held back, in the order it came.
+    async fn settle(&mut self, role: Role, now: Duration) {
+        while self.look.is_none() {
+            if self.waiting.is_some() {
+                self.look = self.start_look(true).await;
+                if self.look.is_none() {
+                    self.finish_waiting().await;
+                }
+                continue;
+            }
+            let Some(bytes) = self.held.pop_front() else {
+                return;
+            };
+            if let Some(frame) = Frame::decode(&bytes) {
+                self.apply(role, frame, now).await;
+            }
+        }
+    }
+
+    /// Takes a frame from the other side. While a read is out, an offer made by a side that had not
+    /// heard of the copy being read may not be welcome, and that depends on what is sent once the
+    /// read is done. Such an offer waits for it, and so does whatever comes after it.
     async fn take(&mut self, role: Role, bytes: &[u8], now: Duration) {
         let Some(frame) = Frame::decode(bytes) else {
             return;
         };
+        let wait = !self.held.is_empty()
+            || (self.busy()
+                && matches!(frame, Frame::Offer { after, .. } if after >= self.sender.offered()));
+        if wait {
+            self.held.push_back(bytes.to_vec());
+            return;
+        }
+        self.apply(role, frame, now).await;
+    }
+
+    async fn apply(&mut self, role: Role, frame: Frame<'_>, now: Duration) {
         match frame {
             Frame::Hello if role == Role::Controller && !self.available => {
                 // What was copied while the other side had not said so stays here.
@@ -396,21 +530,57 @@ impl<E: FnMut(Event)> State<E> {
                 };
                 // Nothing is said to have arrived before it is on the pasteboard.
                 let landed = landing(&self.dir, &clip);
-                match self.put(clip, landed.as_deref()).await {
-                    Ok(()) => {
-                        self.outbox.extend(step.reply);
-                        (self.events)(Event::Done { sending: false });
-                    }
-                    Err(reason) => {
-                        if let Some(landed) = landed {
-                            let _ = std::fs::remove_dir_all(landed);
-                        }
-                        self.explain(reason);
-                        self.say(Frame::Reject { id, reason });
-                    }
+                if self.unwritten.is_some() {
+                    // Something may have been written here since the last look, under a count that
+                    // shows none: the pasteboard is looked at before the copy is put.
+                    self.waiting = Some(Waiting {
+                        id,
+                        clip,
+                        landed,
+                        reply: step.reply,
+                    });
+                } else {
+                    self.put_landed(id, clip, landed, step.reply).await;
                 }
             }
             _ => {}
+        }
+    }
+
+    /// Puts the copy that waited for the pasteboard to be looked at, unless it was dropped meanwhile.
+    async fn finish_waiting(&mut self) {
+        if let Some(Waiting {
+            id,
+            clip,
+            landed,
+            reply,
+        }) = self.waiting.take()
+        {
+            self.put_landed(id, clip, landed, reply).await;
+        }
+    }
+
+    /// Puts a copy that arrived on the pasteboard, and answers the chunk that completed it. Or says
+    /// why that was not done.
+    async fn put_landed(
+        &mut self,
+        id: u32,
+        clip: Clip,
+        landed: Option<PathBuf>,
+        reply: Option<Vec<u8>>,
+    ) {
+        match self.put(clip, landed.as_deref()).await {
+            Ok(()) => {
+                self.outbox.extend(reply);
+                (self.events)(Event::Done { sending: false });
+            }
+            Err(reason) => {
+                if let Some(landed) = landed {
+                    let _ = std::fs::remove_dir_all(landed);
+                }
+                self.explain(reason);
+                self.say(Frame::Reject { id, reason });
+            }
         }
     }
 
@@ -456,10 +626,6 @@ impl<E: FnMut(Event)> State<E> {
 
     /// Puts what arrived, written to `landed`, on the pasteboard. Otherwise why that was not done.
     async fn put(&mut self, clip: Clip, landed: Option<&Path>) -> Result<(), Reason> {
-        // Something may have been written here since the last look, under a count that shows none.
-        if self.unwritten.is_some() {
-            self.look().await;
-        }
         // What was written here meanwhile is newer, and stays.
         let Some(count) = self.offered_at else {
             return Err(Reason::Stopped);
@@ -520,10 +686,11 @@ impl<E: FnMut(Event)> State<E> {
 }
 
 impl<E> Drop for State<E> {
-    /// What was written down to be sent does not outlast the sync.
+    /// What was written down to be sent, or kept for a copy that waits, does not outlast the sync.
     fn drop(&mut self) {
         self.alive.store(false, Ordering::Release);
-        for dir in [self.written.take(), self.reading.take()]
+        let waiting = self.waiting.take().and_then(|waiting| waiting.landed);
+        for dir in [self.written.take(), self.reading.take(), waiting]
             .into_iter()
             .flatten()
         {
@@ -674,6 +841,10 @@ pub async fn sync<S, F>(
         reading: None,
         asking: Arc::default(),
         alive: Arc::new(AtomicBool::new(true)),
+        look: None,
+        waiting: None,
+        held: VecDeque::new(),
+        epoch: 0,
         outbox: Vec::new(),
         events,
         told: None,
@@ -687,6 +858,7 @@ pub async fn sync<S, F>(
     poll.set_missed_tick_behavior(MissedTickBehavior::Delay);
     let mut switch = role == Role::Controller;
     loop {
+        state.settle(role, started.elapsed()).await;
         for frame in std::mem::take(&mut state.outbox) {
             if !send(frame).await {
                 return;
@@ -712,32 +884,32 @@ pub async fn sync<S, F>(
             state.discard();
         }
         state.report();
+        // When the read under way is to be told to the other side as a slow one.
+        let announce = state
+            .look
+            .as_ref()
+            .filter(|look| !look.announced)
+            .map(|look| look.told_at);
         tokio::select! {
-            _ = poll.tick() => {
-                let mut waiting = false;
-                let asking = state.asking.clone();
-                {
-                    let look = state.look();
-                    tokio::pin!(look);
-                    let slow = tokio::time::sleep(READING_AFTER);
-                    tokio::pin!(slow);
-                    loop {
-                        tokio::select! {
-                            () = &mut look => break,
-                            () = &mut slow, if !waiting => {
-                                waiting = asking.load(Ordering::Acquire);
-                                if !waiting {
-                                    slow.as_mut().reset(Instant::now() + READING_AFTER);
-                                } else if !send(Frame::Reading { on: true }.encode()).await {
-                                    return;
-                                }
-                            }
-                        }
-                    }
+            _ = poll.tick(), if state.look.is_none() => {
+                state.look = state.start_look(false).await;
+            }
+            joined = async {
+                (&mut state.look.as_mut().expect("the branch waits for a read").read).await
+            }, if state.look.is_some() => {
+                if let Some(look) = state.look.take() {
+                    state.finish_look(look, joined).await;
                 }
-                if waiting {
-                    // After whatever the read came to: an offer, a failure, or nothing.
-                    state.outbox.push(Frame::Reading { on: false }.encode());
+            }
+            _ = tokio::time::sleep_until(announce.unwrap_or_else(Instant::now)),
+                if announce.is_some() => {
+                if let Some(look) = state.look.as_mut() {
+                    if state.asking.load(Ordering::Acquire) {
+                        look.announced = true;
+                        state.outbox.push(Frame::Reading { on: true }.encode());
+                    } else {
+                        look.told_at = Instant::now() + READING_AFTER;
+                    }
                 }
             }
             frame = incoming.recv() => match frame {
@@ -2121,5 +2293,88 @@ mod tests {
         p.controller.copy("kept here");
         settle().await;
         assert!(p.events.lock().unwrap().is_empty());
+    }
+
+    /// The most sent so far of the controller's transfer, and its whole size.
+    fn sending(p: &Pair) -> (u64, u64) {
+        let events = p.events.lock().unwrap();
+        events
+            .iter()
+            .fold((0, 0), |(done, total), event| match *event {
+                Event::Sending { done: now, total } => (done.max(now), total),
+                _ => (done, total),
+            })
+    }
+
+    #[tokio::test]
+    async fn a_transfer_keeps_being_acknowledged_while_a_read_is_out() {
+        let p = pair_over(true, Duration::from_millis(2));
+        settle().await;
+        p.controller.copy(&"x".repeat(16 << 20));
+        for _ in 0..1000 {
+            if sending(&p).0 > 0 {
+                break;
+            }
+            tokio::time::sleep(POLL).await;
+        }
+        let (release, gate) = std::sync::mpsc::channel();
+        *p.host.gate.lock().unwrap() = Some(gate);
+        p.host.copy("copied on the host");
+        tokio::time::sleep(POLL * 5).await;
+        let (before, total) = sending(&p);
+        tokio::time::sleep(Duration::from_millis(600)).await;
+        let (after, _) = sending(&p);
+        assert!(
+            before < total,
+            "over before the read was out: {before} of {total}"
+        );
+        assert!(
+            after > before,
+            "no acknowledgement while the read is out: {before} then {after} of {total}"
+        );
+        release.send(()).unwrap();
+        settle().await;
+    }
+
+    #[tokio::test]
+    async fn a_read_that_a_switch_went_over_sends_nothing() {
+        let p = pair(true);
+        settle().await;
+        let (release, gate) = std::sync::mpsc::channel();
+        *p.host.gate.lock().unwrap() = Some(gate);
+        p.host.copy("read as the switch goes off and on");
+        tokio::time::sleep(POLL * 5).await;
+        p.switch.send(false).unwrap();
+        settle().await;
+        p.switch.send(true).unwrap();
+        settle().await;
+        release.send(()).unwrap();
+        settle().await;
+        assert_eq!(
+            p.controller.text(),
+            "",
+            "a read that a switch went over was sent"
+        );
+        p.host.copy("copied after switching on");
+        settle().await;
+        assert_eq!(p.controller.text(), "copied after switching on");
+    }
+
+    /// A copy made on the controller without knowing of the one the host is reading: it waits for
+    /// the read, and is then refused, because the copy that was read goes first.
+    #[tokio::test]
+    async fn a_copy_made_without_knowing_of_one_being_read_is_refused_after_it() {
+        let p = pair(true);
+        settle().await;
+        let (release, gate) = std::sync::mpsc::channel();
+        *p.host.gate.lock().unwrap() = Some(gate);
+        p.host.copy("copied on the host");
+        tokio::time::sleep(POLL * 5).await;
+        p.controller.copy("copied on the controller");
+        tokio::time::sleep(POLL * 5).await;
+        release.send(()).unwrap();
+        settle().await;
+        assert_eq!(p.host.text(), "copied on the host");
+        assert_eq!(p.controller.text(), "copied on the controller");
     }
 }
