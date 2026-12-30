@@ -75,7 +75,7 @@ pub enum Event {
     },
     /// Nothing is under way any more.
     Idle,
-    /// The person at the other side is being asked whether what was copied there may be read.
+    /// What was copied at the other side is read slowly, and the person there may be asked to allow it.
     Waiting,
     /// What was copied is more than is synced.
     TooBig,
@@ -97,6 +97,11 @@ const WRITTEN_WITHIN: Duration = Duration::from_secs(2);
 /// A read of the pasteboard that the person may be asked about, and that takes at least this
 /// long, is told to the other side: it is waiting for the paste to be allowed.
 const READING_AFTER: Duration = Duration::from_secs(1);
+/// The transfers are swept this often while the channel is open, as well as when it opens.
+#[cfg(not(test))]
+const SWEEP_EVERY: Duration = Duration::from_secs(3600);
+#[cfg(test)]
+const SWEEP_EVERY: Duration = Duration::from_millis(50);
 
 /// A read of the pasteboard that is under way, and what its result is applied to.
 struct Look {
@@ -856,6 +861,8 @@ pub async fn sync<S, F>(
     let started = Instant::now();
     let mut poll = tokio::time::interval(config.poll);
     poll.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    let mut sweeps = tokio::time::interval_at(Instant::now() + SWEEP_EVERY, SWEEP_EVERY);
+    sweeps.set_missed_tick_behavior(MissedTickBehavior::Delay);
     let mut switch = role == Role::Controller;
     loop {
         state.settle(role, started.elapsed()).await;
@@ -893,6 +900,11 @@ pub async fn sync<S, F>(
         tokio::select! {
             _ = poll.tick(), if state.look.is_none() => {
                 state.look = state.start_look(false).await;
+            }
+            _ = sweeps.tick() => {
+                let dir = state.dir.clone();
+                // Not awaited: a sweep walks the directory, and the frames must not wait for it.
+                drop(tokio::task::spawn_blocking(move || sweep(&dir)));
             }
             joined = async {
                 (&mut state.look.as_mut().expect("the branch waits for a read").read).await
@@ -1497,7 +1509,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_host_that_is_only_slow_to_read_is_not_said_to_wait_for_anyone() {
+    async fn a_host_that_cannot_be_asked_is_not_said_to_wait_for_anyone() {
         let p = pair(true);
         settle().await;
         let (release, gate) = std::sync::mpsc::channel();
@@ -1508,6 +1520,39 @@ mod tests {
         settle().await;
         assert_eq!(p.controller.text(), "a large picture");
         assert!(!told(&p, Event::Waiting), "{:?}", p.events.lock().unwrap());
+    }
+
+    #[tokio::test]
+    async fn a_slow_read_on_a_host_that_may_be_asked_is_said_to_maybe_wait() {
+        let p = pair(true);
+        settle().await;
+        let (release, gate) = std::sync::mpsc::channel();
+        *p.host.gate.lock().unwrap() = Some(gate);
+        *p.host.asks.lock().unwrap() = true;
+        p.host.copy("a large picture");
+        tokio::time::sleep(READING_AFTER + POLL * 5).await;
+        assert!(told(&p, Event::Waiting), "{:?}", p.events.lock().unwrap());
+        release.send(()).unwrap();
+        settle().await;
+        assert_eq!(p.controller.text(), "a large picture");
+    }
+
+    #[tokio::test]
+    async fn a_transfer_left_too_long_is_swept_while_the_channel_stays_open() {
+        let p = pair(true);
+        settle().await;
+        let old = p._dirs.0.0.join("0123456789abcdef");
+        std::fs::create_dir(&old).unwrap();
+        let two_days_ago = std::time::SystemTime::now() - Duration::from_secs(2 * 24 * 3600);
+        std::fs::File::open(&old)
+            .unwrap()
+            .set_modified(two_days_ago)
+            .unwrap();
+        tokio::time::sleep(POLL * 30).await;
+        assert!(
+            !old.exists(),
+            "a transfer of two days ago is still on the disk"
+        );
     }
 
     #[tokio::test]
