@@ -81,6 +81,8 @@ pub struct Stream {
     pub(crate) buffered_amount_low: AtomicUsize,
     pub(crate) on_buffered_amount_low: ArcSwapOption<Mutex<OnBufferedAmountLowFn>>,
     pub(crate) name: String,
+    /// Opened with the protocol "bulk": what it carries queues apart and goes behind the rest.
+    pub(crate) bulk: AtomicBool,
 }
 
 impl fmt::Debug for Stream {
@@ -137,6 +139,26 @@ impl Stream {
             buffered_amount_low: AtomicUsize::new(0),
             on_buffered_amount_low: ArcSwapOption::empty(),
             name,
+            bulk: AtomicBool::new(false),
+        }
+    }
+
+    /// Whether the channel on this stream was opened with the protocol "bulk".
+    pub fn is_bulk(&self) -> bool {
+        self.bulk.load(Ordering::SeqCst)
+    }
+
+    /// Takes note of what a DATA_CHANNEL_OPEN (RFC 8832 5.1), sent or received, says about this
+    /// stream. One that carries the protocol "bulk" puts it behind everything else from here on.
+    fn note_channel_open(&self, message: &[u8]) {
+        const DATA_CHANNEL_OPEN: u8 = 3;
+        let Some(&[DATA_CHANNEL_OPEN, _, _, _, _, _, _, _, a, b, c, d]) = message.get(..12) else {
+            return;
+        };
+        let label = usize::from(u16::from_be_bytes([a, b]));
+        let protocol = usize::from(u16::from_be_bytes([c, d]));
+        if message.get(12 + label..12 + label + protocol) == Some(b"bulk") {
+            self.bulk.store(true, Ordering::SeqCst);
         }
     }
 
@@ -201,6 +223,12 @@ impl Stream {
     }
 
     pub(crate) async fn handle_data(&self, pd: ChunkPayloadData) {
+        if pd.payload_type == PayloadProtocolIdentifier::Dcep
+            && pd.beginning_fragment
+            && pd.ending_fragment
+        {
+            self.note_channel_open(&pd.user_data);
+        }
         let readable = {
             let mut reassembly_queue = self.reassembly_queue.lock().await;
             if reassembly_queue.push(pd) {
@@ -269,6 +297,9 @@ impl Stream {
     ///
     /// Returns an error if the write half of this stream is shutdown or `p` is too large.
     pub async fn write_sctp(&self, p: &Bytes, ppi: PayloadProtocolIdentifier) -> Result<usize> {
+        if ppi == PayloadProtocolIdentifier::Dcep {
+            self.note_channel_open(p);
+        }
         let chunks = self.prepare_write(p, ppi)?;
         self.send_payload_data(chunks).await?;
 
@@ -310,6 +341,8 @@ impl Stream {
         //   ordered delivery and reliable transmission.
         let unordered =
             ppi != PayloadProtocolIdentifier::Dcep && self.unordered.load(Ordering::SeqCst);
+        // Opening and acknowledging the channel is not held back.
+        let bulk = ppi != PayloadProtocolIdentifier::Dcep && self.is_bulk();
 
         let mut chunks = vec![];
 
@@ -333,6 +366,7 @@ impl Stream {
                 stream_sequence_number: self.sequence_number.load(Ordering::SeqCst),
                 abandoned: head_abandoned.clone(), // all fragmented chunks use the same abandoned
                 all_inflight: head_all_inflight.clone(), // all fragmented chunks use the same all_inflight
+                bulk,
                 ..Default::default()
             };
 
@@ -507,6 +541,8 @@ impl Stream {
             beginning_fragment: true,
             ending_fragment: true,
             user_data: Bytes::new(),
+            // Behind the stream's own data, wherever that waits.
+            bulk: self.is_bulk(),
             ..Default::default()
         };
 

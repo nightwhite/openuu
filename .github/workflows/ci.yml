@@ -160,7 +160,9 @@ jobs:
     # compiling the Swift packages after 74 minutes.
     timeout-minutes: 120
     env:
-      RUSTFLAGS: "-C debuginfo=0"
+      # RUSTFLAGS takes the place of .cargo/config.toml, so the AES and GHASH flags from there are
+      # repeated here: without them aarch64 encrypts in software.
+      RUSTFLAGS: "-C debuginfo=0 --cfg aes_armv8 --cfg polyval_armv8"
       # Full-width cold builds can starve the runner agent. Two parallel cargo
       # jobs keep the peak inside memory; warm runs compile little.
       CARGO_BUILD_JOBS: "2"
@@ -320,7 +322,9 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 75
     env:
-      RUSTFLAGS: "-C debuginfo=0"
+      # RUSTFLAGS takes the place of .cargo/config.toml, so the AES and GHASH flags from there are
+      # repeated here: without them aarch64 encrypts in software.
+      RUSTFLAGS: "-C debuginfo=0 --cfg aes_armv8 --cfg polyval_armv8"
     steps:
       - uses: actions/checkout@v4
         with:

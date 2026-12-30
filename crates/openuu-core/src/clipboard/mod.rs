@@ -7,7 +7,7 @@ mod pacer;
 mod transfer;
 mod tree;
 
-pub use driver::{Config, Count, Event, MOST_QUEUED, Pasteboard, Role, Running, room, spawn, sync};
+pub use driver::{Config, Count, Event, Pasteboard, Role, Running, room, spawn, sync};
 pub use transfer::{Receiver, Sender, Step};
 pub use tree::{Entry, Kind};
 
@@ -16,6 +16,19 @@ use std::path::PathBuf;
 
 /// The data channel both ends speak on. A side that never says anything there cannot sync.
 pub const CHANNEL: &str = "clipboard";
+/// The protocol a controller opens it with, so that the transport of both sides queues what it
+/// carries apart from input and lets input go first (third_party/webrtc-sctp/OPENUU.md). An
+/// older controller opens it with none; an older host takes no notice.
+pub const PROTOCOL: &str = "bulk";
+
+/// The most a transfer may keep on its way, on a channel opened with `protocol`.
+pub fn window(protocol: &str) -> usize {
+    if protocol == PROTOCOL {
+        pacer::OWN_QUEUE_WINDOW
+    } else {
+        pacer::SHARED_QUEUE_WINDOW
+    }
+}
 /// Copied files and folders, together.
 pub const MAX_FILE_BYTES: u64 = 500 << 20;
 /// Copied text or pictures, in all their forms.

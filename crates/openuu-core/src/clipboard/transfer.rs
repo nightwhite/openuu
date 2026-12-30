@@ -1,7 +1,7 @@
 //! The two ends of a transfer. The sender reads files a chunk at a time, as fast as the pacer
 //! allows; the receiver writes them into a directory of their own and answers what it has.
 
-use super::pacer::Pacer;
+use super::pacer::{Pacer, SHARED_QUEUE_WINDOW};
 use super::tree::{self, Entry, Error, Kind};
 use super::{Clip, Frame, MANIFEST, MAX_FILE_BYTES, Reason, Rep};
 use std::fs::File;
@@ -52,26 +52,34 @@ impl Outgoing {
 pub struct Sender {
     next_id: u32,
     pacer: Pacer,
+    /// What a transfer may keep on its way at most.
+    window: usize,
     current: Option<Outgoing>,
 }
 
 impl Default for Sender {
     fn default() -> Self {
-        Self {
-            next_id: 0,
-            pacer: Pacer::new(),
-            current: None,
-        }
+        Self::new(SHARED_QUEUE_WINDOW)
     }
 }
 
 impl Sender {
+    /// A sender that keeps at most `window` bytes on their way unanswered.
+    pub fn new(window: usize) -> Self {
+        Self {
+            next_id: 0,
+            pacer: Pacer::new(window),
+            window,
+            current: None,
+        }
+    }
+
     /// Begins sending `clip` in place of what was under way, and returns the frame that says so.
     /// `after` is the last offer of the other side that had arrived when it was copied.
     pub fn start(&mut self, clip: &Clip, after: u32) -> Result<Vec<u8>, Error> {
         self.current = None;
         // The link may be a different one, or busier, than when something was last sent.
-        self.pacer = Pacer::new();
+        self.pacer = Pacer::new(self.window);
         let entries = tree::list(clip)?;
         if entries.is_empty() {
             return Err(Error::Invalid("nothing to send".into()));
