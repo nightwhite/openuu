@@ -1,7 +1,7 @@
 //! One end of a clipboard sync: watches the local pasteboard, sends what is newly copied there and
 //! puts there what arrives. The host and the controller run the same loop.
 
-use super::tree::Error;
+use super::tree::{Error, restrict};
 use super::{Clip, Frame, Reason, Receiver, Sender};
 use std::future::Future;
 use std::path::{Path, PathBuf};
@@ -83,8 +83,11 @@ pub enum Event {
 /// Written transfers are kept this long: the pasteboard may still name their files.
 const KEPT: Duration = Duration::from_secs(24 * 3600);
 
-/// The file beside the transfers that names the one last put on the pasteboard.
-const PASTED: &str = "pasted";
+/// The file beside the transfers that names the copy of files last put on the pasteboard. The
+/// pasteboard refers to those files, so they stay until it no longer does.
+const PASTED: &str = "pasted-files";
+/// What earlier versions wrote for the copy last put on the pasteboard, text or files alike.
+const EARLIER_PASTED: &str = "pasted";
 
 /// An app clears the pasteboard, which moves the count, and writes to it up to this much later,
 /// which does not.
@@ -461,11 +464,29 @@ impl<E: FnMut(Event)> State<E> {
         let Some(count) = self.offered_at else {
             return Err(Reason::Stopped);
         };
-        match blocking(&self.pasteboard, move |p| p.write(&clip, count)).await {
+        // Text is on the pasteboard once it is written, and nothing there refers to its directory. It
+        // goes in the write itself, so that it goes even if this is dropped while the write runs.
+        let files = !clip.files.is_empty();
+        let discard = landed.filter(|_| !files).map(Path::to_path_buf);
+        let written = blocking(&self.pasteboard, move |p| {
+            let result = p.write(&clip, count);
+            if let Some(dir) = discard {
+                let _ = std::fs::remove_dir_all(dir);
+            }
+            result
+        })
+        .await;
+        match written {
             Some(Ok(Some(written))) => {
                 self.seen = Some(written);
-                if let Some(name) = landed.and_then(Path::file_name) {
-                    let _ = std::fs::write(self.dir.join(PASTED), name.as_encoded_bytes());
+                let _ = std::fs::remove_file(self.dir.join(EARLIER_PASTED));
+                match landed.and_then(Path::file_name).filter(|_| files) {
+                    Some(name) => {
+                        let _ = std::fs::write(self.dir.join(PASTED), name.as_encoded_bytes());
+                    }
+                    None => {
+                        let _ = std::fs::remove_file(self.dir.join(PASTED));
+                    }
                 }
                 Ok(())
             }
@@ -521,9 +542,21 @@ fn landing(dir: &Path, clip: &Clip) -> Option<PathBuf> {
     Some(dir.join(first.strip_prefix(dir).ok()?.components().next()?))
 }
 
-/// Removes transfers old enough that no pasteboard is likely to name them any more. What was last
-/// put on it stays, however old: it may still be there.
+/// Removes transfers old enough that no pasteboard is likely to name them any more. The files that
+/// the pasteboard names stay, however old: it may still be there.
 fn sweep(dir: &Path) {
+    let earlier = dir.join(EARLIER_PASTED);
+    if let Ok(name) = std::fs::read_to_string(&earlier) {
+        let copy = dir.join(&name);
+        if !is_transfer_name(&name) || !copy.is_dir() {
+            let _ = std::fs::remove_file(&earlier);
+        } else if only_forms(&copy) {
+            let _ = std::fs::remove_dir_all(&copy);
+            let _ = std::fs::remove_file(&earlier);
+        } else {
+            let _ = std::fs::rename(&earlier, dir.join(PASTED));
+        }
+    }
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
     };
@@ -534,10 +567,30 @@ fn sweep(dir: &Path) {
             .metadata()
             .and_then(|m| m.modified())
             .is_ok_and(|at| at.elapsed().is_ok_and(|age| age > KEPT));
-        if old && name != PASTED && name != *pasted {
+        if old && name != PASTED && name != EARLIER_PASTED && name != *pasted {
             let _ = std::fs::remove_dir_all(entry.path());
         }
     }
+}
+
+/// What a transfer's directory is called: 16 hex digits.
+fn is_transfer_name(name: &str) -> bool {
+    name.len() == 16 && name.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// Whether `dir` holds only plain files named by digits, as an earlier version wrote the forms of
+/// a copy of text or of a picture.
+fn only_forms(dir: &Path) -> bool {
+    std::fs::read_dir(dir).is_ok_and(|entries| {
+        entries.flatten().all(|entry| {
+            entry.file_type().is_ok_and(|kind| kind.is_file())
+                && entry
+                    .file_name()
+                    .as_encoded_bytes()
+                    .iter()
+                    .all(u8::is_ascii_digit)
+        })
+    })
 }
 
 /// Waits until `queued` says that the channel has no more than `most` waiting or on the way, so
@@ -600,7 +653,11 @@ pub async fn sync<S, F>(
 {
     let role = config.role;
     let dir = config.dir.clone();
-    let _ = tokio::task::spawn_blocking(move || sweep(&dir)).await;
+    let _ = tokio::task::spawn_blocking(move || {
+        let _ = restrict(&dir);
+        sweep(&dir);
+    })
+    .await;
     let mut state = State {
         pasteboard,
         dir: config.dir.clone(),
@@ -741,6 +798,10 @@ mod tests {
         reads: Mutex<usize>,
         /// The person is asked before it is read.
         asks: Mutex<bool>,
+        /// What is copied is marked as concealed, as a password manager marks it.
+        concealed: Mutex<bool>,
+        /// A write waits for this.
+        write_gate: Mutex<Option<std::sync::mpsc::Receiver<()>>>,
     }
 
     impl Board {
@@ -823,10 +884,15 @@ mod tests {
             }];
             Ok(Some(Clip {
                 reps,
+                concealed: *self.concealed.lock().unwrap(),
                 ..Clip::default()
             }))
         }
         fn write(&self, clip: &Clip, count: i64) -> Result<Option<i64>, String> {
+            let gate = self.write_gate.lock().unwrap().take();
+            if let Some(gate) = gate {
+                let _ = gate.recv();
+            }
             if *self.refuses.lock().unwrap() {
                 return Err("it takes nothing".into());
             }
@@ -960,9 +1026,8 @@ mod tests {
         p.host.copy("from the host");
         settle().await;
         assert_eq!(p.controller.text(), "from the host");
-        let pasted = std::fs::read_to_string(p._dirs.1.0.join("pasted")).unwrap_or_default();
-        let held = std::fs::read_to_string(p._dirs.1.0.join(pasted).join("0")).ok();
-        assert_eq!(held.as_deref(), Some("from the host"));
+        // Text is on the pasteboard now, and nothing of it is kept.
+        assert_eq!(std::fs::read_dir(&p._dirs.1.0).unwrap().count(), 0);
         p.controller.copy("from the controller");
         settle().await;
         assert_eq!(p.host.text(), "from the controller");
@@ -1322,6 +1387,23 @@ mod tests {
         );
     }
 
+    /// The frames that the other side sends for a copy of the text in `from`.
+    fn frames_of(from: PathBuf) -> Vec<Vec<u8>> {
+        let clip = Clip {
+            reps: vec![Rep {
+                uti: "public.utf8-plain-text".into(),
+                path: from,
+            }],
+            ..Clip::default()
+        };
+        let mut sender = Sender::default();
+        let mut frames = vec![sender.start(&clip, 0).unwrap()];
+        while let Some(chunk) = sender.next(Duration::ZERO).unwrap() {
+            frames.push(chunk);
+        }
+        frames
+    }
+
     /// A file in `dir` over what is synced.
     fn too_big(dir: &Scratch) -> PathBuf {
         let big = dir.0.join("big.iso");
@@ -1479,8 +1561,142 @@ mod tests {
         assert!(!told(&p, landed), "{:?}", p.events.lock().unwrap());
     }
 
+    #[tokio::test]
+    async fn a_concealed_copy_without_files_leaves_nothing_on_disk_once_it_is_on_the_pasteboard() {
+        let p = pair(true);
+        settle().await;
+        *p.host.concealed.lock().unwrap() = true;
+        p.host.copy("a password");
+        settle().await;
+        assert_eq!(p.controller.text(), "a password");
+        assert_eq!(std::fs::read_dir(&p._dirs.1.0).unwrap().count(), 0);
+    }
+
+    #[tokio::test]
+    async fn a_copy_of_files_stays_where_the_marker_names_it() {
+        let p = pair(true);
+        settle().await;
+        let from = Scratch::new();
+        let file = from.0.join("note.txt");
+        std::fs::write(&file, "hello").unwrap();
+        p.host.copy_file(file);
+        settle().await;
+        let landed = p.controller.files.lock().unwrap()[0].clone();
+        assert_eq!(std::fs::read_to_string(&landed).unwrap(), "hello");
+        let folder = landed.parent().unwrap();
+        let named = std::fs::read_to_string(p._dirs.1.0.join("pasted-files")).unwrap();
+        assert_eq!(folder.file_name().unwrap(), named.as_str());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(folder).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o700);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_copy_of_text_takes_the_marker_off_the_files_it_replaced() {
+        let p = pair(true);
+        settle().await;
+        let from = Scratch::new();
+        let file = from.0.join("note.txt");
+        std::fs::write(&file, "hello").unwrap();
+        p.host.copy_file(file);
+        settle().await;
+        assert!(p._dirs.1.0.join("pasted-files").exists());
+        p.host.copy("text");
+        settle().await;
+        assert_eq!(p.controller.text(), "text");
+        assert!(!p._dirs.1.0.join("pasted-files").exists());
+        assert!(!p._dirs.1.0.join("pasted").exists());
+    }
+
+    #[tokio::test]
+    async fn a_copy_put_on_the_pasteboard_takes_over_from_what_an_earlier_version_named() {
+        let p = pair(true);
+        settle().await;
+        let old = p._dirs.1.0.join("fedcba9876543210");
+        std::fs::create_dir(&old).unwrap();
+        std::fs::write(old.join("photo.jpg"), "picture").unwrap();
+        std::fs::write(p._dirs.1.0.join("pasted"), "fedcba9876543210").unwrap();
+        p.host.copy("text");
+        settle().await;
+        assert_eq!(p.controller.text(), "text");
+        assert!(!p._dirs.1.0.join("pasted").exists());
+    }
+
+    #[tokio::test]
+    async fn a_text_copy_that_lands_as_the_sync_ends_leaves_nothing_behind() {
+        let dir = Scratch::new();
+        let from = Scratch::new();
+        let text = from.0.join("text");
+        std::fs::write(&text, "landing").unwrap();
+        let board = Arc::new(Board::default());
+        let (release, gate) = std::sync::mpsc::channel::<()>();
+        *board.write_gate.lock().unwrap() = Some(gate);
+        let (incoming_tx, incoming) = mpsc::channel::<Vec<u8>>(1024);
+        let (sent_tx, mut sent) = mpsc::channel::<Vec<u8>>(1024);
+        let (_switch, enabled) = watch::channel(true);
+        let config = Config {
+            role: Role::Host,
+            dir: dir.0.clone(),
+            poll: POLL,
+            window: MOST,
+        };
+        let running = spawn(
+            config,
+            board.clone(),
+            incoming,
+            enabled,
+            move |frame| {
+                let to = sent_tx.clone();
+                async move { to.send(frame).await.is_ok() }
+            },
+            |_| {},
+        );
+        assert_eq!(sent.recv().await, Some(Frame::Hello.encode()));
+        settle().await;
+        for frame in frames_of(text) {
+            assert!(incoming_tx.send(frame).await.is_ok());
+        }
+        // The copy is held in the write, which takes it only when released.
+        settle().await;
+        drop(running);
+        release.send(()).unwrap();
+        settle().await;
+        assert_eq!(board.text(), "landing");
+        assert_eq!(std::fs::read_dir(&dir.0).unwrap().count(), 0);
+    }
+
+    #[tokio::test]
+    async fn a_copy_that_is_refused_keeps_none_of_it() {
+        let p = pair(true);
+        settle().await;
+        *p.host.refuses.lock().unwrap() = true;
+        p.controller.copy("refused over there");
+        settle().await;
+        assert!(told(&p, Event::Failed));
+        assert_eq!(std::fs::read_dir(&p._dirs.0.0).unwrap().count(), 0);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn the_cache_is_readable_by_its_owner_only() {
+        use std::os::unix::fs::PermissionsExt;
+        let p = pair(true);
+        // As a cache left by an earlier version might be.
+        for dir in [&p._dirs.0.0, &p._dirs.1.0] {
+            std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        settle().await;
+        for dir in [&p._dirs.0.0, &p._dirs.1.0] {
+            let mode = std::fs::metadata(dir).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o700, "{}", dir.display());
+        }
+    }
+
     #[test]
-    fn what_was_last_put_on_the_pasteboard_is_never_swept() {
+    fn what_was_last_put_on_the_pasteboard_as_files_is_never_swept() {
         let scratch = Scratch::new();
         let made = |name: &str, hours: u64| {
             let dir = scratch.0.join(name);
@@ -1489,12 +1705,53 @@ mod tests {
             std::fs::File::open(&dir).unwrap().set_modified(at).unwrap();
             dir
         };
-        // The pasteboard may still name what was put on it, however long ago that was. What came
+        // The pasteboard may still name the files put on it, however long ago that was. What came
         // later and was never put on it is nobody's.
         let (put, later, sent) = (made("a", 72), made("b", 48), made("out-c", 30));
-        std::fs::write(scratch.0.join("pasted"), "a").unwrap();
+        std::fs::write(scratch.0.join("pasted-files"), "a").unwrap();
         sweep(&scratch.0);
         assert!(put.exists() && !later.exists() && !sent.exists());
+    }
+
+    #[test]
+    fn what_an_earlier_version_put_on_the_pasteboard_as_text_is_swept() {
+        let scratch = Scratch::new();
+        let text = scratch.0.join("0123456789abcdef");
+        std::fs::create_dir(&text).unwrap();
+        std::fs::write(text.join("0"), "a password").unwrap();
+        std::fs::write(scratch.0.join("pasted"), "0123456789abcdef").unwrap();
+        sweep(&scratch.0);
+        assert!(!text.exists() && !scratch.0.join("pasted").exists());
+    }
+
+    #[test]
+    fn what_an_earlier_version_put_as_files_stays_for_the_pasteboard_to_name() {
+        let scratch = Scratch::new();
+        let files = scratch.0.join("fedcba9876543210");
+        std::fs::create_dir(&files).unwrap();
+        std::fs::write(files.join("photo.jpg"), "picture").unwrap();
+        std::fs::write(scratch.0.join("pasted"), "fedcba9876543210").unwrap();
+        sweep(&scratch.0);
+        assert!(files.exists());
+        assert_eq!(
+            std::fs::read_to_string(scratch.0.join("pasted-files")).unwrap(),
+            "fedcba9876543210"
+        );
+        assert!(!scratch.0.join("pasted").exists());
+    }
+
+    #[test]
+    fn only_transfer_names_are_followed() {
+        assert!(is_transfer_name("0123456789abcdef"));
+        for name in [
+            "..",
+            ".",
+            "../0123456789abc",
+            "0123456789abcdeg",
+            "0123456789abcde",
+        ] {
+            assert!(!is_transfer_name(name), "{name}");
+        }
     }
 
     #[tokio::test]
