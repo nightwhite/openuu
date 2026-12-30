@@ -24,9 +24,23 @@ const CLIPBOARD_TIMEOUT: Duration = Duration::from_secs(30);
 
 #[derive(Debug, Clone)]
 pub enum MediaEvent {
-    VideoH264 { pts_us: i64, annex_b: Vec<u8> },
-    SecondaryH264 { pts_us: i64, annex_b: Vec<u8> },
-    AudioOpus { pts_us: i64, opus: Vec<u8> },
+    VideoH264 {
+        pts_us: i64,
+        annex_b: Vec<u8>,
+    },
+    SecondaryH264 {
+        pts_us: i64,
+        annex_b: Vec<u8>,
+    },
+    /// A frame of the lossless screen stream.
+    Screen {
+        pts_us: i64,
+        frame: Vec<u8>,
+    },
+    AudioOpus {
+        pts_us: i64,
+        opus: Vec<u8>,
+    },
     Error(String),
 }
 
@@ -44,6 +58,7 @@ struct RawBridgeEvent {
     pts_us: Option<String>,
     h264_b64: Option<String>,
     opus_b64: Option<String>,
+    data_b64: Option<String>,
     error: Option<String>,
 }
 
@@ -86,6 +101,7 @@ pub struct SubprocessSystemBridge {
     next_id: AtomicU64,
     /// What the bridge was last told, to say again to one that replaces it.
     keep_awake: AtomicBool,
+    screen_codec: AtomicBool,
     /// The desktop capture ended without anyone stopping it: the bridge was replaced, or the
     /// system ended the capture. Cleared once it captures again.
     capture_lost: AtomicBool,
@@ -108,6 +124,7 @@ impl SubprocessSystemBridge {
             checking: Mutex::new(()),
             next_id: AtomicU64::new(1),
             keep_awake: AtomicBool::new(false),
+            screen_codec: AtomicBool::new(false),
             capture_lost: AtomicBool::new(false),
             privacy_dropped: AtomicBool::new(false),
             media_tx,
@@ -164,6 +181,14 @@ impl SubprocessSystemBridge {
                                 });
                             }
                         }
+                        "screen_frame" => {
+                            if let (Some(pts), Some(b64)) = (ev.pts_us, ev.data_b64)
+                                && let (Ok(pts_us), Ok(frame)) =
+                                    (pts.parse::<i64>(), STANDARD.decode(b64))
+                            {
+                                let _ = media_reader.send(MediaEvent::Screen { pts_us, frame });
+                            }
+                        }
                         "audio_opus" => {
                             if let (Some(pts), Some(b64)) = (ev.pts_us, ev.opus_b64)
                                 && let (Ok(pts_us), Ok(opus)) =
@@ -199,11 +224,16 @@ impl SubprocessSystemBridge {
             &self.media_tx,
         )?;
         self.capture_lost.store(true, Ordering::Relaxed);
-        if self.keep_awake.load(Ordering::Relaxed) {
-            // A bridge that does not take this has ended, and the next write finds that out.
-            let id = self.next_id.fetch_add(1, Ordering::Relaxed);
-            let line = json!({"op": "keep_awake", "enabled": true, "id": id});
-            let _ = writeln!(process.stdin, "{line}").and_then(|()| process.stdin.flush());
+        for (op, holds) in [
+            ("keep_awake", &self.keep_awake),
+            ("set_screen_codec", &self.screen_codec),
+        ] {
+            if holds.load(Ordering::Relaxed) {
+                // A bridge that does not take this has ended, and the next write finds that out.
+                let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+                let line = json!({"op": op, "enabled": true, "id": id});
+                let _ = writeln!(process.stdin, "{line}").and_then(|()| process.stdin.flush());
+            }
         }
         let stopped = MediaEvent::Error("the capture program restarted".into());
         let _ = self.media_tx.send(stopped);
@@ -712,6 +742,8 @@ impl SystemBridge for SubprocessSystemBridge {
     }
 
     fn reset_video(&self) -> Result<(), DaemonError> {
+        // The next controller has yet to say that it reads the screen stream.
+        self.screen_codec.store(false, Ordering::Relaxed);
         self.send_fire_and_forget(json!({"op": "reset_video"}))
     }
 
@@ -725,6 +757,23 @@ impl SystemBridge for SubprocessSystemBridge {
 
     fn show_pointer(&self, visible: bool) -> Result<(), DaemonError> {
         self.send_fire_and_forget(json!({"op": "show_pointer", "visible": visible}))
+    }
+
+    fn set_screen_codec(&self, enabled: bool) -> Result<(), DaemonError> {
+        self.screen_codec.store(enabled, Ordering::Relaxed);
+        self.send_fire_and_forget(json!({"op": "set_screen_codec", "enabled": enabled}))
+    }
+
+    fn screen_ack(&self, seq: u32) -> Result<(), DaemonError> {
+        self.send_fire_and_forget(json!({"op": "screen_ack", "seq": seq}))
+    }
+
+    fn screen_resend(&self, first: u32, last: u32) -> Result<(), DaemonError> {
+        self.send_fire_and_forget(json!({"op": "screen_resend", "first": first, "last": last}))
+    }
+
+    fn screen_restart(&self) -> Result<(), DaemonError> {
+        self.send_fire_and_forget(json!({"op": "screen_restart"}))
     }
 
     fn set_keep_awake(&self, enabled: bool) -> Result<(), DaemonError> {
@@ -749,6 +798,11 @@ impl SystemBridge for SubprocessSystemBridge {
         count
             .and_then(|count| count.as_i64())
             .ok_or_else(|| DaemonError::Bridge("no clipboard count".into()))
+    }
+
+    fn clipboard_asks(&self) -> bool {
+        let asks = self.call(json!({"op": "clipboard_asks"}));
+        matches!(asks, Ok(Some(asks)) if asks == true)
     }
 
     fn clipboard_read(&self, directory: &Path) -> Result<Option<Clip>, DaemonError> {
@@ -972,6 +1026,35 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn what_the_controller_lacks_of_the_screen_stream_is_asked_of_the_bridge() {
+        let fixture = FakeBridgeFixture::start(|dir| {
+            format!("#!/bin/sh\ncat >> '{}'\n", dir.join("stdin.log").display())
+        });
+        let bridge = fixture.bridge.as_ref().unwrap();
+        bridge.screen_resend(7, u32::MAX).unwrap();
+        bridge.screen_restart().unwrap();
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let log = loop {
+            let log = std::fs::read_to_string(fixture.dir.join("stdin.log")).unwrap_or_default();
+            if log.lines().count() == 2 && log.ends_with('\n') {
+                break log;
+            }
+            assert!(std::time::Instant::now() < deadline, "only sent: {log:?}");
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        let sent: Vec<Value> = log
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(sent[0]["op"], "screen_resend");
+        assert_eq!(sent[0]["first"], 7);
+        assert_eq!(sent[0]["last"], u32::MAX);
+        assert_eq!(sent[1]["op"], "screen_restart");
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn a_bridge_that_replaces_another_is_told_again_to_keep_awake() {
         let fixture = FakeBridgeFixture::start(|dir| {
             format!(
@@ -1015,6 +1098,55 @@ mod tests {
         bridge.renew_keep_awake().unwrap();
         bridge.set_bitrate(750_000).unwrap();
         assert_eq!(sent(5)[3..], ["keep_awake false", "set_bitrate null"]);
+    }
+
+    /// It can be replaced within a session, on a locked Mac, and the controller says only once what
+    /// it reads.
+    #[cfg(unix)]
+    #[test]
+    fn a_bridge_that_replaces_another_is_told_again_of_the_screen_codec_until_the_next_peer() {
+        let fixture = FakeBridgeFixture::start(|dir| {
+            format!(
+                "#!/bin/sh\nwhile IFS= read -r line; do\n  printf '%s\\n' \"$line\" >> '{}'\ndone\n",
+                dir.join("stdin.log").display()
+            )
+        });
+        let bridge = fixture.bridge.as_ref().unwrap();
+        let sent = |count: usize| {
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            loop {
+                let log =
+                    std::fs::read_to_string(fixture.dir.join("stdin.log")).unwrap_or_default();
+                if log.lines().count() >= count && log.ends_with('\n') {
+                    let told = |line| {
+                        let line: Value = serde_json::from_str(line).unwrap();
+                        format!("{} {}", line["op"].as_str().unwrap(), line["enabled"])
+                    };
+                    break log.lines().map(told).collect::<Vec<_>>();
+                }
+                assert!(std::time::Instant::now() < deadline, "{log}");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        };
+        // Whatever is written next starts the new one.
+        let replace_bridge = || {
+            let mut process = bridge.process.lock().unwrap();
+            process.child.kill().unwrap();
+            process.child.wait().unwrap();
+            drop(process);
+            bridge.set_bitrate(750_000).unwrap();
+        };
+
+        bridge.set_screen_codec(true).unwrap();
+        sent(1);
+        replace_bridge();
+        assert_eq!(sent(3)[1..], ["set_screen_codec true", "set_bitrate null"]);
+
+        // The next controller has not said yet what it reads.
+        bridge.reset_video().unwrap();
+        sent(4);
+        replace_bridge();
+        assert_eq!(sent(5)[3..], ["reset_video null", "set_bitrate null"]);
     }
 
     #[cfg(unix)]

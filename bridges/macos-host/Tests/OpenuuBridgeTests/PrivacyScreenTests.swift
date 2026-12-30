@@ -80,8 +80,8 @@ private func makeSession(privacy: PrivacyScreen, power: TestPower) -> MediaSessi
         injector: InputInjector { _ in },
         power: power.assertions,
         privacy: privacy,
+        sound: noSound(),
         onVideoFrame: { _, _, _ in },
-        onAudioPcm: { _, _ in },
         onError: { _ in }
     )
     session.waitForDisplayAwake = { _ in true }

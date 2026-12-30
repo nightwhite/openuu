@@ -14,6 +14,8 @@ futures-util = "0.3"
 rand.workspace = true
 reqwest.workspace = true
 openuu-core = { path = "../openuu-core" }
+openuu-screen = { path = "../openuu-screen" }
+bytes = "1"
 openuu-mesh = { path = "../openuu-mesh" }
 serde.workspace = true
 serde_json.workspace = true

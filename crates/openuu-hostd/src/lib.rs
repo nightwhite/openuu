@@ -235,6 +235,22 @@ pub trait SystemBridge: Send + Sync {
     fn show_pointer(&self, _visible: bool) -> Result<(), DaemonError> {
         Ok(())
     }
+    /// Sends the lossless screen stream beside the video.
+    fn set_screen_codec(&self, _enabled: bool) -> Result<(), DaemonError> {
+        Ok(())
+    }
+    /// What the controller received of the screen stream.
+    fn screen_ack(&self, _seq: u32) -> Result<(), DaemonError> {
+        Ok(())
+    }
+    /// Sends the frames `first` to `last` of the screen stream again: the controller lacks them.
+    fn screen_resend(&self, _first: u32, _last: u32) -> Result<(), DaemonError> {
+        Ok(())
+    }
+    /// Starts the screen stream over: the controller can make nothing of it as it is.
+    fn screen_restart(&self) -> Result<(), DaemonError> {
+        Ok(())
+    }
     /// Holds off idle sleep while this Mac is shared: asleep, it cannot be reached.
     fn set_keep_awake(&self, _enabled: bool) -> Result<(), DaemonError> {
         Ok(())
@@ -252,6 +268,10 @@ pub trait SystemBridge: Send + Sync {
     /// Changes whenever something is copied here.
     fn clipboard_count(&self) -> Result<i64, DaemonError> {
         Err(DaemonError::Bridge("clipboard sync unavailable".into()))
+    }
+    /// Whether the person here may be asked before the clipboard is read.
+    fn clipboard_asks(&self) -> bool {
+        false
     }
     /// What is on the clipboard now, the data of its forms written below `directory`.
     fn clipboard_read(&self, _directory: &Path) -> Result<Option<Clip>, DaemonError> {

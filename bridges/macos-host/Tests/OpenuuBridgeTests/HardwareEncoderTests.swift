@@ -38,6 +38,117 @@ private func soon(_ done: () -> Bool) -> Bool {
 /// One at a time: the first encoder makes macOS load its camera support, which never finishes while
 /// other tests waiting for an encoder occupy every test thread.
 @Suite(.serialized) struct HardwareEncoderTests {
+    /// The lossless stream takes over only once every video frame is out.
+    @Test func theEncoderIsIdleOnlyOnceItsPicturesAreOut() throws {
+        let encoder = try VideoToolboxH264Encoder(
+            width: 320, height: 240, fps: 60, bitrateBps: 2_000_000,
+            onFrame: { _, _ in }, onError: { err in Issue.record("encoder error: \(err)") }
+        )
+        #expect(encoder.idle)
+        encoder.encode(pixelBuffer: try blankPicture(width: 320, height: 240),
+                       pts: CMTime(value: 16_666, timescale: 1_000_000), forceKeyframe: true)
+        #expect(!encoder.idle)
+        try encoder.flush()
+        #expect(soon { encoder.idle })
+    }
+
+    /// The lossless stream needs the desktop captured at full size, and the video beside it may be
+    /// smaller: the encoder scales what it is handed.
+    @Test func aLargerPictureComesOutAtTheVideosSize() throws {
+        let frames = OSAllocatedUnfairLock(initialState: [Data]())
+        let encoder = try VideoToolboxH264Encoder(
+            width: 320, height: 240, fps: 60, bitrateBps: 2_000_000,
+            onFrame: { data, _ in frames.withLock { $0.append(data) } },
+            onError: { Issue.record("encoder error: \($0)") }
+        )
+        #expect(encoder.size == (320, 240))
+        var buffer: CVPixelBuffer?
+        CVPixelBufferCreate(nil, 640, 480, kCVPixelFormatType_32BGRA,
+                            [kCVPixelBufferIOSurfacePropertiesKey: [:]] as CFDictionary, &buffer)
+        encoder.encode(pixelBuffer: try #require(buffer), pts: CMTime(value: 1, timescale: 60), forceKeyframe: true)
+        try encoder.flush()
+        #expect(soon { frames.withLock { !$0.isEmpty } })
+        let first = [UInt8](try #require(frames.withLock { $0.first }))
+        // The parameter sets of the keyframe say what size the receiver decodes.
+        var units: [[UInt8]] = []
+        var start = 4
+        for at in 4..<first.count - 3 where first[at..<at + 4] == [0, 0, 0, 1] {
+            units.append(Array(first[start..<at]))
+            start = at + 4
+        }
+        units.append(Array(first[start...]))
+        let sps = try #require(units.first { $0.first.map { $0 & 0x1F } == 7 })
+        let pps = try #require(units.first { $0.first.map { $0 & 0x1F } == 8 })
+        var description: CMFormatDescription?
+        sps.withUnsafeBufferPointer { sps in
+            pps.withUnsafeBufferPointer { pps in
+                let sets = [sps.baseAddress!, pps.baseAddress!]
+                _ = CMVideoFormatDescriptionCreateFromH264ParameterSets(
+                    allocator: nil, parameterSetCount: 2, parameterSetPointers: sets,
+                    parameterSetSizes: [sps.count, pps.count], nalUnitHeaderLength: 4,
+                    formatDescriptionOut: &description)
+            }
+        }
+        let size = CMVideoFormatDescriptionGetDimensions(try #require(description))
+        #expect(size.width == 320 && size.height == 240)
+    }
+
+    /// A whole lossless picture shows what the waiting video pictures hold. They are taken back, so
+    /// that the encoder is empty as soon as the one it is busy with is out.
+    @Test func picturesThatHaveNotBegunAreTakenBack() throws {
+        let sent = OSAllocatedUnfairLock(initialState: [Int64]())
+        let encoder = try VideoToolboxH264Encoder(
+            width: 3840, height: 2160, bitrateBps: 8_000_000,
+            onFrame: { _, ptsUs in sent.withLock { $0.append(ptsUs / 1_000_000) } },
+            onError: { Issue.record("encoder error: \($0)") }
+        )
+        let picture = try blankPicture(width: 3840, height: 2160)
+        // Every 1 ms, the encoder is still busy with the first picture when the last comes.
+        for second in 1...8 {
+            encoder.encode(pixelBuffer: picture, pts: CMTime(value: CMTimeValue(second), timescale: 1), forceKeyframe: false)
+            usleep(1_000)
+        }
+        encoder.withdraw()
+        #expect(soon { encoder.idle })
+        usleep(100_000)
+        #expect(!sent.withLock { $0 }.contains(8))
+        // It takes pictures as before.
+        encoder.encode(pixelBuffer: picture, pts: CMTime(value: 9, timescale: 1), forceKeyframe: false)
+        #expect(soon { sent.withLock { $0.last } == 9 })
+    }
+
+    /// The encoder hands a picture it skipped in again a little later, unless it was taken back.
+    @Test func aSkippedPictureThatIsTakenBackStaysBack() throws {
+        // Pictures are ten seconds apart, so that one handed in again still tells which it is.
+        let sent = OSAllocatedUnfairLock(initialState: [Int64]())
+        // At two pictures a second a skipped one waits a second, which leaves time to take it back.
+        let encoder = try VideoToolboxH264Encoder(
+            width: 3840, height: 2160, fps: 2, bitrateBps: 500_000,
+            onFrame: { _, ptsUs in sent.withLock { $0.append(ptsUs / 10_000_000) } },
+            onError: { Issue.record("encoder error: \($0)") }
+        )
+        let picture = try grainPicture(width: 3840, height: 2160)
+        func skips() -> UInt64 { encoder.metrics.snapshot().droppedByVideoToolbox }
+        var skipped: Int64?
+        // Grain makes a keyframe far above what the link takes: the encoder skips what follows.
+        for number in Int64(1)...20 where skipped == nil {
+            let before = skips()
+            let handedIn = Date.now
+            encoder.encode(pixelBuffer: picture, pts: CMTime(value: number * 10, timescale: 1), forceKeyframe: number == 1)
+            while skips() == before, !sent.withLock({ $0.contains(number) }), Date.now < handedIn + 2 { usleep(2_000) }
+            guard skips() > before else { continue }
+            encoder.withdraw()
+            try #require(Date.now < handedIn + 0.9, "too slow to take the picture back in time")
+            skipped = number
+        }
+        let number = try #require(skipped, "the encoder skipped no picture: \(sent.withLock { $0 })")
+        let deadline = Date.now + 3
+        while !encoder.idle, Date.now < deadline { usleep(5_000) }
+        #expect(encoder.idle)
+        usleep(200_000)
+        #expect(!sent.withLock { $0 }.contains(number))
+    }
+
     @Test func encoderEmitsValidAnnexBWithSPSOnFirstFrame() throws {
         final class Box: @unchecked Sendable { var frames: [Data] = [] }
         let box = Box()
@@ -71,7 +182,7 @@ private func soon(_ done: () -> Bool) -> Bool {
 
     @Test(arguments: [[5120, 2880], [6144, 3840], [2160, 4320]])
     func largeScreensKeepShowingChanges(screen: [Int]) throws {
-        let media = MediaBridge(onVideoFrame: { _, _ in }, onAudioPcm: { _, _ in }, onError: { _ in })
+        let media = MediaBridge(onVideoFrame: { _, _ in }, onError: { _ in })
         let config = media.makeStreamConfig(width: screen[0], height: screen[1], fps: 60)
         let sent = DispatchSemaphore(value: 0)
         let encoder = try VideoToolboxH264Encoder(
@@ -211,7 +322,6 @@ private func soon(_ done: () -> Bool) -> Bool {
         let box = Box()
         let media = MediaBridge(
             onVideoFrame: { _, _ in },
-            onAudioPcm: { _, _ in },
             onError: { err in Issue.record("media error: \(err)") }
         )
 

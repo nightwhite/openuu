@@ -40,7 +40,6 @@ import Testing
 @Test func reconfiguringAStoppedStreamDoesNotBeginAnImplicitCapture() async {
     let media = MediaBridge(
         onVideoFrame: { _, _ in Issue.record("unexpected video") },
-        onAudioPcm: { _, _ in Issue.record("unexpected audio") },
         onError: { _ in Issue.record("unexpected callback") }
     )
     await media.stop()
@@ -67,14 +66,14 @@ import Testing
 }
 
 @Test func thePictureLeavesOutAPointerTheControllerDraws() {
-    let media = MediaBridge(onVideoFrame: { _, _ in }, onAudioPcm: { _, _ in }, onError: { _ in })
+    let media = MediaBridge(onVideoFrame: { _, _ in }, onError: { _ in })
     #expect(media.makeStreamConfig(width: 640, height: 480, fps: 60).showsCursor)
     media.showsPointer = false
     #expect(!media.makeStreamConfig(width: 640, height: 480, fps: 60).showsCursor)
 }
 
 @Test func largeScreensAreScaledDownToWhatHardwareEncodes() {
-    let media = MediaBridge(onVideoFrame: { _, _ in }, onAudioPcm: { _, _ in }, onError: { _ in })
+    let media = MediaBridge(onVideoFrame: { _, _ in }, onError: { _ in })
     func encoded(_ width: Int, _ height: Int) -> [Int] {
         let config = media.makeStreamConfig(width: width, height: height, fps: 60)
         return [config.width, config.height]

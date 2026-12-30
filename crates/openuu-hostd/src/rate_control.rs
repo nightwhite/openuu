@@ -41,6 +41,8 @@ pub struct RateControl {
     decided_at: Instant,
     /// Picture bytes sent since the last decision.
     sent_bytes: u64,
+    /// How many of them were the lossless screen stream's.
+    screen_bytes: u64,
     /// What went out per second before each of the last decisions, newest first.
     recent_bps: [f64; RECENT],
     /// The same for the busiest picture alone. The pictures of a pair share the target evenly, so
@@ -72,6 +74,7 @@ impl RateControl {
             bps: START_BPS,
             decided_at: now,
             sent_bytes: 0,
+            screen_bytes: 0,
             recent_bps: [0.0; RECENT],
             recent_busiest_bps: [0.0; RECENT],
             streams: Vec::new(),
@@ -116,6 +119,13 @@ impl RateControl {
         }
     }
 
+    /// Counts a frame of the lossless screen stream, which goes out now among the pictures of `ssrc`.
+    /// It shows what the link carries as they do, but follows its own pacer and not the target.
+    pub fn sent_screen(&mut self, now: Instant, ssrc: u32, bytes: usize, packets: usize) {
+        self.sent(now, ssrc, bytes, packets, false);
+        self.screen_bytes += bytes as u64;
+    }
+
     /// Whether a keyframe may still be on the way, so that asking for one tells nothing new.
     pub fn keyframe_on_the_way(&self, now: Instant) -> bool {
         let answer = self.rtt.unwrap_or_default();
@@ -141,6 +151,11 @@ impl RateControl {
                 .or(changed);
         }
         changed
+    }
+
+    #[cfg(test)]
+    pub(crate) fn rtt(&self) -> Option<Duration> {
+        self.rtt
     }
 
     /// Takes in one report about the stream `ssrc`. Returns a changed bitrate.
@@ -171,7 +186,9 @@ impl RateControl {
             }
         }
         let loss = f64::from(worst) / 256.0;
-        let sent_bps = std::mem::take(&mut self.sent_bytes) as f64 * 8.0 / elapsed.as_secs_f64();
+        let sent_bytes = std::mem::take(&mut self.sent_bytes);
+        let mostly_screen = std::mem::take(&mut self.screen_bytes) * 2 > sent_bytes;
+        let sent_bps = sent_bytes as f64 * 8.0 / elapsed.as_secs_f64();
         self.decided_at = now;
         self.recent_bps.rotate_right(1);
         self.recent_bps[0] = sent_bps;
@@ -187,7 +204,9 @@ impl RateControl {
         // a screen that is only typed on raises the target far past what the link has carried, and
         // the first scroll fills the queue with seconds of pictures.
         if peak * 4.0 >= next {
-            if loss > 0.1 || (queue > QUEUE_LIMIT && !draining) {
+            let choked = loss > 0.1 || (queue > QUEUE_LIMIT && !draining);
+            // A lower target takes nothing off a link choked by the lossless stream.
+            if choked && !mostly_screen {
                 // The link choked on what went out, which may be far below the target.
                 let keep = if queue > QUEUE_LONG && !draining {
                     0.6
@@ -279,6 +298,13 @@ mod tests {
             self.control.sent(self.now, ssrc, bytes, packets, false);
         }
 
+        /// What the lossless stream sends in a second, among the only picture's packets.
+        fn send_screen(&mut self, bps: u32) {
+            let bytes = bps as usize / 8;
+            let packets = bytes.div_ceil(1180);
+            self.control.sent_screen(self.now, STREAM, bytes, packets);
+        }
+
         fn report(&mut self, ssrc: u32, loss_percent: u8, rtt_ms: u32) -> u32 {
             let fraction = (u32::from(loss_percent) * 256 / 100) as u8;
             self.control
@@ -324,6 +350,34 @@ mod tests {
         assert_eq!(run.full(0, 650), 510_000);
         // Still long, but draining.
         assert_eq!(run.full(0, 400), 510_000);
+    }
+
+    /// The lossless stream does not follow the target: a cut would not shorten the queue behind it.
+    #[test]
+    fn a_queue_of_lossless_frames_leaves_the_target_alone() {
+        let mut run = Run::new();
+        assert_eq!(run.full(0, 50), 1_000_000);
+        for (loss_percent, rtt_ms) in [(0, 450), (0, 650), (20, 650)] {
+            run.now += Duration::from_secs(1);
+            run.send_screen(1_000_000);
+            assert_eq!(run.report(STREAM, loss_percent, rtt_ms), 1_000_000);
+        }
+        // Pictures that go out into the same queue back off from it.
+        assert_eq!(run.full(0, 650), 600_000);
+    }
+
+    #[test]
+    fn a_queue_is_blamed_on_what_most_of_the_bytes_were() {
+        for (pictures_bps, screen_bps, expected) in
+            [(400_000, 600_000, 1_000_000), (600_000, 400_000, 850_000)]
+        {
+            let mut run = Run::new();
+            run.full(0, 50);
+            run.now += Duration::from_secs(1);
+            run.send(STREAM, pictures_bps);
+            run.send_screen(screen_bps);
+            assert_eq!(run.report(STREAM, 0, 450), expected);
+        }
     }
 
     #[test]

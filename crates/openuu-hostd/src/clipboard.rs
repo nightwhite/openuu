@@ -40,6 +40,10 @@ impl Pasteboard for Shared {
         labelled(|| self.bridge.clipboard_count().ok(), || self.open())
     }
 
+    fn asks(&self) -> bool {
+        self.open() && self.bridge.clipboard_asks()
+    }
+
     fn read(&self, directory: &Path) -> Result<Option<Clip>, String> {
         if !self.open() {
             return Ok(None);

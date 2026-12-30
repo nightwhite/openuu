@@ -23,6 +23,7 @@ public struct Clip: Codable, Equatable, Sendable {
 }
 
 public enum ClipPasteboardError: Error {
+    /// It gives or takes nothing, as when the person does not allow the paste.
     case refused
     /// Nobody waits for it any more.
     case tooLate
@@ -50,9 +51,33 @@ public enum ClipPasteboard {
         var tiff: Data?
     }
 
+    /// Whether macOS may ask the person before this app gets to read what another one put there.
+    public static func asks(_ board: NSPasteboard) -> Bool {
+        guard #available(macOS 26, *), board.name == .general else { return false }
+        return board.accessBehavior == .default || board.accessBehavior == .ask
+    }
+
+    /// Nobody answers the question whether to allow a paste faster than this.
+    static let answeredAfter: TimeInterval = 0.3
+
+    /// What `read` gives. Nothing after a while is the answer no, if the person was asked: what
+    /// else is there is not tried, or they would be asked again.
+    static func ask<Value>(_ asking: Bool, _ read: () -> Value?) throws -> Value? {
+        let started = ContinuousClock.now
+        let value = read()
+        if value == nil, asking, ContinuousClock.now - started >= .seconds(answeredAfter) {
+            throw ClipPasteboardError.refused
+        }
+        return value
+    }
+
     /// `nil` when there is nothing to sync, as when its app marked it as passing.
     /// A pasteboard is used from one thread at a time: the caller sees to that.
-    public static func snapshot(of board: NSPasteboard) -> Snapshot? {
+    public static func snapshot(of board: NSPasteboard) throws -> Snapshot? {
+        try snapshot(of: board, asking: asks(board))
+    }
+
+    static func snapshot(of board: NSPasteboard, asking: Bool) throws -> Snapshot? {
         let types = Set(board.types ?? [])
         // A password is often marked as passing too, and is what most wants to be pasted over there.
         guard !types.isEmpty, !types.contains(synced),
@@ -62,18 +87,21 @@ public enum ClipPasteboard {
         var snapshot = Snapshot()
         snapshot.concealed = types.contains(concealed)
         let options: [NSPasteboard.ReadingOptionKey: Any] = [.urlReadingFileURLsOnly: true]
-        if let urls = board.readObjects(forClasses: [NSURL.self], options: options) as? [NSURL], !urls.isEmpty {
+        let copied = try ask(asking) {
+            (board.readObjects(forClasses: [NSURL.self], options: options) as? [NSURL]).flatMap { $0.isEmpty ? nil : $0 }
+        }
+        if let urls = copied {
             // The names and icons that come with copied files are not what was copied.
             snapshot.files = urls.compactMap { ($0.filePathURL ?? $0 as URL).path }
             return snapshot.files.isEmpty ? nil : snapshot
         }
         for form in forms {
-            if let data = board.data(forType: form), !data.isEmpty {
+            if let data = try ask(asking, { board.data(forType: form) }), !data.isEmpty {
                 snapshot.forms.append((form.rawValue, data))
             }
         }
         if !snapshot.forms.contains(where: { $0.uti == NSPasteboard.PasteboardType.png.rawValue }) {
-            snapshot.tiff = board.data(forType: .tiff)
+            snapshot.tiff = try ask(asking) { board.data(forType: .tiff) }
         }
         return snapshot.forms.isEmpty && snapshot.tiff == nil ? nil : snapshot
     }
@@ -100,7 +128,7 @@ public enum ClipPasteboard {
     /// `snapshot` and `store` for a caller that stops waiting at `deadline`, such as one that had
     /// to wait for the person to allow the paste: nothing is left of what reaches it too late.
     public static func read(of board: NSPasteboard, into directory: URL, by deadline: Date) throws -> Clip? {
-        guard let snapshot = snapshot(of: board) else { return nil }
+        guard let snapshot = try snapshot(of: board) else { return nil }
         let clip = try store(snapshot, into: directory)
         guard Date() < deadline else {
             try? FileManager.default.removeItem(at: directory)

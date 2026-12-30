@@ -45,6 +45,9 @@ private struct BridgeRequest: Decodable {
     let directory: String?
     let clip: Clip?
     let count: Int?
+    let seq: UInt32?
+    let first: UInt32?
+    let last: UInt32?
 }
 
 private struct DisplayRectPayload: Encodable {
@@ -126,7 +129,6 @@ if args.contains("--encode-selftest") {
             counter.frames += 1
             counter.bytes += data.count
         },
-        onAudioPcm: { _, _ in },
         onError: { err in
             FileHandle.standardError.write(Data("capture-bench error: \(err)\n".utf8))
         }
@@ -236,19 +238,19 @@ let injector = InputInjector()
 let power = PowerAssertions()
 let media = MediaSession(
     displays: vdm, windows: axm, injector: injector, power: power,
+    sound: SoundCapture { data, ptsMicros in
+        let payload: [String: String] = [
+            "event": "audio_opus",
+            "pts_us": String(ptsMicros),
+            "opus_b64": data.base64EncodedString(),
+        ]
+        writeJsonLine(payload)
+    },
     onVideoFrame: { event, data, ptsMicros in
         let payload: [String: String] = [
             "event": event,
             "pts_us": String(ptsMicros),
             "h264_b64": data.base64EncodedString(),
-        ]
-        writeJsonLine(payload)
-    },
-    onAudioPcm: { data, ptsMicros in
-        let payload: [String: String] = [
-            "event": "audio_opus",
-            "pts_us": String(ptsMicros),
-            "opus_b64": data.base64EncodedString(),
         ]
         writeJsonLine(payload)
     },
@@ -258,8 +260,17 @@ let media = MediaSession(
             "error": "\(err)",
         ]
         writeJsonLine(payload)
+    },
+    onScreenFrame: { data, ptsMicros in
+        let payload: [String: String] = [
+            "event": "screen_frame",
+            "pts_us": String(ptsMicros),
+            "data_b64": data.base64EncodedString(),
+        ]
+        writeJsonLine(payload)
     }
 )
+DispatchQueue.global(qos: .utility).async { VideoToolboxH264Encoder.warmUp() }
 
 private struct RequestHeader: Decodable {
     let id: UInt64
@@ -404,6 +415,14 @@ let decoder = JSONDecoder()
         media.showsPointer = req.visible ?? true
     case "reset_video":
         media.resetVideo()
+    case "set_screen_codec":
+        media.setScreenCodec(req.enabled ?? false)
+    case "screen_ack":
+        if let seq = req.seq { media.screenAcknowledged(seq) }
+    case "screen_resend":
+        if let first = req.first, let last = req.last { media.screenResend(first: first, last: last) }
+    case "screen_restart":
+        media.screenRestart()
     case "set_video_mode":
         media.setVideoMode(req.mode.flatMap(VideoMode.init(rawValue:)) ?? .auto)
     case "set_bitrate":
@@ -492,6 +511,11 @@ let decoder = JSONDecoder()
         let id = req.id
         pasteboardQueue.async {
             writeJsonLine(BridgeResponse(id: id, ok: true, data: NSPasteboard.general.changeCount, error: nil))
+        }
+    case "clipboard_asks":
+        let id = req.id
+        pasteboardQueue.async {
+            writeJsonLine(BridgeResponse(id: id, ok: true, data: ClipPasteboard.asks(.general), error: nil))
         }
     case "clipboard_read":
         let id = req.id, directory = req.directory ?? ""
