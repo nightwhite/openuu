@@ -585,6 +585,116 @@ async fn enable_sharing_uses_its_account_directory_and_signs_the_local_platform(
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Stands in for the sharing service of `dir` and notes what it is asked to do.
+#[cfg(unix)]
+fn stand_in_service(dir: &std::path::Path) -> std::sync::Arc<std::sync::Mutex<Vec<String>>> {
+    use std::io::{BufRead as _, BufReader, Write as _};
+
+    let asked = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let noted = asked.clone();
+    let listener = std::os::unix::net::UnixListener::bind(dir.join("hostd.sock")).unwrap();
+    std::thread::spawn(move || {
+        for conn in listener.incoming() {
+            let mut conn = conn.unwrap();
+            let mut line = String::new();
+            BufReader::new(conn.try_clone().unwrap())
+                .read_line(&mut line)
+                .unwrap();
+            // A caller that only looks whether the service is up sends nothing.
+            let Ok(request) = serde_json::from_str::<Value>(&line) else {
+                continue;
+            };
+            noted
+                .lock()
+                .unwrap()
+                .push(request["op"].as_str().unwrap().to_string());
+            writeln!(conn, "{}", json!({ "ok": true })).unwrap();
+        }
+    });
+    asked
+}
+
+/// The commands must never reach the service of another directory: on a developer's machine that is
+/// the one in use, and it ends its session on them.
+#[cfg(unix)]
+#[tokio::test]
+async fn account_changes_reach_the_service_of_the_same_directory() {
+    let (addr, server_task, _test_db) = spawn_account_signal().await;
+    let ws_url = format!("ws://{addr}/ws");
+    // Short paths: the name of a UNIX socket holds about 100 bytes.
+    let [dir_a, dir_b] = ["a", "b"].map(|side| {
+        let dir = PathBuf::from(format!("/tmp/ou-own-{side}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    });
+    let asked_a = stand_in_service(&dir_a);
+    let asked_b = stand_in_service(&dir_b);
+    let asked = |of: &std::sync::Arc<std::sync::Mutex<Vec<String>>>| {
+        std::mem::take(&mut *of.lock().unwrap())
+    };
+
+    let client_a = AccountClient::new_for_test(dir_a.clone());
+    let account: Value = serde_json::from_str(
+        &client_a
+            .register_with_recovery_key(&ws_url, "Mac A", "")
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    let client_b = AccountClient::new_for_test(dir_b.clone());
+    let login_b: Value = serde_json::from_str(
+        &client_b
+            .login_with_recovery_key(
+                &ws_url,
+                "Mac B",
+                account["recoverySecret"].as_str().unwrap(),
+            )
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    let id_a = openuu_nsh_ext::account_client::load_account_state(&dir_a)
+        .unwrap()
+        .unwrap()
+        .device_id;
+    let id_b = login_b["state"]["deviceId"].as_str().unwrap();
+    asked(&asked_a);
+    asked(&asked_b);
+
+    client_a.rename_device(&id_a, "Renamed").await.unwrap();
+    assert_eq!(asked(&asked_a), ["update_host_name"]);
+
+    let stream_b = AccountDirectoryStream::connect(dir_b.clone())
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(3), stream_b.next_event())
+        .await
+        .unwrap()
+        .unwrap();
+    client_a.revoke_device(id_b).await.unwrap();
+    assert_eq!(asked(&asked_a), ["sync_revocations"]);
+    loop {
+        let event = tokio::time::timeout(Duration::from_secs(3), stream_b.next_event())
+            .await
+            .unwrap()
+            .unwrap();
+        if event.contains("revoked_self") {
+            break;
+        }
+    }
+    assert_eq!(asked(&asked_b), ["unbind_account"]);
+
+    client_a.revoke_device(&id_a).await.unwrap();
+    assert_eq!(asked(&asked_a), ["sync_revocations", "unbind_account"]);
+    assert_eq!(asked(&asked_b), [] as [&str; 0]);
+
+    stream_b.disconnect();
+    server_task.abort();
+    let _ = std::fs::remove_dir_all(&dir_a);
+    let _ = std::fs::remove_dir_all(&dir_b);
+}
+
 #[tokio::test]
 async fn sign_out_and_pause_sharing_fail_closed_when_hostd_unreachable_and_snapshot_never_trusts_unverified_seq()
  {

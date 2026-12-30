@@ -1441,10 +1441,13 @@ impl AccountClient {
         let summary: DirectoryDeviceSummary = resp.json().await.map_err(|e| e.to_string())?;
         if device_id == state.device_id {
             state.display_name = trimmed.to_string();
-            let _ = crate::host_ipc::call_hostd(json!({
-                "op": "update_host_name",
-                "display_name": trimmed,
-            }));
+            let _ = crate::host_ipc::call_hostd_in_dir(
+                &self.data_dir,
+                json!({
+                    "op": "update_host_name",
+                    "display_name": trimmed,
+                }),
+            );
         }
         let _ = update_existing_account_state(&self.data_dir, |s| {
             if device_id == s.device_id {
@@ -1550,13 +1553,19 @@ impl AccountClient {
             s.cached_devices.retain(|d| d.device_id != target_device_id);
         })?;
         forget_unlock_secrets(&self.data_dir, std::slice::from_ref(&ev.revoked_device_id));
-        let _ = crate::host_ipc::call_hostd(json!({
-            "op": "sync_revocations",
-            "events": [ev],
-        }));
+        let _ = crate::host_ipc::call_hostd_in_dir(
+            &self.data_dir,
+            json!({
+                "op": "sync_revocations",
+                "events": [ev],
+            }),
+        );
 
         if target_device_id == state.device_id {
-            let _ = crate::host_ipc::call_hostd(json!({ "op": "unbind_account" }));
+            let _ = crate::host_ipc::call_hostd_in_dir(
+                &self.data_dir,
+                json!({ "op": "unbind_account" }),
+            );
             self.wipe_local_account_for_client();
         }
 
@@ -1796,7 +1805,10 @@ async fn run_directory_stream_loop(
         let token = match token_res {
             Ok(t) => t,
             Err(e) if e == "device_revoked" => {
-                let _ = crate::host_ipc::call_hostd(json!({ "op": "unbind_account" }));
+                let _ = crate::host_ipc::call_hostd_in_dir(
+                    &data_dir,
+                    json!({ "op": "unbind_account" }),
+                );
                 wipe_local_account_files(&data_dir);
                 #[cfg(target_os = "macos")]
                 if data_dir == crate::host_ipc::default_data_dir() {
@@ -1990,7 +2002,7 @@ async fn run_directory_stream_loop(
                                 }
                             }
                             if self_hit {
-                                let _ = crate::host_ipc::call_hostd(json!({ "op": "unbind_account" }));
+                                let _ = crate::host_ipc::call_hostd_in_dir(&data_dir, json!({ "op": "unbind_account" }));
                                 wipe_local_account_files(&data_dir);
                                 #[cfg(target_os = "macos")]
                                 if data_dir == crate::host_ipc::default_data_dir() {
@@ -2030,7 +2042,7 @@ async fn run_directory_stream_loop(
                             }
                         }
                         SignalMessage::Error { code, .. } if code == "device_revoked" => {
-                            let _ = crate::host_ipc::call_hostd(json!({ "op": "unbind_account" }));
+                            let _ = crate::host_ipc::call_hostd_in_dir(&data_dir, json!({ "op": "unbind_account" }));
                             wipe_local_account_files(&data_dir);
                             #[cfg(target_os = "macos")]
                             if data_dir == crate::host_ipc::default_data_dir() {
