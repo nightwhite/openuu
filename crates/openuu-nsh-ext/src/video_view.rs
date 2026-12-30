@@ -117,6 +117,28 @@ pub fn push_annex_b_frame(stream_id: &str, annex_b: &[u8], pts_us: i64) -> bool 
     true
 }
 
+pub fn push_screen_picture(stream_id: &str, pixels: &[u32], width: usize, height: usize) -> bool {
+    let Some(handles) = VIDEO_HANDLES.get() else {
+        return false;
+    };
+    let map = handles.lock().unwrap();
+    let Some(&addr) = map.get(stream_id) else {
+        return false;
+    };
+    if width == 0 || height == 0 || pixels.len() != width * height {
+        return false;
+    }
+    // Swift copies synchronously and shows asynchronously, in order with the video frames.
+    unsafe {
+        mac_ffi::openuu_mac_video_view_show_bgra(
+            addr as *mut c_void,
+            pixels.as_ptr(),
+            width,
+            height,
+        )
+    }
+}
+
 struct OpenuuVideoView {
     native_handle: *mut c_void,
     view: Retained<NSView>,

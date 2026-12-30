@@ -88,7 +88,13 @@ pub enum DropReason {
 #[derive(Debug)]
 pub enum FrameVerdict {
     Complete(CompletedFrame),
-    Dropped { timestamp: u32, reason: DropReason },
+    Dropped {
+        timestamp: u32,
+        reason: DropReason,
+        /// One of the frame's packets, which tells the codec layer whose loss this is. `None` when
+        /// other frames may have been lost with it.
+        packet: Option<Bytes>,
+    },
 }
 
 struct Packet {
@@ -281,6 +287,7 @@ impl JitterBuffer {
             result.push(FrameVerdict::Dropped {
                 timestamp: packet.timestamp,
                 reason: DropReason::Incomplete,
+                packet: Some(packet.payload),
             });
             return result;
         }
@@ -326,6 +333,7 @@ impl JitterBuffer {
             result.push(FrameVerdict::Dropped {
                 timestamp,
                 reason: DropReason::Overflow,
+                packet: None,
             });
             return result;
         }
@@ -465,6 +473,7 @@ impl JitterBuffer {
         out.push(FrameVerdict::Dropped {
             timestamp,
             reason: DropReason::StreamReset,
+            packet: None,
         });
         // Replay only one unanchored frame. Earlier probation packets must not
         // create a boundary that would let later probation data be decoded.
@@ -541,6 +550,7 @@ impl JitterBuffer {
             return Some(FrameVerdict::Dropped {
                 timestamp,
                 reason: DropReason::Incomplete,
+                packet: None,
             });
         }
         if complete_only && (!complete || !head_anchored) {
@@ -556,6 +566,7 @@ impl JitterBuffer {
         } else {
             Vec::new()
         };
+        let mut dropped = None;
         while self
             .packets
             .first_key_value()
@@ -565,6 +576,8 @@ impl JitterBuffer {
             self.bytes -= packet.payload.len();
             if complete {
                 payloads.push(packet.payload);
+            } else if head_anchored {
+                dropped.get_or_insert(packet.payload);
             }
         }
         self.frames.remove(&timestamp);
@@ -585,6 +598,7 @@ impl JitterBuffer {
             FrameVerdict::Dropped {
                 timestamp,
                 reason: DropReason::Incomplete,
+                packet: dropped,
             }
         })
     }

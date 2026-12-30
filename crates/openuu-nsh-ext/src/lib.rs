@@ -2,18 +2,22 @@ pub mod account_client;
 mod client;
 mod clipboard;
 mod host_ipc;
+mod ice_cache;
 mod input_writer;
 pub mod jbuf;
 #[cfg(target_os = "macos")]
 pub mod mac_ffi;
+mod offer;
 /// Platform-independent owner-verification policy (fail-closed rules).
 pub mod owner_consent;
 pub mod service;
 mod ssh;
+mod timeline;
 pub mod video_receiver;
 #[cfg(target_os = "macos")]
 mod video_view;
 pub mod view_input;
+mod warm_socket;
 #[cfg(windows)]
 pub mod windows_ffi;
 
@@ -396,7 +400,16 @@ impl HostControl {
     /// A way to the SSH server of a paired Mac, and the command that uses it.
     pub async fn ssh_to(host_id: String) -> Result<String, String> {
         // Starting the background service can take seconds, which the screen must not wait out.
-        service::run(async move { ssh::forward(&host_ipc::default_data_dir(), &host_id) }).await
+        service::run(async move { ssh::forward(&host_ipc::default_data_dir(), &host_id, None) })
+            .await
+    }
+
+    /// The same with the login name on that Mac in the command, if it is one macOS gives an account.
+    pub async fn ssh_to_as(host_id: String, user: String) -> Result<String, String> {
+        service::run(
+            async move { ssh::forward(&host_ipc::default_data_dir(), &host_id, Some(&user)) },
+        )
+        .await
     }
 
     /// The same for a Mac that was removed here, after this Mac's owner has shown who they are.
@@ -409,9 +422,55 @@ impl HostControl {
         service::run(async move {
             let dir = host_ipc::default_data_dir();
             ssh::allow_again(&dir, &host_id)?;
-            ssh::forward(&dir, &host_id)
+            ssh::forward(&dir, &host_id, None)
         })
         .await
+    }
+
+    /// Keeps the login password of a paired Mac in this Mac's Keychain, in place of the one before.
+    /// Keeping one asks the owner first; an empty one only forgets the one kept.
+    pub async fn save_unlock_secret(host_id: String, secret: String) -> Result<bool, String> {
+        #[cfg(target_os = "macos")]
+        {
+            let reason = "保存这台 Mac 的登录密码，用于自动解锁";
+            if !secret.is_empty() && !Self::authorize_owner(reason.into()).await? {
+                return Err("没有通过本机身份验证".into());
+            }
+            // macOS may ask the person first, which the screen must not wait out.
+            service::run(async move { mac_ffi::keychain_set(&host_id, &secret).map(|()| true) })
+                .await
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = (host_id, secret);
+            Err("仅 Mac 支持".into())
+        }
+    }
+
+    /// Whether a login password is kept for a paired Mac. The password itself is not given out.
+    pub async fn unlock_secret_saved(host_id: String) -> Result<bool, String> {
+        #[cfg(target_os = "macos")]
+        {
+            service::run(async move { Ok(mac_ffi::keychain_has(&host_id)) }).await
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = host_id;
+            Err("仅 Mac 支持".into())
+        }
+    }
+
+    /// Forgets the login password kept for a paired Mac.
+    pub async fn clear_unlock_secret(host_id: String) -> Result<bool, String> {
+        #[cfg(target_os = "macos")]
+        {
+            service::run(async move { mac_ffi::keychain_delete(&host_id).map(|()| true) }).await
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = host_id;
+            Err("仅 Mac 支持".into())
+        }
     }
 
     /// Opens the page of System Settings that holds "Remote Login".
@@ -689,6 +748,35 @@ impl OpenuuSession {
             self.enqueue_control(&ControlMessage::TextCommit { text });
         }
         Ok(())
+    }
+
+    /// Types the login password kept for this session's Mac on its lock screen. The password goes from
+    /// the Keychain straight to that Mac and is never given to the screen. False when the Keychain
+    /// gave none; an error when no lock screen took it.
+    pub async fn type_unlock_secret(this: Instance<Self>) -> Result<bool, String> {
+        #[cfg(target_os = "macos")]
+        {
+            if this.is_disposed() {
+                return Err("session disposed".into());
+            }
+            let live =
+                this.with(|s| Some((s.host_id.clone(), s.live.as_ref()?.outbound_tx.clone())));
+            let (host_id, outbound) = live.ok_or("会话还没有连上")?;
+            // macOS may ask the person first, which the screen must not wait out.
+            let secret = service::run(async move { Ok(mac_ffi::keychain_get(&host_id)) }).await?;
+            let Some(secret) = secret else {
+                return Ok(false);
+            };
+            if !outbound.unlock(secret).await {
+                return Err("那台 Mac 的锁屏现在收不了密码".into());
+            }
+            Ok(true)
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = this;
+            Err("仅 Mac 支持".into())
+        }
     }
 
     /// Sends clipboard UTF-8 text to the remote Mac.
@@ -1090,4 +1178,16 @@ fn native(registry: &mut Registry) {
 #[native_components(macos)]
 fn components(components: &nsh_platform_macos::Components) {
     video_view::register(components);
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_session_that_is_not_connected_types_nothing() {
+        let session = Instance::new(OpenuuSession::new("studio".into()));
+        let typed = OpenuuSession::type_unlock_secret(session).await;
+        assert_eq!(typed, Err("会话还没有连上".into()));
+    }
 }

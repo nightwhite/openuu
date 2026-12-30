@@ -9,6 +9,7 @@ import OpenuuPasteboard
 @MainActor
 private final class NativeVideoHostBox {
     let view: NativeH264DisplayView
+    nonisolated let pictures = PictureLine()
     private var assembler = H264SampleBufferAssembler()
     private var submitted = false
 
@@ -29,6 +30,13 @@ private final class NativeVideoHostBox {
         } else if submitted {
             reset()
         }
+    }
+
+    /// Shows the picture left at `place`, in its turn among the video frames.
+    func show(pictureAt place: Int) {
+        guard let picture = pictures.take(place) else { return }
+        submitted = true
+        view.show(picture: picture)
     }
 
     // Only export readiness. Pixel buffers stay in AppKit.
@@ -262,6 +270,22 @@ public func openuu_mac_video_view_feed_annex_b(
     DispatchQueue.main.async { [weak box] in
         box?.feed(data, ptsSeconds: ptsSeconds)
     }
+}
+
+/// False when the picture could not be taken, so that the caller asks for it again.
+@_cdecl("openuu_mac_video_view_show_bgra")
+public func openuu_mac_video_view_show_bgra(
+    _ ptr: UnsafeMutableRawPointer?,
+    _ pixels: UnsafePointer<UInt32>?,
+    _ width: Int,
+    _ height: Int
+) -> Bool {
+    guard let pixels, let box = NativeBoxRegistry.shared.getVideo(ptr),
+          let picture = ScreenPictures.shared.buffer(copying: pixels, width: width, height: height)
+    else { return false }
+    let place = box.pictures.leave(picture)
+    DispatchQueue.main.async { [weak box] in box?.show(pictureAt: place) }
+    return true
 }
 
 @_cdecl("openuu_mac_video_view_reset")
@@ -930,4 +954,5 @@ public func openuu_mac_keychain_load_master(
 @_cdecl("openuu_mac_keychain_wipe_account")
 public func openuu_mac_keychain_wipe_account() {
     MacKeychainVault.wipeAccount()
+    UnlockKeychain.forgetAll(service: UnlockKeychain.service)
 }

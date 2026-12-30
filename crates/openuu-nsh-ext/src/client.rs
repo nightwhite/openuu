@@ -1,7 +1,9 @@
+use std::collections::HashSet;
+use std::net::IpAddr;
 use std::path::Path;
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
@@ -9,9 +11,10 @@ use futures_util::{FutureExt as _, SinkExt as _, Stream, StreamExt as _, future:
 use openuu_core::auth::{MasterIdentity, PinnedHost, device_auth_transcript};
 use openuu_core::protocol::{
     ControlMessage, EndReason, KeyAction, MouseButtonKind, PairAction, PointerMessage,
-    SignalMessage, ViewportSpec,
+    SignalMessage, ViewportSpec, text_commit_chunks,
 };
 use openuu_core::service::ServiceSettings;
+use openuu_screen::{ScreenSay, ScreenSide, ScreenTurn};
 use rand::RngCore as _;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -25,6 +28,7 @@ use webrtc::api::media_engine::MediaEngine;
 use webrtc::api::setting_engine::SettingEngine;
 use webrtc::api::{API, APIBuilder};
 use webrtc::data_channel::data_channel_init::RTCDataChannelInit;
+use webrtc::data_channel::data_channel_state::RTCDataChannelState;
 use webrtc::ice_transport::ice_candidate::RTCIceCandidateInit;
 use webrtc::ice_transport::ice_connection_state::RTCIceConnectionState;
 use webrtc::ice_transport::ice_server::RTCIceServer;
@@ -44,7 +48,14 @@ use webrtc::rtp_transceiver::rtp_codec::{
 use webrtc::rtp_transceiver::rtp_transceiver_direction::RTCRtpTransceiverDirection;
 use webrtc::stats::StatsReportType;
 
+use crate::ice_cache::{self, IceBundle};
 use crate::input_writer::InputWriter;
+use crate::offer::carrying_handshake;
+use crate::timeline::{Step, Timeline};
+use crate::warm_socket;
+use webrtc::data_channel::RTCDataChannel;
+use webrtc::ice::candidate::CandidatePairState;
+use webrtc::ice_transport::ice_gatherer_state::RTCIceGathererState;
 
 fn runtime() -> &'static Runtime {
     static RT: OnceLock<Runtime> = OnceLock::new();
@@ -113,7 +124,7 @@ fn load_or_create_controller_seed(seed_path: &Path) -> Result<[u8; 32], String> 
         .map_err(|e| e.to_string())
 }
 
-fn ws_to_http_url(
+pub(crate) fn ws_to_http_url(
     signal_url: &str,
     path: &str,
     query: &[(&str, &str)],
@@ -257,78 +268,6 @@ pub(crate) async fn send_pair_request(
     Ok(reply)
 }
 
-#[derive(Debug, Deserialize)]
-pub(crate) struct IceConfigPayload {
-    stun: Vec<String>,
-    turn: Vec<TurnServerPayload>,
-}
-
-#[derive(Debug, Deserialize)]
-struct TurnServerPayload {
-    urls: Vec<String>,
-    username: String,
-    credential: String,
-}
-
-#[derive(Debug, Clone)]
-struct IceBundle {
-    all_servers: Vec<RTCIceServer>,
-    relay_servers: Vec<RTCIceServer>,
-}
-
-async fn fetch_ice_bundle(
-    signal_url: &str,
-    host_id: &str,
-    device_id: &str,
-    bearer_token: Option<&str>,
-    service: Option<&ServiceSettings>,
-) -> anyhow::Result<IceBundle> {
-    let query: Vec<(&str, &str)> = if bearer_token.is_some() {
-        vec![("user", device_id)]
-    } else {
-        vec![("user", device_id), ("host_id", host_id)]
-    };
-    let url =
-        ws_to_http_url(signal_url, "/v1/ice-config", &query).map_err(|e| anyhow::anyhow!(e))?;
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(5))
-        .redirect(reqwest::redirect::Policy::none())
-        .build()?;
-    let mut req = client.get(url);
-    if let Some(profile) = service {
-        req = req.header(
-            openuu_core::service::SERVICE_KEY_HEADER,
-            crate::service::admission_header(profile)?,
-        );
-    }
-    if let Some(tok) = bearer_token {
-        req = req.bearer_auth(tok);
-    }
-    let payload: IceConfigPayload = req.send().await?.error_for_status()?.json().await?;
-
-    let mut all_servers = Vec::new();
-    let mut relay_servers = Vec::new();
-    if !payload.stun.is_empty() {
-        all_servers.push(RTCIceServer {
-            urls: payload.stun,
-            ..Default::default()
-        });
-    }
-    for t in payload.turn {
-        let entry = RTCIceServer {
-            urls: t.urls,
-            username: t.username,
-            credential: t.credential,
-        };
-        all_servers.push(entry.clone());
-        relay_servers.push(entry);
-    }
-    Ok(IceBundle {
-        all_servers,
-        relay_servers,
-    })
-}
-
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ClientConnectConfig {
     pub signal_url: String,
@@ -350,6 +289,30 @@ pub struct ClientConnectConfig {
 pub enum OutboundPacket {
     Control(ControlMessage),
     Pointer(PointerMessage),
+    Unlock(Unlock),
+}
+
+/// The login password of the other Mac, for its lock screen and nothing else.
+pub struct Unlock {
+    secret: String,
+    /// Hears whether it was typed.
+    typed: oneshot::Sender<bool>,
+}
+
+impl Unlock {
+    /// What types it, each within the size that one commit may have.
+    fn commits(&self) -> impl Iterator<Item = ControlMessage> {
+        text_commit_chunks(&self.secret).map(|piece| ControlMessage::TextCommit {
+            text: piece.to_owned(),
+        })
+    }
+}
+
+// Never the password.
+impl std::fmt::Debug for Unlock {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Unlock")
+    }
 }
 
 // What the session lets through to the other computer.
@@ -390,6 +353,15 @@ impl ControllerSender {
         self.tx
             .send(packet)
             .map_err(|_| "session control channel closed")
+    }
+
+    /// Types `secret` on the lock screen of the other Mac. False when no lock screen is up there that
+    /// takes it now, and nothing was typed.
+    pub async fn unlock(&self, secret: String) -> bool {
+        let (typed, answer) = oneshot::channel();
+        self.send(OutboundPacket::Unlock(Unlock { secret, typed }))
+            .is_ok()
+            && answer.await.unwrap_or(false)
     }
 }
 
@@ -445,8 +417,19 @@ const RELAY_TIMEOUT: Duration = Duration::from_secs(15);
 /// How long an open session waits for its network to come back.
 const ICE_GRACE: Duration = Duration::from_secs(25);
 const PICTURE_TIMEOUT: Duration = Duration::from_secs(15);
+/// The other Mac gives up a peer that is silent for this long.
+const HOST_WAITS: Duration = Duration::from_secs(30);
+/// This Mac lost an address and got another, and the other one was not heard for this long: it is on
+/// another network.
+const CARRIED_AFTER: Duration = Duration::from_secs(2);
+/// It lost an address and got none: that one may be back in a moment.
+const CUT_OFF_AFTER: Duration = Duration::from_secs(5);
+/// Nothing sent on the control channel got there for this long, although the Mac is heard.
+const ONE_WAY_FOR: Duration = Duration::from_secs(10);
 /// An open session's Mac reports on the control channel twice a second.
 const QUIET_AFTER: Duration = Duration::from_secs(1);
+/// How long a kept socket may stay silent before it counts as dead, shorter than the time a new one takes.
+const WARM_ANSWER: Duration = Duration::from_secs(2);
 const NETWORK_LOST: &str = "连接已断开，请检查网络后重试";
 const RELAY_FAILED: &str = "中继连接失败，请检查网络和中继服务后重试";
 const AUTH_FAILED: &str = "设备认证失败，请检查设备授权";
@@ -461,7 +444,7 @@ const CAPTURE_STOPPED: &str = "对方停止了屏幕共享";
 /// An older host takes a reconnect for a new connection, whatever ended the session.
 const HOST_TOO_OLD: &str = "被控端版本较旧，请手动重新连接";
 
-type SignalSocket = WebSocketStream<MaybeTlsStream<tokio::net::TcpStream>>;
+pub(crate) type SignalSocket = WebSocketStream<MaybeTlsStream<tokio::net::TcpStream>>;
 
 // Only the current attempt's event loop publishes state. A single shared wait
 // keeps notify_one latched across authentication, relay fallback and teardown.
@@ -486,8 +469,13 @@ struct ControllerSession<'a> {
     bitrate_kbps: u32,
     /// The network is gone for now; the session waits for it.
     reconnecting: bool,
-    /// When the Mac was last heard on the control channel.
+    /// When the Mac was last heard on the control channel. The second clock goes on while this Mac sleeps.
     heard: Instant,
+    heard_by_clock: SystemTime,
+    /// The addresses of this Mac while the other one was heard.
+    addresses: HashSet<IpAddr>,
+    /// Since when nothing sent on the control channel gets there although the Mac is heard.
+    one_way_since: Option<Instant>,
     /// The control channel has had no answer for a while, and has brought nothing from the Mac.
     stalled: bool,
     /// A press was dropped since the link last answered.
@@ -521,6 +509,9 @@ impl<'a> ControllerSession<'a> {
             bitrate_kbps: 0,
             reconnecting: false,
             heard: Instant::now(),
+            heard_by_clock: SystemTime::now(),
+            addresses: HashSet::new(),
+            one_way_since: None,
             stalled: false,
             press_dropped: false,
             clipboard_switch: watch::channel(true).1,
@@ -584,6 +575,10 @@ impl<'a> ControllerSession<'a> {
         let gate = self.gate.load(Ordering::Relaxed);
         if !passes(gate, packet) {
             return false;
+        }
+        if matches!(packet, OutboundPacket::Unlock(_)) {
+            // On the desktop it could be read, and what waits for the link may only be typed there.
+            return self.locked && self.controllable && !self.stalled && !self.reconnecting;
         }
         if self.holds_back(packet) {
             match packet {
@@ -707,6 +702,39 @@ impl<'a> ControllerSession<'a> {
         self.press_dropped &= self.stalled || self.reconnecting;
     }
 
+    /// The Mac was heard on the control channel, while this one had these `addresses`.
+    fn hear(&mut self, addresses: HashSet<IpAddr>) {
+        self.heard = Instant::now();
+        self.heard_by_clock = SystemTime::now();
+        self.addresses = addresses;
+    }
+
+    /// Whether a new session is a quicker way back to the Mac than waiting for this one: this Mac slept for longer than
+    /// the other one waits, was carried to another network, or nothing it sends gets there any more.
+    fn way_gone(
+        &mut self,
+        addresses: &HashSet<IpAddr>,
+        unanswered: bool,
+        now: Instant,
+        clock: SystemTime,
+    ) -> bool {
+        let quiet = now.saturating_duration_since(self.heard);
+        let one_way = unanswered && quiet < CARRIED_AFTER;
+        let since = one_way.then(|| self.one_way_since.unwrap_or(now));
+        self.one_way_since = since;
+        let stuck = since.is_some_and(|since| now.duration_since(since) >= ONE_WAY_FOR);
+
+        let by_clock = clock
+            .duration_since(self.heard_by_clock)
+            .unwrap_or_default();
+        let overslept = by_clock.saturating_sub(quiet) >= HOST_WAITS;
+
+        let left = !self.addresses.is_subset(addresses);
+        let arrived = !addresses.is_subset(&self.addresses);
+        let moved = left && (quiet >= CUT_OFF_AFTER || arrived && quiet >= CARRIED_AFTER);
+        stuck || overslept || moved
+    }
+
     /// Whether the picture has been missing for too long. Time cut off, or locked without a lock
     /// screen to show, is not counted.
     fn picture_overdue(&mut self, now: Instant) -> bool {
@@ -769,15 +797,13 @@ impl<'a> ControllerSession<'a> {
                 self.emit("locked", locked);
                 self.report();
             }
+            // Of the path this Mac knows more itself: the other one does not measure the round trip.
             ControlMessage::PathReport {
-                relayed,
-                rtt_ms,
-                fps,
-                bitrate_kbps,
+                fps, bitrate_kbps, ..
             } => {
                 self.fps = fps.round() as u32;
                 self.bitrate_kbps = bitrate_kbps;
-                self.update_path(relayed, rtt_ms);
+                self.report();
             }
             ControlMessage::ClipboardText { text } => self.emit("clipboard", text),
             _ => {}
@@ -905,10 +931,131 @@ async fn send_signal(ws: &mut SignalSocket, signal: SignalMessage) -> Result<(),
         .map_err(|_| NETWORK_LOST)
 }
 
-async fn authenticate(
+/// What a connect has before its peer connection: the service's ICE answer, and a signaling socket
+/// that has said hello.
+struct Greeted {
+    ice: IceBundle,
+    ws: SignalSocket,
+    identity: MasterIdentity,
+    pinned_host: PinnedHost,
+    /// The key of the answer when it was kept from an earlier connect rather than asked for now.
+    kept_key: Option<ice_cache::Key>,
+    /// The socket was an idle one that a status poll kept, not one opened for this connect.
+    warm: bool,
+}
+
+/// Why a signaling socket did not open.
+#[derive(Debug)]
+pub(crate) enum OpenError {
+    /// The signal URL is not one a socket can be opened to.
+    Address,
+    /// The admission header of the service could not be built.
+    Admission,
+    /// The service refused the upgrade with 401 or 403.
+    Refused(u16),
+    /// The service gave no socket: it is unreachable, or it answered with something else.
+    Unreachable,
+}
+
+/// Opens a signaling socket to `signal_url`, admitted by `service` when there is one.
+pub(crate) async fn open_signal(
+    signal_url: &str,
+    service: Option<&ServiceSettings>,
+) -> Result<SignalSocket, OpenError> {
+    let mut request = crate::account_client::windows_capable_ws_request(signal_url)
+        .map_err(|_| OpenError::Address)?;
+    if let Some(profile) = service {
+        request.headers_mut().insert(
+            openuu_core::service::SERVICE_KEY_HEADER,
+            crate::service::admission_header(profile).map_err(|_| OpenError::Admission)?,
+        );
+    }
+    match tokio_tungstenite::connect_async(request).await {
+        Ok((ws, _)) => Ok(ws),
+        Err(WsError::Http(response)) if matches!(response.status().as_u16(), 401 | 403) => {
+            Err(OpenError::Refused(response.status().as_u16()))
+        }
+        Err(_) => Err(OpenError::Unreachable),
+    }
+}
+
+/// What a refusal by the service says. A kept ICE answer hides that refusal until a socket meets it, so
+/// a socket refused the same way gives the message the answer would have given.
+fn refusal(status: u16, service: bool) -> &'static str {
+    match status {
+        403 if service => HOST_ABSENT,
+        401 if service => "服务密钥无效，请返回设备页检查服务器设置",
+        _ => AUTH_FAILED,
+    }
+}
+
+/// What an ICE answer that was not given says to the user.
+fn ice_refusal(err: &anyhow::Error, service: bool) -> &'static str {
+    match err
+        .downcast_ref::<reqwest::Error>()
+        .and_then(reqwest::Error::status)
+    {
+        Some(status) if matches!(status.as_u16(), 401 | 403) => refusal(status.as_u16(), service),
+        _ => signal_error("ice_config_failed"),
+    }
+}
+
+/// What a socket that did not open says to the user. A refusal reaches a socket first only when the
+/// ICE answer was kept, and then it reads as the answer would have.
+fn socket_failure(err: OpenError, service: bool, kept: bool) -> &'static str {
+    match err {
+        OpenError::Address => "服务地址无效",
+        OpenError::Admission => AUTH_FAILED,
+        OpenError::Refused(status) if kept => refusal(status, service),
+        OpenError::Refused(_) => AUTH_FAILED,
+        OpenError::Unreachable => SERVICE_UNREACHABLE,
+    }
+}
+
+/// A kept ICE answer hides the service's "offline" answer to its ICE request until the hello meets it.
+/// That is said as the request would have said it.
+fn kept_refusal(reason: &'static str, kept: bool) -> &'static str {
+    if kept && reason == signal_error("host_offline") {
+        HOST_ABSENT
+    } else {
+        reason
+    }
+}
+
+/// Sends the session token when there is one, then the hello of the connect.
+async fn send_hello(
+    ws: &mut SignalSocket,
     host_id: &str,
     config: &ClientConnectConfig,
-) -> Result<(IceBundle, SignalSocket), &'static str> {
+    bearer_token: Option<&str>,
+) -> Result<(), &'static str> {
+    if let Some(token) = bearer_token {
+        let auth = SignalMessage::AuthSession {
+            session_token: token.to_owned(),
+            device_id: config.device_id.clone(),
+            actor: openuu_core::protocol::DeviceActor::Controller,
+            last_revocation_seq: config.known_revocation_seq.unwrap_or(0),
+        };
+        send_signal(ws, auth).await?;
+    }
+    let hello = SignalMessage::ConnectHello {
+        host_id: host_id.to_owned(),
+        device_id: config.device_id.clone(),
+        device_cert_json: config.device_cert_json.clone(),
+        known_revocation_seq: config.known_revocation_seq,
+        resume: config.resume,
+    };
+    send_signal(ws, hello).await
+}
+
+/// Starts a connect. The ICE answer is kept or asked for while the socket opens, and the socket is an
+/// idle one that a status poll kept (when `warm_allowed`) or a new one. Then comes the hello.
+async fn greet(
+    host_id: &str,
+    config: &ClientConnectConfig,
+    timeline: &Timeline,
+    warm_allowed: bool,
+) -> Result<Greeted, &'static str> {
     let pk_raw = STANDARD
         .decode(&config.host_pubkey_b64)
         .map_err(|_| HOST_IDENTITY_FAILED)?;
@@ -956,64 +1103,79 @@ async fn authenticate(
     {
         return Err("该设备未获当前服务授权，请重新输入授权码");
     }
-    let ice_bundle = fetch_ice_bundle(
-        &config.signal_url,
-        host_id,
-        &config.device_id,
-        bearer_token.as_deref(),
-        service.as_ref(),
-    )
-    .await
-    .map_err(|err| {
-        match err
-            .downcast_ref::<reqwest::Error>()
-            .and_then(reqwest::Error::status)
-        {
-            Some(reqwest::StatusCode::FORBIDDEN) if service.is_some() => HOST_ABSENT,
-            Some(reqwest::StatusCode::UNAUTHORIZED) if service.is_some() => {
-                "服务密钥无效，请返回设备页检查服务器设置"
-            }
-            Some(reqwest::StatusCode::UNAUTHORIZED | reqwest::StatusCode::FORBIDDEN) => AUTH_FAILED,
-            _ => signal_error("ice_config_failed"),
-        }
-    })?;
 
-    let mut request = crate::account_client::windows_capable_ws_request(&config.signal_url)
-        .map_err(|_| "服务地址无效")?;
-    if let Some(profile) = &service {
-        request.headers_mut().insert(
-            openuu_core::service::SERVICE_KEY_HEADER,
-            crate::service::admission_header(profile).map_err(|_| AUTH_FAILED)?,
-        );
-    }
-    let (mut ws, _) = tokio_tungstenite::connect_async(request)
-        .await
-        .map_err(|err| match err {
-            WsError::Http(response) if matches!(response.status().as_u16(), 401 | 403) => {
-                AUTH_FAILED
-            }
-            _ => SERVICE_UNREACHABLE,
-        })?;
-
-    if let Some(ref tok) = bearer_token {
-        let auth = SignalMessage::AuthSession {
-            session_token: tok.clone(),
-            device_id: config.device_id.clone(),
-            actor: openuu_core::protocol::DeviceActor::Controller,
-            last_revocation_seq: config.known_revocation_seq.unwrap_or(0),
-        };
-        send_signal(&mut ws, auth).await?;
-    }
-
-    let hello = SignalMessage::ConnectHello {
+    let key = ice_cache::Key {
+        signal_url: config.signal_url.clone(),
+        service_key: service
+            .as_ref()
+            .map(|profile| profile.service_key.clone())
+            .unwrap_or_default(),
         host_id: host_id.to_owned(),
         device_id: config.device_id.clone(),
-        device_cert_json: config.device_cert_json.clone(),
-        known_revocation_seq: config.known_revocation_seq,
-        resume: config.resume,
     };
-    send_signal(&mut ws, hello).await?;
+    let warm_profile = service
+        .as_ref()
+        .filter(|_| warm_allowed && bearer_token.is_none());
+    let answer = ice_cache::resolve(
+        &key,
+        &config.signal_url,
+        bearer_token.as_deref(),
+        service.as_ref(),
+    );
+    let socket = async {
+        match warm_profile {
+            Some(profile) => match warm_socket::take(profile).await {
+                Some(socket) => Ok((socket, true)),
+                None => open_signal(&config.signal_url, service.as_ref())
+                    .await
+                    .map(|socket| (socket, false)),
+            },
+            None => open_signal(&config.signal_url, service.as_ref())
+                .await
+                .map(|socket| (socket, false)),
+        }
+    };
+    let (answer, socket) = tokio::join!(answer, socket);
+    // The ICE answer's refusal is said first, as it always was.
+    let (ice, from_kept) = answer.map_err(|err| ice_refusal(&err, service.is_some()))?;
+    let kept_key = from_kept.then(|| key.clone());
+    let (mut ws, mut warm) =
+        socket.map_err(|err| socket_failure(err, service.is_some(), from_kept))?;
+    timeline.reach(Step::Socket);
 
+    if let Err(reason) = send_hello(&mut ws, host_id, config, bearer_token.as_deref()).await {
+        if !warm {
+            return Err(reason);
+        }
+        // An idle socket that was dead costs no more than a new one, and says nothing of the old.
+        timeline.restart_from(Step::Socket);
+        ws = open_signal(&config.signal_url, service.as_ref())
+            .await
+            .map_err(|err| socket_failure(err, service.is_some(), from_kept))?;
+        warm = false;
+        timeline.reach(Step::Socket);
+        send_hello(&mut ws, host_id, config, bearer_token.as_deref()).await?;
+    }
+    Ok(Greeted {
+        ice,
+        ws,
+        identity,
+        pinned_host,
+        kept_key,
+        warm,
+    })
+}
+
+/// Waits for the host's challenge, checks the host's signature over the nonce, and answers it with this
+/// device's signature. Nothing else of this device goes out before that check.
+async fn answer_challenge(
+    ws: &mut SignalSocket,
+    host_id: &str,
+    config: &ClientConnectConfig,
+    identity: &MasterIdentity,
+    pinned_host: &PinnedHost,
+    timeline: &Timeline,
+) -> Result<(), &'static str> {
     loop {
         let Some(SignalMessage::ConnectChallenge {
             nonce_b64,
@@ -1044,6 +1206,7 @@ async fn authenticate(
         pinned_host
             .verify_host_handshake(&presented_pk, &nonce, &config.device_id, &host_sig)
             .map_err(|_| HOST_IDENTITY_FAILED)?;
+        timeline.reach(Step::Challenge);
 
         let transcript = device_auth_transcript(&config.device_id, &nonce);
         let dev_sig = identity.sign(&transcript);
@@ -1053,8 +1216,33 @@ async fn authenticate(
             nonce_b64,
             device_sig_b64: STANDARD.encode(dev_sig),
         };
-        send_signal(&mut ws, resp).await?;
-        return Ok((ice_bundle, ws));
+        return send_signal(ws, resp).await;
+    }
+}
+
+/// The challenge answered within the time its socket deserves. A kept socket that stays silent is dead:
+/// it is said as a lost network, so that the connect opens a socket of its own.
+fn verified_challenge<'a>(
+    ws: &'a mut SignalSocket,
+    host_id: &'a str,
+    config: &'a ClientConnectConfig,
+    identity: &'a MasterIdentity,
+    pinned_host: &'a PinnedHost,
+    timeline: &'a Timeline,
+    warm: bool,
+) -> impl std::future::Future<Output = Result<(), &'static str>> + 'a {
+    let limit = if warm { WARM_ANSWER } else { AUTH_TIMEOUT };
+    async move {
+        match timeout(
+            limit,
+            answer_challenge(ws, host_id, config, identity, pinned_host, timeline),
+        )
+        .await
+        {
+            Ok(result) => result,
+            Err(_) if warm => Err(NETWORK_LOST),
+            Err(_) => Err(AUTH_TIMED_OUT),
+        }
     }
 }
 
@@ -1066,28 +1254,155 @@ async fn run_controller_task(
     mut outbound_rx: mpsc::UnboundedReceiver<OutboundPacket>,
     session: &mut ControllerSession<'_>,
 ) -> Result<(), &'static str> {
-    let (ice_bundle, mut ws) = tokio::select! {
+    // The timeline starts at the click, which is when the session task is started.
+    let timeline = Timeline::starting(Instant::now());
+    let mut kept_key = None;
+    let result = connect(
+        host_id,
+        stream_id,
+        &config,
+        &viewport,
+        &mut outbound_rx,
+        session,
+        &timeline,
+        &mut kept_key,
+    )
+    .await;
+    // A kept ICE answer that led to no picture is not kept for the next connect.
+    if let Some(key) = kept_key
+        && result.is_err()
+        && !session.opened
+    {
+        ice_cache::forget(&key);
+    }
+    timeline.log(
+        path_of(session.relayed),
+        if result.is_ok() { "stopped" } else { "failed" },
+    );
+    result
+}
+
+/// What the attempts of a connect start from: the socket on which the host's challenge was answered,
+/// the servers of the relay, and the peer connection of the first attempt.
+struct SetUp {
+    ws: SignalSocket,
+    relay_servers: Vec<RTCIceServer>,
+    first: anyhow::Result<Prepared>,
+}
+
+/// Greets the host and answers its challenge. A kept socket that is dead gives way to a new one at once.
+async fn set_up(
+    host_id: &str,
+    stream_id: &str,
+    config: &ClientConnectConfig,
+    viewport: &ViewportSpec,
+    clipboard_switch: watch::Receiver<bool>,
+    timeline: &Arc<Timeline>,
+    kept_key: &mut Option<ice_cache::Key>,
+) -> Result<SetUp, &'static str> {
+    let greeted = timeout(AUTH_TIMEOUT, greet(host_id, config, timeline, true))
+        .await
+        .map_err(|_| AUTH_TIMED_OUT)??;
+    *kept_key = greeted.kept_key.clone();
+    let Greeted {
+        ice,
+        mut ws,
+        identity,
+        pinned_host,
+        warm,
+        ..
+    } = greeted;
+    let IceBundle {
+        all_servers,
+        relay_servers,
+    } = ice;
+
+    // The first attempt's peer connection is made while the host's challenge is on its way.
+    let first = prepare_peer(
+        stream_id,
+        host_id,
+        config,
+        viewport,
+        all_servers,
+        RTCIceTransportPolicy::All,
+        timeline,
+        clipboard_switch,
+    );
+    let (first, verdict) = tokio::join!(
+        first,
+        verified_challenge(
+            &mut ws,
+            host_id,
+            config,
+            &identity,
+            &pinned_host,
+            timeline,
+            warm
+        ),
+    );
+    if let Err(reason) = verdict {
+        if reason != NETWORK_LOST || !warm {
+            return Err(kept_refusal(reason, kept_key.is_some()));
+        }
+        // The kept socket was dead: the connect goes on over a socket of its own, and the peer
+        // connection already made serves it.
+        timeline.restart_from(Step::Socket);
+        let again = timeout(AUTH_TIMEOUT, greet(host_id, config, timeline, false))
+            .await
+            .map_err(|_| AUTH_TIMED_OUT)??;
+        ws = again.ws;
+        *kept_key = again.kept_key.clone();
+        verified_challenge(
+            &mut ws,
+            host_id,
+            config,
+            &identity,
+            &pinned_host,
+            timeline,
+            false,
+        )
+        .await
+        .map_err(|reason| kept_refusal(reason, kept_key.is_some()))?;
+    }
+    Ok(SetUp {
+        ws,
+        relay_servers,
+        first,
+    })
+}
+
+/// The attempts of one connect: a direct one, then, when the first ran out of time with paths still
+/// open, one with the relay only.
+#[allow(clippy::too_many_arguments)]
+async fn connect(
+    host_id: &str,
+    stream_id: &str,
+    config: &ClientConnectConfig,
+    viewport: &ViewportSpec,
+    outbound_rx: &mut mpsc::UnboundedReceiver<OutboundPacket>,
+    session: &mut ControllerSession<'_>,
+    timeline: &Arc<Timeline>,
+    kept_key: &mut Option<ice_cache::Key>,
+) -> Result<(), &'static str> {
+    let clipboard_switch = session.clipboard_switch.clone();
+    let SetUp {
+        mut ws,
+        relay_servers,
+        first,
+    } = tokio::select! {
         biased;
         _ = session.stop.clone() => return Ok(()),
-        result = timeout(AUTH_TIMEOUT, authenticate(host_id, &config)) =>
-            result.map_err(|_| AUTH_TIMED_OUT)??,
+        ready = set_up(host_id, stream_id, config, viewport, clipboard_switch, timeline, kept_key) => ready?,
     };
+    let has_relay = !relay_servers.is_empty();
+    let mut prepared = Some(first);
 
-    // Keep the authenticated socket for the single TURN retry.
-    for (policy, servers, open_timeout) in [
-        (
-            RTCIceTransportPolicy::All,
-            ice_bundle.all_servers,
-            DIRECT_TIMEOUT,
-        ),
-        (
-            RTCIceTransportPolicy::Relay,
-            ice_bundle.relay_servers,
-            RELAY_TIMEOUT,
-        ),
+    for (policy, open_timeout) in [
+        (RTCIceTransportPolicy::All, DIRECT_TIMEOUT),
+        (RTCIceTransportPolicy::Relay, RELAY_TIMEOUT),
     ] {
         let relay = policy == RTCIceTransportPolicy::Relay;
-        if relay && servers.is_empty() {
+        if relay && !has_relay {
             return Err(NO_RELAY);
         }
         session.relayed = relay;
@@ -1100,37 +1415,49 @@ async fn run_controller_task(
             None,
         );
 
-        let mut peer = None;
+        let attempt = match prepared.take() {
+            Some(first) => first,
+            None => {
+                timeline.restart_from(Step::Answer);
+                prepare_peer(
+                    stream_id,
+                    host_id,
+                    config,
+                    viewport,
+                    relay_servers.clone(),
+                    policy,
+                    timeline,
+                    session.clipboard_switch.clone(),
+                )
+                .await
+            }
+        };
         let (ready_tx, ready_rx) = oneshot::channel();
-        let outcome = supervise_attempt(
-            session.stop.clone(),
-            open_timeout,
-            ready_rx,
-            run_peer_attempt(
-                host_id,
-                stream_id,
-                &config,
-                &viewport,
-                servers,
-                policy,
-                &mut ws,
-                &mut outbound_rx,
-                session,
-                &mut peer,
-                ready_tx,
-            ),
-        )
-        .await;
-        // Bound the wait without cancelling a slow WebRTC shutdown.
-        if let Some(pc) = peer {
-            let close = tokio::spawn(async move { pc.close().await });
-            let _ = timeout(Duration::from_secs(2), close).await;
-        }
+        let mut closing = Closing::default();
+        let outcome = match attempt {
+            Ok(mut attempt) => {
+                std::mem::swap(&mut closing, &mut attempt.closing);
+                supervise_attempt(
+                    session.stop.clone(),
+                    open_timeout,
+                    ready_rx,
+                    send_and_run(attempt, &mut ws, outbound_rx, session, ready_tx, timeline),
+                )
+                .await
+            }
+            Err(_) => AttemptOutcome::NegotiationFailed,
+        };
+        closing.now().await;
         match outcome {
             AttemptOutcome::Stopped => return Ok(()),
             AttemptOutcome::Failed(reason) => return Err(reason),
             AttemptOutcome::NegotiationFailed if session.opened => return Err(NETWORK_LOST),
-            AttemptOutcome::NegotiationFailed => continue,
+            // Every path failed: a relay-only attempt would meet the same paths, so the outcome is
+            // said now rather than after the time-out.
+            AttemptOutcome::PathsExhausted => {
+                return Err(if has_relay { RELAY_FAILED } else { NO_RELAY });
+            }
+            AttemptOutcome::NegotiationFailed => {}
         }
     }
     Err(RELAY_FAILED)
@@ -1140,6 +1467,8 @@ async fn run_controller_task(
 enum AttemptOutcome {
     Stopped,
     NegotiationFailed,
+    /// Every candidate pair failed before a path opened: nothing is left to try.
+    PathsExhausted,
     Failed(&'static str),
 }
 
@@ -1164,6 +1493,23 @@ use crate::video_view::push_annex_b_frame as push_video_frame;
 #[cfg(not(target_os = "macos"))]
 fn push_video_frame(_stream_id: &str, _annex_b: &[u8], _pts_us: i64) -> bool {
     true
+}
+
+#[cfg(target_os = "macos")]
+use crate::video_view::push_screen_picture;
+
+#[cfg(not(target_os = "macos"))]
+fn push_screen_picture(_stream_id: &str, _pixels: &[u32], _width: usize, _height: usize) -> bool {
+    true
+}
+
+/// What the host is told of the screen stream, as it is sent.
+fn screen_message(say: ScreenSay) -> ControlMessage {
+    match say {
+        ScreenSay::Ack { seq } => ControlMessage::ScreenAck { seq },
+        ScreenSay::Resend { first, last } => ControlMessage::ScreenResend { first, last },
+        ScreenSay::Restart => ControlMessage::ScreenRestart,
+    }
 }
 
 #[derive(PartialEq, Eq)]
@@ -1223,6 +1569,9 @@ async fn run_video_pipeline(
     stream_id: String,
     pc: std::sync::Weak<webrtc::peer_connection::RTCPeerConnection>,
     peer_tx: &mpsc::UnboundedSender<PeerEvent>,
+    // The host sends lost frames of the screen stream again when it is asked.
+    repairs: Arc<AtomicBool>,
+    timeline: Arc<Timeline>,
 ) {
     use crate::jbuf::{JitterConfig, RtpIn};
     use crate::video_receiver::{RtpClock, VideoEvent, VideoReceiver, send_nack, send_pli};
@@ -1235,6 +1584,7 @@ async fn run_video_pipeline(
         config.frame_timeout = Duration::from_millis(ms.clamp(1, 5_000));
     }
     let mut receiver = VideoReceiver::new(config);
+    let mut screen = ScreenSide::new(Instant::now());
     let media_ssrc = track.ssrc();
     let sender_ssrc = rand::random::<u32>();
     let mut clock = RtpClock::default();
@@ -1254,10 +1604,12 @@ async fn run_video_pipeline(
             .next_deadline(Instant::now())
             .into_iter()
             .chain(check_at)
+            .chain(screen.next())
             .min();
         let events = match read_or_deadline(read.as_mut(), deadline).await {
             Some(Ok((packet, _))) => {
                 read.set(track.read_rtp());
+                timeline.reach(Step::Video);
                 receiver.push(
                     RtpIn {
                         sequence_number: packet.header.sequence_number,
@@ -1275,6 +1627,8 @@ async fn run_video_pipeline(
         let now = Instant::now();
         let mut request = false;
         let mut missed = false;
+        // The view shows nothing of what it was given: it is not there, or it started anew.
+        let mut view_lost = false;
         for event in events {
             match event {
                 VideoEvent::Frame { timestamp, annex_b } => {
@@ -1282,10 +1636,17 @@ async fn run_video_pipeline(
                     // delivery, none of its remaining frames are safe to feed.
                     if render && !missed {
                         missed = !push_video_frame(&stream_id, &annex_b, clock.pts_us(timestamp));
+                        view_lost = missed;
+                        if !missed {
+                            screen.video_shown();
+                        }
                         check_at.get_or_insert(now + Duration::from_millis(80));
                     }
                     receiver.recycle_frame(annex_b);
                 }
+                // The stream goes on whatever the view does: its picture is kept here.
+                VideoEvent::Screen(frame) if render => screen.frame(frame),
+                VideoEvent::Screen(_) => {}
                 VideoEvent::RequestKeyframe => request = true,
                 VideoEvent::Nack(sequence_numbers) => {
                     let Some(pc) = pc.upgrade() else { return };
@@ -1306,24 +1667,46 @@ async fn run_video_pipeline(
                 // A submitted sample is not proof of decoder output. Allow
                 // asynchronous rendering to finish before requesting a retry.
                 let since = *decoding_since.get_or_insert(now);
-                missed = state == Playback::Missing
-                    || visible
-                    || now.duration_since(since) >= Duration::from_secs(1);
+                view_lost = state == Playback::Missing;
+                missed =
+                    view_lost || visible || now.duration_since(since) >= Duration::from_secs(1);
                 check_at = Some(now + Duration::from_millis(80));
             }
         }
-        if missed {
-            if visible {
-                let _ = peer_tx.send(PeerEvent::VideoReady(false));
+        let turn = match render {
+            true => screen.turn(
+                view_lost,
+                repairs.load(Ordering::Relaxed),
+                now,
+                |pixels, width, height| push_screen_picture(&stream_id, pixels, width, height),
+            ),
+            false => ScreenTurn::default(),
+        };
+        if turn.gave {
+            if !visible {
+                let _ = peer_tx.send(PeerEvent::VideoReady(true));
             }
-            visible = false;
-            decoding_since = None;
-            check_at = None;
-            request |= receiver.decoder_lost(now);
+            visible = true;
+            check_at.get_or_insert(now + Duration::from_millis(80));
         }
-        if request {
+        if missed {
+            // Video has to go on from a keyframe, whatever the view shows meanwhile.
+            request |= receiver.decoder_lost(now);
+            if !turn.gave {
+                if visible {
+                    let _ = peer_tx.send(PeerEvent::VideoReady(false));
+                }
+                visible = false;
+                decoding_since = None;
+                check_at = None;
+            }
+        }
+        if request || turn.keyframe {
             let Some(pc) = pc.upgrade() else { return };
             let _ = send_pli(&pc, sender_ssrc, media_ssrc).await;
+        }
+        for say in turn.say {
+            let _ = peer_tx.send(PeerEvent::Screen(screen_message(say)));
         }
     }
 }
@@ -1385,6 +1768,10 @@ impl AudioPlayerGuard {
 
 enum PeerEvent {
     Ice(RTCIceConnectionState),
+    /// The local candidates of the attempt are all gathered.
+    Gathered,
+    /// What the host is told of the screen stream: what arrived of it, and what is missing.
+    Screen(ControlMessage),
     Open,
     VideoReady(bool),
     Closed,
@@ -1475,30 +1862,81 @@ fn controller_api() -> webrtc::error::Result<API> {
         .build())
 }
 
+/// How long a candidate that has just arrived keeps the attempt from being given up on.
+const REMOTE_QUIET: Duration = Duration::from_secs(1);
+/// How often the candidate pairs are looked at while no path is open yet.
+const PROBE_EVERY: Duration = Duration::from_millis(200);
+
+/// Closes a peer connection when it is let go of, wherever the connect ends. One that is only dropped
+/// keeps its sockets and its tasks.
+#[derive(Default)]
+struct Closing(Option<Arc<RTCPeerConnection>>);
+
+impl Closing {
+    /// Closes it and waits for that, but not for long: a slow close goes on by itself.
+    async fn now(mut self) {
+        if let Some(close) = self.start() {
+            let _ = timeout(Duration::from_secs(2), close).await;
+        }
+    }
+
+    fn start(&mut self) -> Option<tokio::task::JoinHandle<()>> {
+        let pc = self.0.take()?;
+        Some(runtime().spawn(async move {
+            let _ = pc.close().await;
+        }))
+    }
+}
+
+impl Drop for Closing {
+    fn drop(&mut self) {
+        self.start();
+    }
+}
+
+/// One attempt's peer connection, made while the challenge is on its way: its channels, its handlers and
+/// its local offer. Nothing of it reaches the host before the offer does, which is after the challenge.
+struct Prepared {
+    pc: Arc<RTCPeerConnection>,
+    closing: Closing,
+    host_id: String,
+    device_id: String,
+    policy: RTCIceTransportPolicy,
+    ctrl_dc: Arc<RTCDataChannel>,
+    screen_dc: Option<Arc<RTCDataChannel>>,
+    input: InputWriter,
+    repairs: Arc<AtomicBool>,
+    peer_rx: mpsc::UnboundedReceiver<PeerEvent>,
+    sig_out_rx: mpsc::UnboundedReceiver<String>,
+    handshake: Vec<u8>,
+    offer_sdp: String,
+    wait_for_desktop: bool,
+    _clipboard: Option<openuu_core::clipboard::Running>,
+}
+
+/// Builds the peer connection of one attempt, its channels and handlers, and its local offer. The offer
+/// is set without the handshake; the copy that is sent carries it (contract C1).
 #[allow(clippy::too_many_arguments)]
-async fn run_peer_attempt(
-    host_id: &str,
+async fn prepare_peer(
     stream_id: &str,
+    host_id: &str,
     config: &ClientConnectConfig,
     viewport: &ViewportSpec,
     ice_servers: Vec<RTCIceServer>,
-    ice_policy: RTCIceTransportPolicy,
-    ws: &mut SignalSocket,
-    outbound_rx: &mut mpsc::UnboundedReceiver<OutboundPacket>,
-    session: &mut ControllerSession<'_>,
-    peer: &mut Option<Arc<RTCPeerConnection>>,
-    ready_tx: oneshot::Sender<()>,
-) -> anyhow::Result<AttemptOutcome> {
+    policy: RTCIceTransportPolicy,
+    timeline: &Arc<Timeline>,
+    clipboard_switch: watch::Receiver<bool>,
+) -> anyhow::Result<Prepared> {
     let api = controller_api()?;
     let pc = Arc::new(
         api.new_peer_connection(RTCConfiguration {
             ice_servers,
-            ice_transport_policy: ice_policy,
+            ice_transport_policy: policy,
             ..Default::default()
         })
         .await?,
     );
-    *peer = Some(Arc::clone(&pc));
+    let closing = Closing(Some(Arc::clone(&pc)));
 
     pc.add_transceiver_from_kind(
         RTPCodecType::Video,
@@ -1518,6 +1956,19 @@ async fn run_peer_attempt(
     .await?;
 
     let ctrl_dc = pc.create_data_channel("control", None).await?;
+    // What the host hears of the lossless screen stream this Mac shows. Unordered, so that one of
+    // these held up on the way holds up neither the next nor the keys.
+    let screen_dc = match cfg!(target_os = "macos") {
+        true => {
+            let unordered = RTCDataChannelInit {
+                ordered: Some(false),
+                ..Default::default()
+            };
+            Some(pc.create_data_channel("screen", Some(unordered)).await?)
+        }
+        false => None,
+    };
+    let repairs = Arc::new(AtomicBool::new(false));
     let ptr_dc = pc
         .create_data_channel(
             "pointer",
@@ -1529,10 +1980,9 @@ async fn run_peer_attempt(
         )
         .await?;
 
-    let (sig_out_tx, mut sig_out_rx) = mpsc::unbounded_channel::<String>();
+    let (sig_out_tx, sig_out_rx) = mpsc::unbounded_channel::<String>();
     let ice_host = host_id.to_string();
-    let device_id = config.device_id.as_str();
-    let ice_dev = device_id.to_string();
+    let ice_dev = config.device_id.clone();
     pc.on_ice_candidate(Box::new(move |cand| {
         let tx = sig_out_tx.clone();
         let h = ice_host.clone();
@@ -1554,7 +2004,7 @@ async fn run_peer_attempt(
     }));
 
     // Each attempt owns its receiver. Late callbacks cannot publish into a retry.
-    let (peer_tx, mut peer_rx) = mpsc::unbounded_channel();
+    let (peer_tx, peer_rx) = mpsc::unbounded_channel();
     let tx = peer_tx.clone();
     pc.on_ice_connection_state_change(Box::new(move |state| {
         let _ = tx.send(PeerEvent::Ice(state));
@@ -1570,20 +2020,31 @@ async fn run_peer_attempt(
         }
         Box::pin(async {})
     }));
+    let tx = peer_tx.clone();
+    pc.on_ice_gathering_state_change(Box::new(move |state| {
+        if matches!(state, RTCIceGathererState::Complete) {
+            let _ = tx.send(PeerEvent::Gathered);
+        }
+        Box::pin(async {})
+    }));
 
     let stream_video = stream_id.to_string();
     let pc_for_tracks = Arc::downgrade(&pc);
     let tx = peer_tx.clone();
+    let repairs_for_tracks = Arc::clone(&repairs);
+    let timeline_for_tracks = Arc::clone(timeline);
     pc.on_track(Box::new(move |track, receiver, _| {
         let sid = stream_video.clone();
         let pc = pc_for_tracks.clone();
         let tx = tx.clone();
+        let repairs = Arc::clone(&repairs_for_tracks);
+        let timeline = Arc::clone(&timeline_for_tracks);
         // WebRTC announces the next track only after this callback finishes, so reading here would
         // let sound and picture block each other.
         tokio::spawn(async move {
             if track.kind() == RTPCodecType::Video {
                 crate::video_receiver::read_sender_reports(receiver);
-                run_video_pipeline(track, sid, pc, &tx).await;
+                run_video_pipeline(track, sid, pc, &tx, repairs, timeline).await;
                 let _ = tx.send(PeerEvent::Closed);
             } else if track.kind() == RTPCodecType::Audio {
                 let mut opus = OpusPacket;
@@ -1637,7 +2098,7 @@ async fn run_peer_attempt(
                 &channel,
                 pasteboard,
                 openuu_core::clipboard::cache_dir(),
-                session.clipboard_switch.clone(),
+                clipboard_switch,
                 move |event| {
                     let _ = tx.send(PeerEvent::Clipboard(event));
                 },
@@ -1646,35 +2107,117 @@ async fn run_peer_attempt(
         _ => None,
     };
 
+    let handshake = serde_json::to_vec(&ControlMessage::Handshake {
+        device_id: config.device_id.clone(),
+        platform: crate::account_client::current_platform(),
+        viewport: viewport.clone(),
+    })?;
     let offer = pc.create_offer(None).await?;
     let offer_sdp = offer.sdp.clone();
     pc.set_local_description(offer).await?;
-    let offer = SignalMessage::Offer {
+    Ok(Prepared {
+        pc,
+        closing,
         host_id: host_id.to_string(),
-        device_id: device_id.to_string(),
-        sdp: offer_sdp,
-    };
-    if let Err(reason) = send_signal(ws, offer).await {
-        return Ok(AttemptOutcome::Failed(reason));
-    }
-    let offered = Instant::now();
-    let mut answered_after = Duration::MAX;
+        device_id: config.device_id.clone(),
+        policy,
+        ctrl_dc,
+        screen_dc,
+        input,
+        repairs,
+        peer_rx,
+        sig_out_rx,
+        handshake,
+        offer_sdp,
+        // Window-only hosts need an app selection before they can send video.
+        wait_for_desktop: cfg!(target_os = "macos")
+            && config.target_platform == Some(openuu_core::protocol::DevicePlatform::MacOs),
+        _clipboard,
+    })
+}
 
+/// What the host hears of the screen stream goes beside the keys once the host reads that channel, and
+/// among the keys before that.
+async fn send_screen(
+    ctrl_dc: &RTCDataChannel,
+    screen_dc: Option<&Arc<RTCDataChannel>>,
+    repairs: &AtomicBool,
+    message: ControlMessage,
+) -> anyhow::Result<()> {
+    let beside = screen_dc.filter(|channel| {
+        repairs.load(Ordering::Relaxed) && channel.ready_state() == RTCDataChannelState::Open
+    });
+    let bytes = serde_json::to_vec(&message)?;
+    // A failed send means the channel is closing, which its own event reports.
+    let _ = match beside {
+        Some(channel) => channel.send(&bytes.into()).await,
+        None => ctrl_dc.send(&bytes.into()).await,
+    };
+    Ok(())
+}
+
+/// The states of the candidate pairs of a connection, as its stats report them.
+async fn pair_states(pc: &RTCPeerConnection) -> Vec<CandidatePairState> {
+    let stats = pc.get_stats().await;
+    stats
+        .reports
+        .values()
+        .filter_map(|report| match report {
+            StatsReportType::CandidatePair(pair) => Some(pair.state),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Runs a prepared attempt once its offer has gone out: applies the answer, the candidates and the
+/// picture, and says when the attempt is over.
+async fn run_attempt(
+    prepared: Prepared,
+    ws: &mut SignalSocket,
+    outbound_rx: &mut mpsc::UnboundedReceiver<OutboundPacket>,
+    session: &mut ControllerSession<'_>,
+    ready_tx: oneshot::Sender<()>,
+    timeline: &Timeline,
+) -> anyhow::Result<AttemptOutcome> {
+    let Prepared {
+        pc,
+        policy,
+        ctrl_dc,
+        screen_dc,
+        input,
+        repairs,
+        mut peer_rx,
+        mut sig_out_rx,
+        handshake,
+        wait_for_desktop,
+        ..
+    } = prepared;
+    let offered = Instant::now();
     let mut ready_tx = Some(ready_tx);
-    // Window-only hosts need an app selection before they can send video.
-    let wait_for_desktop = cfg!(target_os = "macos")
-        && config.target_platform == Some(openuu_core::protocol::DevicePlatform::MacOs);
+    let mut answered = false;
+    // Candidates that come before the answer is applied wait here; they are added once it is.
+    let mut early_candidates: Vec<RTCIceCandidateInit> = Vec::new();
+    let mut early_screen: Vec<ControlMessage> = Vec::new();
+    let mut gathered = false;
+    let mut last_remote: Option<Instant> = None;
+    let mut answered_after = Duration::MAX;
+    let mut shown = false;
     let mut picture_ready = !wait_for_desktop;
     let mut recover_by: Option<Instant> = None;
     let mut signaling = true;
     let mut stats_tick = interval(Duration::from_secs(1));
+    let mut probe = interval(PROBE_EVERY);
     loop {
         tokio::select! {
             _ = async { tokio::time::sleep_until(recover_by.unwrap().into()).await }, if recover_by.is_some() => {
                 return Ok(AttemptOutcome::Failed(NETWORK_LOST));
             }
             Some(event) = peer_rx.recv() => match event {
+                PeerEvent::Gathered => gathered = true,
                 PeerEvent::Ice(state) => {
+                    if matches!(state, RTCIceConnectionState::Connected | RTCIceConnectionState::Completed) {
+                        timeline.reach(Step::Ice);
+                    }
                     if let Some(outcome) = session.ice(state, &mut recover_by, Instant::now()) {
                         return Ok(outcome);
                     }
@@ -1687,32 +2230,59 @@ async fn run_peer_attempt(
                 }
                 PeerEvent::Open => {
                     let Some(ready) = ready_tx.take() else { continue };
-                    let hs = ControlMessage::Handshake {
-                        device_id: device_id.to_string(),
-                        platform: crate::account_client::current_platform(),
-                        viewport: viewport.clone(),
-                    };
-                    ctrl_dc.send(&serde_json::to_vec(&hs)?.into()).await?;
+                    ctrl_dc.send(&handshake.clone().into()).await?;
+                    // This Mac shows the lossless screen stream and asks again for what is lost of
+                    // it. Other controllers take video only.
+                    if cfg!(target_os = "macos") {
+                        let codec = ControlMessage::ScreenCodec {
+                            version: openuu_screen::EXCHANGE,
+                        };
+                        ctrl_dc.send(&serde_json::to_vec(&codec)?.into()).await?;
+                    }
                     session.opened = true;
+                    timeline.reach(Step::Control);
                     // Transport negotiation succeeded. Display readiness has a
                     // separate deadline and must never trigger a relay switch.
                     let _ = ready.send(());
+                    for message in early_screen.drain(..) {
+                        send_screen(&ctrl_dc, screen_dc.as_ref(), &repairs, message).await?;
+                    }
                     session.video_ready(picture_ready, Instant::now());
+                    if shown {
+                        timeline.log(path_of(session.relayed), "shown");
+                    }
                 }
                 PeerEvent::VideoReady(ready) => {
+                    if ready {
+                        timeline.reach(Step::Shown);
+                        shown = true;
+                        if session.opened {
+                            timeline.log(path_of(session.relayed), "shown");
+                        }
+                    }
                     if wait_for_desktop {
                         picture_ready = ready;
                         if session.opened { session.video_ready(ready, Instant::now()); }
                     }
                 }
+                PeerEvent::Control(ControlMessage::ScreenCodec { version }) if session.opened => {
+                    session.hear(own_addresses());
+                    // The host sends lost frames of the screen stream again when it is asked.
+                    repairs.store(version >= openuu_screen::EXCHANGE, Ordering::Relaxed);
+                }
                 PeerEvent::Control(ctrl) if session.opened => {
-                    session.heard = Instant::now();
+                    session.hear(own_addresses());
                     if let Some(outcome) = session.control(ctrl) {
                         return Ok(outcome);
                     }
                 }
                 PeerEvent::Control(_) => {}
                 PeerEvent::Clipboard(event) => session.clipboard(event),
+                // The picture can come before the control channel opens: what the host hears of it waits.
+                PeerEvent::Screen(message) if !session.opened => early_screen.push(message),
+                PeerEvent::Screen(message) => {
+                    send_screen(&ctrl_dc, screen_dc.as_ref(), &repairs, message).await?;
+                }
             },
             Some(pkt) = outbound_rx.recv(), if session.opened => {
                 session.note_stall(input.stalled(), Instant::now());
@@ -1720,6 +2290,10 @@ async fn run_peer_attempt(
                 match pkt {
                     OutboundPacket::Control(c) => input.control(c),
                     OutboundPacket::Pointer(p) => input.pointer(p),
+                    OutboundPacket::Unlock(unlock) => {
+                        unlock.commits().for_each(|commit| input.control(commit));
+                        let _ = unlock.typed.send(true);
+                    }
                 }
             }
             Some(out_sig) = sig_out_rx.recv(), if signaling => {
@@ -1734,13 +2308,17 @@ async fn run_peer_attempt(
                 if session.picture_overdue(Instant::now()) {
                     return Ok(AttemptOutcome::Failed("未能显示远程画面，请重新连接"));
                 }
+                let now = (Instant::now(), SystemTime::now());
+                if session.way_gone(&own_addresses(), input.stalled(), now.0, now.1) {
+                    return Ok(AttemptOutcome::Failed(NETWORK_LOST));
+                }
                 let stats = pc.get_stats().await;
                 for report in stats.reports.values() {
                     if let StatsReportType::CandidatePair(cp) = report
                         && cp.nominated
                     {
                         let rtt_ms = (cp.current_round_trip_time * 1000.0).round() as u32;
-                        let mut relayed = ice_policy == RTCIceTransportPolicy::Relay;
+                        let mut relayed = policy == RTCIceTransportPolicy::Relay;
                         if let Some(StatsReportType::LocalCandidate(lc)) =
                             stats.reports.get(&cp.local_candidate_id)
                             && format!("{:?}", lc.candidate_type)
@@ -1759,6 +2337,15 @@ async fn run_peer_attempt(
                     }
                 }
             }
+            // Before a path opens, the pairs tell whether any is still left to try. When all of them have
+            // failed, and the candidates of the Mac have stopped coming, the attempt is over at once.
+            _ = probe.tick(), if !session.opened && gathered && answered => {
+                let states = pair_states(&pc).await;
+                let quiet = !last_remote.is_some_and(|at| at.elapsed() < REMOTE_QUIET);
+                if all_paths_failed(&states) && quiet {
+                    return Ok(AttemptOutcome::PathsExhausted);
+                }
+            }
             inbound = ws.next(), if signaling => match controller_signal(inbound) {
                 Err(reason) if signal_ends_session(reason, session.opened) => {
                     return Ok(AttemptOutcome::Failed(reason));
@@ -1768,19 +2355,76 @@ async fn run_peer_attempt(
                 Ok(Some(SignalMessage::Answer { sdp, .. })) => {
                     answered_after = offered.elapsed();
                     pc.set_remote_description(RTCSessionDescription::answer(sdp)?).await?;
+                    answered = true;
+                    timeline.reach(Step::Answer);
+                    for candidate in early_candidates.drain(..) {
+                        let _ = pc.add_ice_candidate(candidate).await;
+                    }
                 }
                 Ok(Some(SignalMessage::IceCandidate { candidate, sdp_mid, sdp_mline_index, .. })) => {
-                    let _ = pc.add_ice_candidate(RTCIceCandidateInit {
+                    last_remote = Some(Instant::now());
+                    let init = RTCIceCandidateInit {
                         candidate,
                         sdp_mid,
                         sdp_mline_index,
                         username_fragment: None,
-                    }).await;
+                    };
+                    if answered {
+                        let _ = pc.add_ice_candidate(init).await;
+                    } else {
+                        early_candidates.push(init);
+                    }
                 }
                 _ => {}
             }
         }
     }
+}
+
+/// Sends the offer of a prepared attempt, with the handshake it carries (C1), then runs the attempt.
+async fn send_and_run(
+    prepared: Prepared,
+    ws: &mut SignalSocket,
+    outbound_rx: &mut mpsc::UnboundedReceiver<OutboundPacket>,
+    session: &mut ControllerSession<'_>,
+    ready_tx: oneshot::Sender<()>,
+    timeline: &Timeline,
+) -> anyhow::Result<AttemptOutcome> {
+    let offer = SignalMessage::Offer {
+        host_id: prepared.host_id.clone(),
+        device_id: prepared.device_id.clone(),
+        sdp: carrying_handshake(&prepared.offer_sdp, &prepared.handshake),
+    };
+    if let Err(reason) = send_signal(ws, offer).await {
+        return Ok(AttemptOutcome::Failed(reason));
+    }
+    run_attempt(prepared, ws, outbound_rx, session, ready_tx, timeline).await
+}
+
+/// Whether every candidate pair has failed, and there is at least one. Then no candidate left can carry
+/// the session, so the attempt is over.
+fn all_paths_failed(states: &[CandidatePairState]) -> bool {
+    !states.is_empty()
+        && states
+            .iter()
+            .all(|state| *state == CandidatePairState::Failed)
+}
+
+/// The addresses that another computer may reach this Mac at.
+fn own_addresses() -> HashSet<IpAddr> {
+    let interfaces = webrtc::util::ifaces::ifaces().unwrap_or_default();
+    let addresses = interfaces.iter().filter_map(|i| Some(i.addr?.ip()));
+    addresses
+        .filter(|ip| match ip {
+            IpAddr::V4(ip) => !ip.is_loopback() && !ip.is_link_local(),
+            IpAddr::V6(ip) => !ip.is_loopback() && !ip.is_unicast_link_local(),
+        })
+        .collect()
+}
+
+/// How a path is named in the log.
+fn path_of(relayed: bool) -> &'static str {
+    if relayed { "relay" } else { "direct" }
 }
 
 pub fn block_on_future<F: std::future::Future>(fut: F) -> F::Output {
@@ -1789,6 +2433,51 @@ pub fn block_on_future<F: std::future::Future>(fut: F) -> F::Output {
 
 #[cfg(test)]
 mod tests {
+    use webrtc::ice::candidate::CandidatePairState::{Failed, InProgress, Succeeded, Waiting};
+
+    #[test]
+    fn a_refused_kept_answer_says_what_the_answer_would_have_said() {
+        assert_eq!(
+            socket_failure(OpenError::Refused(403), true, true),
+            HOST_ABSENT
+        );
+        assert_eq!(
+            socket_failure(OpenError::Refused(401), true, true),
+            "服务密钥无效，请返回设备页检查服务器设置"
+        );
+        assert_eq!(
+            socket_failure(OpenError::Refused(403), true, false),
+            AUTH_FAILED
+        );
+        assert_eq!(
+            socket_failure(OpenError::Refused(403), false, true),
+            AUTH_FAILED
+        );
+        assert_eq!(
+            socket_failure(OpenError::Unreachable, true, true),
+            SERVICE_UNREACHABLE
+        );
+    }
+
+    #[test]
+    fn a_kept_answer_says_offline_as_the_answer_would_have() {
+        let offline = signal_error("host_offline");
+        assert_eq!(kept_refusal(offline, true), HOST_ABSENT);
+        assert_eq!(kept_refusal(offline, false), offline);
+        assert_eq!(kept_refusal(NETWORK_LOST, true), NETWORK_LOST);
+    }
+
+    #[test]
+    fn an_attempt_is_over_once_every_path_has_failed_and_not_before() {
+        assert!(!all_paths_failed(&[]));
+        assert!(!all_paths_failed(&[Failed, InProgress]));
+        assert!(!all_paths_failed(&[Failed, Waiting]));
+        assert!(!all_paths_failed(&[Succeeded, Failed]));
+        assert!(all_paths_failed(&[Failed, Failed]));
+    }
+
+    use openuu_screen::{OFFER_AGAIN, RESEND_EVERY, SCREEN_ACK_EVERY, later};
+
     use super::*;
 
     #[test]
@@ -2184,6 +2873,252 @@ mod tests {
         link.close().await;
     }
 
+    const SCREEN: (usize, usize) = (96, 64);
+
+    /// A picture that differs from the one before in a few rows.
+    fn screen_picture(step: u32) -> Vec<u8> {
+        let (width, height) = SCREEN;
+        (0..width * height)
+            .flat_map(|at| {
+                let row = (at / width) as u32;
+                let shade = if row / 8 <= step % 8 {
+                    step * 37 + row
+                } else {
+                    0
+                };
+                [shade as u8, (shade >> 3) as u8, (shade >> 5) as u8, 0xFF]
+            })
+            .collect()
+    }
+
+    fn screen_frame(encoder: &mut openuu_screen::Encoder, step: u32) -> Vec<u8> {
+        let frame = encoder
+            .encode(&screen_picture(step), SCREEN.0 * 4, usize::MAX)
+            .expect("each picture differs from the last");
+        assert!(frame.complete);
+        frame.data.to_vec()
+    }
+
+    /// One turn in which the view takes what it is given: what the host is told, whether a
+    /// keyframe is asked for, and the picture given.
+    fn screen_turn(
+        side: &mut ScreenSide,
+        view_lost: bool,
+        repairs: bool,
+        now: Instant,
+    ) -> (Vec<ControlMessage>, bool, Option<Vec<u32>>) {
+        let mut given = None;
+        let turn = side.turn(view_lost, repairs, now, |pixels, width, height| {
+            assert_eq!((width, height), SCREEN);
+            given = Some(pixels.to_vec());
+            true
+        });
+        assert_eq!(turn.gave, given.is_some());
+        let say = turn.say.into_iter().map(screen_message).collect();
+        (say, turn.keyframe, given)
+    }
+
+    fn screen_words(step: u32) -> Vec<u32> {
+        screen_picture(step)
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|pixel| u32::from_le_bytes(*pixel) | 0xFF00_0000)
+            .collect()
+    }
+
+    #[test]
+    fn controller_asks_again_for_a_lost_screen_frame_and_shows_the_picture_it_completes() {
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        let mut encoder = openuu_screen::Encoder::new(SCREEN.0, SCREEN.1);
+        let frames: Vec<Vec<u8>> = (1..=4)
+            .map(|step| screen_frame(&mut encoder, step))
+            .collect();
+        let seq = |frame: usize| openuu_screen::seq_of(&frames[frame]).unwrap();
+        let mut side = ScreenSide::new(start);
+
+        side.frame(frames[0].clone());
+        let (say, keyframe, given) = screen_turn(&mut side, false, true, at(30));
+        assert_eq!(say, [ControlMessage::ScreenAck { seq: seq(0) }]);
+        assert_eq!((keyframe, given), (false, Some(screen_words(1))));
+
+        // The second frame is lost. The third shows that, and cannot be applied without it.
+        side.frame(frames[2].clone());
+        let lost = ControlMessage::ScreenResend {
+            first: seq(1),
+            last: seq(1),
+        };
+        let (say, keyframe, given) = screen_turn(&mut side, false, true, at(60));
+        assert_eq!((say, keyframe, given), (vec![lost.clone()], false, None));
+        // Not asked for with every packet that arrives meanwhile.
+        assert_eq!(screen_turn(&mut side, false, true, at(100)).0, []);
+        assert_eq!(side.next(), Some(at(60) + RESEND_EVERY));
+        assert_eq!(screen_turn(&mut side, false, true, at(310)).0, [lost]);
+
+        // Sent again, it lets the third through as well.
+        side.frame(frames[1].clone());
+        let (say, keyframe, given) = screen_turn(&mut side, false, true, at(340));
+        assert_eq!(say, [ControlMessage::ScreenAck { seq: seq(2) }]);
+        assert_eq!((keyframe, given), (false, Some(screen_words(3))));
+        assert_eq!(side.next(), None);
+
+        // The stream goes on from there.
+        side.frame(frames[3].clone());
+        let (say, _, given) = screen_turn(&mut side, false, true, at(400));
+        assert_eq!(say, [ControlMessage::ScreenAck { seq: seq(3) }]);
+        assert_eq!(given, Some(screen_words(4)));
+
+        // A view that lost the picture is given the same one again, and only then.
+        assert_eq!(screen_turn(&mut side, false, true, at(430)).2, None);
+        let again = screen_turn(&mut side, true, true, at(460));
+        assert_eq!(again, (vec![], false, Some(screen_words(4))));
+    }
+
+    #[test]
+    fn controller_asks_an_older_host_for_a_keyframe_when_screen_frames_are_lost() {
+        let start = Instant::now();
+        let mut encoder = openuu_screen::Encoder::new(SCREEN.0, SCREEN.1);
+        let frames: Vec<Vec<u8>> = (1..=3)
+            .map(|step| screen_frame(&mut encoder, step))
+            .collect();
+        let mut side = ScreenSide::new(start);
+        side.frame(frames[0].clone());
+        side.frame(frames[2].clone());
+        let (say, keyframe, _) = screen_turn(&mut side, false, false, start + SCREEN_ACK_EVERY);
+        let seq = openuu_screen::seq_of(&frames[0]).unwrap();
+        assert_eq!(say, [ControlMessage::ScreenAck { seq }]);
+        assert!(keyframe);
+    }
+
+    #[test]
+    fn controller_asks_for_a_new_screen_stream_when_this_one_cannot_be_read() {
+        let start = Instant::now();
+        let mut encoder = openuu_screen::Encoder::new(SCREEN.0, SCREEN.1);
+        let first = screen_frame(&mut encoder, 1);
+        let mut broken = screen_frame(&mut encoder, 2);
+        broken.extend_from_slice(&[0xFF; 9]);
+        let mut side = ScreenSide::new(start);
+        side.frame(first);
+        // The host hears what arrived at most every so often.
+        let (say, _, given) = screen_turn(&mut side, false, true, start);
+        assert_eq!(say, []);
+        assert!(given.is_some());
+        assert_eq!(side.next(), Some(start + SCREEN_ACK_EVERY));
+        side.frame(broken);
+        // A view that lost its picture is given nothing of a stream that may be half applied.
+        let (say, keyframe, given) = screen_turn(&mut side, true, true, start);
+        assert_eq!(say, [ControlMessage::ScreenRestart]);
+        assert_eq!((keyframe, given), (false, None));
+
+        // The stream that starts over is shown.
+        encoder.reset();
+        side.frame(screen_frame(&mut encoder, 3));
+        let (say, _, given) = screen_turn(&mut side, false, true, start + SCREEN_ACK_EVERY);
+        assert!(
+            matches!(say[..], [ControlMessage::ScreenAck { .. }]),
+            "{say:?}"
+        );
+        assert_eq!(given, Some(screen_words(3)));
+    }
+
+    #[test]
+    fn controller_offers_a_view_that_was_not_there_the_screen_picture_again() {
+        let start = Instant::now();
+        let mut encoder = openuu_screen::Encoder::new(SCREEN.0, SCREEN.1);
+        let mut side = ScreenSide::new(start);
+        side.frame(screen_frame(&mut encoder, 1));
+        let offered = std::cell::Cell::new(0);
+        let mut turn = |now, takes: bool| {
+            side.turn(false, true, now, |_, _, _| {
+                offered.set(offered.get() + 1);
+                takes
+            })
+            .gave
+        };
+        let first = start + SCREEN_ACK_EVERY;
+        assert!(!turn(first, false));
+        // Not with every packet that arrives, and by itself when nothing does.
+        assert!(!turn(first + Duration::from_millis(1), true));
+        assert_eq!(offered.get(), 1);
+        assert_eq!(side.next(), Some(first + OFFER_AGAIN));
+        let mut turn = |now, takes: bool| side.turn(false, true, now, |_, _, _| takes).gave;
+        assert!(turn(first + OFFER_AGAIN, true));
+        assert_eq!(side.next(), None);
+    }
+
+    /// A host that makes a new encoder, as it does for a screen of another size or a lock screen,
+    /// numbers the new stream from a number of its own, which can be behind the old ones.
+    #[test]
+    fn controller_shows_a_new_screen_stream_whose_numbers_are_behind_the_old_ones() {
+        let start = Instant::now();
+        let mut encoder = openuu_screen::Encoder::new(SCREEN.0, SCREEN.1);
+        let mut side = ScreenSide::new(start);
+        side.frame(screen_frame(&mut encoder, 1));
+        assert!(screen_turn(&mut side, false, true, start).2.is_some());
+        // The page changes and goes as video first.
+        side.video_shown();
+        // Until a new stream is found that numbers itself behind the one before.
+        let (mut fresh, frame) = loop {
+            let mut fresh = openuu_screen::Encoder::new(SCREEN.0, SCREEN.1);
+            let frame = screen_frame(&mut fresh, 2);
+            let seq = openuu_screen::seq_of(&frame).unwrap();
+            if !later(seq, encoder.seq()) {
+                break (fresh, frame);
+            }
+        };
+        side.frame(frame);
+        let (_, _, given) = screen_turn(&mut side, false, true, start + SCREEN_ACK_EVERY);
+        assert_eq!(given, Some(screen_words(2)));
+        // The frames after it are shown as they come.
+        side.frame(screen_frame(&mut fresh, 3));
+        let (_, _, given) = screen_turn(&mut side, false, true, start + 2 * SCREEN_ACK_EVERY);
+        assert_eq!(given, Some(screen_words(3)));
+    }
+
+    /// Video takes over for a while and the picture comes back to the one the host already sent:
+    /// the host only says so with a heartbeat, and the view has to get the picture again.
+    #[test]
+    fn controller_shows_the_screen_picture_again_after_video_when_it_returns() {
+        let start = Instant::now();
+        let mut encoder = openuu_screen::Encoder::new(SCREEN.0, SCREEN.1);
+        let mut side = ScreenSide::new(start);
+        side.frame(screen_frame(&mut encoder, 1));
+        assert!(screen_turn(&mut side, false, true, start).2.is_some());
+        // The page changes, and the host sends video instead of lossless frames.
+        side.video_shown();
+        // The change is undone: the host has the picture it sent before again.
+        let beat = encoder.heartbeat().expect("a stream runs").data.to_vec();
+        side.frame(beat);
+        let (_, _, given) = screen_turn(&mut side, false, true, start + SCREEN_ACK_EVERY);
+        assert_eq!(given, Some(screen_words(1)));
+    }
+
+    #[test]
+    fn controller_does_not_put_a_screen_picture_sent_again_over_newer_video() {
+        let start = Instant::now();
+        let mut encoder = openuu_screen::Encoder::new(SCREEN.0, SCREEN.1);
+        let frames: Vec<Vec<u8>> = (1..=4)
+            .map(|step| screen_frame(&mut encoder, step))
+            .collect();
+        let mut side = ScreenSide::new(start);
+        side.frame(frames[0].clone());
+        assert!(screen_turn(&mut side, false, true, start).2.is_some());
+        // The second frame is lost, the third comes, and then the page goes as video.
+        side.frame(frames[2].clone());
+        side.video_shown();
+        side.frame(frames[1].clone());
+        assert_eq!(screen_turn(&mut side, false, true, start).2, None);
+        // Nor is a view that lost its picture given that one: video is what it showed.
+        assert_eq!(screen_turn(&mut side, true, true, start).2, None);
+        // What the host sent after the video is the page as it is now.
+        side.frame(frames[3].clone());
+        assert_eq!(
+            screen_turn(&mut side, false, true, start).2,
+            Some(screen_words(4))
+        );
+    }
+
     #[test]
     fn controller_telemetry_preserves_lock_and_remote_media_rates() {
         let stop = Notify::new();
@@ -2213,6 +3148,267 @@ mod tests {
             controllable: false,
         });
         assert_eq!(snapshot()["phase"], "connected");
+    }
+
+    #[test]
+    fn controller_shows_the_way_as_it_sees_it_itself() {
+        let stop = Notify::new();
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let slot = Arc::new(Mutex::new(String::new()));
+        let mut session = ControllerSession::new(&stop, tx, slot.clone(), Arc::default());
+        let snapshot = || serde_json::from_str::<serde_json::Value>(&slot.lock().unwrap()).unwrap();
+        session.opened = true;
+        session.update_path(true, 56);
+        // The Mac does not know the round trip, and may name a path that is no longer used.
+        session.control(ControlMessage::PathReport {
+            relayed: false,
+            rtt_ms: 0,
+            fps: 29.9,
+            bitrate_kbps: 4500,
+        });
+        assert_eq!(
+            snapshot(),
+            json!({"phase":"connected", "path":"relay", "rttMs":56, "fps":30, "bitrateKbps":4500})
+        );
+    }
+
+    #[test]
+    fn controller_types_the_password_only_on_a_lock_screen_that_takes_it_now() {
+        let stop = Notify::new();
+        let (events, _events_rx) = mpsc::unbounded_channel();
+        let mut session = ControllerSession::new(&stop, events, Arc::default(), Arc::default());
+        let locked = |session: &mut ControllerSession, locked, controllable| {
+            session.control(ControlMessage::SessionLocked {
+                locked,
+                controllable,
+            });
+        };
+        let password = || {
+            let (typed, _) = oneshot::channel();
+            OutboundPacket::Unlock(Unlock {
+                secret: "pw".into(),
+                typed,
+            })
+        };
+        session.opened = true;
+        session.video_ready(true, Instant::now());
+        assert!(!session.lets_out(&password()), "typed on the desktop");
+        locked(&mut session, true, true);
+        assert!(session.lets_out(&password()));
+        // It would wait on the way until that Mac is perhaps unlocked.
+        session.stalled = true;
+        assert!(!session.lets_out(&password()), "typed into a stall");
+        session.stalled = false;
+        session.reconnecting = true;
+        assert!(!session.lets_out(&password()), "typed into an outage");
+        session.reconnecting = false;
+        assert!(session.lets_out(&password()));
+        locked(&mut session, false, false);
+        assert!(!session.lets_out(&password()), "typed on the desktop");
+    }
+
+    #[tokio::test]
+    async fn the_password_is_typed_whole_and_never_shown() {
+        let (typed, _) = oneshot::channel();
+        let secret = "密码".repeat(100);
+        let unlock = Unlock {
+            secret: secret.clone(),
+            typed,
+        };
+        let pieces: Vec<String> = unlock
+            .commits()
+            .map(|commit| match commit {
+                ControlMessage::TextCommit { text } => text,
+                _ => panic!("only text is typed"),
+            })
+            .collect();
+        assert!(pieces.len() > 1);
+        assert_eq!(pieces.concat(), secret);
+        assert!(!format!("{:?}", OutboundPacket::Unlock(unlock)).contains('密'));
+
+        // Nobody takes it: the one who waits hears that it was not typed.
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let gate = Arc::new(AtomicU8::new(EVERYTHING));
+        let sender = ControllerSender { tx, gate };
+        let (typed, _) = tokio::join!(sender.unlock(secret), async { drop(rx.recv().await) });
+        assert!(!typed);
+    }
+
+    #[test]
+    fn controller_gives_up_a_way_that_will_not_come_back() {
+        let stop = Notify::new();
+        let (events, _events_rx) = mpsc::unbounded_channel();
+        let mut session = ControllerSession::new(&stop, events, Arc::default(), Arc::default());
+        let of = |addresses: &[&str]| -> HashSet<IpAddr> {
+            addresses.iter().map(|a| a.parse().unwrap()).collect()
+        };
+        let home = of(&["192.168.1.5"]);
+        let phone = of(&["172.20.10.2"]);
+        let both = of(&["192.168.1.5", "172.20.10.2"]);
+        session.hear(home.clone());
+        let (heard, clock) = (session.heard, session.heard_by_clock);
+        // This Mac has the addresses `here`, `awake` seconds after the other one was heard, and slept
+        // `asleep` seconds more.
+        let mut gone = |here: &HashSet<IpAddr>, awake: u64, asleep: u64| {
+            let past = Duration::from_secs(awake);
+            let by_clock = past + Duration::from_secs(asleep);
+            session.way_gone(here, false, heard + past, clock + by_clock)
+        };
+        assert!(!gone(&home, 0, 0));
+        // Silence alone says nothing: ICE waits for the network to come back.
+        assert!(!gone(&home, 20, 0));
+        // Nor does a new network beside the one in use.
+        assert!(!gone(&both, 20, 0));
+        // Another network in its place.
+        assert!(!gone(&phone, 1, 0));
+        assert!(gone(&phone, 2, 0));
+        // No network: the old one may be back in a moment.
+        assert!(!gone(&of(&[]), 4, 0));
+        assert!(gone(&of(&[]), 5, 0));
+        // Asleep for longer than the other Mac waits: nothing else tells once this one is awake.
+        assert!(!gone(&home, 0, 20));
+        assert!(gone(&home, 0, 30));
+    }
+
+    #[test]
+    fn controller_gives_up_a_channel_that_brings_nothing_over_while_the_mac_is_heard() {
+        let stop = Notify::new();
+        let (events, _events_rx) = mpsc::unbounded_channel();
+        let mut session = ControllerSession::new(&stop, events, Arc::default(), Arc::default());
+        let (start, clock) = (session.heard, session.heard_by_clock);
+        // The Mac is heard every second. Nothing sent to it is answered in the seconds listed.
+        let mut over = |unanswered: &dyn Fn(u64) -> bool, silent: &dyn Fn(u64) -> bool| {
+            for second in 0..40 {
+                let now = start + Duration::from_secs(second);
+                if !silent(second) {
+                    session.heard = now;
+                }
+                if session.way_gone(&HashSet::new(), unanswered(second), now, clock) {
+                    return Some(second);
+                }
+            }
+            None
+        };
+        assert_eq!(over(&|_| false, &|_| false), None);
+        assert_eq!(over(&|second| second >= 5, &|_| false), Some(15));
+        // It gets through now and then: slow, but alive.
+        assert_eq!(over(&|second| second % 9 != 0, &|_| false), None);
+        // An outage: it has as long as at first once the Mac is heard again.
+        let outage = |second| (5..20).contains(&second);
+        assert_eq!(over(&|second| second >= 5, &outage), Some(30));
+    }
+
+    fn connect_config(signal_url: &str) -> ClientConnectConfig {
+        ClientConnectConfig {
+            signal_url: signal_url.into(),
+            host_pubkey_b64: STANDARD.encode([7; 32]),
+            device_id: "here".into(),
+            data_dir: None,
+            target_platform: None,
+            device_cert_json: None,
+            known_revocation_seq: None,
+            resume: false,
+        }
+    }
+
+    fn viewport() -> ViewportSpec {
+        serde_json::from_value(json!({
+            "width": 1280, "height": 720, "scale": 1.0, "orientation": "landscape", "virtual_display": false
+        }))
+        .unwrap()
+    }
+
+    /// A service that admits a connect and then says nothing.
+    async fn silent_service() -> std::net::SocketAddr {
+        use axum::{Json, Router, extract::ws::WebSocketUpgrade, routing::get};
+        let ice = get(|| async { Json(json!({"stun": [], "turn": []})) });
+        let ws = get(|ws: WebSocketUpgrade| async {
+            ws.on_upgrade(
+                |mut socket| async move { while let Some(Ok(_)) = socket.recv().await {} },
+            )
+        });
+        let app = Router::new().route("/v1/ice-config", ice).route("/ws", ws);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        address
+    }
+
+    #[tokio::test]
+    async fn a_stopped_connect_ends_at_once_also_after_a_kept_socket_that_was_dead() {
+        let dir = std::env::temp_dir().join(format!("ou-stop-{}", rand::random::<u64>()));
+        let service = format!("http://{}", silent_service().await);
+        let key = uuid::Uuid::new_v4().simple().to_string();
+        let mut profile = ServiceSettings::new(&service, &key).unwrap();
+        let mut config = connect_config(&profile.signal_url);
+        config.data_dir = Some(dir.to_string_lossy().into_owned());
+        profile.hosts.push(openuu_core::service::PairedHost {
+            host_id: "host".into(),
+            host_name: "Mac".into(),
+            host_pubkey_b64: config.host_pubkey_b64.clone(),
+            fingerprint: String::new(),
+            signal_url: profile.signal_url.clone(),
+            device_id: config.device_id.clone(),
+        });
+        let profile = ServiceSettings::update(&dir, |_| Ok(profile)).unwrap();
+        warm_socket::keep(&profile);
+        tokio::time::sleep(Duration::from_millis(500)).await;
+
+        let stop = Notify::new();
+        let (events, _events_rx) = mpsc::unbounded_channel();
+        let (_outbound, mut outbound_rx) = mpsc::unbounded_channel();
+        let mut session = ControllerSession::new(&stop, events, Arc::default(), Arc::default());
+        let (viewport, timeline) = (viewport(), Timeline::starting(Instant::now()));
+        let mut kept_key = None;
+        let connecting = connect(
+            "host",
+            "stream",
+            &config,
+            &viewport,
+            &mut outbound_rx,
+            &mut session,
+            &timeline,
+            &mut kept_key,
+        );
+        // By then the kept socket was given up, and the connect waits for an answer on its own one.
+        let stopping = async {
+            tokio::time::sleep(WARM_ANSWER + Duration::from_millis(700)).await;
+            stop.notify_one();
+            Instant::now()
+        };
+        let (result, stopped) = tokio::join!(connecting, stopping);
+        assert_eq!(result, Ok(()));
+        assert!(
+            stopped.elapsed() < Duration::from_secs(1),
+            "{:?}",
+            stopped.elapsed()
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn an_attempt_that_is_given_up_closes_its_peer_connection() {
+        let prepared = prepare_peer(
+            "stream",
+            "host",
+            &connect_config(""),
+            &viewport(),
+            Vec::new(),
+            RTCIceTransportPolicy::All,
+            &Timeline::starting(Instant::now()),
+            watch::channel(false).1,
+        )
+        .await
+        .unwrap();
+        let pc = Arc::clone(&prepared.pc);
+        drop(prepared);
+        timeout(Duration::from_secs(5), async {
+            while pc.connection_state() != RTCPeerConnectionState::Closed {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("it is still open");
     }
 
     #[test]

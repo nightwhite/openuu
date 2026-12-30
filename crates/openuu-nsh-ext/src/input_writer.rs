@@ -219,6 +219,8 @@ async fn write(
                         waiting.send(&pointer).await;
                     }
                 }
+                // The session loop hands over the messages that type it.
+                Some(OutboundPacket::Unlock(_)) => {}
                 Some(OutboundPacket::Control(message)) => {
                     // The move happened first, so a click or key must follow it.
                     waiting.send(&pointer).await;

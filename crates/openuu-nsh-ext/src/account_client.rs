@@ -367,6 +367,19 @@ fn read_master_seed_file(data_dir: &Path) -> Result<[u8; 32], String> {
     }
 }
 
+/// Forgets the login passwords that were kept for unlocking devices that are no longer trusted.
+fn forget_unlock_secrets(data_dir: &Path, removed: &[String]) {
+    // The Keychain holds those of the app itself, whatever other data directory is in use.
+    #[cfg(target_os = "macos")]
+    if data_dir == crate::host_ipc::default_data_dir() {
+        for device_id in removed {
+            let _ = crate::mac_ffi::keychain_delete(device_id);
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    let _ = (data_dir, removed);
+}
+
 pub fn wipe_local_account_files(data_dir: &Path) {
     let _guard = account_state_io_lock().lock().unwrap();
     // The migration copies rather than moves, so a migrated install can still
@@ -462,12 +475,23 @@ pub struct AccountClient {
     owner_authorizer: Option<OwnerAuthorizer>,
 }
 
+/// The one HTTP client of the account calls: its connections are kept between calls. Redirects are
+/// followed as they always were.
+fn account_http() -> reqwest::Client {
+    static CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
+    CLIENT
+        .get_or_init(|| {
+            reqwest::Client::builder()
+                .timeout(Duration::from_secs(10))
+                .build()
+                .expect("reqwest client")
+        })
+        .clone()
+}
+
 impl AccountClient {
     pub fn new(data_dir: PathBuf) -> Self {
-        let http = reqwest::Client::builder()
-            .timeout(Duration::from_secs(10))
-            .build()
-            .expect("reqwest client");
+        let http = account_http();
         #[cfg(target_os = "macos")]
         let seed_store = if std::env::var("OPENUU_TEST_FILE_KEYSTORE").as_deref() == Ok("1") {
             MasterSeedStore::IsolatedFile
@@ -485,10 +509,7 @@ impl AccountClient {
     }
 
     pub fn new_for_test(data_dir: PathBuf) -> Self {
-        let http = reqwest::Client::builder()
-            .timeout(Duration::from_secs(10))
-            .build()
-            .expect("reqwest client");
+        let http = account_http();
         Self {
             data_dir,
             http,
@@ -1528,6 +1549,7 @@ impl AccountClient {
             }
             s.cached_devices.retain(|d| d.device_id != target_device_id);
         })?;
+        forget_unlock_secrets(&self.data_dir, std::slice::from_ref(&ev.revoked_device_id));
         let _ = crate::host_ipc::call_hostd(json!({
             "op": "sync_revocations",
             "events": [ev],
@@ -1994,6 +2016,7 @@ async fn run_directory_stream_loop(
                                     break;
                                 };
                                 state = updated;
+                                forget_unlock_secrets(&data_dir, &newly_revoked);
                                 if let Ok(ack_json) = serde_json::to_string(&SignalMessage::RevocationAck {
                                     applied_seq: state.max_revocation_seq,
                                 }) {
