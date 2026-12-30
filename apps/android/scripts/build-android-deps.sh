@@ -25,7 +25,7 @@ check_page_alignment() {
   local bin="$1" library="$2" loads=0 exponent
   while IFS= read -r line; do
     loads=$((loads + 1))
-    exponent="${line##*align 2**}"
+    exponent="${line##*align 2\*\*}"
     exponent="${exponent//[[:space:]]/}"
     if [[ "$exponent" -lt 14 ]]; then
       echo "$library: LOAD alignment is 2**$exponent; 16 KB pages need 2**14" >&2
