@@ -15,6 +15,7 @@ class LosslessPictureStreamTest {
     private val engine = FakeLosslessEngine()
     private val shown = mutableListOf<LosslessShown>()
     private val said = mutableListOf<Map<String, Any>>()
+    private val counts = mutableListOf<Long>()
     private var accepting = true
     private var attempts = 0
     private val stream = LosslessPictureStream(
@@ -25,6 +26,7 @@ class LosslessPictureStreamTest {
             if (accepting) shown.add(picture)
             accepting
         },
+        counted = { counts.add(it) },
         say = { said.add(it) },
     )
 
@@ -76,13 +78,15 @@ class LosslessPictureStreamTest {
         eventually { shown.size == 1 }
     }
 
+    /** Each frame gets a turn of its own here: frames that arrive in one burst are turned into a single picture. */
     @Test
     fun atMostTwoPicturesAreOutAtOnceAndAReleasedOneIsGivenAgain() {
         stream.enable(true)
         stream.setTarget(true)
-        repeat(3) { stream.receive(byteArrayOf(it.toByte())) }
-        eventually { shown.size == 2 }
-        settle()
+        repeat(3) {
+            stream.receive(byteArrayOf(it.toByte()))
+            settle()
+        }
         assertEquals(2, shown.size)
         shown[0].release()
         eventually { shown.size == 3 }
@@ -99,6 +103,24 @@ class LosslessPictureStreamTest {
         eventually { shown.size == 2 }
         assertEquals(0L, shown[0].videoCount)
         assertEquals(1L, shown[1].videoCount)
+    }
+
+    /** A view that is attached takes the stream's count at once, so a stream that starts again at 0 is not refused. */
+    @Test
+    fun aViewIsToldTheStreamsCountWhenItIsAttached() {
+        stream.setTarget(true)
+        settle()
+        assertEquals(listOf(0L), counts)
+    }
+
+    /** Each video frame shown hands its new count over, in the order the frames came. */
+    @Test
+    fun eachVideoFrameHandsItsNewCountOver() {
+        stream.setTarget(true)
+        stream.videoShown()
+        stream.videoShown()
+        settle()
+        assertEquals(listOf(0L, 1L, 2L), counts)
     }
 
     @Test

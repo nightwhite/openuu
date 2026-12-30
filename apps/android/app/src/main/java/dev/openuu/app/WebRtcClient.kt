@@ -34,9 +34,17 @@ import java.util.concurrent.atomic.AtomicInteger
 
 private const val TAKEN_OVER = "另一台已配对设备接管了会话"
 private const val CAPTURE_STOPPED = "对方停止了屏幕共享"
+private const val AUTH_TIMED_OUT = "连接认证超时，请检查网络和目标电脑状态"
+private const val SETUP_FAILED = "无法建立远程连接，请重试"
 
-/** An attempt has this long to connect. After it, the relay is tried only when the attempt gathered no relay. */
+/** An attempt has this long to connect, counted from its offer. After it, the relay is tried only when the attempt gathered no relay. */
 private const val ATTEMPT_MILLIS = 15_000L
+
+/** The Mac's challenge is waited for this long once the signaling socket has said hello. */
+private const val CHALLENGE_WAIT_MILLIS = 15_000L
+
+/** The refusals of the session token that a fresh one can get past: it is out of date, or there is none. */
+private val TOKEN_REFUSALS = setOf("session_expired", "auth_required")
 
 data class FetchedTurnEntry(
     val urls: List<String>,
@@ -51,6 +59,14 @@ data class FetchedIceConfig(
 )
 
 private class UnauthorizedIceConfigException : IllegalStateException("登录会话已过期")
+
+/** The fresh session token of one connect() call. It may ask the person for a fingerprint, so it is fetched once, for every asker. */
+private class TokenRefresh(refresh: () -> String) {
+    private val result by lazy(LazyThreadSafetyMode.SYNCHRONIZED) { runCatching { refresh() } }
+
+    /** Waits for the token while it is still being fetched: call it on the I/O thread only. */
+    fun get(): String = result.getOrThrow()
+}
 
 /** What a signaling socket says to the host when it opens: the connect hello, and the session's certificate. */
 private class SignalSpec(
@@ -93,6 +109,13 @@ class WebRtcClient(
     private var screenChannel: DataChannel? = null
     private var webSocket: WebSocket? = null
     private var signalSpec: SignalSpec? = null
+    /** The session token connect() was given, and the one the signaling socket was last opened with. */
+    private var storedToken: String? = null
+    private var socketToken: String? = null
+    /** The fresh token of this connect() call; null when there is no account to refresh for. */
+    private var freshToken: TokenRefresh? = null
+    /** The socket has been opened again with a fresh token: a refusal after that is shown as it is. */
+    private var tokenRetried = false
     internal var iceController: AndroidIcePolicyController? = null
     private var fetchedIce: FetchedIceConfig? = null
     private var authRef: KeystoreBiometricAuth? = null
@@ -131,6 +154,15 @@ class WebRtcClient(
 
     /** Where the signaling messages go: the socket, or a test's list. */
     internal var signalTransport: (JSONObject) -> Unit = { webSocket?.send(it.toString()) }
+
+    /** Tests put a signaling socket of their own here: the real one is opened over the network. */
+    internal var openSocket: (Request, WebSocketListener) -> WebSocket = { request, listener ->
+        httpClient.newWebSocket(request, listener)
+    }
+
+    /** Tests put the connection nodes of their own here: the real ones are fetched over the network. */
+    internal var requestIceConfig: (String, String, String, String?) -> FetchedIceConfig =
+        { signalUrl, hostId, deviceId, sessionToken -> fetchIceConfig(signalUrl, hostId, deviceId, sessionToken) }
 
     fun fetchOnlineHosts(signalUrl: String): List<Map<String, Any>> {
         val url = AndroidAuthCore.signalHttpUrl(signalUrl, "/v1/hosts")
@@ -306,6 +338,8 @@ class WebRtcClient(
         }
         val isAccountMode = !deviceCertJson.isNullOrBlank()
         val token = if (isAccountMode) sessionToken else null
+        storedToken = token
+        freshToken = if (isAccountMode) refreshSessionToken?.let { TokenRefresh(it) } else null
         signalSpec = SignalSpec(wsUrl, hostId, deviceId, deviceCertJson, knownRevocationSeq, resume)
         lossless = LosslessLink(
             streamId = streamId,
@@ -326,18 +360,19 @@ class WebRtcClient(
         )
         // The connection nodes and the socket are asked for at once: the peer connection needs the first, and the
         // challenge that comes over the second is answered while the peer connection gathers.
-        fetchIce(gen, token, if (isAccountMode) refreshSessionToken else null)
+        fetchIce(gen, token)
         openSignaling(gen, token)
     }
 
     /** The connection nodes: from the cache while their TURN credentials last, otherwise fetched on the I/O thread. */
-    private fun fetchIce(gen: Long, token: String?, refresh: (() -> String)?) {
+    private fun fetchIce(gen: Long, token: String?) {
         val spec = signalSpec ?: return
         val cached = iceCache.get(IceCacheKey(spec.wsUrl, spec.hostId, spec.deviceId, token))
         if (cached != null) {
             onIceConfig(gen, cached)
             return
         }
+        val refresh = freshToken
         ioExecutor.execute {
             val fetched = runCatching { fetchRefreshing(spec, token, refresh) }
             mainHandler.post {
@@ -345,7 +380,7 @@ class WebRtcClient(
                 fetched.onSuccess { (ice, usedToken) ->
                     iceCache.put(IceCacheKey(spec.wsUrl, spec.hostId, spec.deviceId, usedToken), ice)
                     // A refreshed session token has to reach the socket too: the one it opened with is out of date.
-                    if (usedToken != token) openSignaling(gen, usedToken)
+                    if (usedToken != token) reopenSignaling(gen, usedToken)
                     onIceConfig(gen, ice)
                 }.onFailure { err ->
                     failConnection("获取连接节点失败：${err.message}")
@@ -358,13 +393,13 @@ class WebRtcClient(
     private fun fetchRefreshing(
         spec: SignalSpec,
         token: String?,
-        refresh: (() -> String)?,
+        refresh: TokenRefresh?,
     ): Pair<FetchedIceConfig, String?> = try {
-        fetchIceConfig(spec.wsUrl, spec.hostId, spec.deviceId, token) to token
+        requestIceConfig(spec.wsUrl, spec.hostId, spec.deviceId, token) to token
     } catch (err: UnauthorizedIceConfigException) {
         if (refresh == null) throw err
-        val refreshed = refresh()
-        fetchIceConfig(spec.wsUrl, spec.hostId, spec.deviceId, refreshed) to refreshed
+        val refreshed = refresh.get()
+        requestIceConfig(spec.wsUrl, spec.hostId, spec.deviceId, refreshed) to refreshed
     }
 
     private fun onIceConfig(gen: Long, ice: FetchedIceConfig) {
@@ -383,7 +418,7 @@ class WebRtcClient(
         val previous = webSocket
         val listener = object : WebSocketListener() {
             override fun onOpen(webSocket: WebSocket, response: Response) {
-                mainHandler.post { if (isCurrentSocket(gen, webSocket)) sendConnectHello(webSocket, spec, token) }
+                mainHandler.post { if (isCurrentSocket(gen, webSocket)) sendConnectHello(gen, webSocket, spec, token) }
             }
 
             override fun onMessage(webSocket: WebSocket, text: String) {
@@ -396,13 +431,14 @@ class WebRtcClient(
             }
         }
         val request = Request.Builder().url(spec.wsUrl).header("x-openuu-windows-platform", "1").build()
-        webSocket = httpClient.newWebSocket(request, listener)
+        webSocket = openSocket(request, listener)
+        socketToken = token
         previous?.close(1000, "replaced")
     }
 
     private fun isCurrentSocket(gen: Long, socket: WebSocket): Boolean = gen == sessionGen && socket === webSocket
 
-    private fun sendConnectHello(socket: WebSocket, spec: SignalSpec, token: String?) {
+    private fun sendConnectHello(gen: Long, socket: WebSocket, spec: SignalSpec, token: String?) {
         if (!token.isNullOrEmpty()) {
             socket.send(
                 JSONObject()
@@ -427,6 +463,8 @@ class WebRtcClient(
         }
         if (spec.resume) hello.put("resume", true)
         socket.send(hello.toString())
+        // The Mac's challenge is the next thing it says: a Mac that stays silent must not hold the attempt for ever.
+        setDeadline(gen, CHALLENGE_WAIT_MILLIS) { failConnection(AUTH_TIMED_OUT) }
     }
 
     fun updateViewport(hostId: String, streamId: String, viewportJson: String): Boolean {
@@ -465,6 +503,10 @@ class WebRtcClient(
         signalSpec = null
         fetchedIce = null
         iceController = null
+        storedToken = null
+        socketToken = null
+        freshToken = null
+        tokenRetried = false
     }
 
     fun sendControl(payload: Map<String, Any?>): Boolean {
@@ -513,11 +555,10 @@ class WebRtcClient(
         }
         val next = Attempt()
         val pc = createPeerConnection(rtcConfig, PeerObserver(gen, next))
-            ?: return failConnection("无法建立远程连接，请重试")
+            ?: return failConnection(SETUP_FAILED)
         next.pc = pc
         attempt = next
         addChannels(gen, pc)
-        armProbeTimeout(gen)
         createOffer(gen, next)
     }
 
@@ -571,24 +612,33 @@ class WebRtcClient(
                         mainHandler.post {
                             if (gen != sessionGen || attempt !== owner) return@post
                             owner.localSdp = sdp.description
-                            flushOffer(owner)
+                            flushOffer(gen, owner)
                         }
                     }
                     override fun onCreateFailure(p0: String?) {}
-                    override fun onSetFailure(p0: String?) {}
+                    override fun onSetFailure(p0: String?) { failOffer(gen, owner) }
                 }, sdp)
             }
             override fun onSetSuccess() {}
-            override fun onCreateFailure(err: String?) {}
+            override fun onCreateFailure(err: String?) { failOffer(gen, owner) }
             override fun onSetFailure(err: String?) {}
         }, constraints)
     }
 
+    private fun failOffer(gen: Long, owner: Attempt) {
+        mainHandler.post {
+            if (gen != sessionGen || attempt !== owner) return@post
+            failConnection(SETUP_FAILED)
+        }
+    }
+
     /** The offer goes out once the host has proved its identity; the candidates follow it. */
-    private fun flushOffer(owner: Attempt) {
+    private fun flushOffer(gen: Long, owner: Attempt) {
         val sdp = owner.localSdp ?: return
         if (!identityProven || owner.offerSent) return
         owner.offerSent = true
+        // The attempt's time starts with its offer: what the person does before it is not the network's.
+        armProbeTimeout(gen)
         unansweredOffers.incrementAndGet()
         sendSignal(
             JSONObject()
@@ -610,7 +660,9 @@ class WebRtcClient(
     internal fun onChallengeAnswered(gen: Long) {
         if (gen != sessionGen) return
         identityProven = true
-        attempt?.let { flushOffer(it) }
+        // The clock runs even if the offer never goes out.
+        armProbeTimeout(gen)
+        attempt?.let { flushOffer(gen, it) }
     }
 
     private fun registerInboundChannel(gen: Long, channel: DataChannel) {
@@ -825,12 +877,14 @@ class WebRtcClient(
             "answer" -> applyAnswer(json)
             "ice_candidate" -> addInboundCandidate(json)
             "takeover_notice" -> endSession(TAKEN_OVER)
-            "error" -> hostError(json)
+            "error" -> hostError(gen, json)
         }
     }
 
     /** The host's challenge: its identity is checked against the one pinned for it, then this device signs the nonce. */
     private fun answerChallenge(gen: Long, json: JSONObject) {
+        // The Mac's challenge has come: its wait is over, and the answer may take as long as the person needs.
+        cancelDeadline()
         val nonceB64 = json.optString("nonce_b64")
         val hostPkB64 = json.optString("host_pubkey_b64")
         val hostSigB64 = json.optString("host_sig_b64")
@@ -894,7 +948,7 @@ class WebRtcClient(
         attempt?.inbound?.send(IceCandidate(mid, index, candidate))
     }
 
-    private fun hostError(json: JSONObject) {
+    private fun hostError(gen: Long, json: JSONObject) {
         // The host turns down a reconnect the app made by itself: it reads as the session end it stands for.
         val ended = when (json.optString("code")) {
             "session_taken_over" -> TAKEN_OVER
@@ -902,9 +956,39 @@ class WebRtcClient(
             else -> null
         }
         val reason = ended ?: json.optString("message").ifEmpty { "连接被拒绝" }
+        if (json.optString("code") in TOKEN_REFUSALS && retryWithFreshToken(gen, reason)) return
         // A revocation or a refused reconnect ends a session in any state. Anything else said to a
         // connected one is about its signaling socket, which it no longer needs.
         if (ended != null || json.optString("code") == "device_revoked") failConnection(reason) else onSignalingLost(reason)
+    }
+
+    /**
+     * A socket the service refuses for its session token is opened again with a fresh one: once per connect(), and only while
+     * the attempt has not connected. The refused socket is let go at once, so nothing more it says is taken. The fresh token is
+     * fetched on the I/O thread; if that fails, the refusal's own reason is shown.
+     */
+    private fun retryWithFreshToken(gen: Long, reason: String): Boolean {
+        val refresh = freshToken ?: return false
+        if (statsRunnable != null || tokenRetried || socketToken != storedToken) return false
+        tokenRetried = true
+        val refused = webSocket
+        webSocket = null
+        refused?.close(1000, "token refused")
+        ioExecutor.execute {
+            val fresh = runCatching { refresh.get() }
+            mainHandler.post {
+                if (gen != sessionGen) return@post
+                fresh.onSuccess { reopenSignaling(gen, it) }
+                    .onFailure { err -> failConnection(err.message ?: reason) }
+            }
+        }
+        return true
+    }
+
+    /** The signaling socket is open with [token] afterwards; one that is open with it already is kept. */
+    private fun reopenSignaling(gen: Long, token: String?) {
+        if (webSocket != null && token == socketToken) return
+        openSignaling(gen, token)
     }
 
     private fun sendSignal(obj: JSONObject) = signalTransport(obj)

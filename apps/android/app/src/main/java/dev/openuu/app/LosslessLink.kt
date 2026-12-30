@@ -59,6 +59,7 @@ internal class LosslessLink(
             engine = engine,
             main = main,
             show = { OpenuuVideoRegistry.offerPicture(streamId, it) },
+            counted = { OpenuuVideoRegistry.videoCounted(streamId, it) },
             say = sendScreen,
         )
         stream = made

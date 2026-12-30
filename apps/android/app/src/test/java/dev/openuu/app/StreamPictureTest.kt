@@ -61,4 +61,16 @@ class StreamPictureTest {
         picture.release()
         assertEquals(0, fromReceiver.sinks.size)
     }
+
+    /** The lossless picture is a size of its own: the video's size is told again once it is the video's again. */
+    @Test
+    fun theVideoSizeIsToldAgainAfterALosslessPictureOfAnotherSize() {
+        val track = FakeTrack()
+        OpenuuVideoRegistry.attachTrack("first", track)
+        picture.show("first")
+        track.play(frameOf(1920, 1080))
+        picture.losslessSize(2560, 1440)
+        track.play(frameOf(1920, 1080))
+        assertEquals(listOf("first 1920x1080", "first 2560x1440", "first 1920x1080"), sizes)
+    }
 }

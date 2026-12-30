@@ -35,7 +35,6 @@ internal class LosslessPictureView(
 ) : View(context) {
     private var shown: LosslessShown? = null
     private var videoCount = 0L
-    private var reported: Pair<Int, Int>? = null
     private val paint = Paint()
     private val destination = RectF()
 
@@ -50,14 +49,15 @@ internal class LosslessPictureView(
         shown = picture
         visibility = VISIBLE
         previous?.release()
-        reportSize(picture.bitmap.width, picture.bitmap.height)
+        onSize(picture.bitmap.width, picture.bitmap.height)
         invalidate()
         return true
     }
 
-    /** A video frame was shown: every picture held so far is older than it. */
-    fun videoShown() {
-        videoCount++
+    /** The stream's count of video frames shown. A count that changes makes the picture held older, so it is hidden. */
+    fun takeCount(count: Long) {
+        if (count == videoCount) return
+        videoCount = count
         hide()
     }
 
@@ -68,11 +68,6 @@ internal class LosslessPictureView(
         visibility = GONE
         previous.release()
         invalidate()
-    }
-
-    /** A new stream reports its picture size even when it is the size of the stream before. */
-    fun forgetSize() {
-        reported = null
     }
 
     override fun onAttachedToWindow() {
@@ -93,12 +88,5 @@ internal class LosslessPictureView(
         paint.isFilterBitmap = at.width != bitmap.width || at.height != bitmap.height
         destination.set(at.left.toFloat(), at.top.toFloat(), at.right.toFloat(), at.bottom.toFloat())
         canvas.drawBitmap(bitmap, null, destination, paint)
-    }
-
-    private fun reportSize(pictureWidth: Int, pictureHeight: Int) {
-        val size = pictureWidth to pictureHeight
-        if (size == reported) return
-        reported = size
-        onSize(pictureWidth, pictureHeight)
     }
 }

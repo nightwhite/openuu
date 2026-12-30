@@ -25,12 +25,12 @@ class PictureSizeSinkTest {
     private fun sink() = PictureSizeSink(renderer) { width, height -> sizes.add(width to height) }
 
     @Test
-    fun saysASizeOnceAndAgainOnlyWhenItChanges() {
+    fun saysTheSizeOfEveryFrame() {
         val sink = sink()
         sink.onFrame(frameOf(2560, 1440))
         sink.onFrame(frameOf(2560, 1440))
         sink.onFrame(frameOf(1170, 2532))
-        assertEquals(listOf(2560 to 1440, 1170 to 2532), sizes)
+        assertEquals(listOf(2560 to 1440, 2560 to 1440, 1170 to 2532), sizes)
         assertEquals(3, drawn.size)
     }
 

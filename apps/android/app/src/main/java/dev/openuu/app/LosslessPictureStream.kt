@@ -40,6 +40,7 @@ internal class LosslessPictureStream(
     private val engine: LosslessEngine,
     private val main: Handler,
     private val show: (LosslessShown) -> Boolean,
+    private val counted: (videoCount: Long) -> Unit,
     private val say: (Map<String, Any>) -> Unit,
     private val nowNanos: () -> Long = System::nanoTime,
 ) {
@@ -66,14 +67,16 @@ internal class LosslessPictureStream(
     fun videoShown() = post {
         videoCount++
         engine.videoShown()
+        handCount()
         scheduleTurn()
     }
 
-    /** Whether a view is attached where a picture can be shown. Any thread. */
+    /** Whether a view is attached where a picture can be shown. A view that is attached takes the count first. Any thread. */
     fun setTarget(available: Boolean) = post {
         hasTarget = available
         if (available) {
             viewLost = true
+            handCount()
             scheduleTurn()
         }
     }
@@ -92,6 +95,12 @@ internal class LosslessPictureStream(
         timer = null
         engine.close()
         worker.shutdown()
+    }
+
+    /** The count goes to the main thread behind the pictures handed over before it, so the view takes it in order. */
+    private fun handCount() {
+        val count = videoCount
+        main.post { counted(count) }
     }
 
     private fun scheduleTurn() {

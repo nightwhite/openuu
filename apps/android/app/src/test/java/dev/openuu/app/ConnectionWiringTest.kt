@@ -1,10 +1,18 @@
 package dev.openuu.app
 
 import android.os.Looper
+import androidx.fragment.app.FragmentActivity
+import okhttp3.Protocol
+import okhttp3.Request
+import okhttp3.Response
+import okhttp3.WebSocket
+import okhttp3.WebSocketListener
+import okio.ByteString
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Test
 import org.junit.runner.RunWith
+import org.robolectric.Robolectric
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.RuntimeEnvironment
 import org.robolectric.Shadows.shadowOf
@@ -23,6 +31,7 @@ import java.nio.ByteBuffer
 import java.nio.charset.StandardCharsets
 import java.time.Duration
 import java.util.Base64
+import java.util.concurrent.atomic.AtomicInteger
 
 private const val HANDSHAKE_PREFIX = "a=openuu-handshake:"
 private const val HOST_CANDIDATE = "candidate:2 1 udp 1 10.0.0.3 6000 typ host"
@@ -61,8 +70,8 @@ private class FakeChannel(private val name: String) : DataChannel(1L) {
         observer.onMessage(DataChannel.Buffer(ByteBuffer.wrap(json.toByteArray(StandardCharsets.UTF_8)), true))
 }
 
-/** A connection that completes each description at once, as the real one does for these steps. */
-private class FakeConnection(val observer: PeerConnection.Observer) :
+/** A connection that completes each description at once, as the real one does for these steps, unless it refuses the offer. */
+private class FakeConnection(val observer: PeerConnection.Observer, private val offerFails: Boolean = false) :
     PeerConnection(NativePeerConnectionFactory { 1L }) {
     val channels = mutableMapOf<String, FakeChannel>()
     val answers = mutableListOf<String>()
@@ -75,7 +84,8 @@ private class FakeConnection(val observer: PeerConnection.Observer) :
     ): RtpTransceiver? = null
     override fun createDataChannel(label: String, init: DataChannel.Init) = FakeChannel(label).also { channels[label] = it }
     override fun createOffer(observer: SdpObserver, constraints: MediaConstraints) =
-        observer.onCreateSuccess(SessionDescription(SessionDescription.Type.OFFER, OFFER_SDP))
+        if (offerFails) observer.onCreateFailure("offer refused")
+        else observer.onCreateSuccess(SessionDescription(SessionDescription.Type.OFFER, OFFER_SDP))
     override fun setLocalDescription(observer: SdpObserver, sdp: SessionDescription) {
         localDescription = sdp.description
         observer.onSetSuccess()
@@ -92,6 +102,30 @@ private class FakeConnection(val observer: PeerConnection.Observer) :
     override fun close() {}
 }
 
+/** A signaling socket of the test: what the client sends on it, and what the service says back. */
+private class FakeSocket(private val listener: WebSocketListener) : WebSocket {
+    val sent = mutableListOf<JSONObject>()
+
+    override fun request(): Request = Request.Builder().url("wss://signal.example.com/ws").build()
+    override fun queueSize() = 0L
+    override fun send(text: String): Boolean {
+        sent.add(JSONObject(text))
+        return true
+    }
+    override fun send(bytes: ByteString) = true
+    override fun close(code: Int, reason: String?) = true
+    override fun cancel() {}
+
+    fun open() = listener.onOpen(
+        this,
+        Response.Builder().request(request()).protocol(Protocol.HTTP_1_1).code(101).message("Switching Protocols").build(),
+    )
+
+    fun receive(json: String) = listener.onMessage(this, json)
+
+    fun sentOfType(type: String): List<JSONObject> = sent.filter { it.optString("type") == type }
+}
+
 /** The client as it runs, with only WebRTC's native objects stood in for. */
 @RunWith(RobolectricTestRunner::class)
 class ConnectionWiringTest {
@@ -104,9 +138,12 @@ class ConnectionWiringTest {
     private val locked = """{"type":"session_locked","locked":true}"""
     private val windows = """{"type":"window_list","windows":[]}"""
 
-    private fun client(turnUrls: List<String> = listOf("turns:turn.example.com:5349")) =
+    private fun client(
+        turnUrls: List<String> = listOf("turns:turn.example.com:5349"),
+        offerFails: Boolean = false,
+    ) =
         WebRtcClient(RuntimeEnvironment.getApplication(), { statuses.add(it) }, { messages.add(it) }).apply {
-            createPeerConnection = { _, observer -> FakeConnection(observer).also { connections.add(it) } }
+            createPeerConnection = { _, observer -> FakeConnection(observer, offerFails).also { connections.add(it) } }
             signalTransport = { signals.add(it) }
             iceController = AndroidIcePolicyController(listOf("stun:stun.example.com:3478"), turnUrls)
         }
@@ -460,5 +497,111 @@ class ConnectionWiringTest {
         advance(15)
         assertEquals(1, connections.size)
         assertEquals(listOf("直连与中继都未能连通，请检查网络后重试"), failures())
+    }
+
+    /**
+     * The attempt's time starts with its offer. The fingerprint the person gives before the offer does not count against
+     * it, so the direct attempt is not sent to the relay for that time.
+     */
+    @Test
+    fun theAttemptClockStartsWhenTheOfferGoesOut() {
+        val client = client()
+        client.startPeerConnection(0, client.iceController!!.current)
+        idle()
+        advance(20)
+        client.onChallengeAnswered(0)
+        idle()
+        advance(14)
+        assertEquals(1, connections.size)
+        assertEquals(emptyList<Any>(), failures())
+        advance(1)
+        assertEquals(2, connections.size)
+    }
+
+    /** An offer that cannot be made ends the attempt, as a peer connection that cannot be set up does. */
+    @Test
+    fun anAttemptWhoseOfferCannotBeMadeStillEnds() {
+        client(offerFails = true).startDirect()
+        advance(15)
+        assertEquals(listOf("无法建立远程连接，请重试"), failures())
+    }
+
+    /** A Mac that never sends its challenge fails the attempt after 15 s, as a silent one does on the other clients. */
+    @Test
+    fun aChallengeThatNeverComesEndsTheAttemptInTime() {
+        accountClient().connectAccount(null)
+        waitUntil { sockets.size == 1 && connections.size == 1 }
+        sockets.single().open()
+        idle()
+        advance(14)
+        assertEquals(emptyList<Any>(), failures())
+        advance(1)
+        assertEquals(listOf("连接认证超时，请检查网络和目标电脑状态"), failures())
+    }
+
+    /**
+     * A stored token the service no longer takes is replaced once, and nothing is said to the person about it. A fresh token
+     * that the service refuses as well is shown as the refusal it is.
+     */
+    @Test
+    fun anExpiredStoredTokenIsReplacedOnceAndASecondRefusalIsShown() {
+        accountClient().connectAccount("stored") { refreshes.incrementAndGet(); "fresh" }
+        waitUntil { sockets.size == 1 && connections.size == 1 }
+        sockets.single().open()
+        idle()
+        assertEquals(listOf("stored"), sockets.single().sentOfType("auth_session").map { it.getString("session_token") })
+
+        sockets.single().receive(expired)
+        waitUntil { sockets.size == 2 || failures().isNotEmpty() }
+        assertEquals(emptyList<Any>(), failures())
+        assertEquals(1, refreshes.get())
+
+        sockets[1].open()
+        idle()
+        assertEquals(listOf("fresh"), sockets[1].sentOfType("auth_session").map { it.getString("session_token") })
+        sockets[1].receive(expired)
+        idle()
+        assertEquals(listOf("session token expired"), failures())
+        assertEquals(1, refreshes.get())
+        assertEquals(2, sockets.size)
+    }
+
+    private val sockets = mutableListOf<FakeSocket>()
+    private val refreshes = AtomicInteger()
+    private val expired = """{"type":"error","code":"session_expired","message":"session token expired"}"""
+
+    /** The client with its signaling socket and connection nodes stood in for: the network is not used. */
+    private fun accountClient() = client().apply {
+        openSocket = { _, listener -> FakeSocket(listener).also { sockets.add(it) } }
+        requestIceConfig = { _, _, _, _ ->
+            FetchedIceConfig(
+                listOf("stun:stun.example.com:3478"),
+                listOf(FetchedTurnEntry(listOf("turns:turn.example.com:5349"), "user", "secret", 3600)),
+            )
+        }
+    }
+
+    /** A connect as an account's device makes it: with a session token, and a way to fetch a fresh one. */
+    private fun WebRtcClient.connectAccount(token: String?, refresh: (() -> String)? = null) = connect(
+        signalUrl = "wss://signal.example.com/ws",
+        hostId = "mac-studio",
+        deviceId = "android-1",
+        hostPubkeyB64 = Base64.getEncoder().encodeToString(ByteArray(32) { 7 }),
+        streamId = "stream",
+        viewportJson = "{}",
+        auth = KeystoreBiometricAuth(Robolectric.buildActivity(FragmentActivity::class.java).setup().get()),
+        sessionToken = token,
+        deviceCertJson = "{}",
+        refreshSessionToken = refresh,
+    )
+
+    /** Lets the background fetches and the main thread run until [condition] holds, for three seconds at most. */
+    private fun waitUntil(condition: () -> Boolean) {
+        val end = System.currentTimeMillis() + 3_000
+        while (!condition() && System.currentTimeMillis() < end) {
+            idle()
+            Thread.sleep(5)
+        }
+        idle()
     }
 }

@@ -14,7 +14,7 @@ import org.webrtc.VideoSink
 import org.webrtc.VideoTrack
 import java.util.concurrent.ConcurrentHashMap
 
-object OpenuuVideoRegistry {
+internal object OpenuuVideoRegistry {
     private val renderers = ConcurrentHashMap<String, VideoSink>()
     private val tracks = ConcurrentHashMap<String, VideoTrack>()
     private val pictureViews = ConcurrentHashMap<String, LosslessPictureView>()
@@ -79,10 +79,14 @@ object OpenuuVideoRegistry {
         pictureViews[streamId]?.hide()
     }
 
+    /** The count of video frames the stream has shown, handed over on the main thread with each change. */
+    fun videoCounted(streamId: String, videoCount: Long) {
+        pictureViews[streamId]?.takeCount(videoCount)
+    }
+
     /** A video frame of the stream was shown, which makes any picture made before it older. Any thread. */
     fun videoShown(streamId: String) {
         pictureStreams[streamId]?.videoShown()
-        pictureViews[streamId]?.let { view -> view.post { view.videoShown() } }
     }
 
     /** A picture view attached or detached: its stream may show pictures where it is attached. */
@@ -93,7 +97,10 @@ object OpenuuVideoRegistry {
     }
 }
 
-/** One stream after the other on [renderer], each telling the size of its picture. */
+/**
+ * One stream after the other on [renderer], each telling the size of its picture. The video and the lossless picture both
+ * give sizes, from different threads, and a size is told only when it differs from the one told last.
+ */
 internal class StreamPicture(
     private val renderer: VideoSink,
     private val lossless: LosslessPictureView? = null,
@@ -101,15 +108,15 @@ internal class StreamPicture(
 ) {
     private var streamId = ""
     private var sink: VideoSink? = null
+    private var told: Triple<String, Int, Int>? = null
 
     fun show(id: String) {
         if (id == streamId) return
         release()
         streamId = id
-        lossless?.forgetSize()
-        // A sink for each stream: the app forgot the last size, so this one's is news even when it is the same.
+        forgetSize()
         sink = PictureSizeSink(renderer, onShown = { OpenuuVideoRegistry.videoShown(id) }) { width, height ->
-            onPictureSize(id, width, height)
+            tell(id, width, height)
         }.also { OpenuuVideoRegistry.registerRenderer(id, it) }
         lossless?.let { OpenuuVideoRegistry.registerPictureView(id, it) }
     }
@@ -122,7 +129,21 @@ internal class StreamPicture(
 
     /** The size of a lossless picture of the stream, told as the video's size is. */
     fun losslessSize(width: Int, height: Int) {
-        if (streamId.isNotEmpty()) onPictureSize(streamId, width, height)
+        if (streamId.isNotEmpty()) tell(streamId, width, height)
+    }
+
+    @Synchronized
+    private fun tell(id: String, width: Int, height: Int) {
+        val size = Triple(id, width, height)
+        if (size == told) return
+        told = size
+        onPictureSize(id, width, height)
+    }
+
+    /** A new stream tells its size even when it is the size of the stream before. */
+    @Synchronized
+    private fun forgetSize() {
+        told = null
     }
 }
 
@@ -166,5 +187,5 @@ class OpenuuVideoComponent(
         surfaceView.release()
     }
 
-    private fun reportLosslessSize(width: Int, height: Int) = picture.losslessSize(width, height)
+    private fun reportLosslessSize(width: Int, height: Int): Unit = picture.losslessSize(width, height)
 }
