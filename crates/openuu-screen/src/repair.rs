@@ -123,7 +123,7 @@ pub struct Received {
 
 impl Received {
     /// Most frames and bytes kept while one before them is missing.
-    const MOST_FRAMES: usize = 1024;
+    pub(crate) const MOST_FRAMES: usize = 1024;
     const MOST_BYTES: usize = 32 << 20;
 
     /// Takes a frame as it arrives, in any order. Returns the last frame this let the decoder

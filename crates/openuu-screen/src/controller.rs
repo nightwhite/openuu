@@ -93,7 +93,8 @@ struct ScreenShown {
     /// The newest frame of the stream that arrived, applied or not.
     newest: Option<u32>,
     /// `newest` when the last video frame was shown. Frames up to it are older than that video,
-    /// also when they are sent again later.
+    /// also when they are sent again later. An older one that comes late with none after it there
+    /// yet counts as newer: the host does not say which frame it had sent before the video.
     before_video: Option<u32>,
     /// The frame the picture is whole as of.
     whole: Option<u32>,
@@ -120,12 +121,17 @@ impl ScreenShown {
         self.given = None;
     }
 
-    /// A frame that starts the stream over was applied: the frames that follow count from it,
-    /// whether the stream went on numbering or a new encoder numbered it anew. What video showed
-    /// before is older, and the picture is given again.
+    /// A frame that starts the stream over was applied, and the picture is given again. Sent again,
+    /// it comes after frames that follow it, and these stay the newest. A new encoder numbers its
+    /// frames anew: they count from this one, and what video showed before is older.
     fn restarted(&mut self, seq: u32) {
-        self.newest = Some(seq);
-        self.before_video = None;
+        let numbered_anew = self
+            .newest
+            .is_none_or(|newest| newest.wrapping_sub(seq) > Received::MOST_FRAMES as u32);
+        if numbered_anew {
+            self.newest = Some(seq);
+            self.before_video = None;
+        }
         self.given = None;
         self.again = None;
     }
@@ -423,6 +429,59 @@ mod tests {
         shown.arrived(0);
         shown.applied(whole(0));
         assert!(shown.due(1, now));
+    }
+
+    #[test]
+    fn controller_keeps_video_over_a_picture_whose_start_was_sent_again() {
+        let now = Instant::now();
+        let (width, height) = (32, 16);
+        let mut encoder = crate::Encoder::new(width, height);
+        let mut frame = |shade: u8, start_over: bool| {
+            if start_over {
+                encoder.reset();
+            }
+            let picture = vec![shade; width * height * 4];
+            let frame = encoder.encode(&picture, width * 4, usize::MAX).unwrap();
+            frame.data.to_vec()
+        };
+        let mut side = ScreenSide::new(now);
+        let gives = |side: &mut ScreenSide, ms| {
+            side.turn(false, true, now + Duration::from_millis(ms), |_, _, _| true)
+                .gave
+        };
+        side.frame(frame(10, false));
+        assert!(gives(&mut side, 0));
+        // The frame that starts the stream over is lost, and the two after it wait for it.
+        let start = frame(20, true);
+        side.frame(frame(30, false));
+        side.frame(frame(40, false));
+        side.frame(start);
+        assert!(gives(&mut side, 100));
+        // The page moves and goes as video from here on: nothing older covers it.
+        for ms in [200, 300, 400] {
+            side.video_shown();
+            assert!(!gives(&mut side, ms), "an old picture covers the video");
+        }
+        side.frame(frame(50, false));
+        assert!(gives(&mut side, 500));
+    }
+
+    /// Nothing here says that such a frame is older than the video: the picture shows until the next
+    /// video frame.
+    #[test]
+    fn controller_takes_a_late_frame_with_nothing_after_it_for_newer_than_the_video() {
+        let now = Instant::now();
+        let mut shown = ScreenShown::default();
+        shown.arrived(6);
+        shown.applied(whole(6));
+        shown.offered(1, true, now);
+        shown.video_shown();
+        shown.arrived(7);
+        shown.applied(whole(7));
+        assert!(shown.due(2, now));
+        shown.offered(2, true, now);
+        shown.video_shown();
+        assert!(!shown.due(2, now));
     }
 
     #[test]
