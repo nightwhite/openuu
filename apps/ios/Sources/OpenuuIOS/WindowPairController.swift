@@ -326,6 +326,7 @@ private final class RemotePane: UIViewController {
         self.id = id
         self.pid = pid
         self.name = name
+        video.showsPictures = false
         super.init(nibName: nil, bundle: nil)
         title = target["title"] as? String
     }
