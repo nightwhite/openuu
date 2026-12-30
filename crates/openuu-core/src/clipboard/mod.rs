@@ -121,6 +121,11 @@ pub enum Frame<'a> {
         id: u32,
         reason: Reason,
     },
+    /// The other side's read of its pasteboard takes long, or is over: it may be waiting to be
+    /// allowed to paste.
+    Reading {
+        on: bool,
+    },
 }
 
 impl<'a> Frame<'a> {
@@ -183,6 +188,7 @@ impl<'a> Frame<'a> {
                 ids(&mut out, id);
                 out.push(reason.byte());
             }
+            Frame::Reading { on } => out.extend([9, u8::from(on)]),
         }
         out
     }
@@ -228,6 +234,9 @@ impl<'a> Frame<'a> {
             8 => Frame::Unsent {
                 id: id(&mut rest)?,
                 reason: Reason::from_byte(flag(&mut rest)?),
+            },
+            9 => Frame::Reading {
+                on: flag(&mut rest)? != 0,
             },
             _ => return None,
         })
@@ -280,6 +289,8 @@ mod tests {
                 id: 10,
                 reason: Reason::TooBig,
             },
+            Frame::Reading { on: true },
+            Frame::Reading { on: false },
         ];
         for frame in frames {
             let bytes = frame.encode();

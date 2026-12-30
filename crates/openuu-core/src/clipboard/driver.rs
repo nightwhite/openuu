@@ -26,6 +26,8 @@ pub enum Count {
 /// The local pasteboard. Its methods may block.
 pub trait Pasteboard: Send + Sync + 'static {
     fn change_count(&self) -> Count;
+    /// Whether the computer may ask the person before this lets it be read.
+    fn asks(&self) -> bool;
     /// What is on it now, the data of its forms written below `dir`. `None`: nothing to sync.
     fn read(&self, dir: &Path) -> Result<Option<Clip>, String>;
     /// Puts `clip` on it if its change count is still `count`, and returns the one it then has.
@@ -63,8 +65,14 @@ pub enum Event {
         done: u64,
         total: u64,
     },
+    /// What was copied is on the pasteboard of the other computer, or on this one's.
+    Done {
+        sending: bool,
+    },
     /// Nothing is under way any more.
     Idle,
+    /// The person at the other side is being asked whether what was copied there may be read.
+    Waiting,
     /// What was copied is more than is synced.
     TooBig,
     Failed,
@@ -79,6 +87,9 @@ const PASTED: &str = "pasted";
 /// An app clears the pasteboard, which moves the count, and writes to it up to this much later,
 /// which does not.
 const WRITTEN_WITHIN: Duration = Duration::from_secs(2);
+/// A read of the pasteboard that the person may be asked about, and that takes at least this
+/// long, is told to the other side: it is waiting for the paste to be allowed.
+const READING_AFTER: Duration = Duration::from_secs(1);
 
 struct State<E> {
     pasteboard: Arc<dyn Pasteboard>,
@@ -102,6 +113,8 @@ struct State<E> {
     written: Option<PathBuf>,
     /// Where the pasteboard is being read into.
     reading: Option<PathBuf>,
+    /// The pasteboard is being read, and the person may be asked about that first.
+    asking: Arc<AtomicBool>,
     /// False once the sync has ended: a read still under way then cleans up after itself.
     alive: Arc<AtomicBool>,
     /// Frames to send before the next chunk.
@@ -217,8 +230,11 @@ impl<E: FnMut(Event)> State<E> {
         let dir = self.dir.join(format!("out-{:016x}", rand::random::<u64>()));
         self.reading = Some(dir.clone());
         let (into, alive) = (dir.clone(), self.alive.clone());
+        let asking = self.asking.clone();
         let read = blocking(&self.pasteboard, move |p| {
+            asking.store(p.asks(), Ordering::Release);
             let read = p.read(&into);
+            asking.store(false, Ordering::Release);
             if !alive.load(Ordering::Acquire) {
                 let _ = std::fs::remove_dir_all(&into);
             }
@@ -328,12 +344,26 @@ impl<E: FnMut(Event)> State<E> {
                 id,
                 received,
                 sent_us,
-            } => self.sender.ack(id, received, sent_us, now),
+            } => {
+                let sending = self.sender.is_sending(id);
+                self.sender.ack(id, received, sent_us, now);
+                if sending && !self.sender.is_sending(id) {
+                    (self.events)(Event::Done { sending: true });
+                }
+            }
             Frame::Unsent { id, reason } => {
                 self.note(id).await;
                 // The other side has something newer than what is being sent to it.
                 self.stop_sending();
                 self.explain(reason);
+            }
+            Frame::Reading { on } => {
+                if on {
+                    (self.events)(Event::Waiting);
+                } else if self.receiver.progress().is_none() && self.sender.progress().is_none() {
+                    // What the read came to, if anything, has been said already.
+                    (self.events)(Event::Idle);
+                }
             }
             Frame::Reject { id, reason } if self.sender.is_sending(id) => {
                 self.sender.cancel();
@@ -362,7 +392,10 @@ impl<E: FnMut(Event)> State<E> {
                 // Nothing is said to have arrived before it is on the pasteboard.
                 let landed = landing(&self.dir, &clip);
                 match self.put(clip, landed.as_deref()).await {
-                    Ok(()) => self.outbox.extend(step.reply),
+                    Ok(()) => {
+                        self.outbox.extend(step.reply);
+                        (self.events)(Event::Done { sending: false });
+                    }
                     Err(reason) => {
                         if let Some(landed) = landed {
                             let _ = std::fs::remove_dir_all(landed);
@@ -416,15 +449,15 @@ impl<E: FnMut(Event)> State<E> {
         welcome
     }
 
-    /// Puts what arrived, written to `landed`, on the pasteboard, unless something was copied
-    /// here meanwhile. Otherwise why it could not.
+    /// Puts what arrived, written to `landed`, on the pasteboard. Otherwise why that was not done.
     async fn put(&mut self, clip: Clip, landed: Option<&Path>) -> Result<(), Reason> {
         // Something may have been written here since the last look, under a count that shows none.
         if self.unwritten.is_some() {
             self.look().await;
         }
+        // What was written here meanwhile is newer, and stays.
         let Some(count) = self.offered_at else {
-            return Ok(());
+            return Err(Reason::Stopped);
         };
         match blocking(&self.pasteboard, move |p| p.write(&clip, count)).await {
             Some(Ok(Some(written))) => {
@@ -434,12 +467,8 @@ impl<E: FnMut(Event)> State<E> {
                 }
                 Ok(())
             }
-            // Something was copied meanwhile, which stays. Anything else means that it may not be
-            // touched now, whatever it says by the time it is asked again.
-            Some(Ok(None)) => match self.count().await {
-                Count::Open(now) if now != count => Ok(()),
-                _ => Err(Reason::Stopped),
-            },
+            // Something was copied meanwhile, which stays, or it may not be touched now.
+            Some(Ok(None)) => Err(Reason::Stopped),
             other => {
                 eprintln!("openuu clipboard: could not write the pasteboard: {other:?}");
                 Err(Reason::Failed)
@@ -586,6 +615,7 @@ pub async fn sync<S, F>(
         arrived: None,
         written: None,
         reading: None,
+        asking: Arc::default(),
         alive: Arc::new(AtomicBool::new(true)),
         outbox: Vec::new(),
         events,
@@ -626,7 +656,33 @@ pub async fn sync<S, F>(
         }
         state.report();
         tokio::select! {
-            _ = poll.tick() => state.look().await,
+            _ = poll.tick() => {
+                let mut waiting = false;
+                let asking = state.asking.clone();
+                {
+                    let look = state.look();
+                    tokio::pin!(look);
+                    let slow = tokio::time::sleep(READING_AFTER);
+                    tokio::pin!(slow);
+                    loop {
+                        tokio::select! {
+                            () = &mut look => break,
+                            () = &mut slow, if !waiting => {
+                                waiting = asking.load(Ordering::Acquire);
+                                if !waiting {
+                                    slow.as_mut().reset(Instant::now() + READING_AFTER);
+                                } else if !send(Frame::Reading { on: true }.encode()).await {
+                                    return;
+                                }
+                            }
+                        }
+                    }
+                }
+                if waiting {
+                    // After whatever the read came to: an offer, a failure, or nothing.
+                    state.outbox.push(Frame::Reading { on: false }.encode());
+                }
+            }
             frame = incoming.recv() => match frame {
                 Some(bytes) => state.take(role, &bytes, started.elapsed()).await,
                 None => return,
@@ -683,6 +739,8 @@ mod tests {
         /// Cleared under a new count and not written to yet.
         empty: Mutex<bool>,
         reads: Mutex<usize>,
+        /// The person is asked before it is read.
+        asks: Mutex<bool>,
     }
 
     impl Board {
@@ -730,6 +788,9 @@ mod tests {
             } else {
                 Count::Open(board.0)
             }
+        }
+        fn asks(&self) -> bool {
+            *self.asks.lock().unwrap()
         }
         fn read(&self, dir: &Path) -> Result<Option<Clip>, String> {
             *self.reads.lock().unwrap() += 1;
@@ -1137,8 +1198,7 @@ mod tests {
         let p = pair_over(true, Duration::from_millis(2));
         settle().await;
         p.host.copy(&"x".repeat(4 << 20));
-        // Long enough for some percent of it to arrive, far too short for all of it.
-        tokio::time::sleep(POLL * 20).await;
+        some_arrived(&p).await;
         *p.host.unreadable.lock().unwrap() = true;
         p.host.copy("cannot be read");
         for _ in 0..300 {
@@ -1197,6 +1257,69 @@ mod tests {
         assert!(!told(&p, Event::Failed), "{:?}", p.events.lock().unwrap());
     }
 
+    #[tokio::test]
+    async fn a_host_that_is_only_slow_to_read_is_not_said_to_wait_for_anyone() {
+        let p = pair(true);
+        settle().await;
+        let (release, gate) = std::sync::mpsc::channel();
+        *p.host.gate.lock().unwrap() = Some(gate);
+        p.host.copy("a large picture");
+        tokio::time::sleep(READING_AFTER + POLL * 5).await;
+        release.send(()).unwrap();
+        settle().await;
+        assert_eq!(p.controller.text(), "a large picture");
+        assert!(!told(&p, Event::Waiting), "{:?}", p.events.lock().unwrap());
+    }
+
+    #[tokio::test]
+    async fn a_paste_that_is_not_allowed_is_told_as_the_end_of_the_wait() {
+        let p = pair(true);
+        settle().await;
+        let (release, gate) = std::sync::mpsc::channel();
+        *p.host.gate.lock().unwrap() = Some(gate);
+        *p.host.asks.lock().unwrap() = true;
+        *p.host.unreadable.lock().unwrap() = true;
+        p.host.copy("not for you");
+        tokio::time::sleep(READING_AFTER + POLL * 5).await;
+        assert_eq!(p.events.lock().unwrap().last(), Some(&Event::Waiting));
+        release.send(()).unwrap();
+        settle().await;
+        let events = p.events.lock().unwrap().clone();
+        let waiting = events.iter().position(|e| *e == Event::Waiting).unwrap();
+        assert_eq!(events[waiting + 1..], [Event::Failed, Event::Idle]);
+        assert_eq!(p.controller.text(), "");
+        assert_eq!(
+            *p.host.reads.lock().unwrap(),
+            1,
+            "the person was asked again"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_host_read_that_takes_long_is_told_and_its_copy_still_arrives() {
+        let p = pair(true);
+        settle().await;
+        *p.host.asks.lock().unwrap() = true;
+        let (release, gate) = std::sync::mpsc::channel();
+        *p.host.gate.lock().unwrap() = Some(gate);
+        p.host.copy("slow to allow");
+        // The read is held, as by the prompt that lets the pasteboard be read.
+        tokio::time::sleep(READING_AFTER + POLL * 5).await;
+        assert_eq!(p.events.lock().unwrap().last(), Some(&Event::Waiting));
+        release.send(()).unwrap();
+        settle().await;
+        assert_eq!(p.controller.text(), "slow to allow");
+        let events = p.events.lock().unwrap();
+        let waiting = events.iter().position(|e| *e == Event::Waiting).unwrap();
+        // What was copied comes after the wait, and its coming is the end of it.
+        assert!(
+            events[waiting + 1..]
+                .iter()
+                .any(|e| matches!(e, Event::Receiving { .. })),
+            "{events:?}"
+        );
+    }
+
     /// A file in `dir` over what is synced.
     fn too_big(dir: &Scratch) -> PathBuf {
         let big = dir.0.join("big.iso");
@@ -1251,6 +1374,17 @@ mod tests {
         (done, total, events.last().copied())
     }
 
+    /// Waits for some percent of a large transfer to reach the controller, long before all of it.
+    async fn some_arrived(p: &Pair) {
+        for _ in 0..1000 {
+            if received(p).0 > 0 {
+                return;
+            }
+            tokio::time::sleep(POLL).await;
+        }
+        panic!("nothing arrived");
+    }
+
     fn told(p: &Pair, event: Event) -> bool {
         p.events.lock().unwrap().contains(&event)
     }
@@ -1260,8 +1394,7 @@ mod tests {
         let p = pair_over(true, Duration::from_millis(2));
         settle().await;
         p.host.copy(&"x".repeat(4 << 20));
-        // Long enough for some percent of it to arrive, far too short for all of it.
-        tokio::time::sleep(POLL * 20).await;
+        some_arrived(&p).await;
         p.controller.copy("newer");
         for _ in 0..300 {
             tokio::time::sleep(POLL).await;
@@ -1278,8 +1411,7 @@ mod tests {
         let p = pair_over(true, Duration::from_millis(2));
         settle().await;
         p.host.copy(&"x".repeat(4 << 20));
-        // Long enough for some percent of it to arrive, far too short for all of it.
-        tokio::time::sleep(POLL * 20).await;
+        some_arrived(&p).await;
         p.host.lock(true);
         for _ in 0..300 {
             tokio::time::sleep(POLL).await;
@@ -1306,13 +1438,43 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn something_copied_as_the_clip_lands_is_not_overwritten() {
+    async fn a_copy_is_told_as_done_once_it_is_on_the_other_pasteboard() {
+        let p = pair(true);
+        settle().await;
+        p.host.copy("to the controller");
+        settle().await;
+        let ends = |events: &[Event]| events[events.len().saturating_sub(2)..].to_vec();
+        assert_eq!(
+            ends(&p.events.lock().unwrap()),
+            [Event::Done { sending: false }, Event::Idle]
+        );
+        p.controller.copy("to the host");
+        settle().await;
+        assert_eq!(
+            ends(&p.events.lock().unwrap()),
+            [Event::Done { sending: true }, Event::Idle]
+        );
+    }
+
+    #[tokio::test]
+    async fn something_copied_as_the_clip_lands_stays_and_nobody_is_told_that_it_landed() {
         let p = pair(true);
         settle().await;
         *p.controller.copied_first.lock().unwrap() = Some("copied here just now".into());
         p.host.copy("from the host");
         settle().await;
         assert_eq!(p.controller.text(), "copied here just now");
+        let landed = Event::Done { sending: false };
+        assert!(!told(&p, landed), "{:?}", p.events.lock().unwrap());
+
+        let p = pair(true);
+        settle().await;
+        *p.host.copied_first.lock().unwrap() = Some("copied there just now".into());
+        p.controller.copy("from the controller");
+        settle().await;
+        assert_eq!(p.host.text(), "copied there just now");
+        let landed = Event::Done { sending: true };
+        assert!(!told(&p, landed), "{:?}", p.events.lock().unwrap());
     }
 
     #[test]

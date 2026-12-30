@@ -359,6 +359,26 @@ pub enum ControlMessage {
     VideoMode {
         mode: VideoMode,
     },
+    /// From the controller: it reads the lossless screen stream (`openuu-screen`) and speaks this
+    /// version of the exchange about it, and every one before; 0 ends the stream. A host that does
+    /// not know this, or speaks less, goes on with video only. From the host, in answer: the
+    /// exchange it reads the stream by, `openuu_screen::CHANNEL_EXCHANGE` over the "screen" data
+    /// channel or `openuu_screen::EXCHANGE` over the video track; nothing when it sends video only.
+    ScreenCodec {
+        version: u8,
+    },
+    /// The controller has every screen frame up to this one.
+    ScreenAck {
+        seq: u32,
+    },
+    /// The controller lacks the screen frames `first` to `last` and wants them again. A host that
+    /// no longer has them starts the stream over.
+    ScreenResend {
+        first: u32,
+        last: u32,
+    },
+    /// The controller can make nothing of the screen stream as it is: the host starts it over.
+    ScreenRestart,
     SessionLocked {
         locked: bool,
         /// The lock screen is in the picture and takes input, so the password can be typed from here.
@@ -580,6 +600,34 @@ mod tests {
             }))
             .is_err()
         );
+    }
+
+    #[test]
+    fn screen_stream_messages_keep_their_names() {
+        for (wire, message) in [
+            (
+                r#"{"type":"screen_codec","version":2}"#,
+                ControlMessage::ScreenCodec { version: 2 },
+            ),
+            (
+                r#"{"type":"screen_ack","seq":4294967295}"#,
+                ControlMessage::ScreenAck { seq: u32::MAX },
+            ),
+            (
+                r#"{"type":"screen_resend","first":7,"last":9}"#,
+                ControlMessage::ScreenResend { first: 7, last: 9 },
+            ),
+            (
+                r#"{"type":"screen_restart"}"#,
+                ControlMessage::ScreenRestart,
+            ),
+        ] {
+            assert_eq!(
+                ControlMessage::decode_checked(wire.as_bytes()).unwrap(),
+                message
+            );
+            assert_eq!(serde_json::to_string(&message).unwrap(), wire);
+        }
     }
 
     #[test]
