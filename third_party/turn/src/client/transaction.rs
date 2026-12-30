@@ -77,6 +77,16 @@ pub struct TransactionResult {
     pub err: Option<Error>,
 }
 
+impl TransactionResult {
+    /// The answer of the server, or the error that the transaction ended with.
+    pub(crate) fn answer(self) -> Result<Message> {
+        match self.err {
+            Some(err) => Err(err),
+            None => Ok(self.msg),
+        }
+    }
+}
+
 impl Default for TransactionResult {
     fn default() -> Self {
         TransactionResult {

@@ -629,7 +629,7 @@ async fn a_late_flight_does_not_keep_finished_peers_talking() {
     }
 }
 
-/// One datagram carrying five repeats is one repeat: one flight at most, however many records repeat.
+/// One datagram carrying five repeats is one repeat: one flight, however many records repeat.
 /// Here the last flight went out at 45 ms, so the 50 ms gap does not apply at 1000 ms.
 #[tokio::test(start_paused = true)]
 async fn repeats_in_one_datagram_draw_one_flight_after_the_handshake() {
@@ -645,7 +645,7 @@ async fn repeats_in_one_datagram_draw_one_flight_after_the_handshake() {
     let out = run::<Changed, Changed>(Faults::default(), Some(flood)).await;
     assert!(out.completed, "{out:?}");
     let flights = out.sent_between(false, Duration::from_millis(1000), Duration::from_millis(1100));
-    assert!(flights <= 1, "{flights} flights for one datagram of 5 repeats: {out:?}");
+    assert_eq!(flights, 1, "for one datagram of 5 repeats: {out:?}");
 }
 
 #[tokio::test(start_paused = true)]
@@ -662,7 +662,7 @@ async fn repeats_in_one_datagram_draw_one_flight_during_the_handshake() {
     };
     let out = run::<Changed, Changed>(server_waits(), Some(flood)).await;
     let flights = out.sent_between(false, Duration::from_millis(66), Duration::from_millis(100));
-    assert!(flights <= 1, "{flights} flights for one datagram of 5 repeats: {out:?}");
+    assert_eq!(flights, 1, "for one datagram of 5 repeats: {out:?}");
 }
 
 /// A repeat that arrives within half a retransmit interval (50 ms) of our last flight is not answered.

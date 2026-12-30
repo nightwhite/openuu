@@ -233,6 +233,7 @@ impl ClientInternal {
     async fn listen(&self) -> Result<()> {
         let conn = Arc::clone(&self.conn);
         let stun_serv_str = self.stun_serv_addr.clone();
+        let turn_serv = self.turn_serv_addr.parse().ok();
         let tr_map = Arc::clone(&self.tr_map);
         let read_ch_tx = Arc::clone(&self.read_ch_tx);
         let binding_mgr = Arc::clone(&self.binding_mgr);
@@ -284,6 +285,7 @@ impl ClientInternal {
                         &buf[..n],
                         from,
                         &stun_serv_str,
+                        turn_serv,
                         &tr_map,
                         &binding_mgr,
                     ) => {
@@ -313,6 +315,7 @@ impl ClientInternal {
         data: &[u8],
         from: SocketAddr,
         stun_serv_str: &str,
+        turn_serv: Option<SocketAddr>,
         tr_map: &Arc<Mutex<TransactionMap>>,
         binding_mgr: &Arc<Mutex<BindingManager>>,
     ) -> Result<()> {
@@ -334,9 +337,14 @@ impl ClientInternal {
         //  - STUN message was a request
         //  - Non-STUN message from the STUN server
 
+        // Only the TURN server passes on what a peer sent. Anyone else could name any peer.
+        let relays = turn_serv == Some(from);
         if is_message(data) {
-            ClientInternal::handle_stun_message(tr_map, read_ch_tx, data, from).await
+            ClientInternal::handle_stun_message(tr_map, read_ch_tx, data, from, relays).await
         } else if ChannelData::is_channel_data(data) {
+            if !relays {
+                return Err(Error::Other("channel data from a stranger".to_owned()));
+            }
             ClientInternal::handle_channel_data(binding_mgr, read_ch_tx, data).await
         } else if !stun_serv_str.is_empty() && from.to_string() == *stun_serv_str {
             // received from STUN server but it is not a STUN message
@@ -353,6 +361,7 @@ impl ClientInternal {
         read_ch_tx: &Arc<Mutex<Option<mpsc::Sender<InboundData>>>>,
         data: &[u8],
         mut from: SocketAddr,
+        relays: bool,
     ) -> Result<()> {
         let mut msg = Message::new();
         msg.raw = data.to_vec();
@@ -368,6 +377,9 @@ impl ClientInternal {
 
         if msg.typ.class == CLASS_INDICATION {
             if msg.typ.method == METHOD_DATA {
+                if !relays {
+                    return Err(Error::Other("data indication from a stranger".to_owned()));
+                }
                 let mut peer_addr = PeerAddress::default();
                 peer_addr.get_from(&msg)?;
                 from = SocketAddr::new(peer_addr.ip, peer_addr.port);
@@ -503,7 +515,7 @@ impl ClientInternal {
         let tr_res = self.perform_transaction(&msg, to, false).await?;
 
         let mut refl_addr = XorMappedAddress::default();
-        refl_addr.get_from(&tr_res.msg)?;
+        refl_addr.get_from(&tr_res.answer()?)?;
 
         Ok(SocketAddr::new(refl_addr.ip, refl_addr.port))
     }
@@ -553,7 +565,7 @@ impl ClientInternal {
         let tr_res = self
             .perform_transaction(&msg, &self.turn_serv_addr.clone(), false)
             .await?;
-        let res = tr_res.msg;
+        let res = tr_res.answer()?;
 
         // Anonymous allocate failed, trying to authenticate.
         let nonce = Nonce::get_from_as(&res, ATTR_NONCE)?;
@@ -584,7 +596,7 @@ impl ClientInternal {
         let tr_res = self
             .perform_transaction(&msg, &self.turn_serv_addr.clone(), false)
             .await?;
-        let res = tr_res.msg;
+        let res = tr_res.answer()?;
 
         if res.typ.class == CLASS_ERROR_RESPONSE {
             let mut code = ErrorCodeAttribute::default();

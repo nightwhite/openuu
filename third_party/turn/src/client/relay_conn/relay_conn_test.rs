@@ -67,14 +67,7 @@ async fn test_relay_conn() -> Result<()> {
         (b.addr, b.number)
     };
 
-    //let binding_mgr = Arc::clone(&rci.binding_mgr);
-    let rc_obs = Arc::clone(&rci.obs);
-    let nonce = rci.nonce.lock().await.clone();
-    let integrity = rci.integrity.clone();
-
-    if let Err(err) =
-        RelayConnInternal::bind(rc_obs, bind_addr, bind_number, nonce, integrity).await
-    {
+    if let Err(err) = rci.bind(bind_addr, bind_number).await {
         assert!(Error::ErrUnexpectedResponse != err);
     } else {
         panic!("should fail");

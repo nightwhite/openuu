@@ -326,6 +326,15 @@ fn data_indication(peer: SocketAddr, payload: &[u8]) -> Result<Vec<u8>> {
     Ok(msg.raw)
 }
 
+/// Lets a peer send `payload` to the relayed connection, through the server.
+async fn send_through_the_server(allocation: &impl Conn, payload: &[u8]) -> Result<()> {
+    let peer = UdpSocket::bind("127.0.0.1:0").await?;
+    // The server lets in only a peer that has been written to.
+    allocation.send_to(&[0], peer.local_addr()?).await?;
+    peer.send_to(payload, allocation.local_addr()?).await?;
+    Ok(())
+}
+
 /// The next datagram of a relayed connection, or a failed test if none comes within two seconds.
 async fn receive(allocation: &impl Conn) -> Result<Vec<u8>> {
     let mut buf = vec![0u8; 1500];
@@ -349,11 +358,8 @@ async fn a_datagram_that_cannot_be_decoded_does_not_stop_the_read_loop() -> Resu
     undecodable[2..4].copy_from_slice(&100u16.to_be_bytes());
     undecodable[4..8].copy_from_slice(&MAGIC_COOKIE.to_be_bytes());
     let attacker = UdpSocket::bind("127.0.0.1:0").await?;
-    let peer = SocketAddr::from_str("203.0.113.9:5000")?;
     attacker.send_to(&undecodable, client_addr).await?;
-    attacker
-        .send_to(&data_indication(peer, b"after")?, client_addr)
-        .await?;
+    send_through_the_server(&allocation, b"after").await?;
 
     assert_eq!(receive(&allocation).await?, b"after".to_vec());
     client.close().await?;
@@ -375,11 +381,8 @@ async fn channel_data_for_an_unknown_channel_does_not_stop_the_read_loop() -> Re
     };
     unknown.encode();
     let attacker = UdpSocket::bind("127.0.0.1:0").await?;
-    let peer = SocketAddr::from_str("203.0.113.9:5000")?;
     attacker.send_to(&unknown.raw, client_addr).await?;
-    attacker
-        .send_to(&data_indication(peer, b"after")?, client_addr)
-        .await?;
+    send_through_the_server(&allocation, b"after").await?;
 
     assert_eq!(receive(&allocation).await?, b"after".to_vec());
     client.close().await?;
@@ -398,11 +401,8 @@ async fn a_stun_request_does_not_stop_the_read_loop() -> Result<()> {
     let mut request = Message::new();
     request.build(&[Box::new(TransactionId::new()), Box::new(BINDING_REQUEST)])?;
     let attacker = UdpSocket::bind("127.0.0.1:0").await?;
-    let peer = SocketAddr::from_str("203.0.113.9:5000")?;
     attacker.send_to(&request.raw, client_addr).await?;
-    attacker
-        .send_to(&data_indication(peer, b"after")?, client_addr)
-        .await?;
+    send_through_the_server(&allocation, b"after").await?;
 
     assert_eq!(receive(&allocation).await?, b"after".to_vec());
     client.close().await?;
@@ -419,13 +419,10 @@ async fn nine_failed_reads_in_a_row_do_not_stop_the_read_loop() -> Result<()> {
 
     socket.fail_reads(9);
     let attacker = UdpSocket::bind("127.0.0.1:0").await?;
-    let peer = SocketAddr::from_str("203.0.113.9:5000")?;
     // A datagram that is not STUN and not channel data wakes the read loop, which then fails nine
     // times before it reads again.
     attacker.send_to(&[0u8; 4], client_addr).await?;
-    attacker
-        .send_to(&data_indication(peer, b"after")?, client_addr)
-        .await?;
+    send_through_the_server(&allocation, b"after").await?;
 
     assert_eq!(receive(&allocation).await?, b"after".to_vec());
     client.close().await?;
@@ -461,7 +458,6 @@ async fn ten_failed_reads_in_a_row_end_the_read_loop_and_fail_the_relayed_receiv
 async fn a_relayed_send_and_receive_are_not_held_up_by_a_stun_request_in_flight() -> Result<()> {
     let (_turn, port) = turn_server().await?;
     let socket = Arc::new(UdpSocket::bind("127.0.0.1:0").await?);
-    let client_addr = socket.local_addr()?;
     let client = listening_client(socket, port).await?;
     let allocation = client.allocate().await?;
     let peer = SocketAddr::from_str("203.0.113.9:5000")?;
@@ -476,14 +472,74 @@ async fn a_relayed_send_and_receive_are_not_held_up_by_a_stun_request_in_flight(
     tokio::time::timeout(Duration::from_millis(500), allocation.send_to(&[1], peer))
         .await
         .expect("the relayed send waited for the STUN request")?;
-    let attacker = UdpSocket::bind("127.0.0.1:0").await?;
-    attacker
-        .send_to(&data_indication(peer, b"inbound")?, client_addr)
-        .await?;
+    send_through_the_server(&allocation, b"inbound").await?;
     assert_eq!(receive(&allocation).await?, b"inbound".to_vec());
 
     request.abort();
     client.close().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn data_that_does_not_come_from_the_server_is_not_taken_for_a_peers() -> Result<()> {
+    let (_turn, port) = turn_server().await?;
+    let socket = Arc::new(UdpSocket::bind("127.0.0.1:0").await?);
+    let client_addr = socket.local_addr()?;
+    let client = listening_client(socket, port).await?;
+    let allocation = client.allocate().await?;
+    let peer = UdpSocket::bind("127.0.0.1:0").await?;
+    let peer_addr = peer.local_addr()?;
+    allocation.send_to(&[0], peer_addr).await?;
+    let number = client
+        .client_internal
+        .binding_mgr
+        .lock()
+        .await
+        .find_by_addr(&peer_addr)
+        .expect("the send binds a channel")
+        .number;
+
+    // Both name the peer, one by its address and one by its channel.
+    let mut on_channel = ChannelData {
+        data: b"forged".to_vec(),
+        number: crate::proto::channum::ChannelNumber(number),
+        ..Default::default()
+    };
+    on_channel.encode();
+    let attacker = UdpSocket::bind("127.0.0.1:0").await?;
+    attacker
+        .send_to(&data_indication(peer_addr, b"forged")?, client_addr)
+        .await?;
+    attacker.send_to(&on_channel.raw, client_addr).await?;
+    peer.send_to(b"real", allocation.local_addr()?).await?;
+
+    assert_eq!(receive(&allocation).await?, b"real".to_vec());
+    client.close().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_allocation_that_gets_no_answer_says_so() -> Result<()> {
+    let nobody = UdpSocket::bind("127.0.0.1:0").await?;
+    let client = Client::new(ClientConfig {
+        stun_serv_addr: String::new(),
+        turn_serv_addr: nobody.local_addr()?.to_string(),
+        username: "foo".to_owned(),
+        password: "pass".to_owned(),
+        realm: String::new(),
+        software: String::new(),
+        rto_in_ms: 1,
+        conn: Arc::new(UdpSocket::bind("127.0.0.1:0").await?),
+        vnet: None,
+    })
+    .await?;
+
+    let err = client.allocate().await.err().expect("nobody answers");
+
+    assert!(
+        err.to_string().contains("ErrAllRetransmissionsFailed"),
+        "{err}"
+    );
     Ok(())
 }
 

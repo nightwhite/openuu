@@ -51,6 +51,10 @@ struct FakeServer {
     permission_answers: HashMap<IpAddr, Vec<Answer>>,
     /// Answers to the ChannelBind requests that name a peer, in order. The last one repeats.
     bind_answers: HashMap<IpAddr, Vec<Answer>>,
+    /// Answers to the Refresh requests, in order. The last one repeats.
+    refresh_answers: Vec<Answer>,
+    /// The nonce a request has to carry, if the server looks at it. It answers another one with 438 and this one.
+    nonce: Option<String>,
     /// Holds the next CreatePermission that names a peer.
     hold_permission: HashMap<IpAddr, Arc<Hold>>,
     /// Holds the next ChannelBind that names a peer.
@@ -138,9 +142,22 @@ impl RelayConnObserver for Mutex<FakeServer> {
         }
 
         let mut server = self.lock().await;
+        if let Some(nonce) = server.nonce.clone() {
+            if Nonce::get_from_as(msg, ATTR_NONCE)?.text != nonce {
+                return respond(
+                    msg,
+                    CLASS_ERROR_RESPONSE,
+                    Some(CODE_STALE_NONCE),
+                    Some(nonce),
+                );
+            }
+        }
         let answers = match (msg.typ.method, ip) {
             (METHOD_CREATE_PERMISSION, Some(ip)) => server.permission_answers.get_mut(&ip),
             (METHOD_CHANNEL_BIND, Some(ip)) => server.bind_answers.get_mut(&ip),
+            (METHOD_REFRESH, _) if !server.refresh_answers.is_empty() => {
+                Some(&mut server.refresh_answers)
+            }
             _ => None,
         };
         match answers.map_or(Answer::Success, next_answer) {
@@ -151,7 +168,7 @@ impl RelayConnObserver for Mutex<FakeServer> {
                 err: Some(Error::ErrAllRetransmissionsFailed),
                 ..Default::default()
             }),
-            Answer::Error(code) => respond(msg, CLASS_ERROR_RESPONSE, code),
+            Answer::Error(code) => respond(msg, CLASS_ERROR_RESPONSE, code, None),
             Answer::Success => {
                 if msg.typ.method == METHOD_CHANNEL_BIND {
                     for peer in &peers {
@@ -166,7 +183,7 @@ impl RelayConnObserver for Mutex<FakeServer> {
                             .insert(peer.ip(), Instant::now() + PERMISSION_LIFETIME);
                     }
                 }
-                respond(msg, CLASS_SUCCESS_RESPONSE, None)
+                respond(msg, CLASS_SUCCESS_RESPONSE, None, None)
             }
         }
     }
@@ -198,6 +215,7 @@ fn respond(
     request: &Message,
     class: MessageClass,
     error: Option<ErrorCode>,
+    nonce: Option<String>,
 ) -> Result<TransactionResult> {
     let mut setters: Vec<Box<dyn Setter>> = vec![
         Box::new(request.transaction_id),
@@ -208,6 +226,9 @@ fn respond(
             code,
             reason: b"refused".to_vec(),
         }));
+    }
+    if let Some(nonce) = nonce {
+        setters.push(Box::new(Nonce::new(ATTR_NONCE, nonce)));
     }
     if request.typ.method == METHOD_REFRESH && class == CLASS_SUCCESS_RESPONSE {
         setters.push(Box::new(proto::lifetime::Lifetime(Duration::from_secs(
@@ -239,11 +260,11 @@ fn config(binding_mgr: Arc<Mutex<BindingManager>>) -> RelayConnConfig {
 }
 
 /// A relay connection without timers, which the test refreshes by calling its handler.
-async fn client(server: &Arc<Mutex<FakeServer>>) -> RelayConnInternal<Mutex<FakeServer>> {
-    RelayConnInternal::new(
+async fn client(server: &Arc<Mutex<FakeServer>>) -> Arc<RelayConnInternal<Mutex<FakeServer>>> {
+    Arc::new(RelayConnInternal::new(
         Arc::clone(server),
         config(Arc::new(Mutex::new(BindingManager::new()))),
-    )
+    ))
 }
 
 /// A relay connection with its timers running, and the binding table the test can look at.
@@ -315,7 +336,7 @@ async fn permit(client: &RelayConnInternal<Mutex<FakeServer>>, peer: SocketAddr)
         .lock()
         .await
         .insert(&peer, Arc::clone(&perm));
-    client.create_permissions(&[peer]).await?;
+    client.create_permissions(peer).await?;
     perm.set_state(PermState::Permitted);
     Ok(())
 }
@@ -332,15 +353,7 @@ async fn bind_channel(
         .create(peer)
         .ok_or(Error::ErrChannelBindNotFound)?
         .number;
-    let nonce = client.nonce.lock().await.clone();
-    RelayConnInternal::bind(
-        Arc::clone(&client.obs),
-        peer,
-        number,
-        nonce,
-        client.integrity.clone(),
-    )
-    .await?;
+    client.bind(peer, number).await?;
     let mut bm = client.binding_mgr.lock().await;
     let binding = bm.get_by_addr(&peer).ok_or(Error::ErrChannelBindNotFound)?;
     binding.set_state(BindingState::Ready);
@@ -486,22 +499,180 @@ async fn a_stale_nonce_is_answered_by_the_same_peer_again() -> Result<()> {
     for p in [a, b] {
         permit(&client, p).await?;
     }
-    server.lock().await.permission_answers.insert(
-        a.ip(),
-        vec![Answer::Error(Some(CODE_STALE_NONCE)), Answer::Success],
-    );
+    server.lock().await.nonce = Some("fresh".to_owned());
     tokio::time::advance(Duration::from_secs(120)).await;
     let before = server.lock().await.requests.len();
 
     client.on_timeout(TimerIdRefresh::Perms).await;
 
     let s = server.lock().await;
-    let asked_about_a = s.requests[before..]
-        .iter()
-        .filter(|(_, peers)| peers.iter().any(|p| p.ip() == a.ip()))
-        .count();
-    assert_eq!(asked_about_a, 2, "A is asked again after the stale nonce");
-    assert_eq!(s.permitted[&a.ip()], Instant::now() + PERMISSION_LIFETIME);
+    assert_eq!(
+        s.requests.len() - before,
+        3,
+        "the first peer is asked again with the new nonce, which the other one starts with"
+    );
+    for p in [a, b] {
+        assert_eq!(s.permitted[&p.ip()], Instant::now() + PERMISSION_LIFETIME);
+    }
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_channel_bind_with_a_stale_nonce_is_asked_again_with_the_new_one() -> Result<()> {
+    let server = Arc::new(Mutex::new(FakeServer::default()));
+    let client = client(&server).await;
+    let a = peer(1);
+    permit(&client, a).await?;
+    bind_channel(&client, a).await?;
+    tokio::time::advance(Duration::from_secs(301)).await;
+    server.lock().await.nonce = Some("fresh".to_owned());
+    let before = requests(&server, METHOD_CHANNEL_BIND).await;
+
+    client.send_to(&[1], a).await?;
+    settle().await;
+
+    assert_eq!(
+        requests(&server, METHOD_CHANNEL_BIND).await - before,
+        2,
+        "the bind is asked again with the nonce of the answer"
+    );
+    let (_, state) = binding_of(&client.binding_mgr, a).await.unwrap();
+    assert_eq!(state, BindingState::Ready, "and the channel stays in use");
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_server_that_finds_every_nonce_stale_is_not_asked_with_each_packet() -> Result<()> {
+    let server = Arc::new(Mutex::new(FakeServer::default()));
+    let (rc, bindings) = relay_conn(&server).await;
+    let a = peer(1);
+    server
+        .lock()
+        .await
+        .bind_answers
+        .insert(a.ip(), vec![Answer::Error(Some(CODE_STALE_NONCE))]);
+
+    for n in 0..10 {
+        send(&rc, &[n], a).await?;
+        settle().await;
+    }
+
+    assert_eq!(
+        requests(&server, METHOD_CHANNEL_BIND).await,
+        usize::from(MAX_RETRY_ATTEMPTS)
+    );
+    let (_, state) = binding_of(&bindings, a).await.unwrap();
+    assert_eq!(state, BindingState::Failed);
+    Ok(())
+}
+
+/// Lets the allocation refresh run into `first`, and looks at when the server is asked again.
+async fn asked_again_soon_after(first: Answer) -> Result<()> {
+    let server = Arc::new(Mutex::new(FakeServer::default()));
+    server.lock().await.refresh_answers = vec![first, first, Answer::Success];
+    let (rc, _bindings) = relay_conn(&server).await;
+
+    tokio::time::sleep(Duration::from_secs(301)).await;
+    assert_eq!(requests(&server, METHOD_REFRESH).await, 1);
+    tokio::time::sleep(Duration::from_secs(20)).await;
+    assert_eq!(
+        requests(&server, METHOD_REFRESH).await,
+        3,
+        "asked every ten seconds until the refresh succeeds"
+    );
+    tokio::time::sleep(Duration::from_secs(290)).await;
+    assert_eq!(
+        requests(&server, METHOD_REFRESH).await,
+        3,
+        "and then after half the lifetime"
+    );
+    tokio::time::sleep(Duration::from_secs(20)).await;
+    assert_eq!(requests(&server, METHOD_REFRESH).await, 4);
+    rc.close().await?;
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_allocation_refresh_without_an_answer_is_asked_again_within_seconds() -> Result<()> {
+    asked_again_soon_after(Answer::NoAnswer).await
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_refused_allocation_refresh_is_not_taken_for_a_done_one() -> Result<()> {
+    asked_again_soon_after(Answer::Error(Some(CODE_SERVER_ERROR))).await
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_allocation_refresh_with_a_stale_nonce_is_asked_again_with_the_new_one() -> Result<()> {
+    let server = Arc::new(Mutex::new(FakeServer::default()));
+    let (rc, _bindings) = relay_conn(&server).await;
+    server.lock().await.nonce = Some("fresh".to_owned());
+
+    tokio::time::sleep(Duration::from_secs(301)).await;
+
+    assert_eq!(requests(&server, METHOD_REFRESH).await, 2);
+    tokio::time::sleep(Duration::from_secs(200)).await;
+    assert_eq!(
+        requests(&server, METHOD_REFRESH).await,
+        2,
+        "the second one succeeded"
+    );
+    rc.close().await?;
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_datagram_too_large_for_the_buffer_is_lost_and_the_next_one_is_read() -> Result<()> {
+    let server = Arc::new(Mutex::new(FakeServer::default()));
+    let (tx, rx) = mpsc::channel(8);
+    let config = RelayConnConfig {
+        read_ch_rx: Arc::new(Mutex::new(rx)),
+        ..config(Arc::new(Mutex::new(BindingManager::new())))
+    };
+    let rc = RelayConn::new(server, config).await;
+    for len in [100, 3] {
+        let datagram = InboundData {
+            data: vec![7; len],
+            from: peer(1),
+        };
+        assert!(tx.send(datagram).await.is_ok());
+    }
+
+    let mut buf = [0u8; 10];
+    let (n, from) = rc.recv_from(&mut buf).await?;
+
+    assert_eq!((n, from), (3, peer(1)));
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_send_that_waited_for_a_permission_without_an_answer_asks_for_it_itself() -> Result<()> {
+    let server = Arc::new(Mutex::new(FakeServer::default()));
+    let (rc, _bindings) = relay_conn(&server).await;
+    let rc = Arc::new(rc);
+    let a = peer(1);
+    let hold = Arc::new(Hold::default());
+    {
+        let mut server = server.lock().await;
+        server
+            .permission_answers
+            .insert(a.ip(), vec![Answer::NoAnswer, Answer::Success]);
+        server.hold_permission.insert(a.ip(), Arc::clone(&hold));
+    }
+    let sending = |n: u8| {
+        let rc = Arc::clone(&rc);
+        tokio::spawn(async move { rc.send_to(&[n], a).await })
+    };
+    let first = sending(1);
+    arrived(&hold).await;
+    let second = sending(2);
+    settle().await;
+    assert_eq!(requests(&server, METHOD_CREATE_PERMISSION).await, 1);
+    hold.released.notify_one();
+
+    assert!(first.await.unwrap().is_err(), "the first one got no answer");
+    second.await.unwrap()?;
+    assert_eq!(requests(&server, METHOD_CREATE_PERMISSION).await, 2);
     Ok(())
 }
 
@@ -764,6 +935,12 @@ async fn a_refresh_does_not_ask_again_while_a_send_is_creating_the_permission() 
 
     hold.released.notify_one();
     creating.await.expect("the first send ran")?;
+    settle().await;
+    assert_eq!(
+        requests(&server, METHOD_CREATE_PERMISSION).await,
+        2,
+        "and asks after that"
+    );
     Ok(())
 }
 

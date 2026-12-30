@@ -15,10 +15,11 @@ pub enum TimerIdRefresh {
 }
 
 /// `PeriodicTimerTimeoutHandler` is a handler called on timeout. The timer does not lock it, so it
-/// keeps its own state behind locks, which it holds only briefly.
+/// keeps its own state behind locks, which it holds only briefly. It returns when it is to be called
+/// next, or None for the usual interval.
 #[async_trait]
 pub trait PeriodicTimerTimeoutHandler {
-    async fn on_timeout(&self, id: TimerIdRefresh);
+    async fn on_timeout(&self, id: TimerIdRefresh) -> Option<Duration>;
 }
 
 /// `PeriodicTimer` is a periodic timer.
@@ -57,13 +58,14 @@ impl PeriodicTimer {
         let id = self.id;
 
         tokio::spawn(async move {
+            let mut wait = interval;
             loop {
-                let timer = tokio::time::sleep(interval);
+                let timer = tokio::time::sleep(wait);
                 tokio::pin!(timer);
 
                 tokio::select! {
                     _ = timer.as_mut() => {
-                        timeout_handler.on_timeout(id).await;
+                        wait = timeout_handler.on_timeout(id).await.unwrap_or(interval);
                     }
                     _ = close_rx.recv() => break,
                 }

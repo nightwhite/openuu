@@ -1335,7 +1335,9 @@ impl AgentInternal {
         let _ = lost.close().await;
 
         let Some(selected) = selected else { return };
-        tokio::time::sleep(ANSWER_WITHIN).await;
+        // The side that leads takes two round trips more to notice, and its word takes half a one.
+        let round_trip = selected.schedule.lock().rtt.unwrap_or_default();
+        tokio::time::sleep(ANSWER_WITHIN + 3 * round_trip).await;
         let still_selected = self.agent_conn.get_selected_pair();
         if still_selected.is_some_and(|p| Arc::ptr_eq(&p, &selected))
             && self.connection_state.load(Ordering::SeqCst) != ConnectionState::Closed as u8

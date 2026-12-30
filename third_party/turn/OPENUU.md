@@ -30,14 +30,29 @@ A relayed session must not pause because a refresh waits for the server, and mus
   of `handle_inbound`. Before, the first such error ended the loop, and the relayed connections went silent.
 - A failed read is retried after 20 ms, and ten failed reads in a row end the loop. Before, the first failed
   read ended it. On Windows a UDP socket reports an ICMP error of an earlier send as a failed read.
+- Data indications and channel data count only when they come from the TURN server. Before, anyone who reached the
+  socket could hand over data in the name of any peer.
+- A datagram that is larger than the buffer of the reader is dropped, and `recv_from` waits for the next one. Before,
+  it returned an error, and the ICE agent gives up a socket after ten of them in a row.
 - When the loop ends, it drops the channel that feeds the relayed connections, so `recv_from` of a relayed
   connection returns `ErrAlreadyClosed` at once. Before, it waited for ever.
 
 ## Transactions (`src/client/transaction.rs`, `src/client/mod.rs`)
 
 - A transaction that gets no answer ends with `ErrAllRetransmissionsFailed`, and the caller sees that error.
-  Before, the timed-out transaction carried a default message, which the CreatePermission code read as success.
+  Before, the timed-out transaction carried a default message, which the CreatePermission code read as success, and
+  which made `allocate` and a STUN request report a missing attribute.
 - A request that cannot be sent removes its transaction, so no entry is left behind.
+
+## The allocation (`src/client/relay_conn.rs`, `src/client/periodic_timer.rs`)
+
+- A refresh that failed, because it got no answer or an error, is tried again after 10 s, until one succeeds. The usual
+  interval is half the lifetime. So after one lost refresh (seven requests in 8 s) the next one came when the server
+  had already deleted the allocation, and an error response counted as a done refresh.
+- The timers count the time the machine is awake. A session does not outlive a sleep of more than 30 s, because the ICE
+  agent counts that time as silence, so the allocation of 600 s need not either.
+- Time-limited credentials may run out while an allocation lives. Tried against coturn 4.6.3 with `use-auth-secret`, on
+  2026-12-30: the refresh still succeeds afterwards, also with a new nonce, and only a new allocation gets a 401.
 
 ## Permissions (`src/client/relay_conn.rs`, `src/client/permission.rs`, `src/error.rs`)
 
@@ -50,7 +65,8 @@ A relayed session must not pause because a refresh waits for the server, and mus
   again. A 438 takes the nonce of the response and asks again at once, up to three times in all.
 - Only one CreatePermission per peer runs at a time. The send that creates a permission holds the peer's creation
   lock, and so does the refresh, so the other sends to that peer wait instead of asking again. A send to a peer
-  that already has its permission does not wait.
+  that already has its permission does not wait. Where the creation got no answer, the sends that waited for it ask
+  themselves, one after another.
 - A send whose permission fails returns the error, and the peer stays in the permissions for the refresh to ask
   again.
 
@@ -60,7 +76,8 @@ A relayed session must not pause because a refresh waits for the server, and mus
   `Refresh` under the binding lock before it starts a bind, so at most one bind runs per binding.
 - The bind of a send and the bind of the refresh end in the same place, `finish_bind`:
   - Success: `Ready`, with the time of the bind.
-  - An error response to ChannelBind (refused): `Failed`. A send does not ask again with each packet. Packets go
+  - An error response to ChannelBind (refused): `Failed`, unless it is a 438. That takes the nonce of the response and
+    asks again at once, up to three times in all. coturn gives out a new nonce every ten minutes here. A send does not ask again with each packet. Packets go
     out as Send indications until the periodic refresh asks again.
   - Not sent, or no answer: `Idle`. The next send binds again.
   In every case the channel number stays, so the data the server still sends on that channel is delivered.
@@ -73,12 +90,13 @@ A relayed session must not pause because a refresh waits for the server, and mus
 
 - `Cargo.toml`: its own `[workspace]`, so the crate builds on its own. Dev-dependency `tokio` with `test-util`,
   for the paused clock of the new tests.
-- `src/client/relay_conn/refresh_test.rs`: 24 tests (six before). They run against a fake server that answers
+- `src/client/relay_conn/refresh_test.rs`: 31 tests (six before). They run against a fake server that answers
   CreatePermission and ChannelBind with the stun crate, and that holds a request on demand, to show what the
   client does while the request is open. The fake loses requests the way the client's transactions do: an Ok
   response with an error inside, and only a request that cannot be sent is an Err.
-- `src/client/client_test.rs`: 7 new tests, for the read loop (undecodable datagram, unknown channel, STUN
-  request, failed reads), for a send and a receive during a STUN request, and for a request that cannot be sent.
+- `src/client/client_test.rs`: 9 new tests, for the read loop (undecodable datagram, unknown channel, STUN
+  request, failed reads, data from a stranger), for a send and a receive during a STUN request, for a request that
+  cannot be sent, and for an allocation without an answer.
 - `src/client/periodic_timer/periodic_timer_test.rs` and `src/client/relay_conn/relay_conn_test.rs`: adapted to
   the new observer and handler signatures. What they check is unchanged.
 
@@ -87,7 +105,9 @@ A relayed session must not pause because a refresh waits for the server, and mus
 - The dev-dependencies `clap` and `criterion` stay: they serve the examples and benches. On the build machine
   used here, `clap` 3 needs `os_str_bytes`, which the offline index cache lacks, so `cargo test` of this crate
   does not resolve offline. The lib tests were run on a copy without those two entries.
-- An error response other than 438 to a refresh of the allocation still counts as a done refresh, as before.
+- Permissions and channel bindings are kept as long as the allocation, also those of peers that are gone, and each is
+  refreshed with a request of its own, one after another.
+- An allocation that the server made and the client gave up on stays there until its lifetime ends.
 - `server::server_test::test_server_vnet_echo_via_relay` hangs in the build environment used here (observed on
   the unchanged source), so the runs for this change skip it.
 - Inbound channel data during a channel refresh was already delivered before this change, because the read path

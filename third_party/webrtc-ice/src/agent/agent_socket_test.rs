@@ -641,9 +641,10 @@ async fn test_a_way_not_checked_yet_takes_over_on_the_side_that_follows() -> Res
     a_way_not_checked_yet_takes_over(false).await
 }
 
-#[tokio::test]
-async fn test_a_way_that_leads_nowhere_keeps_a_connection_up_for_seconds_only() -> Result<()> {
-    let pair = breakable_pair(&["192.168.0.1"]).await?;
+/// The socket in use is gone, and the other way leads nowhere. The connection is up for `up_for`, and has failed soon
+/// after. By silence alone that takes thirty seconds.
+async fn up_only_for(up_for: Duration, round_trip: Duration) -> Result<()> {
+    let pair = breakable_pair_led_by_a(false, &["192.168.0.1"]).await?;
     let (_reads, reads_rx) = mpsc::unbounded_channel();
     let (writes, _written) = mpsc::unbounded_channel();
     let conn: Arc<dyn util::Conn + Send + Sync> = Arc::new(ScriptedConn {
@@ -652,9 +653,16 @@ async fn test_a_way_that_leads_nowhere_keeps_a_connection_up_for_seconds_only() 
     });
     let candidate = host_at(conn.local_addr()?, Some(conn))?;
     pair.a.internal.add_candidate(&candidate).await?;
+    let used = selected(&pair.a).expect("a pair is selected");
+    used.schedule.lock().rtt = Some(round_trip);
     pair.sockets[0].1.send_replace(Socket::Broken);
-    // By silence alone it takes thirty seconds.
-    wait_until(Duration::from_secs(8), "the connection to fail", || {
+    tokio::time::sleep(up_for).await;
+    assert_ne!(
+        state_of(&pair.a),
+        ConnectionState::Failed as u8,
+        "given up too early"
+    );
+    wait_until(Duration::from_secs(3), "the connection to fail", || {
         state_of(&pair.a) == ConnectionState::Failed as u8
     })
     .await?;
@@ -662,6 +670,17 @@ async fn test_a_way_that_leads_nowhere_keeps_a_connection_up_for_seconds_only() 
     pair.b.close().await?;
     pair.v.close().await?;
     Ok(())
+}
+
+#[tokio::test]
+async fn test_a_way_that_leads_nowhere_keeps_a_connection_up_for_seconds_only() -> Result<()> {
+    up_only_for(Duration::from_millis(2500), Duration::ZERO).await
+}
+
+/// The side that leads sees the silence two round trips later, and its word takes half a one.
+#[tokio::test]
+async fn test_a_slow_connection_waits_longer_for_the_side_that_leads() -> Result<()> {
+    up_only_for(Duration::from_millis(4500), Duration::from_secs(1)).await
 }
 
 #[tokio::test]

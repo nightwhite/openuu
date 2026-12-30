@@ -46,11 +46,12 @@ is in `src/`; the released behaviour is what `cargo test` on the pristine copy s
   errors, and every opening packet of step 4 draws one from the router it dies at.
 - `give_up_socket`: a socket that is gone takes its candidate and pairs with it. If the selected pair was one of them,
   the connection fails at once instead of after 30 s of silence when no other pair is left. While there is one (marked
-  peers), it gets 3 s to take over, also when no check has gone over it yet: the controlled side then checks its pairs
+  peers), it gets 3 s and three round trips to take over, also when no check has gone over it yet: the controlled side then checks its pairs
   as before a selection, and the controlling side chooses. A relay over TCP ends this way when its connection does.
 - `send_stun`: what goes over a relay is sent in a task of its own, for at most 4 s. The first packet to a peer waits
   until the TURN server lets that peer in, a round trip and far longer when a datagram is lost, and the checks of all
-  other pairs came after it in the same loop.
+  other pairs came after it in the same loop. Over TCP a send may be given up like this only because no send writes to
+  the stream by itself (`turn_tcp.rs`, step 5).
 
 ## Step 3: checks and nomination (both sides)
 
@@ -146,7 +147,10 @@ is in `src/`; the released behaviour is what `cargo test` on the pristine copy s
 - `turn_tcp.rs`: `dial` reaches a TURN server over TCP (`turn:`) or TLS (`turns:`, with the roots the
   system trusts) within 3 s, trying every address of the host, each for at most 1 s while there is another, and
   gives a `Conn` that reads and writes whole frames. A STUN message goes out as it is. ChannelData is padded to four bytes on the wire: the
-  TURN client pads its own, so a frame may come padded or not.
+  TURN client pads its own, so a frame may come padded or not. A task of its own writes the frames, whole and in
+  order. A send hands one over, waits at most 250 ms for room among the 64 that wait, and then loses it, as UDP would.
+  So a send that is given up leaves no half frame on the stream, and a server that reads nothing holds up neither what
+  goes over another pair nor the close.
 - `gather_candidates_relay`: a `turn:` or `turns:` URL with `transport=tcp` waits 1 s, then dials only
   if no relay candidate exists yet, so a normal session does not hold two allocations. (One whose UDP
   allocation takes longer than that gets both.) The TURN client is given the address the connection reached,
@@ -180,12 +184,12 @@ is in `src/`; the released behaviour is what `cargo test` on the pristine copy s
 
 ## Tests
 
-- `agent_socket_test` (14): usable-address filter; own-socket decision; two host sockets with their own
+- `agent_socket_test` (15): usable-address filter; own-socket decision; two host sockets with their own
   srflx (vnet, two-homed LAN); a shared srflx forms no pairs; a socket that fails some reads is read on; one that is
   gone gives way to another, or fails the connection at once; what is not STUN counts only from a checked address,
   also when the peer tells of it later; a clock set back does not stop the silence; a check that waits for the relay server holds up no
   other; a way not checked yet takes over on either side when the socket in use is gone, and one that leads nowhere
-  keeps the connection up for seconds only.
+  keeps the connection up for seconds only, longer where the round trip is long.
 - `agent_path_test` (6): relay first, then direct, both sides move within 2 s, and the stats name the new pair
   alone and its round trip; an unmarked controller that
   nominates A then B moves the controlled side; the selected pair dying moves to the spare; relayed
@@ -204,13 +208,13 @@ is in `src/`; the released behaviour is what `cargo test` on the pristine copy s
 - `agent_tcp_relay_test` (2): against the TURN server of the `turn` crate on a loopback TCP port, a relay
   candidate is gathered over TCP, and messages of 1 to 9 bytes cross the relay both ways, over
   indications and over a channel.
-- `turn_tcp` (8) and `port_map` (6, and 1 ignored that asks the real router).
+- `turn_tcp` (11) and `port_map` (6, and 1 ignored that asks the real router).
 - `agent_agree_test` (10): both ends settle on one pair; a dead pair is noticed while the peer is heard on
   another; a loss in one direction, either way, moves both ends to the relay, and they come back once the direct
   path works; every pair is tried again when the selected one is lost; what is kept warm; a told candidate
   replaces the revealed one; a stranger's packets are not remembered; the sockets are let go at the close, also
   those of candidates that come after it. Each failed before the change it is for.
-- Lib tests: on Linux 142 pass and 1 is ignored, three rounds of three; on macOS those of `port_map` come on top.
+- Lib tests: on Linux 146 pass and 1 is ignored, three rounds of three; on macOS those of `port_map` come on top.
   `test_udp_mux` needs a machine with IPv6. The 98 released tests all pass. `test_relay_only_connection` moved from
   loopback to vnet (Step 5); the shared helper `gather_and_exchange_candidates` forwards candidates
   announced after the exchange (Step 4).

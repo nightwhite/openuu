@@ -5,8 +5,9 @@ struct DummyPeriodicTimerTimeoutHandler;
 
 #[async_trait]
 impl PeriodicTimerTimeoutHandler for DummyPeriodicTimerTimeoutHandler {
-    async fn on_timeout(&self, id: TimerIdRefresh) {
+    async fn on_timeout(&self, id: TimerIdRefresh) -> Option<Duration> {
         assert_eq!(id, TimerIdRefresh::Perms);
+        None
     }
 }
 

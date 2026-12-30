@@ -4,6 +4,7 @@ mod refresh_test;
 mod relay_conn_test;
 
 // client implements the API for a TURN client
+use std::future::Future;
 use std::io;
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -28,6 +29,9 @@ use crate::{proto, Error};
 
 const PERM_REFRESH_INTERVAL: Duration = Duration::from_secs(120);
 const MAX_RETRY_ATTEMPTS: u16 = 3;
+/// A refresh of the allocation that failed is tried again this soon. The server deletes the allocation
+/// at the end of its lifetime, and the usual interval is half of that.
+const ALLOC_RETRY_INTERVAL: Duration = Duration::from_secs(10);
 /// A channel binding is bound again once it is this old. The server drops a binding after ten
 /// minutes (RFC 8656 Section 12), and the refresh runs every two minutes, so it is in time.
 const CHANNEL_REFRESH_AFTER: Duration = Duration::from_secs(5 * 60);
@@ -133,24 +137,21 @@ impl<T: RelayConnObserver + Send + Sync> Conn for RelayConn<T> {
     async fn recv_from(&self, p: &mut [u8]) -> Result<(usize, SocketAddr), util::Error> {
         let mut read_ch_rx = self.read_ch_rx.lock().await;
 
-        if let Some(ib_data) = read_ch_rx.recv().await {
+        while let Some(ib_data) = read_ch_rx.recv().await {
             let n = ib_data.data.len();
             if p.len() < n {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    Error::ErrShortBuffer.to_string(),
-                )
-                .into());
+                // An error would tell the reader that the connection is broken, for what a peer sent.
+                log::warn!("dropped {n} bytes from {}: too many to read", ib_data.from);
+                continue;
             }
             p[..n].copy_from_slice(&ib_data.data);
-            Ok((n, ib_data.from))
-        } else {
-            Err(io::Error::new(
-                io::ErrorKind::ConnectionAborted,
-                Error::ErrAlreadyClosed.to_string(),
-            )
-            .into())
+            return Ok((n, ib_data.from));
         }
+        Err(io::Error::new(
+            io::ErrorKind::ConnectionAborted,
+            Error::ErrAlreadyClosed.to_string(),
+        )
+        .into())
     }
 
     async fn send(&self, _buf: &[u8]) -> Result<usize, util::Error> {
@@ -217,7 +218,7 @@ impl<T: RelayConnObserver + Send + Sync> RelayConnInternal<T> {
     /// an Error with Timeout() == true after a fixed time limit;
     /// see SetDeadline and SetWriteDeadline.
     /// On packet-oriented connections, write timeouts are rare.
-    async fn send_to(&self, p: &[u8], addr: SocketAddr) -> Result<usize, Error> {
+    async fn send_to(self: &Arc<Self>, p: &[u8], addr: SocketAddr) -> Result<usize, Error> {
         let perm = self.permission_for(addr).await;
         if perm.state() == PermState::Idle {
             // Only the sends to this peer wait for its permission.
@@ -255,13 +256,10 @@ impl<T: RelayConnObserver + Send + Sync> RelayConnInternal<T> {
         };
 
         if start_bind {
-            let nonce = self.nonce.lock().await.clone();
-            let obs = Arc::clone(&self.obs);
-            let binding_mgr = Arc::clone(&self.binding_mgr);
-            let integrity = self.integrity.clone();
+            let rci = Arc::clone(self);
             tokio::spawn(async move {
-                let result = RelayConnInternal::bind(obs, addr, number, nonce, integrity).await;
-                finish_bind(&binding_mgr, addr, result).await;
+                let result = rci.bind(addr, number).await;
+                finish_bind(&rci.binding_mgr, addr, result).await;
             });
         }
 
@@ -286,13 +284,7 @@ impl<T: RelayConnObserver + Send + Sync> RelayConnInternal<T> {
     /// Creates the permission of `addr`, and asks again while the server answers with a stale nonce.
     /// A refused peer loses its permission. Any other failure keeps it, to be asked again.
     async fn create_perm(&self, perm: &Permission, addr: SocketAddr) -> Result<(), Error> {
-        let mut result = Ok(());
-        for _ in 0..MAX_RETRY_ATTEMPTS {
-            result = self.create_permissions(&[addr]).await;
-            if result != Err(Error::ErrTryAgain) {
-                break;
-            }
-        }
+        let result = with_fresh_nonce(|| self.create_permissions(addr)).await;
         match &result {
             Ok(()) => perm.set_state(PermState::Permitted),
             Err(Error::ErrPermissionRefused(_)) => self.perm_map.lock().await.delete(&addr),
@@ -332,27 +324,21 @@ impl<T: RelayConnObserver + Send + Sync> RelayConnInternal<T> {
             .await?)
     }
 
-    async fn create_permissions(&self, addrs: &[SocketAddr]) -> Result<(), Error> {
+    async fn create_permissions(&self, addr: SocketAddr) -> Result<(), Error> {
         let realm = self.obs.realm().await;
         let nonce = self.nonce.lock().await.clone();
         let msg = {
-            let mut setters: Vec<Box<dyn Setter>> = vec![
+            let mut msg = Message::new();
+            msg.build(&[
                 Box::new(TransactionId::new()),
                 Box::new(MessageType::new(METHOD_CREATE_PERMISSION, CLASS_REQUEST)),
-            ];
-
-            for addr in addrs {
-                setters.push(Box::new(socket_addr2peer_address(addr)));
-            }
-
-            setters.push(Box::new(self.obs.username()));
-            setters.push(Box::new(realm));
-            setters.push(Box::new(nonce));
-            setters.push(Box::new(self.integrity.clone()));
-            setters.push(Box::new(FINGERPRINT));
-
-            let mut msg = Message::new();
-            msg.build(&setters)?;
+                Box::new(socket_addr2peer_address(&addr)),
+                Box::new(self.obs.username()),
+                Box::new(realm),
+                Box::new(nonce),
+                Box::new(self.integrity.clone()),
+                Box::new(FINGERPRINT),
+            ])?;
             msg
         };
 
@@ -363,10 +349,7 @@ impl<T: RelayConnObserver + Send + Sync> RelayConnInternal<T> {
             .obs
             .perform_transaction(&msg, &turn_server_addr, false)
             .await?;
-        if let Some(err) = tr_res.err {
-            return Err(err);
-        }
-        let res = tr_res.msg;
+        let res = tr_res.answer()?;
 
         if res.typ.class == CLASS_ERROR_RESPONSE {
             let mut code = ErrorCodeAttribute::default();
@@ -394,9 +377,9 @@ impl<T: RelayConnObserver + Send + Sync> RelayConnInternal<T> {
         match Nonce::get_from_as(msg, ATTR_NONCE) {
             Ok(nonce) => {
                 *self.nonce.lock().await = nonce;
-                log::debug!("refresh allocation: 438, got new nonce.");
+                log::debug!("438, got new nonce.");
             }
-            Err(_) => log::warn!("refresh allocation: 438 but no nonce."),
+            Err(_) => log::warn!("438 but no nonce."),
         }
     }
 
@@ -437,12 +420,7 @@ impl<T: RelayConnObserver + Send + Sync> RelayConnInternal<T> {
             return Ok(());
         }
 
-        log::debug!("refresh request sent, and waiting response");
-
-        if let Some(err) = tr_res.err {
-            return Err(err);
-        }
-        let res = tr_res.msg;
+        let res = tr_res.answer()?;
 
         if res.typ.class == CLASS_ERROR_RESPONSE {
             let mut code = ErrorCodeAttribute::default();
@@ -453,7 +431,7 @@ impl<T: RelayConnObserver + Send + Sync> RelayConnInternal<T> {
                 self.set_nonce_from_msg(&res).await;
                 return Err(Error::ErrTryAgain);
             } else {
-                return Ok(());
+                return Err(Error::Other(format!("{} (error {})", res.typ, code)));
             }
         }
 
@@ -501,37 +479,29 @@ impl<T: RelayConnObserver + Send + Sync> RelayConnInternal<T> {
             .await
             .take_due_for_refresh(CHANNEL_REFRESH_AFTER);
         for (addr, number) in due {
-            let nonce = self.nonce.lock().await.clone();
-            let result = RelayConnInternal::bind(
-                Arc::clone(&self.obs),
-                addr,
-                number,
-                nonce,
-                self.integrity.clone(),
-            )
-            .await;
+            let result = self.bind(addr, number).await;
             finish_bind(&self.binding_mgr, addr, result).await;
         }
     }
 
-    async fn bind(
-        obs: Arc<T>,
-        bind_addr: SocketAddr,
-        bind_number: u16,
-        nonce: Nonce,
-        integrity: MessageIntegrity,
-    ) -> Result<(), Error> {
-        let realm = obs.realm().await;
+    /// Binds a channel, and asks again while the server answers with a stale nonce.
+    async fn bind(&self, addr: SocketAddr, number: u16) -> Result<(), Error> {
+        with_fresh_nonce(|| self.bind_once(addr, number)).await
+    }
+
+    async fn bind_once(&self, bind_addr: SocketAddr, bind_number: u16) -> Result<(), Error> {
+        let realm = self.obs.realm().await;
+        let nonce = self.nonce.lock().await.clone();
         let msg = {
             let setters: Vec<Box<dyn Setter>> = vec![
                 Box::new(TransactionId::new()),
                 Box::new(MessageType::new(METHOD_CHANNEL_BIND, CLASS_REQUEST)),
                 Box::new(socket_addr2peer_address(&bind_addr)),
                 Box::new(proto::channum::ChannelNumber(bind_number)),
-                Box::new(obs.username()),
+                Box::new(self.obs.username()),
                 Box::new(realm),
                 Box::new(nonce),
-                Box::new(integrity),
+                Box::new(self.integrity.clone()),
                 Box::new(FINGERPRINT),
             ];
 
@@ -539,18 +509,21 @@ impl<T: RelayConnObserver + Send + Sync> RelayConnInternal<T> {
             msg.build(&setters)?;
             msg
         };
-        let turn_server_addr = obs.turn_server_addr();
+        let turn_server_addr = self.obs.turn_server_addr();
 
         log::debug!("UDPConn.bind call PerformTransaction 1");
-        let tr_res = obs
+        let tr_res = self
+            .obs
             .perform_transaction(&msg, &turn_server_addr, false)
             .await?;
-        if let Some(err) = tr_res.err {
-            return Err(err);
-        }
-        let res = tr_res.msg;
+        let res = tr_res.answer()?;
 
         if res.typ != MessageType::new(METHOD_CHANNEL_BIND, CLASS_SUCCESS_RESPONSE) {
+            let mut code = ErrorCodeAttribute::default();
+            if code.get_from(&res).is_ok() && code.code == CODE_STALE_NONCE {
+                self.set_nonce_from_msg(&res).await;
+                return Err(Error::ErrTryAgain);
+            }
             return Err(Error::ErrUnexpectedResponse);
         }
 
@@ -563,22 +536,15 @@ impl<T: RelayConnObserver + Send + Sync> RelayConnInternal<T> {
 
 #[async_trait]
 impl<T: RelayConnObserver + Send + Sync> PeriodicTimerTimeoutHandler for RelayConnInternal<T> {
-    async fn on_timeout(&self, id: TimerIdRefresh) {
+    async fn on_timeout(&self, id: TimerIdRefresh) -> Option<Duration> {
         log::debug!("refresh timer {id:?} expired");
         match id {
             TimerIdRefresh::Alloc => {
                 let lifetime = *self.lifetime.lock().await;
-                // limit the max retries on errTryAgain to 3
-                // when stale nonce returns, second retry should succeed
-                let mut result = Ok(());
-                for _ in 0..MAX_RETRY_ATTEMPTS {
-                    result = self.refresh_allocation(lifetime, false).await;
-                    if result != Err(Error::ErrTryAgain) {
-                        break;
-                    }
-                }
-                if result.is_err() {
-                    log::warn!("refresh allocation failed");
+                let result = with_fresh_nonce(|| self.refresh_allocation(lifetime, false)).await;
+                if let Err(err) = result {
+                    log::warn!("refresh allocation failed, tried again soon: {err}");
+                    return Some(ALLOC_RETRY_INTERVAL);
                 }
             }
             TimerIdRefresh::Perms => {
@@ -586,7 +552,24 @@ impl<T: RelayConnObserver + Send + Sync> PeriodicTimerTimeoutHandler for RelayCo
                 self.refresh_channel_bindings().await;
             }
         }
+        None
     }
+}
+
+/// Asks the server, and asks again while it answers that the nonce is stale. Such an answer brings the
+/// new nonce, so the second request should succeed.
+async fn with_fresh_nonce<F>(ask: impl Fn() -> F) -> Result<(), Error>
+where
+    F: Future<Output = Result<(), Error>>,
+{
+    let mut result = Ok(());
+    for _ in 0..MAX_RETRY_ATTEMPTS {
+        result = ask().await;
+        if result != Err(Error::ErrTryAgain) {
+            break;
+        }
+    }
+    result
 }
 
 /// Whether an error response to CreatePermission refuses the peer: a client error, except the two
@@ -611,7 +594,7 @@ async fn finish_bind(
                 b.set_refreshed_at(Instant::now());
                 b.set_state(BindingState::Ready);
             }
-            Err(Error::ErrUnexpectedResponse) => {
+            Err(Error::ErrUnexpectedResponse | Error::ErrTryAgain) => {
                 log::warn!("channel bind for {addr} refused");
                 b.set_state(BindingState::Failed);
             }
