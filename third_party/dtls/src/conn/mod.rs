@@ -46,6 +46,8 @@ pub(crate) const DEFAULT_NAMED_CURVE: NamedCurve = NamedCurve::X25519;
 pub(crate) const INBOUND_BUFFER_SIZE: usize = 8192;
 // Default replay protection window is specified by RFC 6347 Section 4.1.2.6
 pub(crate) const DEFAULT_REPLAY_PROTECTION_WINDOW: usize = 64;
+/// How many records wait that came before they can be read. Nobody vouches for them yet.
+const MAX_EARLY_RECORDS: usize = 100;
 
 pub static INVALID_KEYING_LABELS: &[&str] = &[
     "client finished",
@@ -64,6 +66,7 @@ struct ConnReaderContext {
     replay_protection_window: usize,
     replay_detector: Vec<Box<dyn ReplayDetector + Send>>,
     decrypted_tx: mpsc::Sender<Result<Vec<u8>>>,
+    /// Records that came before they can be read.
     encrypted_packets: Vec<Vec<u8>>,
     fragment_buffer: FragmentBuffer,
     cache: HandshakeCache,
@@ -75,6 +78,14 @@ struct ConnReaderContext {
     packet_tx: Arc<mpsc::Sender<PacketSendRequest>>,
     last_flight: Arc<Mutex<Option<SentFlight>>>,
     answer_interval: Duration,
+}
+
+impl ConnReaderContext {
+    fn keep_early(&mut self, record: Vec<u8>) {
+        if self.encrypted_packets.len() < MAX_EARLY_RECORDS {
+            self.encrypted_packets.push(record);
+        }
+    }
 }
 
 // Conn represents a DTLS connection
@@ -807,8 +818,18 @@ impl DTLSConn {
         local_epoch: &Arc<AtomicU16>,
         handshake_completed_successfully: &Arc<AtomicBool>,
     ) -> Result<()> {
-        let n = next_conn.recv(buf).await?;
+        let n = tokio::select! {
+            // The handshake is done: what came too early can be read now.
+            _ = ctx.handshake_done_rx.recv(), if !ctx.encrypted_packets.is_empty() => {
+                let early = std::mem::take(&mut ctx.encrypted_packets);
+                return DTLSConn::handle_queued_packets(ctx, local_epoch, handshake_completed_successfully, early).await;
+            }
+            n = next_conn.recv(buf) => n?,
+        };
         let pkts = unpack_datagram(&buf[..n])?;
+        if handshake_completed_successfully.load(Ordering::SeqCst) {
+            ctx.fragment_buffer.complete();
+        }
         let mut has_handshake = false;
         // The repeats in one datagram draw at most one answer, however many of its records repeat.
         let mut answered = false;
@@ -980,7 +1001,7 @@ impl DTLSConn {
                     "{}: received packet of next epoch, queuing packet",
                     srv_cli_str(ctx.is_client)
                 );
-                ctx.encrypted_packets.push(pkt);
+                ctx.keep_early(pkt);
             }
             return (false, None, None);
         }
@@ -1023,7 +1044,7 @@ impl DTLSConn {
                         "{}: handshake not finished, queuing packet",
                         srv_cli_str(ctx.is_client)
                     );
-                    ctx.encrypted_packets.push(pkt);
+                    ctx.keep_early(pkt);
                 }
                 return (false, None, None);
             }
@@ -1178,7 +1199,7 @@ impl DTLSConn {
                             "{}: CipherSuite not initialized, queuing packet",
                             srv_cli_str(ctx.is_client)
                         );
-                        ctx.encrypted_packets.push(pkt);
+                        ctx.keep_early(pkt);
                     }
                     return (false, None, None);
                 }

@@ -47,11 +47,29 @@ through `[patch.crates-io]` in `Cargo.toml`, `crates/openuu-nsh-ext/Cargo.toml` 
   still took an alert or data of epoch 0, so one forged datagram from an address that ICE had checked ended a session
   that was up. RFC 6347 Section 4.1 lets a receiver discard records of an earlier epoch.
 
+## What nobody vouches for takes only so much room (`src/fragment_buffer/mod.rs`, `src/conn/mod.rs`)
+
+- Once the handshake is done, no part of a new handshake message is kept, only repeats count. Parts are not encrypted, so
+  anyone can send them, and they stayed for good: when 2 MB of them had gathered, the released crate refused every
+  record from then on, data too, and the session was deaf without ending.
+- Data never waits for room among the parts, also during the handshake: what a record holds is looked at first.
+- The size of the parts is counted as they come and go, with what a part takes without its content. It was added up from
+  all parts for every record, and parts without content counted as nothing.
+- At most 100 records wait that came before they can be read. There was no limit.
+
+## What came too early is read (`src/conn/mod.rs`)
+
+- A server speaks right behind its last flight. When that flight is lost or comes second, the client cannot read yet what
+  the server says, and keeps it, which RFC 6347 Section 4.1 allows. Now it is read as soon as the handshake is done. The
+  released crate looked at it only while a server waited for the client's last flight, so on the client it was lost, and
+  the layer above had to send it again. `data_that_came_before_a_lost_last_flight_is_read_with_its_repeat` is the test.
+
 ## Other changes
 
 - `src/config.rs`: the `flight_interval` doc says what the value is now: the wait before a flight is sent
   again, doubling up to 1 s or this value if larger. Default 100 ms.
-- `src/conn/conn_test.rs`: `test_renegotiation_info` no longer does the HelloVerifyRequest round trip.
+- `src/conn/conn_test.rs`: `only_so_many_records_wait_for_the_next_epoch` is new.
+  `test_renegotiation_info` no longer does the HelloVerifyRequest round trip.
   `test_protocol_version_validation` no longer runs the second-ClientHello case, which carried the cookie.
   The `DTLSConn` test literal gets the two new fields.
 - `Cargo.toml`: its own `[workspace]`, so it builds on its own. Dev-dependency `released` (registry
@@ -61,7 +79,7 @@ through `[patch.crates-io]` in `Cargo.toml`, `crates/openuu-nsh-ext/Cargo.toml` 
   virtual clock, with the released and the changed stacks against each other in both roles. It also checks
   the answer limit (one flight per datagram, the 50 ms gap, and at most 20 flights for 100 forged datagrams
   in one second, during the handshake and after it), that forged alerts and data do not end a session that is up,
-  and the datagram counts at 300 ms round trip.
+  that forged parts of handshake messages do not make it deaf, and the datagram counts at 300 ms round trip.
   `print_loss_table`, `print_300_ms_table` and `print_300_ms_loss_costs` are ignored; run them with
   `--ignored --nocapture`.
 
@@ -94,6 +112,9 @@ bytes between runs.
 - A ClientHello from a forged address that reaches the server before the real one may bind the handshake
   to its own random, and then the real client's ServerKeyExchange check fails. The cookie would stop this.
   Not tested; this is reasoning, not a measurement.
+- During the handshake, records of epoch 0 carry no proof of who sent them. A forged one with a high number moves the
+  window against repeats, and the real flight may then count as old until it is sent again under later numbers. Not
+  tested; this is reasoning, not a measurement.
 - The retransmit timer resends a flight at least once a second. This crate sets no overall handshake timeout
   and no retry limit, so an unfinished handshake keeps sending until the application gives up.
 - Against the released 0.13.0 server, a lost final flight from that server is never repeated, so our client's

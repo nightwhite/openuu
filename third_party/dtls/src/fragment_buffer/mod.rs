@@ -18,6 +18,12 @@ pub(crate) struct Fragment {
     data: Vec<u8>,
 }
 
+impl Fragment {
+    fn size(&self) -> usize {
+        std::mem::size_of::<Self>() + self.data.len()
+    }
+}
+
 pub(crate) struct FragmentBuffer {
     // map of MessageSequenceNumbers that hold slices of fragments
     cache: HashMap<u16, Vec<Fragment>>,
@@ -25,6 +31,10 @@ pub(crate) struct FragmentBuffer {
     current_message_sequence_number: u16,
     /// Set when a pushed message had been popped already: the peer sent it again.
     repeated: bool,
+    /// What the kept fragments take. One without a body takes memory too.
+    size: usize,
+    /// No new message is to come, so none is kept.
+    complete: bool,
 }
 
 impl FragmentBuffer {
@@ -33,6 +43,17 @@ impl FragmentBuffer {
             cache: HashMap::new(),
             current_message_sequence_number: 0,
             repeated: false,
+            size: 0,
+            complete: false,
+        }
+    }
+
+    /// The handshake is over: from now on only repeats of its messages count.
+    pub(crate) fn complete(&mut self) {
+        if !self.complete {
+            self.complete = true;
+            self.cache = HashMap::new();
+            self.size = 0;
         }
     }
 
@@ -45,20 +66,19 @@ impl FragmentBuffer {
     // when it returns true it means the FragmentBuffer has inserted and the buffer shouldn't be handled
     // when an error returns it is fatal, and the DTLS connection should be stopped
     pub fn push(&mut self, mut buf: &[u8]) -> Result<bool> {
-        let current_size = self.size();
-        if current_size + buf.len() >= FRAGMENT_BUFFER_MAX_SIZE {
-            return Err(Error::ErrFragmentBufferOverflow {
-                new_size: current_size + buf.len(),
-                max_size: FRAGMENT_BUFFER_MAX_SIZE,
-            });
-        }
-
         let mut reader = Cursor::new(buf);
         let record_layer_header = RecordLayerHeader::unmarshal(&mut reader)?;
 
         // Fragment isn't a handshake, we don't need to handle it
         if record_layer_header.content_type != ContentType::Handshake {
             return Ok(false);
+        }
+
+        if self.size + buf.len() >= FRAGMENT_BUFFER_MAX_SIZE {
+            return Err(Error::ErrFragmentBufferOverflow {
+                new_size: self.size + buf.len(),
+                max_size: FRAGMENT_BUFFER_MAX_SIZE,
+            });
         }
 
         buf = &buf[RECORD_LAYER_HEADER_SIZE..];
@@ -77,6 +97,10 @@ impl FragmentBuffer {
                 buf = &buf[end..];
                 continue;
             }
+            if self.complete {
+                buf = &buf[end..];
+                continue;
+            }
 
             self.cache
                 .entry(handshake_header.message_sequence)
@@ -86,11 +110,13 @@ impl FragmentBuffer {
             let data = buf[HANDSHAKE_HEADER_LENGTH..end].to_vec();
 
             if let Some(x) = self.cache.get_mut(&handshake_header.message_sequence) {
-                x.push(Fragment {
+                let fragment = Fragment {
                     record_layer_header,
                     handshake_header,
                     data,
-                });
+                };
+                self.size += fragment.size();
+                x.push(fragment);
             }
             buf = &buf[end..];
         }
@@ -132,17 +158,11 @@ impl FragmentBuffer {
             return Err(Error::ErrEmptyFragment);
         };
 
-        self.cache.remove(&seq_num);
+        let popped = self.cache.remove(&seq_num).unwrap_or_default();
+        self.size -= popped.iter().map(Fragment::size).sum::<usize>();
         self.current_message_sequence_number += 1;
 
         Ok((content, epoch))
-    }
-
-    fn size(&self) -> usize {
-        self.cache
-            .values()
-            .map(|fragment| fragment.iter().map(|f| f.data.len()).sum::<usize>())
-            .sum()
     }
 }
 

@@ -20,6 +20,9 @@ const ONE_WAY: Duration = Duration::from_millis(15);
 const ONE_WAY_300_MS: Duration = Duration::from_millis(150);
 const MS: Duration = Duration::from_millis(1);
 const LATE: Duration = Duration::from_millis(150);
+/// The application data that crosses once both sides are done, as long as the smallest packets of SCTP are.
+const PING: [u8; 28] = [1; 28];
+const PONG: [u8; 28] = [2; 28];
 
 /// Datagrams a side may send in a handshake at 300 ms round trip. Each of its flights goes out when it is
 /// first sent and again 100 ms and 300 ms later, before any answer can arrive: three datagrams. A client
@@ -290,6 +293,8 @@ stack_impl!(Changed, dtls);
 enum Forged {
     /// A handshake message by its type: ClientHello (1) for the server, ServerHello (2) for the client.
     Repeat(u8),
+    /// A handshake message that has not come yet, with a body of this length.
+    Later(usize),
     CloseNotify,
     FatalAlert,
     Data,
@@ -317,13 +322,18 @@ struct Flood {
 fn forged_record(what: Forged, record_seq: u64) -> Vec<u8> {
     let (content_type, body) = match what {
         Forged::Repeat(msg_type) => (22, vec![msg_type, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]),
+        Forged::Later(len) => {
+            let length = &(len as u32).to_be_bytes()[1..];
+            let header = [&[11][..], length, &[3, 232], &[0, 0, 0], length].concat();
+            (22, [header, vec![7; len]].concat())
+        }
         Forged::CloseNotify => (21, vec![1, 0]),
         Forged::FatalAlert => (21, vec![2, 40]),
         Forged::Data => (23, vec![7; 4]),
     };
     let mut record: Vec<u8> = vec![content_type, 0xfe, 0xfd, 0, 0];
     record.extend_from_slice(&record_seq.to_be_bytes()[2..]);
-    record.extend_from_slice(&[0, body.len() as u8]);
+    record.extend_from_slice(&(body.len() as u16).to_be_bytes());
     record.extend(body);
     record
 }
@@ -439,12 +449,12 @@ async fn run<C: Stack, S: Stack>(faults: Faults, flood: Option<Flood>) -> Outcom
         };
     };
     let data = async {
-        C::send(&client_session, b"ping").await?;
-        if S::recv(&server_session).await? != b"ping" {
+        C::send(&client_session, &PING).await?;
+        if S::recv(&server_session).await? != PING {
             return Err("server read the wrong bytes".to_owned());
         }
-        S::send(&server_session, b"pong").await?;
-        if C::recv(&client_session).await? != b"pong" {
+        S::send(&server_session, &PONG).await?;
+        if C::recv(&client_session).await? != PONG {
             return Err("client read the wrong bytes".to_owned());
         }
         Ok(())
@@ -736,6 +746,52 @@ async fn nothing_unencrypted_ends_a_session_that_is_up() {
             let out = run::<Changed, Changed>(Faults::default(), Some(flood)).await;
             assert!(out.completed, "to the client: {to_client}, {out:?}");
         }
+    }
+}
+
+/// The server speaks right behind its last flight. When that flight is lost, what it said is there before the client can
+/// read it, and counts as soon as the client can.
+#[tokio::test(start_paused = true)]
+async fn data_that_came_before_a_lost_last_flight_is_read_with_its_repeat() {
+    let wire = Arc::new(Wire {
+        // The client's two flights and the server's first come before it.
+        faults: Faults { drop_nth: 4, ..Faults::default() },
+        t0: Instant::now(),
+        log: StdMutex::new(vec![]),
+    });
+    let (client_link, server_link, _to_client, _to_server) = link(&wire, None);
+    let server = async {
+        let session = Changed::start(Arc::new(server_link), false).await.unwrap();
+        Changed::send(&session, &PONG).await.unwrap();
+        session
+    };
+    let client = async {
+        let session = Changed::start(Arc::new(client_link), true).await.unwrap();
+        let up = Instant::now();
+        (Changed::recv(&session).await, up.elapsed())
+    };
+    let (_server, (read, waited)) = tokio::join!(server, client);
+    assert_eq!(read.as_deref(), Ok(&PONG[..]), "{waited:?} after the handshake");
+    assert!(waited <= MS, "read {waited:?} after the handshake");
+}
+
+/// A session that is up has all of its handshake. What says it is one more message of it is kept nowhere: it would take
+/// the room that everything else has to pass, and the session would hear nothing any more.
+#[tokio::test(start_paused = true)]
+async fn forged_handshake_messages_do_not_deafen_a_session_that_is_up() {
+    for to_client in [false, true] {
+        let flood = Flood {
+            to_client,
+            // 249 of them leave less than 40 bytes of the 2,000,000 that messages are kept in.
+            what: Forged::Later(8032),
+            start: Duration::from_millis(1000),
+            datagrams: 260,
+            every: MS,
+            records: 1,
+            until: Duration::from_millis(1300),
+        };
+        let out = run::<Changed, Changed>(Faults::default(), Some(flood)).await;
+        assert!(out.completed, "to the client: {to_client}, {:?}", out.server);
     }
 }
 

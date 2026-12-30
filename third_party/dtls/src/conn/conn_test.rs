@@ -2391,3 +2391,45 @@ async fn test_renegotiation_info() -> Result<()> {
 
     Ok(())
 }
+
+/// Records of the next epoch wait until they can be read. Nobody vouches for them yet, so only so many do.
+#[tokio::test]
+async fn only_so_many_records_wait_for_the_next_epoch() {
+    let (decrypted_tx, _decrypted_rx) = mpsc::channel(1);
+    let (handshake_tx, _handshake_rx) = mpsc::channel(1);
+    let (_handshake_done_tx, handshake_done_rx) = mpsc::channel(1);
+    let (packet_tx, _packet_rx) = mpsc::channel(1);
+    let mut ctx = ConnReaderContext {
+        is_client: true,
+        replay_protection_window: DEFAULT_REPLAY_PROTECTION_WINDOW,
+        replay_detector: vec![],
+        decrypted_tx,
+        encrypted_packets: vec![],
+        fragment_buffer: FragmentBuffer::new(),
+        cache: HandshakeCache::new(),
+        cipher_suite: Arc::new(Mutex::new(None)),
+        remote_epoch: Arc::new(AtomicU16::new(0)),
+        handshake_tx,
+        handshake_done_rx,
+        packet_tx: Arc::new(packet_tx),
+        last_flight: Arc::new(Mutex::new(None)),
+        answer_interval: Duration::from_millis(50),
+    };
+    let record = |epoch: u8, number: u32| {
+        let header = [&[23, 0xfe, 0xfd, 0, epoch, 0, 0][..], &number.to_be_bytes(), &[0, 4]];
+        [&header.concat()[..], &[7; 4]].concat()
+    };
+    for number in 0..1000 {
+        DTLSConn::handle_incoming_packet(&mut ctx, record(1, number), true, &mut false).await;
+    }
+    let waiting = ctx.encrypted_packets.len();
+    assert!((1..=100).contains(&waiting), "{waiting} records wait");
+    // In the epoch itself they wait as long as there is no key yet.
+    ctx.encrypted_packets.clear();
+    ctx.remote_epoch.store(1, Ordering::SeqCst);
+    for number in 0..1000 {
+        DTLSConn::handle_incoming_packet(&mut ctx, record(1, number), true, &mut false).await;
+    }
+    let waiting = ctx.encrypted_packets.len();
+    assert!((1..=100).contains(&waiting), "{waiting} records wait");
+}
