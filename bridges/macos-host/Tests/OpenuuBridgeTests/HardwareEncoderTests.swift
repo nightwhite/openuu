@@ -433,4 +433,25 @@ private func soon(_ done: () -> Bool) -> Bool {
         #expect(done.wait(timeout: .now() + 30) == .success, "stuck after \(made.withLock { $0 }) encoders")
         #expect(made.withLock { $0 } == 40)
     }
+
+    /// A picture the capture hands over goes out as lossless at once. The tick is so far off here that
+    /// only a hand-over that encodes at once can have the frame out in time.
+    @Test func aPictureIsMadeLosslessAtOnceNotAtTheNextTick() async throws {
+        let frames = OSAllocatedUnfairLock(initialState: [Data]())
+        let bridge = MediaBridge(
+            onVideoFrame: { _, _ in },
+            onError: { _ in },
+            onScreenFrame: { data, _ in frames.withLock { $0.append(data) } }
+        )
+        bridge.screenTickInterval = .seconds(60)
+        let encoder = try VideoToolboxH264Encoder(width: 256, height: 256, onFrame: { _, _ in }, onError: { _ in })
+        bridge.handOverCaptureForTests(buffer(width: 256, height: 256), encoder: encoder)
+        let deadline = ContinuousClock.now + .seconds(30)
+        while frames.withLock({ $0.isEmpty }), ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(2))
+        }
+        #expect(!frames.withLock { $0.isEmpty })
+        #expect(ContinuousClock.now < deadline)
+        await bridge.stop()
+    }
 }

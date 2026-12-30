@@ -76,7 +76,7 @@ private final class Harness {
     }
 }
 
-private func buffer(_ format: OSType = kCVPixelFormatType_32BGRA, width: Int = 64, height: Int = 64) -> CVPixelBuffer {
+func buffer(_ format: OSType = kCVPixelFormatType_32BGRA, width: Int = 64, height: Int = 64) -> CVPixelBuffer {
     var buffer: CVPixelBuffer?
     CVPixelBufferCreate(nil, width, height, format, nil, &buffer)
     let made = buffer!
@@ -535,29 +535,6 @@ func aPictureThatReturnsToWhatTheReceiverHasIsWholeAtOnce(first: Bool) {
     stream.prepare(width: 64, height: 64)
     #expect(stream.failed)
     #expect(stream.picture(buffer()))
-}
-
-/// A picture the capture hands over goes out as lossless at once. The tick is so far off here that
-/// only a hand-over that encodes at once can have the frame out in time.
-extension HardwareEncoderTests {
-    @Test func aPictureIsMadeLosslessAtOnceNotAtTheNextTick() async throws {
-        let frames = OSAllocatedUnfairLock(initialState: [Data]())
-        let bridge = MediaBridge(
-            onVideoFrame: { _, _ in },
-            onError: { _ in },
-            onScreenFrame: { data, _ in frames.withLock { $0.append(data) } }
-        )
-        bridge.screenTickInterval = .seconds(60)
-        let encoder = try VideoToolboxH264Encoder(width: 256, height: 256, onFrame: { _, _ in }, onError: { _ in })
-        bridge.handOverCaptureForTests(buffer(width: 256, height: 256), encoder: encoder)
-        let deadline = ContinuousClock.now + .seconds(30)
-        while frames.withLock({ $0.isEmpty }), ContinuousClock.now < deadline {
-            try await Task.sleep(for: .milliseconds(2))
-        }
-        #expect(!frames.withLock { $0.isEmpty })
-        #expect(ContinuousClock.now < deadline)
-        await bridge.stop()
-    }
 }
 
 /// The video keyframe a lossless stream leaves waiting must not make it encode the pictures that
