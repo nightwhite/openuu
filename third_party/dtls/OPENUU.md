@@ -41,6 +41,12 @@ through `[patch.crates-io]` in `Cargo.toml`, `crates/openuu-nsh-ext/Cargo.toml` 
 - `src/flight/flight1.rs` is unchanged: a client still answers a HelloVerifyRequest from an older server.
 - `src/conn/mod.rs`: `COOKIE_LENGTH` is removed.
 
+## Records of a past epoch (`src/conn/mod.rs`)
+
+- Once the peer encrypts, a record that is not encrypted counts only as a repeat of its handshake. The released crate
+  still took an alert or data of epoch 0, so one forged datagram from an address that ICE had checked ended a session
+  that was up. RFC 6347 Section 4.1 lets a receiver discard records of an earlier epoch.
+
 ## Other changes
 
 - `src/config.rs`: the `flight_interval` doc says what the value is now: the wait before a flight is sent
@@ -54,7 +60,8 @@ through `[patch.crates-io]` in `Cargo.toml`, `crates/openuu-nsh-ext/Cargo.toml` 
 - `tests/handshake_timing.rs` (new): drops, duplicates, delays and late deliveries of datagrams on a
   virtual clock, with the released and the changed stacks against each other in both roles. It also checks
   the answer limit (one flight per datagram, the 50 ms gap, and at most 20 flights for 100 forged datagrams
-  in one second, during the handshake and after it) and the datagram counts at 300 ms round trip.
+  in one second, during the handshake and after it), that forged alerts and data do not end a session that is up,
+  and the datagram counts at 300 ms round trip.
   `print_loss_table`, `print_300_ms_table` and `print_300_ms_loss_costs` are ignored; run them with
   `--ignored --nocapture`.
 

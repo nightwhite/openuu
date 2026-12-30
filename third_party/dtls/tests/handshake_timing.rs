@@ -285,13 +285,22 @@ macro_rules! stack_impl {
 stack_impl!(Released, released);
 stack_impl!(Changed, dtls);
 
-/// Forged repeats of one handshake message, delivered to one side on the virtual clock.
+/// What someone puts on the wire in the name of the peer. None of it is encrypted.
+#[derive(Clone, Copy)]
+enum Forged {
+    /// A handshake message by its type: ClientHello (1) for the server, ServerHello (2) for the client.
+    Repeat(u8),
+    CloseNotify,
+    FatalAlert,
+    Data,
+}
+
+/// Forged records, delivered to one side on the virtual clock.
 #[derive(Clone, Copy)]
 struct Flood {
     /// The side that receives the forgeries.
     to_client: bool,
-    /// Handshake type of the forged records: ClientHello (1) for the server, ServerHello (2) for the client.
-    msg_type: u8,
+    what: Forged,
     /// Time since the start of the run at which the first datagram is delivered.
     start: Duration,
     /// Datagrams, `every` apart.
@@ -303,13 +312,19 @@ struct Flood {
     until: Duration,
 }
 
-/// A record of epoch 0 holding a handshake header and no body. Its message sequence is 0, so a receiver that
-/// has taken that message reads it as a repeat. The record sequence number is the caller's to keep fresh.
-fn forged_record(msg_type: u8, record_seq: u64) -> Vec<u8> {
-    let mut record: Vec<u8> = vec![22, 0xfe, 0xfd, 0, 0];
+/// A record of epoch 0. A handshake message is a header without a body, and its message sequence is 0, so a receiver
+/// that has taken that message reads it as a repeat. The record sequence number is the caller's to keep fresh.
+fn forged_record(what: Forged, record_seq: u64) -> Vec<u8> {
+    let (content_type, body) = match what {
+        Forged::Repeat(msg_type) => (22, vec![msg_type, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]),
+        Forged::CloseNotify => (21, vec![1, 0]),
+        Forged::FatalAlert => (21, vec![2, 40]),
+        Forged::Data => (23, vec![7; 4]),
+    };
+    let mut record: Vec<u8> = vec![content_type, 0xfe, 0xfd, 0, 0];
     record.extend_from_slice(&record_seq.to_be_bytes()[2..]);
-    record.extend_from_slice(&[0, 12]);
-    record.extend_from_slice(&[msg_type, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+    record.extend_from_slice(&[0, body.len() as u8]);
+    record.extend(body);
     record
 }
 
@@ -319,7 +334,7 @@ async fn inject(inbox: &mpsc::UnboundedSender<Vec<u8>>, t0: Instant, flood: Floo
     for _ in 0..flood.datagrams {
         let mut datagram = vec![];
         for _ in 0..flood.records {
-            datagram.extend(forged_record(flood.msg_type, record_seq));
+            datagram.extend(forged_record(flood.what, record_seq));
             record_seq += 1;
         }
         let _ = inbox.send(datagram);
@@ -635,7 +650,7 @@ async fn a_late_flight_does_not_keep_finished_peers_talking() {
 async fn repeats_in_one_datagram_draw_one_flight_after_the_handshake() {
     let flood = Flood {
         to_client: false,
-        msg_type: 1,
+        what: Forged::Repeat(1),
         start: Duration::from_millis(1000),
         datagrams: 1,
         every: MS,
@@ -653,7 +668,7 @@ async fn repeats_in_one_datagram_draw_one_flight_during_the_handshake() {
     // The server's first flight goes out at 15 ms; this datagram comes 51 ms later, outside the 50 ms gap.
     let flood = Flood {
         to_client: false,
-        msg_type: 1,
+        what: Forged::Repeat(1),
         start: Duration::from_millis(66),
         datagrams: 1,
         every: MS,
@@ -671,7 +686,7 @@ async fn repeat_within_half_a_retransmit_interval_draws_no_flight_during_the_han
     // The server's first flight goes out at 15 ms. Repeats come 10 ms and 51 ms after it.
     let flood = Flood {
         to_client: false,
-        msg_type: 1,
+        what: Forged::Repeat(1),
         start: Duration::from_millis(25),
         datagrams: 2,
         every: Duration::from_millis(41),
@@ -689,7 +704,7 @@ async fn repeat_within_half_a_retransmit_interval_draws_no_flight_after_the_hand
     // The server's last flight goes out at 45 ms, when it finishes. Repeats come 49 ms and 51 ms later.
     let flood = Flood {
         to_client: false,
-        msg_type: 1,
+        what: Forged::Repeat(1),
         start: Duration::from_millis(94),
         datagrams: 2,
         every: Duration::from_millis(2),
@@ -701,6 +716,27 @@ async fn repeat_within_half_a_retransmit_interval_draws_no_flight_after_the_hand
     assert_eq!(out.sent_between(false, Duration::from_millis(45), Duration::from_millis(46)), 1, "{out:?}");
     assert_eq!(out.sent_between(false, Duration::from_millis(46), Duration::from_millis(96)), 0, "{out:?}");
     assert_eq!(out.sent_between(false, Duration::from_millis(96), Duration::from_millis(200)), 1, "{out:?}");
+}
+
+/// Once a side has said that it encrypts from now on, nothing that is not encrypted is its own, but for repeats of its
+/// handshake. Anyone who can put a datagram on the wire could end the session otherwise.
+#[tokio::test(start_paused = true)]
+async fn nothing_unencrypted_ends_a_session_that_is_up() {
+    for to_client in [false, true] {
+        for what in [Forged::CloseNotify, Forged::FatalAlert, Forged::Data] {
+            let flood = Flood {
+                to_client,
+                what,
+                start: Duration::from_millis(1000),
+                datagrams: 1,
+                every: MS,
+                records: 1,
+                until: Duration::from_millis(1100),
+            };
+            let out = run::<Changed, Changed>(Faults::default(), Some(flood)).await;
+            assert!(out.completed, "to the client: {to_client}, {out:?}");
+        }
+    }
 }
 
 /// Flights the victim sent in the flood's window, less those it sends in the same window with no flood:
@@ -716,7 +752,7 @@ async fn flights_drawn(faults: Faults, flood: Flood) -> usize {
 fn one_second_flood(to_client: bool, msg_type: u8, start: u64) -> Flood {
     Flood {
         to_client,
-        msg_type,
+        what: Forged::Repeat(msg_type),
         start: Duration::from_millis(start),
         datagrams: 100,
         every: Duration::from_millis(10),

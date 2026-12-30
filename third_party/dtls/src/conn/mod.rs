@@ -1116,6 +1116,18 @@ impl DTLSConn {
             return (true, None, None);
         }
 
+        // The peer encrypts by now, and only repeats of its handshake still come without it. An alert or data that
+        // does is not the peer's.
+        if h.epoch < epoch {
+            debug!(
+                "{}: discarded packet of a past epoch (epoch: {}, seq: {})",
+                srv_cli_str(ctx.is_client),
+                h.epoch,
+                h.sequence_number,
+            );
+            return (false, None, None);
+        }
+
         let mut reader = BufReader::new(pkt.as_slice());
         let r = match RecordLayer::unmarshal(&mut reader) {
             Ok(r) => r,
