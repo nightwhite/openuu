@@ -80,14 +80,16 @@ build_screen_jni() {
     env_triple="${triple//-/_}"
     upper="$(printf '%s' "$env_triple" | tr '[:lower:]' '[:upper:]')"
     clang="$bin/${clang_triple}${MIN_SDK}-clang"
+    # The page size goes to the linker behind `--`: a RUSTFLAGS variable, which ci.yml and release-signal.yml
+    # set, takes the place of flags given by target.
     (
       cd "$ROOT_DIR"
       env \
         "CC_${env_triple}=$clang" \
         "AR_${env_triple}=$bin/llvm-ar" \
         "CARGO_TARGET_${upper}_LINKER=$clang" \
-        "CARGO_TARGET_${upper}_RUSTFLAGS=-C link-arg=-Wl,-z,max-page-size=16384" \
-        cargo build --locked --release -p openuu-screen-jni --target "$triple"
+        cargo rustc --locked --release -p openuu-screen-jni --target "$triple" \
+          -- -C link-arg=-Wl,-z,max-page-size=16384
     )
     built="$ROOT_DIR/target/$triple/release/$JNI_LIB"
     if [[ ! -f "$built" ]]; then
