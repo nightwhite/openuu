@@ -26,11 +26,12 @@ struct Tap {
     lose: std::sync::Mutex<Option<Box<dyn FnMut(&[u8]) -> bool + Send>>>,
 }
 
-/// Delivers what is sent after [`ONE_WAY`], or loses it while the way is down or its tap says so.
+/// Delivers what is sent after `one_way`, or loses it while the way is down or its tap says so.
 struct Way {
     conn: Arc<dyn Conn + Send + Sync>,
     up: Arc<AtomicBool>,
     tap: Arc<Tap>,
+    one_way: Duration,
     late: mpsc::UnboundedSender<(Instant, Vec<u8>)>,
 }
 
@@ -61,7 +62,9 @@ impl Conn for Way {
             .as_mut()
             .is_some_and(|lose| lose(buf));
         if !lost && self.up.load(Ordering::SeqCst) {
-            let _ = self.late.send((Instant::now() + ONE_WAY, buf.to_vec()));
+            let _ = self
+                .late
+                .send((Instant::now() + self.one_way, buf.to_vec()));
         }
         Ok(buf.len())
     }
@@ -95,6 +98,7 @@ fn way(
     conn: impl Conn + Send + Sync + 'static,
     up: &Arc<AtomicBool>,
     tap: &Arc<Tap>,
+    one_way: Duration,
 ) -> Arc<dyn Conn + Send + Sync> {
     let conn: Arc<dyn Conn + Send + Sync> = Arc::new(conn);
     let (late, mut queued) = mpsc::unbounded_channel::<(Instant, Vec<u8>)>();
@@ -113,6 +117,7 @@ fn way(
         conn,
         up: Arc::clone(up),
         tap: Arc::clone(tap),
+        one_way,
         late,
     })
 }
@@ -131,7 +136,7 @@ struct Ends {
     client: Association,
     _server: Association,
     up: Arc<AtomicBool>,
-    /// From the client to the server, and back.
+    /// From the client to the server, and from the server to the client.
     tap: Arc<Tap>,
     back: Arc<Tap>,
     keys: (Arc<Stream>, Arc<Stream>),
@@ -153,6 +158,10 @@ async fn write(stream: &Stream, message: impl Into<Bytes>) {
 }
 
 async fn establish() -> Ends {
+    establish_after(ONE_WAY).await
+}
+
+async fn establish_after(one_way: Duration) -> Ends {
     let (a, b) = pipe();
     let up = Arc::new(AtomicBool::new(true));
     let tap = Arc::new(Tap::default());
@@ -166,8 +175,8 @@ async fn establish() -> Ends {
         local_port: 5000,
     };
     let (client, server) = tokio::join!(
-        Association::client(config(way(a, &up, &tap))),
-        Association::server(config(way(b, &up, &back))),
+        Association::client(config(way(a, &up, &tap, one_way))),
+        Association::server(config(way(b, &up, &back, one_way))),
     );
     let (client, server) = (client.unwrap(), server.unwrap());
     let keys = client
@@ -485,10 +494,12 @@ async fn a_transfer_goes_a_burst_at_a_time() {
     let ends = establish().await;
     // No acknowledgement gets back from here on to call for more.
     *ends.back.lose.lock().unwrap() = Some(Box::new(|_| true));
-    let full = Arc::new(AtomicUsize::new(0));
-    let counted = Arc::clone(&full);
+    let sent: Arc<std::sync::Mutex<Vec<(Instant, usize)>>> = Arc::default();
+    let seen = Arc::clone(&sent);
     *ends.tap.lose.lock().unwrap() = Some(Box::new(move |packet| {
-        counted.fetch_add(usize::from(packet.len() > 1200), Ordering::SeqCst);
+        if packet.len() > 1200 {
+            seen.lock().unwrap().push((Instant::now(), packet.len()));
+        }
         false
     }));
     {
@@ -505,10 +516,31 @@ async fn a_transfer_goes_a_burst_at_a_time() {
         );
         assert!(ai.bulk_resume().is_some());
     }
-    // The rest follows on a timer. (What was gathered here never left.)
+    // The rest follows a burst at a time, and no faster. (What was gathered here never left.)
     sleep(Duration::from_millis(200)).await;
-    let full = full.load(Ordering::SeqCst);
-    assert!(full >= 75, "only {full} more packets");
+    let sent = sent.lock().unwrap().clone();
+    assert!(sent.len() >= 75, "only {} more packets", sent.len());
+    for (i, (at, _)) in sent.iter().enumerate() {
+        let within = sent[i..]
+            .iter()
+            .take_while(|(then, _)| *then - *at < Duration::from_micros(800))
+            .count();
+        assert!(within <= 14, "{within} packets within 800 us at {i}");
+    }
+}
+
+#[tokio::test]
+async fn a_window_held_below_its_size_does_not_grow() {
+    // A short way, so that acknowledgements come back while the pace still holds data.
+    let ends = establish_after(Duration::from_millis(2)).await;
+    {
+        let mut ai = ends.client.association_internal.lock().await;
+        ai.cwnd = 200 * 1024;
+    }
+    transfer(&ends.bulk.0, 8).await;
+    sleep(Duration::from_millis(60)).await;
+    let cwnd = ends.client.association_internal.lock().await.cwnd;
+    assert_eq!(cwnd, 200 * 1024, "grew to {cwnd} bytes");
 }
 
 #[tokio::test]

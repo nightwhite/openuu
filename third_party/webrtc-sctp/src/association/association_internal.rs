@@ -1,11 +1,10 @@
 #[cfg(test)]
 mod association_internal_test;
 
-use std::time::{Duration, Instant};
-
 use async_trait::async_trait;
 use portable_atomic::AtomicBool;
 
+use super::bulk_pace::BulkPace;
 use super::*;
 use crate::param::param_forward_tsn_supported::ParamForwardTsnSupported;
 use crate::param::param_type::ParamType;
@@ -14,11 +13,6 @@ use crate::param::param_unrecognized::ParamUnrecognized;
 /// What is not bulk may have this many bytes on the way beyond the congestion window, so that it
 /// does not wait for bulk filling that window to be acknowledged. It is mostly typing, which is tiny.
 const URGENT_WINDOW: usize = 16 * 1024;
-/// Bulk goes out at most this much in each [`BULK_PACE`], the rest when the next begins: a window
-/// sent at once overruns the receiver's socket buffer, and nothing typed or pictured should wait
-/// for a window of it to leave. 14 packets, of which Linux's default buffer holds six times over.
-const BULK_BURST: usize = 16 * 1024;
-const BULK_PACE: Duration = Duration::from_millis(1);
 
 pub struct AssociationInternal {
     pub(crate) name: String,
@@ -39,11 +33,7 @@ pub struct AssociationInternal {
     will_retransmit_reconfig: bool,
     /// Some chunk in flight is marked to be sent again, after a timeout.
     will_retransmit_marked: bool,
-    /// Bulk that has gone out in the [`BULK_PACE`] that began at `bulk_since`.
-    bulk_sent: usize,
-    bulk_since: Instant,
-    /// Set in gathering when bulk waits for the next [`BULK_PACE`].
-    bulk_held: bool,
+    bulk_pace: BulkPace,
 
     will_send_shutdown_ack: bool,
     will_send_shutdown_complete: bool,
@@ -163,9 +153,7 @@ impl AssociationInternal {
             will_retransmit_fast: false,
             will_retransmit_reconfig: false,
             will_retransmit_marked: false,
-            bulk_sent: 0,
-            bulk_since: Instant::now(),
-            bulk_held: false,
+            bulk_pace: BulkPace::new(),
             will_send_shutdown_ack: false,
             will_send_shutdown_complete: false,
 
@@ -643,11 +631,7 @@ impl AssociationInternal {
     /// false means the association should be closed down after the final send.
     pub(crate) async fn gather_outbound(&mut self) -> (Vec<Packet>, bool) {
         let mut raw_packets = Vec::with_capacity(16);
-        if self.bulk_since.elapsed() >= BULK_PACE {
-            self.bulk_since = Instant::now();
-            self.bulk_sent = 0;
-        }
-        self.bulk_held = false;
+        self.bulk_pace.begin_gather();
 
         if !self.control_queue.is_empty() {
             for p in self.control_queue.drain(..) {
@@ -683,9 +667,8 @@ impl AssociationInternal {
     }
 
     /// How long until bulk that the last gathering held back may go, if any.
-    pub(crate) fn bulk_resume(&self) -> Option<Duration> {
-        self.bulk_held
-            .then(|| BULK_PACE.saturating_sub(self.bulk_since.elapsed()))
+    pub(crate) fn bulk_resume(&self) -> Option<std::time::Duration> {
+        self.bulk_pace.resume_in()
     }
 
     /// set_state atomically sets the state of the Association.
@@ -1329,10 +1312,8 @@ impl AssociationInternal {
             }
         }
 
-        // RFC 4960 7.2.1: the window grows only while it is fully used. Upstream took data waiting
-        // at this moment for that. A sender that hands its data over as answers come, as a paced
-        // transfer does, rarely has any, and its window stopped growing with data still waiting on
-        // it a round trip at a time; bulk held back by its burst has some with the window half empty.
+        // RFC 4960 7.2.1: the window grows only while it is fully used. Data waiting to be sent
+        // does not make it used: a paced sender has some with the window half empty.
         let used = self.inflight_queue.get_num_bytes() + total_bytes_acked as usize
             >= self.cwnd.saturating_sub(self.mtu) as usize;
 
@@ -1377,7 +1358,11 @@ impl AssociationInternal {
             //      partial_bytes_acked by the total number of bytes of all new chunks
             //      acknowledged in that SACK including chunks acknowledged by the new
             //      Cumulative TSN Ack and by Gap Ack Blocks.
-            self.partial_bytes_acked += total_bytes_acked as u32;
+            // Only while the window is full, as for the increase below: a sender the pace holds
+            // below its window would otherwise add up bytes here for a whole transfer.
+            if used {
+                self.partial_bytes_acked += total_bytes_acked as u32;
+            }
 
             //   o  When partial_bytes_acked is equal to or greater than cwnd and
             //      before the arrival of the SACK the sender had cwnd or more bytes
@@ -2057,14 +2042,8 @@ impl AssociationInternal {
                 break; // no more rwnd
             }
 
-            if c.bulk {
-                // As with the window above, a message half out goes on while something waits
-                // behind it.
-                if self.bulk_sent >= BULK_BURST && !self.pending_queue.has_urgent() {
-                    self.bulk_held = true;
-                    break;
-                }
-                self.bulk_sent += data_len;
+            if c.bulk && !self.bulk_pace.admit(data_len, false) {
+                break;
             }
 
             self.rwnd -= data_len as u32;
@@ -2078,7 +2057,7 @@ impl AssociationInternal {
         }
 
         // the data sender can always have one DATA chunk in flight to the receiver
-        if chunks.is_empty() && self.inflight_queue.is_empty() {
+        if chunks.is_empty() && self.inflight_queue.is_empty() && !self.bulk_pace.held() {
             // Send zero window probe
             if let Some(c) = self.pending_queue.peek() {
                 let (beginning_fragment, unordered) = (c.beginning_fragment, c.unordered);
@@ -2226,8 +2205,7 @@ impl AssociationInternal {
                 } else if i != 1 && on_the_way + c.user_data.len() > awnd {
                     more = true;
                     break;
-                } else if i != 1 && c.bulk && self.bulk_sent >= BULK_BURST {
-                    self.bulk_held = true;
+                } else if c.bulk && !self.bulk_pace.admit(c.user_data.len(), i == 1) {
                     more = true;
                     break;
                 }
@@ -2236,9 +2214,6 @@ impl AssociationInternal {
                 // t3-rtx timer fires
                 c.retransmit = false;
                 on_the_way += c.user_data.len();
-                if c.bulk {
-                    self.bulk_sent += c.user_data.len();
-                }
 
                 c.nsent += 1;
 
@@ -2519,6 +2494,7 @@ impl RtxTimerObserver for AssociationInternal {
                     self.ssthresh = std::cmp::max(self.cwnd / 2, 4 * self.mtu);
                 }
                 self.cwnd = self.mtu;
+                self.partial_bytes_acked = 0;
                 // A fast recovery under way ends here: the window starts over.
                 self.in_fast_recovery = false;
                 self.timeout_recovery_point = Some(self.my_next_tsn.wrapping_sub(1));

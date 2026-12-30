@@ -7,6 +7,7 @@ mod priority_test;
 
 mod association_internal;
 mod association_stats;
+mod bulk_pace;
 
 use std::collections::{HashMap, VecDeque};
 use std::fmt;
@@ -484,23 +485,18 @@ impl Association {
         mut awake_write_loop_ch: mpsc::Receiver<()>,
     ) {
         log::debug!("[{name}] write_loop entered");
-        let done = Arc::new(AtomicBool::new(false));
-        let name = Arc::new(name);
+        let mut done = false;
         let mut buffer = BytesMut::with_capacity(16 * 1024);
 
-        while !done.load(Ordering::Relaxed) {
-            //log::debug!("[{}] gather_outbound begin", name);
+        while !done {
             let (packets, continue_loop, bulk_resume) = {
                 let mut ai = association_internal.lock().await;
                 let (packets, continue_loop) = ai.gather_outbound().await;
                 (packets, continue_loop, ai.bulk_resume())
             };
-            //log::debug!("[{}] gather_outbound done with {}", name, packets.len());
 
-            // Serialised here. Upstream handed each packet to a blocking thread so that the read
-            // loop could run meanwhile, and waking that thread and being woken by it was most of
-            // what a packet cost to send. The read loop gets its turn at each send, and a transfer
-            // sends no more than a burst at a time (gather_outbound).
+            // Each packet is serialised here and sent; a send waits for the DTLS writer, which
+            // gives the read loop its turn. Bulk goes out a burst at a time (gather_outbound).
             for raw in packets {
                 buffer.clear();
                 if let Err(err) = raw.marshal_to(&mut buffer) {
@@ -512,27 +508,24 @@ impl Association {
                     // Otherwise only this packet is lost, as it would be on the network, and
                     // SCTP's own retransmission covers it.
                     if conn_closed(&err) {
-                        done.store(true, Ordering::Relaxed)
+                        done = true
                     }
                 } else {
                     bytes_sent.fetch_add(buffer.len(), Ordering::SeqCst);
                 }
-                //log::debug!("[{}] sending {} bytes done", name, raw.len());
             }
 
             if !continue_loop {
                 break;
             }
 
-            //log::debug!("[{}] wait awake_write_loop_ch", name);
             tokio::select! {
-                _ = awake_write_loop_ch.recv() =>{}
+                _ = awake_write_loop_ch.recv() => {}
                 _ = tokio::time::sleep(bulk_resume.unwrap_or_default()), if bulk_resume.is_some() => {}
                 _ = close_loop_ch.recv() => {
-                    done.store(true, Ordering::Relaxed);
+                    done = true;
                 }
             };
-            //log::debug!("[{}] wait awake_write_loop_ch done", name);
         }
 
         {

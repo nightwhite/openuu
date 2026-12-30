@@ -9,10 +9,6 @@
 //! `LINK_BUFFER_MS` (what the bottleneck holds, in time at its rate), `LINK_LOSS_PCT`,
 //! `LINK_VIDEO_MBIT` and `LINK_MB` (the size of each file). `LINK_RUN` picks from `idle`,
 //! `upload`, `download` and `stall`. `LINK_RTT_MS=0` connects the two without a way in between.
-//!
-//! To try one build against another, run one as `LINK_PEER=host` and the other as
-//! `LINK_PEER=controller`, both with the same empty `LINK_DIR`. Each prints the processor time it
-//! used (on Linux); with `LINK_RUN=upload` or `download` on both, one of them only sends.
 
 use anyhow::{Context, Result, ensure};
 use openuu_core::clipboard::{self, Clip, Config, Count, Event, Pasteboard, Role, Running};
@@ -822,6 +818,9 @@ async fn one_side(role: &str, dir: &Path, settings: Settings) -> Result<()> {
     Ok(())
 }
 
+/// To try one build against another, run one as `LINK_PEER=host` and the other as
+/// `LINK_PEER=controller`, both with the same empty `LINK_DIR`. Each prints the processor time it
+/// used (on Linux); with `LINK_RUN=upload` or `download` on both, one of them only sends.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "a measurement, run by hand"]
 async fn clipboard_over_a_simulated_link() -> Result<()> {
