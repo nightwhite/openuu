@@ -5045,6 +5045,7 @@ mod tests {
             role: clipboard::Role::Controller,
             dir: scratch.join("controller"),
             poll: Duration::from_millis(20),
+            window: clipboard::window(dc.protocol()),
         };
         let (_switch, enabled) = tokio::sync::watch::channel(true);
         let send_dc = Arc::clone(&dc);

@@ -65,6 +65,31 @@ import Testing
     #expect(!MediaBridge.endedBySystem(NSError(domain: NSCocoaErrorDomain, code: -3805)))
 }
 
+@Test func onlyThePersonsOwnStopCountsForAWindowPair() {
+    let error = { (code: Int) in NSError(domain: SCStreamErrorDomain, code: code) }
+    #expect(MediaBridge.stoppedByUser(error(-3817)))
+    // What a closed window gives is not known, so no other code may pass for the person.
+    for code in [-3801, -3813, -3815, -3816, -3821, -3899] {
+        #expect(!MediaBridge.stoppedByUser(error(code)), "\(code)")
+    }
+    #expect(!MediaBridge.stoppedByUser(NSError(domain: NSCocoaErrorDomain, code: -3817)))
+}
+
+@Test func aWindowPairRemembersAStopFromEitherStream() {
+    let output = MediaDelivery(pair: true, screenLocked: { false })
+    output.close(error: NSError(domain: SCStreamErrorDomain, code: -3815))
+    #expect(!output.stoppedByUser)
+    // The pair is closed by then.
+    output.close(error: NSError(domain: SCStreamErrorDomain, code: -3817))
+    #expect(output.stoppedByUser)
+}
+
+@Test func nothingThatEndsAtALockedMacWasStoppedByAnyone() {
+    let output = MediaDelivery(pair: true, screenLocked: { true })
+    output.close(error: NSError(domain: SCStreamErrorDomain, code: -3817))
+    #expect(!output.stoppedByUser)
+}
+
 @Test func thePictureLeavesOutAPointerTheControllerDraws() {
     let media = MediaBridge(onVideoFrame: { _, _ in }, onError: { _ in })
     #expect(media.makeStreamConfig(width: 640, height: 480, fps: 60).showsCursor)

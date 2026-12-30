@@ -4,10 +4,15 @@ mod association_internal_test;
 use async_trait::async_trait;
 use portable_atomic::AtomicBool;
 
+use super::bulk_pace::BulkPace;
 use super::*;
 use crate::param::param_forward_tsn_supported::ParamForwardTsnSupported;
 use crate::param::param_type::ParamType;
 use crate::param::param_unrecognized::ParamUnrecognized;
+
+/// What is not bulk may have this many bytes on the way beyond the congestion window, so that it
+/// does not wait for bulk filling that window to be acknowledged. It is mostly typing, which is tiny.
+const URGENT_WINDOW: usize = 16 * 1024;
 
 pub struct AssociationInternal {
     pub(crate) name: String,
@@ -26,6 +31,9 @@ pub struct AssociationInternal {
     will_send_forward_tsn: bool,
     will_retransmit_fast: bool,
     will_retransmit_reconfig: bool,
+    /// Some chunk in flight is marked to be sent again, after a timeout.
+    will_retransmit_marked: bool,
+    bulk_pace: BulkPace,
 
     will_send_shutdown_ack: bool,
     will_send_shutdown_complete: bool,
@@ -59,6 +67,10 @@ pub struct AssociationInternal {
     partial_bytes_acked: u32,
     pub(crate) in_fast_recovery: bool,
     fast_recover_exit_point: u32,
+    /// Set by a timeout to the newest chunk sent by then. Until that is acknowledged, what is
+    /// found missing is resent without narrowing the window further, and no fast recovery
+    /// starts, which would keep the window from growing until the last of it is there again.
+    timeout_recovery_point: Option<u32>,
 
     // RTX & Ack timer
     pub(crate) rto_mgr: RtoManager,
@@ -140,6 +152,8 @@ impl AssociationInternal {
             will_send_forward_tsn: false,
             will_retransmit_fast: false,
             will_retransmit_reconfig: false,
+            will_retransmit_marked: false,
+            bulk_pace: BulkPace::new(),
             will_send_shutdown_ack: false,
             will_send_shutdown_complete: false,
 
@@ -170,6 +184,7 @@ impl AssociationInternal {
             partial_bytes_acked: 0,
             in_fast_recovery: false,
             fast_recover_exit_point: 0,
+            timeout_recovery_point: None,
 
             rto_mgr: RtoManager::new(),
             t1init: None,
@@ -455,58 +470,83 @@ impl AssociationInternal {
             let mut to_fast_retrans: Vec<Box<dyn Chunk + Send + Sync>> = vec![];
             let mut fast_retrans_size = COMMON_HEADER_SIZE;
 
-            let mut i = 0;
-            loop {
-                let tsn = self.cumulative_tsn_ack_point + i + 1;
-                if let Some(c) = self.inflight_queue.get_mut(tsn) {
-                    // Once for each chunk, which the miss indicator past 3 marks. A chunk that
-                    // timeouts resent may still be fast retransmitted: after an outage that
-                    // is what gets it there before the next timeout.
-                    if c.acked || c.abandoned() || c.miss_indicator != 3 {
-                        i += 1;
-                        continue;
+            // What is not bulk first: it is little, and holds up what is typed.
+            for bulk in [false, true] {
+                let mut i = 0;
+                loop {
+                    let tsn = self.cumulative_tsn_ack_point + i + 1;
+                    if let Some(c) = self.inflight_queue.get_mut(tsn) {
+                        // Once for each chunk, which the miss indicator past 3 marks. A chunk
+                        // that timeouts resent may still be fast retransmitted: after an outage
+                        // that is what gets it there before the next timeout.
+                        if c.bulk != bulk || c.acked || c.abandoned() || c.miss_indicator != 3 {
+                            i += 1;
+                            continue;
+                        }
+
+                        // RFC 4960 Sec 7.2.4 Fast Retransmit on Gap Reports
+                        //  3)  Determine how many of the earliest (i.e., lowest TSN) DATA chunks
+                        //      marked for retransmission will fit into a single packet, subject
+                        //      to constraint of the path MTU of the destination transport
+                        //      address to which the packet is being sent.  Call this value K.
+                        //      Retransmit those K DATA chunks in a single packet.  When a Fast
+                        //      Retransmit is being performed, the sender SHOULD ignore the value
+                        //      of cwnd and SHOULD NOT delay retransmission for this single
+                        //		packet.
+
+                        let data_chunk_size = DATA_CHUNK_HEADER_SIZE + c.user_data.len() as u32;
+                        if self.mtu < fast_retrans_size + data_chunk_size {
+                            break;
+                        }
+
+                        fast_retrans_size += data_chunk_size;
+                        self.stats.inc_fast_retrans();
+                        c.nsent += 1;
+                        c.miss_indicator = 4;
+                        c.retransmit = false;
+                    } else {
+                        break; // end of pending data
                     }
 
-                    // RFC 4960 Sec 7.2.4 Fast Retransmit on Gap Reports
-                    //  3)  Determine how many of the earliest (i.e., lowest TSN) DATA chunks
-                    //      marked for retransmission will fit into a single packet, subject
-                    //      to constraint of the path MTU of the destination transport
-                    //      address to which the packet is being sent.  Call this value K.
-                    //      Retransmit those K DATA chunks in a single packet.  When a Fast
-                    //      Retransmit is being performed, the sender SHOULD ignore the value
-                    //      of cwnd and SHOULD NOT delay retransmission for this single
-                    //		packet.
-
-                    let data_chunk_size = DATA_CHUNK_HEADER_SIZE + c.user_data.len() as u32;
-                    if self.mtu < fast_retrans_size + data_chunk_size {
-                        break;
+                    if let Some(c) = self.inflight_queue.get(tsn) {
+                        self.check_partial_reliability_status(c);
+                        to_fast_retrans.push(Box::new(c.clone()));
+                        log::trace!(
+                            "[{}] fast-retransmit: tsn={} sent={} htna={}",
+                            self.name,
+                            c.tsn,
+                            c.nsent,
+                            self.fast_recover_exit_point
+                        );
                     }
-
-                    fast_retrans_size += data_chunk_size;
-                    self.stats.inc_fast_retrans();
-                    c.nsent += 1;
-                    c.miss_indicator = 4;
-                } else {
-                    break; // end of pending data
+                    i += 1;
                 }
-
-                if let Some(c) = self.inflight_queue.get(tsn) {
-                    self.check_partial_reliability_status(c);
-                    to_fast_retrans.push(Box::new(c.clone()));
-                    log::trace!(
-                        "[{}] fast-retransmit: tsn={} sent={} htna={}",
-                        self.name,
-                        c.tsn,
-                        c.nsent,
-                        self.fast_recover_exit_point
-                    );
-                }
-                i += 1;
             }
 
             if !to_fast_retrans.is_empty() {
                 let p = self.create_packet(to_fast_retrans);
                 raw_packets.push(p);
+            }
+
+            // What did not fit goes as what a timeout marked does: the oldest and what is not
+            // bulk right away, the rest as the window has room. Nothing else would send it
+            // again before a timeout.
+            let mut left = false;
+            let mut i = 1;
+            while let Some(c) = self
+                .inflight_queue
+                .get_mut(self.cumulative_tsn_ack_point.wrapping_add(i))
+            {
+                if !c.acked && !c.abandoned() && c.miss_indicator == 3 {
+                    c.miss_indicator = 4;
+                    c.retransmit = true;
+                    left = true;
+                }
+                i += 1;
+            }
+            if left {
+                self.will_retransmit_marked = true;
+                self.awake_write_loop();
             }
         }
 
@@ -591,6 +631,7 @@ impl AssociationInternal {
     /// false means the association should be closed down after the final send.
     pub(crate) async fn gather_outbound(&mut self) -> (Vec<Packet>, bool) {
         let mut raw_packets = Vec::with_capacity(16);
+        self.bulk_pace.begin_gather();
 
         if !self.control_queue.is_empty() {
             for p in self.control_queue.drain(..) {
@@ -623,6 +664,11 @@ impl AssociationInternal {
             }
             _ => (raw_packets, true),
         }
+    }
+
+    /// How long until bulk that the last gathering held back may go, if any.
+    pub(crate) fn bulk_resume(&self) -> Option<std::time::Duration> {
+        self.bulk_pace.resume_in()
     }
 
     /// set_state atomically sets the state of the Association.
@@ -1260,6 +1306,11 @@ impl AssociationInternal {
             }
         }
 
+        // RFC 4960 7.2.1: the window grows only while it is fully used. Data waiting to be sent
+        // does not make it used: a paced sender has some with the window half empty.
+        let used = self.inflight_queue.get_num_bytes() + total_bytes_acked as usize
+            >= self.cwnd.saturating_sub(self.mtu) as usize;
+
         // Update congestion control parameters
         if self.cwnd <= self.ssthresh {
             // RFC 4096, sec 7.2.1.  Slow-Start
@@ -1273,7 +1324,7 @@ impl AssociationInternal {
             //      most, the lesser of 1) the total size of the previously
             //      outstanding DATA chunk(s) acknowledged, and 2) the destination's
             //      path MTU.
-            if !self.in_fast_recovery && !self.pending_queue.is_empty() {
+            if !self.in_fast_recovery && used {
                 self.cwnd += std::cmp::min(total_bytes_acked as u32, self.cwnd); // TCP way
                                                                                  // self.cwnd += min32(uint32(total_bytes_acked), self.mtu) // SCTP way (slow)
                 log::trace!(
@@ -1301,14 +1352,18 @@ impl AssociationInternal {
             //      partial_bytes_acked by the total number of bytes of all new chunks
             //      acknowledged in that SACK including chunks acknowledged by the new
             //      Cumulative TSN Ack and by Gap Ack Blocks.
-            self.partial_bytes_acked += total_bytes_acked as u32;
+            // Only while the window is full, as for the increase below: a sender the pace holds
+            // below its window would otherwise add up bytes here for a whole transfer.
+            if used {
+                self.partial_bytes_acked += total_bytes_acked as u32;
+            }
 
             //   o  When partial_bytes_acked is equal to or greater than cwnd and
             //      before the arrival of the SACK the sender had cwnd or more bytes
             //      of data outstanding (i.e., before arrival of the SACK, flight size
             //      was greater than or equal to cwnd), increase cwnd by MTU, and
             //      reset partial_bytes_acked to (partial_bytes_acked - cwnd).
-            if self.partial_bytes_acked >= self.cwnd && !self.pending_queue.is_empty() {
+            if self.partial_bytes_acked >= self.cwnd && used {
                 self.partial_bytes_acked -= self.cwnd;
                 self.cwnd += self.mtu;
                 log::trace!(
@@ -1351,7 +1406,12 @@ impl AssociationInternal {
                 if let Some(c) = self.inflight_queue.get_mut(tsn) {
                     if !c.acked && !c.abandoned() && c.miss_indicator < 3 {
                         c.miss_indicator += 1;
-                        if c.miss_indicator == 3 && !self.in_fast_recovery {
+                        // Until all that a timeout found on the way is acknowledged, what is
+                        // missing is resent and the window left as it is (RFC 6582 3.2). That
+                        // includes what was sent after the timeout into the same outage.
+                        if c.miss_indicator == 3 && self.timeout_recovery_point.is_some() {
+                            self.will_retransmit_fast = true;
+                        } else if c.miss_indicator == 3 && !self.in_fast_recovery {
                             // 2)  If not in Fast Recovery, adjust the ssthresh and cwnd of the
                             //     destination address(es) to which the missing DATA chunks were
                             //     last sent, according to the formula described in Section 7.2.3.
@@ -1379,7 +1439,9 @@ impl AssociationInternal {
             }
         }
 
-        if self.in_fast_recovery && cum_tsn_ack_point_advanced {
+        if (self.in_fast_recovery || self.timeout_recovery_point.is_some())
+            && cum_tsn_ack_point_advanced
+        {
             self.will_retransmit_fast = true;
         }
 
@@ -1441,6 +1503,12 @@ impl AssociationInternal {
             );
 
             self.cumulative_tsn_ack_point = d.cumulative_tsn_ack;
+            if self
+                .timeout_recovery_point
+                .is_some_and(|newest| sna32gte(d.cumulative_tsn_ack, newest))
+            {
+                self.timeout_recovery_point = None;
+            }
             cum_tsn_ack_point_advanced = true;
             self.on_cumulative_tsn_ack_point_advanced(total_bytes_acked)
                 .await;
@@ -1876,8 +1944,9 @@ impl AssociationInternal {
         &mut self,
         beginning_fragment: bool,
         unordered: bool,
+        bulk: bool,
     ) -> Option<ChunkPayloadData> {
-        if let Some(mut c) = self.pending_queue.pop(beginning_fragment, unordered) {
+        if let Some(mut c) = self.pending_queue.pop(beginning_fragment, unordered, bulk) {
             // Mark all fragments are in-flight now
             if c.ending_fragment {
                 c.set_all_inflight();
@@ -1890,6 +1959,8 @@ impl AssociationInternal {
             c.nsent = 1; // being sent for the first time
 
             self.check_partial_reliability_status(&c);
+            // What is given up at once, as pointer moves are, holds nothing up.
+            c.urgent = !c.bulk && !c.abandoned();
 
             log::trace!(
                 "[{}] sending ppi={} tsn={} ssn={} sent={} len={} ({},{})",
@@ -1941,7 +2012,7 @@ impl AssociationInternal {
                 sis_to_reset.push(stream_identifier);
                 if self
                     .pending_queue
-                    .pop(beginning_fragment, unordered)
+                    .pop(beginning_fragment, unordered, c.bulk)
                     .is_none()
                 {
                     log::error!("failed to pop from pending queue");
@@ -1949,7 +2020,15 @@ impl AssociationInternal {
                 continue;
             }
 
-            if self.inflight_queue.get_num_bytes() + data_len > self.cwnd as usize {
+            let within = self.inflight_queue.get_num_bytes() + data_len <= self.cwnd as usize;
+            let may_go = if c.bulk {
+                // A message half out goes on beyond the window while something waits behind it,
+                // which cannot go between its fragments.
+                within || (!beginning_fragment && self.pending_queue.has_urgent())
+            } else {
+                within || self.inflight_queue.get_urgent_bytes() + data_len <= URGENT_WINDOW
+            };
+            if !may_go {
                 break; // would exceed cwnd
             }
 
@@ -1957,10 +2036,14 @@ impl AssociationInternal {
                 break; // no more rwnd
             }
 
+            if c.bulk && !self.bulk_pace.admit(data_len, false) {
+                break;
+            }
+
             self.rwnd -= data_len as u32;
 
             if let Some(chunk) = self
-                .move_pending_data_chunk_to_inflight_queue(beginning_fragment, unordered)
+                .move_pending_data_chunk_to_inflight_queue(beginning_fragment, unordered, c.bulk)
                 .await
             {
                 chunks.push(chunk);
@@ -1968,13 +2051,17 @@ impl AssociationInternal {
         }
 
         // the data sender can always have one DATA chunk in flight to the receiver
-        if chunks.is_empty() && self.inflight_queue.is_empty() {
+        if chunks.is_empty() && self.inflight_queue.is_empty() && !self.bulk_pace.held() {
             // Send zero window probe
             if let Some(c) = self.pending_queue.peek() {
                 let (beginning_fragment, unordered) = (c.beginning_fragment, c.unordered);
 
                 if let Some(chunk) = self
-                    .move_pending_data_chunk_to_inflight_queue(beginning_fragment, unordered)
+                    .move_pending_data_chunk_to_inflight_queue(
+                        beginning_fragment,
+                        unordered,
+                        c.bulk,
+                    )
                     .await
                 {
                     chunks.push(chunk);
@@ -2068,51 +2155,81 @@ impl AssociationInternal {
     /// get_data_packets_to_retransmit is called when T3-rtx is timed out and retransmit outstanding data chunks
     /// that are not acked or abandoned yet.
     fn get_data_packets_to_retransmit(&mut self) -> Vec<Packet> {
-        let awnd = std::cmp::min(self.cwnd, self.rwnd);
+        if !self.will_retransmit_marked {
+            return vec![];
+        }
+        let awnd = std::cmp::min(self.cwnd, self.rwnd) as usize;
         let mut chunks = vec![];
-        let mut bytes_to_send = 0;
-        let mut done = false;
-        let mut i = 0;
-        while !done {
-            let tsn = self.cumulative_tsn_ack_point + i + 1;
-            if let Some(c) = self.inflight_queue.get_mut(tsn) {
-                if !c.retransmit {
-                    i += 1;
+        let mut urgent = 0;
+        // On the way since the timeout, sent again or for the first time: what is still marked is
+        // not (RFC 4960 6.3.3).
+        let mut on_the_way: usize = (1..)
+            .map_while(|i| {
+                self.inflight_queue
+                    .get(self.cumulative_tsn_ack_point.wrapping_add(i))
+            })
+            .filter(|c| !c.retransmit && !c.acked && !c.abandoned())
+            .map(|c| c.user_data.len())
+            .sum();
+        let mut more = false;
+        let mut probe = false;
+        // What is not bulk first, all of it, up to what may go beyond the window: it is little,
+        // and holds up what is typed. Then the oldest one, and everything in turn as far as the
+        // window has room.
+        for first in [true, false] {
+            let mut i = 0;
+            loop {
+                let tsn = self.cumulative_tsn_ack_point + i + 1;
+                i += 1;
+                let Some(c) = self.inflight_queue.get_mut(tsn) else {
+                    break; // end of pending data
+                };
+                if !c.retransmit || (first && c.bulk) {
                     continue;
                 }
 
-                if i == 0 && self.rwnd < c.user_data.len() as u32 {
-                    // Send it as a zero window probe
-                    done = true;
-                } else if bytes_to_send + c.user_data.len() > awnd as usize {
+                if first {
+                    if urgent + c.user_data.len() > URGENT_WINDOW {
+                        break;
+                    }
+                    urgent += c.user_data.len();
+                } else if i == 1 && self.rwnd < c.user_data.len() as u32 {
+                    probe = true; // send it as a zero window probe, and no more
+                } else if i != 1 && on_the_way + c.user_data.len() > awnd {
+                    more = true;
+                    break;
+                } else if c.bulk && !self.bulk_pace.admit(c.user_data.len(), i == 1) {
+                    more = true;
                     break;
                 }
 
                 // reset the retransmit flag not to retransmit again before the next
                 // t3-rtx timer fires
                 c.retransmit = false;
-                bytes_to_send += c.user_data.len();
+                on_the_way += c.user_data.len();
 
                 c.nsent += 1;
-            } else {
-                break; // end of pending data
+
+                if let Some(c) = self.inflight_queue.get(tsn) {
+                    self.check_partial_reliability_status(c);
+
+                    log::trace!(
+                        "[{}] retransmitting tsn={} ssn={} sent={}",
+                        self.name,
+                        c.tsn,
+                        c.stream_sequence_number,
+                        c.nsent
+                    );
+
+                    chunks.push(c.clone());
+                }
+                if probe {
+                    more = true;
+                    break;
+                }
             }
-
-            if let Some(c) = self.inflight_queue.get(tsn) {
-                self.check_partial_reliability_status(c);
-
-                log::trace!(
-                    "[{}] retransmitting tsn={} ssn={} sent={}",
-                    self.name,
-                    c.tsn,
-                    c.stream_sequence_number,
-                    c.nsent
-                );
-
-                chunks.push(c.clone());
-            }
-            i += 1;
         }
+        self.will_retransmit_marked = more;
 
         self.bundle_data_chunks_into_packets(chunks)
     }
@@ -2363,8 +2480,17 @@ impl RtxTimerObserver for AssociationInternal {
                 //      ssthresh = max(cwnd/2, 4*MTU)
                 //      cwnd = 1*MTU
 
-                self.ssthresh = std::cmp::max(self.cwnd / 2, 4 * self.mtu);
+                // Only for the first timeout since data was acknowledged (RFC 5681 3.1): a second
+                // one in the same outage would halve the one-packet window it left, and a
+                // transfer would take minutes to get its speed back.
+                if n_rtos == 1 {
+                    self.ssthresh = std::cmp::max(self.cwnd / 2, 4 * self.mtu);
+                }
                 self.cwnd = self.mtu;
+                self.partial_bytes_acked = 0;
+                // A fast recovery under way ends here: the window starts over.
+                self.in_fast_recovery = false;
+                self.timeout_recovery_point = Some(self.my_next_tsn.wrapping_sub(1));
                 log::trace!(
                     "[{}] updated cwnd={} ssthresh={} inflight={} (RTO)",
                     self.name,
@@ -2413,6 +2539,7 @@ impl RtxTimerObserver for AssociationInternal {
                 );
 
                 self.inflight_queue.mark_all_to_retrasmit();
+                self.will_retransmit_marked = true;
                 self.awake_write_loop();
             }
 

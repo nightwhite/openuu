@@ -2,9 +2,12 @@
 mod association_test;
 #[cfg(test)]
 mod outage_test;
+#[cfg(test)]
+mod priority_test;
 
 mod association_internal;
 mod association_stats;
+mod bulk_pace;
 
 use std::collections::{HashMap, VecDeque};
 use std::fmt;
@@ -482,80 +485,47 @@ impl Association {
         mut awake_write_loop_ch: mpsc::Receiver<()>,
     ) {
         log::debug!("[{name}] write_loop entered");
-        let done = Arc::new(AtomicBool::new(false));
-        let name = Arc::new(name);
+        let mut done = false;
+        let mut buffer = BytesMut::with_capacity(16 * 1024);
 
-        'outer: while !done.load(Ordering::Relaxed) {
-            //log::debug!("[{}] gather_outbound begin", name);
-            let (packets, continue_loop) = {
+        while !done {
+            let (packets, continue_loop, bulk_resume) = {
                 let mut ai = association_internal.lock().await;
-                ai.gather_outbound().await
+                let (packets, continue_loop) = ai.gather_outbound().await;
+                (packets, continue_loop, ai.bulk_resume())
             };
-            //log::debug!("[{}] gather_outbound done with {}", name, packets.len());
 
-            let net_conn = Arc::clone(&net_conn);
-            let bytes_sent = Arc::clone(&bytes_sent);
-            let name2 = Arc::clone(&name);
-            let done2 = Arc::clone(&done);
-            let mut buffer = None;
+            // Each packet is serialised here and sent; a send waits for the DTLS writer, which
+            // gives the read loop its turn. Bulk goes out a burst at a time (gather_outbound).
             for raw in packets {
-                let mut buf = buffer
-                    .take()
-                    .unwrap_or_else(|| BytesMut::with_capacity(16 * 1024));
-
-                // We do the marshalling work in a blocking task here for a reason:
-                // If we don't tokio tends to run the write_loop and read_loop of one connection on the same OS thread
-                // This means that even though we release the lock above, the read_loop isn't able to take it, simply because it is not being scheduled by tokio
-                // Doing it this way, tokio schedules this work on a dedicated blocking thread, this future is suspended, and the read_loop can make progress
-                match tokio::task::spawn_blocking(move || raw.marshal_to(&mut buf).map(|_| buf))
-                    .await
-                {
-                    Ok(Ok(mut buf)) => {
-                        let raw = buf.as_ref();
-                        if let Err(err) = net_conn.send(raw.as_ref()).await {
-                            log::warn!("[{name2}] failed to write packets on net_conn: {err}");
-                            // Otherwise only this packet is lost, as it would be on the network,
-                            // and SCTP's own retransmission covers it.
-                            if conn_closed(&err) {
-                                done2.store(true, Ordering::Relaxed)
-                            }
-                        } else {
-                            bytes_sent.fetch_add(raw.len(), Ordering::SeqCst);
-                        }
-
-                        // Reuse allocation. Have to use options, since spawn blocking can't borrow, has to take ownership.
-                        buf.clear();
-                        buffer = Some(buf);
-                    }
-                    Ok(Err(err)) => {
-                        log::warn!("[{name2}] failed to serialize a packet: {err:?}");
-                    }
-                    Err(err) => {
-                        if err.is_cancelled() {
-                            log::debug!(
-                                "[{name}] task cancelled while serializing a packet: {err:?}"
-                            );
-                            break 'outer;
-                        } else {
-                            log::error!("[{name}] panic while serializing a packet: {err:?}");
-                        }
-                    }
+                buffer.clear();
+                if let Err(err) = raw.marshal_to(&mut buffer) {
+                    log::warn!("[{name}] failed to serialize a packet: {err:?}");
+                    continue;
                 }
-                //log::debug!("[{}] sending {} bytes done", name, raw.len());
+                if let Err(err) = net_conn.send(&buffer).await {
+                    log::warn!("[{name}] failed to write packets on net_conn: {err}");
+                    // Otherwise only this packet is lost, as it would be on the network, and
+                    // SCTP's own retransmission covers it.
+                    if conn_closed(&err) {
+                        done = true
+                    }
+                } else {
+                    bytes_sent.fetch_add(buffer.len(), Ordering::SeqCst);
+                }
             }
 
             if !continue_loop {
                 break;
             }
 
-            //log::debug!("[{}] wait awake_write_loop_ch", name);
             tokio::select! {
-                _ = awake_write_loop_ch.recv() =>{}
+                _ = awake_write_loop_ch.recv() => {}
+                _ = tokio::time::sleep(bulk_resume.unwrap_or_default()), if bulk_resume.is_some() => {}
                 _ = close_loop_ch.recv() => {
-                    done.store(true, Ordering::Relaxed);
+                    done = true;
                 }
             };
-            //log::debug!("[{}] wait awake_write_loop_ch done", name);
         }
 
         {

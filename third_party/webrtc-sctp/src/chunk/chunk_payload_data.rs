@@ -122,6 +122,13 @@ pub struct ChunkPayloadData {
     /// Retransmission flag set when T1-RTX timeout occurred and this
     /// chunk is still in the inflight queue
     pub(crate) retransmit: bool,
+
+    /// Local only: queued apart and sent behind everything else, as what a channel opened with
+    /// the protocol "bulk" carries.
+    pub(crate) bulk: bool,
+    /// Local only, set as it is first sent: counts among the bytes in flight that may go beyond
+    /// the congestion window.
+    pub(crate) urgent: bool,
 }
 
 impl Default for ChunkPayloadData {
@@ -143,6 +150,8 @@ impl Default for ChunkPayloadData {
             abandoned: Arc::new(AtomicBool::new(false)),
             all_inflight: Arc::new(AtomicBool::new(false)),
             retransmit: false,
+            bulk: false,
+            urgent: false,
         }
     }
 }
@@ -222,6 +231,8 @@ impl Chunk for ChunkPayloadData {
             abandoned: Arc::new(AtomicBool::new(false)),
             all_inflight: Arc::new(AtomicBool::new(false)),
             retransmit: false,
+            bulk: false,
+            urgent: false,
         })
     }
 

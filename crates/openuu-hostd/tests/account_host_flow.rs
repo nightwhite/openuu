@@ -21,8 +21,8 @@ use openuu_core::ledger::{
     HostAccountBinding, LedgerStore, PlacedWindowRecord, SavedDisplayModeRecord,
 };
 use openuu_core::protocol::{
-    AppSummary, ControlMessage, DeviceActor, DevicePlatform, EndReason, Orientation, SignalMessage,
-    ViewportSpec,
+    AppSummary, ControlMessage, DeviceActor, DevicePlatform, EndReason, Orientation, PairWindow,
+    SignalMessage, ViewportSpec,
 };
 use openuu_core::session::{RECONNECT_GRACE_MS, SessionState};
 use openuu_core::virtual_display::DisplayModePlan;
@@ -38,18 +38,28 @@ use serde_json::{Value, json};
 use tokio::net::TcpListener;
 use tokio::sync::broadcast;
 use tokio_tungstenite::tungstenite::Message;
-use webrtc::api::APIBuilder;
+use webrtc::api::media_engine::MediaEngine;
+use webrtc::api::{API, APIBuilder};
 use webrtc::data_channel::RTCDataChannel;
 use webrtc::ice_transport::ice_candidate::RTCIceCandidateInit;
 use webrtc::peer_connection::RTCPeerConnection;
 use webrtc::peer_connection::configuration::RTCConfiguration;
 use webrtc::peer_connection::sdp::session_description::RTCSessionDescription;
+use webrtc::rtp_transceiver::RTCRtpTransceiverInit;
+use webrtc::rtp_transceiver::rtp_codec::RTPCodecType;
+use webrtc::rtp_transceiver::rtp_transceiver_direction::RTCRtpTransceiverDirection;
 
 struct MockBridge {
     calls: Mutex<Vec<String>>,
     capture_stopped: AtomicBool,
     capture_lost: AtomicBool,
     fail_start: AtomicBool,
+    /// A window pair is being captured, so no desktop is.
+    pair: AtomicBool,
+    pair_stop: AtomicBool,
+    /// What the last status query saw of that, which is how the real bridge learns it.
+    pair_stop_seen: AtomicBool,
+    stop_as_pair_starts: AtomicBool,
     status_queries: AtomicUsize,
     status_delay_ms: AtomicU64,
     windows: Vec<WindowSnapshot>,
@@ -63,21 +73,27 @@ impl MockBridge {
             capture_stopped: AtomicBool::new(false),
             capture_lost: AtomicBool::new(false),
             fail_start: AtomicBool::new(false),
+            pair: AtomicBool::new(false),
+            pair_stop: AtomicBool::new(false),
+            pair_stop_seen: AtomicBool::new(false),
+            stop_as_pair_starts: AtomicBool::new(false),
             status_queries: AtomicUsize::new(0),
             status_delay_ms: AtomicU64::new(0),
-            windows: vec![WindowSnapshot {
-                window_id: 101,
-                pid: 500,
-                app_name: "Safari".into(),
-                title: "Docs".into(),
-                x: 100.0,
-                y: 80.0,
-                width: 1200.0,
-                height: 800.0,
-                was_fullscreen: false,
-                was_minimized: false,
-                is_on_virtual_display: false,
-            }],
+            windows: [101, 102]
+                .map(|window_id| WindowSnapshot {
+                    window_id,
+                    pid: 500,
+                    app_name: "Safari".into(),
+                    title: "Docs".into(),
+                    x: 100.0,
+                    y: 80.0,
+                    width: 1200.0,
+                    height: 800.0,
+                    was_fullscreen: false,
+                    was_minimized: false,
+                    is_on_virtual_display: false,
+                })
+                .into(),
             modes: vec![SavedDisplayModeRecord {
                 display_id: 1,
                 mode_json: r#"{"width":2560,"height":1440}"#.into(),
@@ -101,7 +117,10 @@ impl SystemBridge for MockBridge {
     }
 
     fn check_session_status(&self) -> Result<(BridgePermissions, Option<bool>), DaemonError> {
-        let stopped = self.capture_stopped.load(Ordering::SeqCst);
+        let stopped =
+            self.capture_stopped.load(Ordering::SeqCst) || self.pair.load(Ordering::SeqCst);
+        self.pair_stop_seen
+            .store(self.pair_stop.load(Ordering::SeqCst), Ordering::SeqCst);
         self.status_queries.fetch_add(1, Ordering::SeqCst);
         // The answer can be on its way for a while after the bridge has looked.
         std::thread::sleep(Duration::from_millis(
@@ -112,6 +131,24 @@ impl SystemBridge for MockBridge {
 
     fn capture_lost(&self) -> bool {
         self.capture_lost.load(Ordering::SeqCst)
+    }
+
+    fn pair_stopped_by_user(&self) -> bool {
+        self.pair_stop_seen.load(Ordering::SeqCst)
+    }
+
+    fn start_window_pair(
+        &self,
+        _display_id: u32,
+        _windows: &[PairWindow; 2],
+    ) -> Result<(), DaemonError> {
+        self.log("start_window_pair");
+        if self.stop_as_pair_starts.load(Ordering::SeqCst) {
+            self.pair_stop.store(true, Ordering::SeqCst);
+            return Err(DaemonError::Bridge("the pictures were stopped".into()));
+        }
+        self.pair.store(true, Ordering::SeqCst);
+        Ok(())
     }
 
     fn set_keep_awake(&self, enabled: bool) -> Result<(), DaemonError> {
@@ -210,6 +247,10 @@ impl SystemBridge for MockBridge {
             self.capture_stopped.store(true, Ordering::SeqCst);
             return Err(DaemonError::Bridge("the capture did not start".into()));
         }
+        // A new capture: what was said of a pair before it no longer holds.
+        self.pair.store(false, Ordering::SeqCst);
+        self.pair_stop.store(false, Ordering::SeqCst);
+        self.log("start_media");
         Ok(())
     }
 
@@ -1586,13 +1627,34 @@ impl Phone {
 
     /// A new peer whose control channel is open. It has not sent its handshake.
     async fn connect(&mut self) -> Connection {
+        self.connect_receiving(APIBuilder::new().build(), &[]).await
+    }
+
+    /// A peer as the iPad offers it, which can take two pictures side by side.
+    async fn connect_for_pairs(&mut self) -> Connection {
+        let mut engine = MediaEngine::default();
+        engine.register_default_codecs().unwrap();
+        let api = APIBuilder::new().with_media_engine(engine).build();
+        let video = RTPCodecType::Video;
+        self.connect_receiving(api, &[video, RTPCodecType::Audio, video])
+            .await
+    }
+
+    async fn connect_receiving(&mut self, api: API, kinds: &[RTPCodecType]) -> Connection {
         let pc = Arc::new(
-            APIBuilder::new()
-                .build()
-                .new_peer_connection(RTCConfiguration::default())
+            api.new_peer_connection(RTCConfiguration::default())
                 .await
                 .unwrap(),
         );
+        for &kind in kinds {
+            let receive_only = RTCRtpTransceiverInit {
+                direction: RTCRtpTransceiverDirection::Recvonly,
+                send_encodings: Vec::new(),
+            };
+            pc.add_transceiver_from_kind(kind, Some(receive_only))
+                .await
+                .unwrap();
+        }
         let control = pc.create_data_channel("control", None).await.unwrap();
         let (open_tx, mut opened) = tokio::sync::mpsc::channel::<()>(2);
         control.on_open(Box::new(move || {
@@ -1670,9 +1732,14 @@ impl Connection {
     }
 
     async fn handshake_for(&self, virtual_display: bool) {
+        self.handshake_as(DevicePlatform::Ios, virtual_display)
+            .await;
+    }
+
+    async fn handshake_as(&self, platform: DevicePlatform, virtual_display: bool) {
         let handshake = ControlMessage::Handshake {
             device_id: self.device_id.into(),
-            platform: DevicePlatform::Ios,
+            platform,
             viewport: ViewportSpec {
                 width: 1320,
                 height: 2868,
@@ -1681,10 +1748,82 @@ impl Connection {
                 virtual_display,
             },
         };
+        self.say(&handshake).await;
+    }
+
+    async fn say(&self, message: &ControlMessage) {
         self.control
-            .send(&serde_json::to_vec(&handshake).unwrap().into())
+            .send(&serde_json::to_vec(message).unwrap().into())
             .await
             .unwrap();
+    }
+
+    /// The next message the control channel hears, and `None` once the host has closed it.
+    /// Wait for it [`in_time`].
+    async fn hear(&mut self) -> Option<ControlMessage> {
+        self.heard.recv().await.flatten()
+    }
+
+    /// The host's answer to opening or closing the pair.
+    async fn pair_result(&mut self) -> (bool, Option<String>) {
+        in_time("the host did not answer about the pair", async {
+            loop {
+                if let ControlMessage::WindowPairResult { opened, error, .. } =
+                    self.hear().await.expect("the channel was closed")
+                {
+                    return (opened, error);
+                }
+            }
+        })
+        .await
+    }
+
+    /// An iPad whose desktop is up, ready to ask for two windows.
+    async fn start_ipad_desktop(&mut self) {
+        self.handshake_as(DevicePlatform::IpadOs, true).await;
+        in_time("the iPad got no desktop", async {
+            while !matches!(self.hear().await, Some(ControlMessage::WindowList { .. })) {}
+        })
+        .await;
+    }
+
+    async fn ask_for_pair(&self) {
+        let windows = [101, 102].map(|window_id| PairWindow {
+            pid: 500,
+            window_id,
+            width: 590,
+            height: 740,
+        });
+        self.say(&ControlMessage::OpenWindowPair {
+            request_id: 9,
+            windows,
+        })
+        .await;
+    }
+
+    /// Does what the iPad does until the host closes the channel: it closes a pair the host
+    /// calls stopped. Returns the reason the host gave for ending the session.
+    async fn ipad_until_ended(&mut self) -> Option<EndReason> {
+        in_time("the session went on", async {
+            let mut reason = None;
+            while let Some(message) = self.hear().await {
+                match message {
+                    ControlMessage::PairCaptureStopped { request_id } => {
+                        self.say(&ControlMessage::CloseWindowPair { request_id })
+                            .await;
+                    }
+                    ControlMessage::SessionEnded { reason: given } => reason = Some(given),
+                    // The iPad drops the connection over a pair it cannot close, and would never
+                    // hear why the session ended.
+                    ControlMessage::WindowPairResult {
+                        error: Some(error), ..
+                    } => panic!("the iPad was told: {error}"),
+                    _ => {}
+                }
+            }
+            reason
+        })
+        .await
     }
 
     /// Waits for the host to close the control channel, and returns the reason it gave first.
@@ -1705,6 +1844,14 @@ impl Connection {
     fn is_closed_by_host(&mut self) -> bool {
         std::iter::from_fn(|| self.heard.try_recv().ok()).any(|message| message.is_none())
     }
+}
+
+/// Bounds a whole wait. The host keeps talking while a session is up, so a limit on each message
+/// would never run out.
+async fn in_time<F: std::future::Future>(failure: &str, wait: F) -> F::Output {
+    tokio::time::timeout(Duration::from_secs(10), wait)
+        .await
+        .unwrap_or_else(|_| panic!("{failure}"))
 }
 
 /// How often the bridge was asked for something whose name starts so.
@@ -2240,6 +2387,131 @@ async fn a_capture_that_never_started_ends_the_session_without_a_stop() {
         "the desktop was not put back: {:?}",
         rig.bridge.calls.lock().unwrap()
     );
+    phone.prove(true).await;
+
+    connection.pc.close().await.unwrap();
+    host.abort();
+    rig.signal_task.abort();
+}
+
+/// An iPad with two windows of the Mac side by side.
+async fn open_pair(phone: &mut Phone) -> Connection {
+    let mut connection = phone.connect_for_pairs().await;
+    connection.start_ipad_desktop().await;
+    connection.ask_for_pair().await;
+    assert_eq!(connection.pair_result().await, (true, None));
+    connection
+}
+
+/// The host has ended the session for a stop of the person's: nothing is captured again, and
+/// the controller may not bring it back by itself. `desktops` is how many had started before.
+async fn assert_stopped_for_good(
+    rig: &TestRig,
+    phone: &mut Phone,
+    mut connection: Connection,
+    desktops: usize,
+) {
+    assert_eq!(
+        connection.ipad_until_ended().await,
+        Some(EndReason::CaptureStopped)
+    );
+    assert!(
+        wait_condition(Duration::from_secs(5), || session_ended(rig)).await,
+        "the desktop was not put back: {:?}",
+        rig.bridge.calls.lock().unwrap()
+    );
+    assert_eq!(calls(rig, "start_media"), desktops, "sharing started again");
+    assert_eq!(phone.refusal().await, "sharing_stopped");
+    connection.pc.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_window_pair_the_person_stops_ends_the_session_for_good() {
+    let rig = setup_rig(true).await;
+    let host = run_host(&rig);
+    wait_host_online(&rig).await;
+    let mut phone = Phone::sign_in(&rig, &rig.owner, "dev_active_ipad").await;
+    let connection = open_pair(&mut phone).await;
+    let desktops = calls(&rig, "start_media");
+
+    // The person at the Mac stops sharing. The bridge reports that the pictures ended.
+    rig.bridge.pair_stop.store(true, Ordering::SeqCst);
+    rig.media_tx
+        .send(MediaEvent::Error("stopped".into()))
+        .unwrap();
+
+    assert_stopped_for_good(&rig, &mut phone, connection, desktops).await;
+    host.abort();
+    rig.signal_task.abort();
+}
+
+#[tokio::test]
+async fn closing_a_pair_the_person_has_just_stopped_brings_no_desktop_back() {
+    let rig = setup_rig(true).await;
+    let host = run_host(&rig);
+    wait_host_online(&rig).await;
+    let mut phone = Phone::sign_in(&rig, &rig.owner, "dev_active_ipad").await;
+    let connection = open_pair(&mut phone).await;
+    let desktops = calls(&rig, "start_media");
+
+    // The iPad's own close is on its way before anything has told it of the stop.
+    rig.bridge.pair_stop.store(true, Ordering::SeqCst);
+    connection
+        .say(&ControlMessage::CloseWindowPair { request_id: 9 })
+        .await;
+
+    assert_stopped_for_good(&rig, &mut phone, connection, desktops).await;
+    host.abort();
+    rig.signal_task.abort();
+}
+
+#[tokio::test]
+async fn a_pair_the_person_stops_as_it_starts_brings_no_desktop_back() {
+    let rig = setup_rig(true).await;
+    let host = run_host(&rig);
+    wait_host_online(&rig).await;
+    let mut phone = Phone::sign_in(&rig, &rig.owner, "dev_active_ipad").await;
+    let mut connection = phone.connect_for_pairs().await;
+    connection.start_ipad_desktop().await;
+    let desktops = calls(&rig, "start_media");
+
+    rig.bridge.stop_as_pair_starts.store(true, Ordering::SeqCst);
+    connection.ask_for_pair().await;
+
+    assert_stopped_for_good(&rig, &mut phone, connection, desktops).await;
+    host.abort();
+    rig.signal_task.abort();
+}
+
+#[tokio::test]
+async fn a_window_pair_that_ends_by_itself_falls_back_to_the_desktop() {
+    let rig = setup_rig(true).await;
+    let host = run_host(&rig);
+    wait_host_online(&rig).await;
+    let mut phone = Phone::sign_in(&rig, &rig.owner, "dev_active_ipad").await;
+    let mut connection = open_pair(&mut phone).await;
+    let desktops = calls(&rig, "start_media");
+
+    // One of the windows was closed, say: the pictures end and nobody stopped them.
+    rig.media_tx
+        .send(MediaEvent::Error("the window is gone".into()))
+        .unwrap();
+    let request_id = in_time("the iPad was not told that the pictures ended", async {
+        loop {
+            if let Some(ControlMessage::PairCaptureStopped { request_id }) = connection.hear().await
+            {
+                break request_id;
+            }
+        }
+    })
+    .await;
+    connection
+        .say(&ControlMessage::CloseWindowPair { request_id })
+        .await;
+
+    assert_eq!(connection.pair_result().await, (false, None));
+    assert_eq!(calls(&rig, "start_media"), desktops + 1);
+    assert!(!connection.is_closed_by_host());
     phone.prove(true).await;
 
     connection.pc.close().await.unwrap();

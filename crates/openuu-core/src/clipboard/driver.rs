@@ -50,6 +50,8 @@ pub struct Config {
     pub dir: PathBuf,
     /// How often the pasteboard is looked at.
     pub poll: Duration,
+    /// The most a transfer keeps on its way: [`super::window`] of the channel's protocol.
+    pub window: usize,
 }
 
 /// What a person may want to be told about.
@@ -538,17 +540,15 @@ fn sweep(dir: &Path) {
     }
 }
 
-/// No more than this is left waiting on a channel: the send queue of its connection is 128 KiB,
-/// shared with input, and sending into a full one blocks.
-pub const MOST_QUEUED: usize = super::pacer::LARGEST_WINDOW;
-
-/// Waits until `queued` says that the channel has room for another frame. False: it is not open.
+/// Waits until `queued` says that the channel has no more than `most` waiting or on the way, so
+/// that another frame can go: sending into a full send queue blocks. False: it is not open.
 pub async fn room<Q: Future<Output = usize>>(
     open: impl Fn() -> bool,
     mut queued: impl FnMut() -> Q,
+    most: usize,
 ) -> bool {
     while open() {
-        if queued().await <= MOST_QUEUED {
+        if queued().await <= most {
             return true;
         }
         tokio::time::sleep(Duration::from_millis(5)).await;
@@ -604,7 +604,7 @@ pub async fn sync<S, F>(
     let mut state = State {
         pasteboard,
         dir: config.dir.clone(),
-        sender: Sender::default(),
+        sender: Sender::new(config.window),
         receiver: Receiver::new(config.dir),
         available: role == Role::Host,
         on: role == Role::Host || *enabled.borrow_and_update(),
@@ -862,6 +862,7 @@ mod tests {
     }
 
     const POLL: Duration = Duration::from_millis(10);
+    const MOST: usize = 96 * 1024;
 
     fn pair(host_syncs: bool) -> Pair {
         pair_over(host_syncs, Duration::ZERO)
@@ -885,6 +886,7 @@ mod tests {
             role,
             dir: dir.0.clone(),
             poll,
+            window: super::super::window(super::super::PROTOCOL),
         };
         let [from_host, from_controller] = delay;
         if host_syncs {
@@ -1508,6 +1510,7 @@ mod tests {
             role: Role::Host,
             dir: dir.0.clone(),
             poll: POLL,
+            window: MOST,
         };
         let running = spawn(
             config,
@@ -1581,6 +1584,7 @@ mod tests {
             role: Role::Host,
             dir: dir.0.clone(),
             poll: POLL,
+            window: MOST,
         };
         let running = spawn(
             config,
@@ -1769,6 +1773,7 @@ mod tests {
             role: Role::Host,
             dir: dir.0.clone(),
             poll: POLL,
+            window: MOST,
         };
         let running = spawn(
             config,
@@ -1804,6 +1809,7 @@ mod tests {
             role: Role::Host,
             dir: dir.0.clone(),
             poll: POLL,
+            window: MOST,
         };
         let running = spawn(
             config,
@@ -1836,18 +1842,19 @@ mod tests {
 
     #[tokio::test]
     async fn a_frame_waits_while_its_channel_holds_much() {
-        let mut queued = [MOST_QUEUED * 2, MOST_QUEUED + 1, MOST_QUEUED].into_iter();
+        let mut queued = [MOST * 2, MOST + 1, MOST].into_iter();
         let waited = room(
             || true,
             || {
                 let now = queued.next().unwrap();
                 async move { now }
             },
+            MOST,
         );
         assert!(waited.await);
         assert_eq!(queued.next(), None, "it did not look until there was room");
         // A channel that closed is not waited on.
-        assert!(!room(|| false, || async { MOST_QUEUED * 2 }).await);
+        assert!(!room(|| false, || async { MOST * 2 }, MOST).await);
     }
 
     #[tokio::test]

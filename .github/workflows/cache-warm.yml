@@ -30,7 +30,9 @@ jobs:
     runs-on: macos-26
     timeout-minutes: 120
     env:
-      RUSTFLAGS: "-C debuginfo=0"
+      # RUSTFLAGS takes the place of .cargo/config.toml, so the AES and GHASH flags from there are
+      # repeated here: without them aarch64 encrypts in software.
+      RUSTFLAGS: "-C debuginfo=0 --cfg aes_armv8 --cfg polyval_armv8"
       CARGO_BUILD_JOBS: "2"
       OPENUU_SWIFT_JOBS: "2"
     steps:
