@@ -36,7 +36,7 @@ class RelayFailureTest {
 
     @Test
     fun aRelayThatNeverConnectsIsGivenUpInTime() {
-        clientOnRelay().armProbeTimeout(0, AndroidIcePolicy.RELAY)
+        clientOnRelay().armProbeTimeout(0)
         advance(14)
         assertEquals(emptyList<Any>(), said())
         advance(2)
@@ -46,9 +46,9 @@ class RelayFailureTest {
     @Test
     fun theDirectAttemptsTimerDoesNotCutTheRelayShort() {
         val client = clientOnRelay()
-        client.armProbeTimeout(0, AndroidIcePolicy.ALL)
+        client.armProbeTimeout(0)
         advance(3)
-        client.armProbeTimeout(0, AndroidIcePolicy.RELAY)
+        client.armProbeTimeout(0)
         advance(10)
         assertEquals(emptyList<Any>(), said())
     }
@@ -56,7 +56,7 @@ class RelayFailureTest {
     @Test
     fun aRelayThatConnectedInTimeIsLeftAlone() {
         val client = clientOnRelay()
-        client.armProbeTimeout(0, AndroidIcePolicy.RELAY)
+        client.armProbeTimeout(0)
         client.reportConnected(0)
         advance(20)
         assertEquals(listOf("connected" to null), said())
@@ -66,7 +66,7 @@ class RelayFailureTest {
     fun aDirectPathThatWorksIsNotSwitchedToTheRelay() {
         // Without a relay, leaving the direct path shows as the end of the session.
         val client = client(turnUrls = emptyList())
-        client.armProbeTimeout(0, AndroidIcePolicy.ALL)
+        client.armProbeTimeout(0)
         client.onIceState(0, PeerConnection.IceConnectionState.CONNECTED)
         advance(20)
         assertEquals(emptyList<Any>(), said())
@@ -75,7 +75,7 @@ class RelayFailureTest {
     @Test
     fun aRelayPathThatWorksMayOpenItsControlChannelLate() {
         val client = clientOnRelay()
-        client.armProbeTimeout(0, AndroidIcePolicy.RELAY)
+        client.armProbeTimeout(0)
         client.onIceState(0, PeerConnection.IceConnectionState.COMPLETED)
         advance(20)
         assertEquals(emptyList<Any>(), said())

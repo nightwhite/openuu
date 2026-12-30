@@ -9,6 +9,7 @@ import org.robolectric.RobolectricTestRunner
 import org.robolectric.RuntimeEnvironment
 import org.robolectric.Shadows.shadowOf
 import org.webrtc.DataChannel
+import org.webrtc.IceCandidate
 import org.webrtc.MediaConstraints
 import org.webrtc.MediaStreamTrack
 import org.webrtc.NativePeerConnectionFactory
@@ -21,6 +22,12 @@ import org.webrtc.SessionDescription
 import java.nio.ByteBuffer
 import java.nio.charset.StandardCharsets
 import java.time.Duration
+import java.util.Base64
+
+private const val HANDSHAKE_PREFIX = "a=openuu-handshake:"
+private const val HOST_CANDIDATE = "candidate:2 1 udp 1 10.0.0.3 6000 typ host"
+private const val RELAY_CANDIDATE = "candidate:3 1 udp 1 203.0.113.5 3478 typ relay raddr 0.0.0.0 rport 0"
+private const val OFFER_SDP = "v=0\r\no=- 1 2 IN IP4 127.0.0.1\r\ns=-\r\nt=0 0\r\nm=application 9 UDP/DTLS/SCTP webrtc-datachannel\r\n"
 
 private class FakeChannel(private val name: String) : DataChannel(1L) {
     private lateinit var observer: DataChannel.Observer
@@ -54,10 +61,13 @@ private class FakeChannel(private val name: String) : DataChannel(1L) {
         observer.onMessage(DataChannel.Buffer(ByteBuffer.wrap(json.toByteArray(StandardCharsets.UTF_8)), true))
 }
 
+/** A connection that completes each description at once, as the real one does for these steps. */
 private class FakeConnection(val observer: PeerConnection.Observer) :
     PeerConnection(NativePeerConnectionFactory { 1L }) {
     val channels = mutableMapOf<String, FakeChannel>()
     val answers = mutableListOf<String>()
+    val added = mutableListOf<String>()
+    var localDescription = ""
 
     override fun addTransceiver(
         mediaType: MediaStreamTrack.MediaType,
@@ -65,10 +75,18 @@ private class FakeConnection(val observer: PeerConnection.Observer) :
     ): RtpTransceiver? = null
     override fun createDataChannel(label: String, init: DataChannel.Init) = FakeChannel(label).also { channels[label] = it }
     override fun createOffer(observer: SdpObserver, constraints: MediaConstraints) =
-        observer.onCreateSuccess(SessionDescription(SessionDescription.Type.OFFER, "v=0"))
-    override fun setLocalDescription(observer: SdpObserver, sdp: SessionDescription) = observer.onSetSuccess()
+        observer.onCreateSuccess(SessionDescription(SessionDescription.Type.OFFER, OFFER_SDP))
+    override fun setLocalDescription(observer: SdpObserver, sdp: SessionDescription) {
+        localDescription = sdp.description
+        observer.onSetSuccess()
+    }
     override fun setRemoteDescription(observer: SdpObserver, sdp: SessionDescription) {
         answers.add(sdp.description)
+        observer.onSetSuccess()
+    }
+    override fun addIceCandidate(candidate: IceCandidate): Boolean {
+        added.add(candidate.sdp)
+        return true
     }
     override fun getStats(callback: RTCStatsCollectorCallback) = callback.onStatsDelivered(RTCStatsReport(0L, emptyMap()))
     override fun close() {}
@@ -80,6 +98,7 @@ class ConnectionWiringTest {
     private val statuses = mutableListOf<Map<String, Any>>()
     private val messages = mutableListOf<Map<String, Any>>()
     private val connections = mutableListOf<FakeConnection>()
+    private val signals = mutableListOf<JSONObject>()
     private val relayFailed = "中继连接失败，请检查网络后重试"
     private val cutOff = "连接已中断，请重新连接"
     private val locked = """{"type":"session_locked","locked":true}"""
@@ -88,11 +107,17 @@ class ConnectionWiringTest {
     private fun client(turnUrls: List<String> = listOf("turns:turn.example.com:5349")) =
         WebRtcClient(RuntimeEnvironment.getApplication(), { statuses.add(it) }, { messages.add(it) }).apply {
             createPeerConnection = { _, observer -> FakeConnection(observer).also { connections.add(it) } }
+            signalTransport = { signals.add(it) }
             iceController = AndroidIcePolicyController(listOf("stun:stun.example.com:3478"), turnUrls)
         }
 
-    /** What the client does once it has signed the Mac's challenge. */
-    private fun WebRtcClient.startDirect() = startPeerConnection(0, iceController!!.current)
+    /** What the client does once it has signed the Mac's challenge: the offer goes out, and nothing is left waiting. */
+    private fun WebRtcClient.startDirect() {
+        startPeerConnection(0, iceController!!.current)
+        idle()
+        onChallengeAnswered(0)
+        idle()
+    }
 
     private fun idle() = shadowOf(Looper.getMainLooper()).idle()
 
@@ -122,11 +147,14 @@ class ConnectionWiringTest {
     @Test
     fun theRelayAttemptTheClientStartsGetsItsDeadline() {
         client().startDirect()
-        advance(9)
-        assertEquals(2, connections.size)
         advance(14)
+        assertEquals(1, connections.size)
+        advance(1)
+        assertEquals(2, connections.size)
         assertEquals(listOf("switching_relay"), phases())
-        advance(2)
+        advance(14)
+        assertEquals(emptyList<Any>(), failures())
+        advance(1)
         assertEquals(listOf(relayFailed), failures())
     }
 
@@ -137,7 +165,7 @@ class ConnectionWiringTest {
     fun theDirectAttemptsLateAnswerIsNotGivenToTheRelay() {
         val client = client()
         client.startDirect()
-        advance(9)
+        advance(15)
         client.answer("to the direct offer")
         client.answer("to the relay offer")
         assertEquals(listOf("to the relay offer"), connections.last().answers)
@@ -148,7 +176,7 @@ class ConnectionWiringTest {
         val client = client()
         client.answer("of a cancelled session")
         client.startDirect()
-        advance(9)
+        advance(15)
         client.answer("to the direct offer")
         client.answer("to the relay offer")
         assertEquals(listOf("to the relay offer"), connections.last().answers)
@@ -167,7 +195,7 @@ class ConnectionWiringTest {
     @Test
     fun aStateOfTheDirectAttemptDoesNotTouchTheRelay() {
         client().startDirect()
-        advance(9)
+        advance(15)
         iceOfFirstAttempt(PeerConnection.IceConnectionState.CONNECTED)
         iceOfFirstAttempt(PeerConnection.IceConnectionState.FAILED)
         assertEquals(listOf("switching_relay"), phases())
@@ -180,7 +208,7 @@ class ConnectionWiringTest {
         val client = client()
         client.startDirect()
         client.createPeerConnection = { _, _ -> null }
-        advance(9)
+        advance(15)
         assertEquals(listOf("failed"), phases())
         assertEquals(listOf("无法建立远程连接，请重试"), failures())
     }
@@ -191,7 +219,7 @@ class ConnectionWiringTest {
         open()
         iceOfFirstAttempt(PeerConnection.IceConnectionState.FAILED)
         assertEquals(1, connections.size)
-        assertEquals(listOf("connected", "failed"), phases())
+        assertEquals(listOf("connected", "failed"), phases().distinct())
         assertEquals(listOf(cutOff), failures())
     }
 
@@ -228,7 +256,7 @@ class ConnectionWiringTest {
         client.startDirect()
         open()
         client.onSignalingLost("Socket closed")
-        assertEquals(listOf("connected"), phases())
+        assertEquals(listOf("connected"), phases().distinct())
     }
 
     @Test
@@ -370,5 +398,67 @@ class ConnectionWiringTest {
         assertEquals(1, messages.size)
         assertEquals("privacy_screen", messages[0]["type"])
         assertEquals(true, messages[0]["enabled"])
+    }
+
+    /** The host refuses an offer that comes before its device's challenge answer, so none is sent before it. */
+    @Test
+    fun theOfferWaitsForTheHostsIdentity() {
+        val client = client()
+        client.startPeerConnection(0, client.iceController!!.current)
+        idle()
+        assertEquals(emptyList<String>(), signals.map { it.getString("type") })
+        client.onChallengeAnswered(0)
+        idle()
+        assertEquals(listOf("offer"), signals.map { it.getString("type") })
+    }
+
+    @Test
+    fun theHandshakeRidesInTheOfferAndNotInTheLocalDescription() {
+        client().startDirect()
+        val offer = signals.single { it.getString("type") == "offer" }.getString("sdp")
+        val line = offer.lines().single { it.startsWith(HANDSHAKE_PREFIX) }
+        val handshake = String(Base64.getDecoder().decode(line.removePrefix(HANDSHAKE_PREFIX)), StandardCharsets.UTF_8)
+        assertEquals("handshake", JSONObject(handshake).getString("type"))
+        assertEquals(false, connections.last().localDescription.contains(HANDSHAKE_PREFIX))
+    }
+
+    @Test
+    fun theDeviceNetworkIsSentOnlyOnceTheHostHasProvedItsIdentity() {
+        val client = client()
+        client.startPeerConnection(0, client.iceController!!.current)
+        idle()
+        connections.last().observer.onIceCandidate(IceCandidate("0", 0, "candidate:1 1 udp 2122 10.0.0.2 5000 typ host"))
+        idle()
+        assertEquals(emptyList<String>(), signals.map { it.getString("type") })
+        client.onChallengeAnswered(0)
+        idle()
+        assertEquals(listOf("offer", "ice_candidate"), signals.map { it.getString("type") })
+    }
+
+    @Test
+    fun aCandidateOfTheHostIsAddedOnlyOnceItsAnswerIsApplied() {
+        val client = client()
+        client.startDirect()
+        client.handleInboundSignal(
+            0,
+            JSONObject().put("type", "ice_candidate").put("candidate", HOST_CANDIDATE).put("sdp_mid", "0").put("sdp_mline_index", 0),
+        )
+        idle()
+        assertEquals(emptyList<String>(), connections.last().added)
+        client.answer("the host's answer")
+        idle()
+        assertEquals(listOf(HOST_CANDIDATE), connections.last().added)
+    }
+
+    /** A relay that was gathered and still failed: a relay-only attempt would only repeat it. */
+    @Test
+    fun anAttemptThatGatheredARelayIsNotRetriedWithARelayOnly() {
+        val client = client()
+        client.startDirect()
+        connections.last().observer.onIceCandidate(IceCandidate("0", 0, RELAY_CANDIDATE))
+        idle()
+        advance(15)
+        assertEquals(1, connections.size)
+        assertEquals(listOf("直连与中继都未能连通，请检查网络后重试"), failures())
     }
 }

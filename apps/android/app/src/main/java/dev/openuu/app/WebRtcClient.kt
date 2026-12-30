@@ -3,6 +3,7 @@ package dev.openuu.app
 import android.content.Context
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import android.util.Base64
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -30,15 +31,18 @@ import java.util.concurrent.CompletableFuture
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
-import kotlin.math.roundToInt
 
 private const val TAKEN_OVER = "另一台已配对设备接管了会话"
 private const val CAPTURE_STOPPED = "对方停止了屏幕共享"
+
+/** An attempt has this long to connect. After it, the relay is tried only when the attempt gathered no relay. */
+private const val ATTEMPT_MILLIS = 15_000L
 
 data class FetchedTurnEntry(
     val urls: List<String>,
     val username: String,
     val credential: String,
+    val ttlSecs: Long,
 )
 
 data class FetchedIceConfig(
@@ -47,6 +51,16 @@ data class FetchedIceConfig(
 )
 
 private class UnauthorizedIceConfigException : IllegalStateException("登录会话已过期")
+
+/** What a signaling socket says to the host when it opens: the connect hello, and the session's certificate. */
+private class SignalSpec(
+    val wsUrl: String,
+    val hostId: String,
+    val deviceId: String,
+    val deviceCertJson: String?,
+    val knownRevocationSeq: Long?,
+    val resume: Boolean,
+)
 
 class WebRtcClient(
     private val appContext: Context,
@@ -59,6 +73,7 @@ class WebRtcClient(
         .readTimeout(15, TimeUnit.SECONDS)
         .build()
     private val ioExecutor = Executors.newCachedThreadPool()
+    private val iceCache = IceConfigCache(SystemClock::elapsedRealtimeNanos)
 
     private val factory: PeerConnectionFactory by lazy {
         PeerConnectionFactory.initialize(
@@ -71,10 +86,13 @@ class WebRtcClient(
             .createPeerConnectionFactory()
     }
 
-    private var peerConnection: PeerConnection? = null
+    /** The attempt in progress; a relay attempt replaces the direct one. Main thread only. */
+    private var attempt: Attempt? = null
     private var controlChannel: DataChannel? = null
     private var pointerChannel: DataChannel? = null
+    private var screenChannel: DataChannel? = null
     private var webSocket: WebSocket? = null
+    private var signalSpec: SignalSpec? = null
     internal var iceController: AndroidIcePolicyController? = null
     private var fetchedIce: FetchedIceConfig? = null
     private var authRef: KeystoreBiometricAuth? = null
@@ -86,8 +104,7 @@ class WebRtcClient(
     private var activePinnedHostPubkey = ByteArray(0)
     private var deadline: Runnable? = null
     private var statsRunnable: Runnable? = null
-    private var prevVideoBytes = 0L
-    private var prevStatsTimestampUs = 0.0
+    private var videoRate = VideoRate()
     private var sessionGen = 0L
     /** What hostd says of the route, once it has. It sees both ends of the path, this side only its own. */
     private var hostRelayed: Boolean? = null
@@ -97,10 +114,23 @@ class WebRtcClient(
     private var lockScreen = false
     /** Offers hostd has yet to answer. It answers them in the order they were sent. */
     private var unansweredOffers = AtomicInteger()
+    /** The host has proved its identity and this device has answered its challenge: only then does this side send its network. */
+    private var identityProven = false
+    /** Read on the WebRTC thread too, where the screen channel's frames arrive. */
+    @Volatile
+    private var lossless: LosslessLink? = null
 
     /** Tests put a connection of their own here: the real one needs WebRTC's native library. */
     internal var createPeerConnection: (PeerConnection.RTCConfiguration, PeerConnection.Observer) -> PeerConnection? =
         { config, observer -> factory.createPeerConnection(config, observer) }
+
+    /** Tests put a lossless engine of their own here: without the native library there is none. */
+    internal var screenEngine: () -> LosslessEngine? = {
+        if (ScreenNative.loaded) NativeLosslessEngine.create(System.nanoTime()) else null
+    }
+
+    /** Where the signaling messages go: the socket, or a test's list. */
+    internal var signalTransport: (JSONObject) -> Unit = { webSocket?.send(it.toString()) }
 
     fun fetchOnlineHosts(signalUrl: String): List<Map<String, Any>> {
         val url = AndroidAuthCore.signalHttpUrl(signalUrl, "/v1/hosts")
@@ -163,8 +193,9 @@ class WebRtcClient(
                 }
                 val user = obj.optString("username")
                 val cred = obj.optString("credential")
+                val ttl = obj.optLong("ttl_secs", 0L)
                 if (urls.isNotEmpty() && user.isNotEmpty() && cred.isNotEmpty()) {
-                    turns.add(FetchedTurnEntry(urls, user, cred))
+                    turns.add(FetchedTurnEntry(urls, user, cred, ttl))
                 }
             }
             return FetchedIceConfig(stun, turns)
@@ -267,16 +298,23 @@ class WebRtcClient(
         sessionTarget = AndroidSessionTarget(hostId, streamId, viewportJson)
         activeDeviceId = deviceId
         authRef = auth
-        prevVideoBytes = 0L
-        prevStatsTimestampUs = 0.0
+        videoRate = VideoRate()
         activePinnedHostPubkey = runCatching { Base64.decode(hostPubkeyB64, Base64.DEFAULT) }.getOrDefault(ByteArray(0))
-        val isAccountMode = !deviceCertJson.isNullOrBlank()
-
         if (activePinnedHostPubkey.size != 32) {
             failConnection("未找到已信任的 Mac 公钥，请先完成配对")
             return
         }
-
+        val isAccountMode = !deviceCertJson.isNullOrBlank()
+        val token = if (isAccountMode) sessionToken else null
+        signalSpec = SignalSpec(wsUrl, hostId, deviceId, deviceCertJson, knownRevocationSeq, resume)
+        lossless = LosslessLink(
+            streamId = streamId,
+            main = mainHandler,
+            makeEngine = screenEngine,
+            channelVersion = { ScreenNative.channelExchange() },
+            sendControl = { sendControl(it) },
+            sendScreen = { sendScreen(it) },
+        )
         onStatusJson(
             mapOf(
                 "phase" to "probing_direct",
@@ -286,81 +324,109 @@ class WebRtcClient(
                 "bitrateKbps" to 0,
             )
         )
+        // The connection nodes and the socket are asked for at once: the peer connection needs the first, and the
+        // challenge that comes over the second is answered while the peer connection gathers.
+        fetchIce(gen, token, if (isAccountMode) refreshSessionToken else null)
+        openSignaling(gen, token)
+    }
 
+    /** The connection nodes: from the cache while their TURN credentials last, otherwise fetched on the I/O thread. */
+    private fun fetchIce(gen: Long, token: String?, refresh: (() -> String)?) {
+        val spec = signalSpec ?: return
+        val cached = iceCache.get(IceCacheKey(spec.wsUrl, spec.hostId, spec.deviceId, token))
+        if (cached != null) {
+            onIceConfig(gen, cached)
+            return
+        }
         ioExecutor.execute {
-            var activeToken = if (isAccountMode) sessionToken else null
-            val ice = runCatching {
-                try {
-                    fetchIceConfig(wsUrl, hostId, deviceId, activeToken)
-                } catch (err: UnauthorizedIceConfigException) {
-                    if (isAccountMode && refreshSessionToken != null) {
-                        val refreshed = refreshSessionToken.invoke()
-                        activeToken = refreshed
-                        fetchIceConfig(wsUrl, hostId, deviceId, refreshed)
-                    } else {
-                        throw err
-                    }
-                }
-            }.getOrElse { err ->
-                mainHandler.post {
-                    if (gen != sessionGen) return@post
-                    failConnection("获取连接节点失败：${err.message}")
-                }
-                return@execute
-            }
-
+            val fetched = runCatching { fetchRefreshing(spec, token, refresh) }
             mainHandler.post {
                 if (gen != sessionGen) return@post
-                fetchedIce = ice
-                iceController = AndroidIcePolicyController(
-                    stunUrls = ice.stunUrls,
-                    turnUrls = ice.turnEntries.flatMap { it.urls },
-                )
-
-                val req = Request.Builder().url(wsUrl).header("x-openuu-windows-platform", "1").build()
-                webSocket = httpClient.newWebSocket(req, object : WebSocketListener() {
-                    override fun onOpen(webSocket: WebSocket, response: Response) {
-                        if (isAccountMode && !activeToken.isNullOrEmpty()) {
-                            webSocket.send(
-                                JSONObject()
-                                    .put("type", "auth_session")
-                                    .put("session_token", activeToken)
-                                    .put("device_id", activeDeviceId)
-                                    .put("actor", "controller")
-                                    .put("last_revocation_seq", knownRevocationSeq ?: 0L)
-                                    .toString()
-                            )
-                        }
-                        val hello = JSONObject()
-                            .put("type", "connect_hello")
-                            .put("host_id", activeHostId)
-                            .put("device_id", activeDeviceId)
-                        if (!deviceCertJson.isNullOrEmpty()) {
-                            hello.put("device_cert_json", deviceCertJson)
-                        }
-                        if (knownRevocationSeq != null) {
-                            hello.put("known_revocation_seq", knownRevocationSeq)
-                        }
-                        if (resume) hello.put("resume", true)
-                        webSocket.send(hello.toString())
-                    }
-
-                    override fun onMessage(webSocket: WebSocket, text: String) {
-                        val json = runCatching { JSONObject(text) }.getOrNull() ?: return
-                        mainHandler.post {
-                            if (gen != sessionGen) return@post
-                            handleInboundSignal(gen, json)
-                        }
-                    }
-
-                    override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
-                        mainHandler.post {
-                            if (gen == sessionGen) onSignalingLost(t.message ?: "信令连接失败")
-                        }
-                    }
-                })
+                fetched.onSuccess { (ice, usedToken) ->
+                    iceCache.put(IceCacheKey(spec.wsUrl, spec.hostId, spec.deviceId, usedToken), ice)
+                    // A refreshed session token has to reach the socket too: the one it opened with is out of date.
+                    if (usedToken != token) openSignaling(gen, usedToken)
+                    onIceConfig(gen, ice)
+                }.onFailure { err ->
+                    failConnection("获取连接节点失败：${err.message}")
+                }
             }
         }
+    }
+
+    /** The connection nodes with the session token they were fetched with. A token the service refuses is refreshed once. */
+    private fun fetchRefreshing(
+        spec: SignalSpec,
+        token: String?,
+        refresh: (() -> String)?,
+    ): Pair<FetchedIceConfig, String?> = try {
+        fetchIceConfig(spec.wsUrl, spec.hostId, spec.deviceId, token) to token
+    } catch (err: UnauthorizedIceConfigException) {
+        if (refresh == null) throw err
+        val refreshed = refresh()
+        fetchIceConfig(spec.wsUrl, spec.hostId, spec.deviceId, refreshed) to refreshed
+    }
+
+    private fun onIceConfig(gen: Long, ice: FetchedIceConfig) {
+        fetchedIce = ice
+        val controller = AndroidIcePolicyController(
+            stunUrls = ice.stunUrls,
+            turnUrls = ice.turnEntries.flatMap { it.urls },
+        )
+        iceController = controller
+        startPeerConnection(gen, controller.current)
+    }
+
+    /** The signaling socket for [token]. A socket that is replaced is closed, and its messages are ignored. */
+    private fun openSignaling(gen: Long, token: String?) {
+        val spec = signalSpec ?: return
+        val previous = webSocket
+        val listener = object : WebSocketListener() {
+            override fun onOpen(webSocket: WebSocket, response: Response) {
+                mainHandler.post { if (isCurrentSocket(gen, webSocket)) sendConnectHello(webSocket, spec, token) }
+            }
+
+            override fun onMessage(webSocket: WebSocket, text: String) {
+                val json = runCatching { JSONObject(text) }.getOrNull() ?: return
+                mainHandler.post { if (isCurrentSocket(gen, webSocket)) handleInboundSignal(gen, json) }
+            }
+
+            override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
+                mainHandler.post { if (isCurrentSocket(gen, webSocket)) onSignalingLost(t.message ?: "信令连接失败") }
+            }
+        }
+        val request = Request.Builder().url(spec.wsUrl).header("x-openuu-windows-platform", "1").build()
+        webSocket = httpClient.newWebSocket(request, listener)
+        previous?.close(1000, "replaced")
+    }
+
+    private fun isCurrentSocket(gen: Long, socket: WebSocket): Boolean = gen == sessionGen && socket === webSocket
+
+    private fun sendConnectHello(socket: WebSocket, spec: SignalSpec, token: String?) {
+        if (!token.isNullOrEmpty()) {
+            socket.send(
+                JSONObject()
+                    .put("type", "auth_session")
+                    .put("session_token", token)
+                    .put("device_id", activeDeviceId)
+                    .put("actor", "controller")
+                    .put("last_revocation_seq", spec.knownRevocationSeq ?: 0L)
+                    .toString()
+            )
+        }
+        val hello = JSONObject()
+            .put("type", "connect_hello")
+            .put("host_id", activeHostId)
+            .put("device_id", activeDeviceId)
+        if (!spec.deviceCertJson.isNullOrEmpty()) {
+            hello.put("device_cert_json", spec.deviceCertJson)
+        }
+        val revocation = spec.knownRevocationSeq
+        if (revocation != null) {
+            hello.put("known_revocation_seq", revocation)
+        }
+        if (spec.resume) hello.put("resume", true)
+        socket.send(hello.toString())
     }
 
     fun updateViewport(hostId: String, streamId: String, viewportJson: String): Boolean {
@@ -376,21 +442,27 @@ class WebRtcClient(
         hostRelayed = null
         handshakeAccepted = false
         lockScreen = false
+        identityProven = false
         unansweredOffers = AtomicInteger()
         statsRunnable?.let { mainHandler.removeCallbacks(it) }
         statsRunnable = null
         if (activeStreamId.isNotEmpty()) {
             OpenuuVideoRegistry.detach(activeStreamId)
         }
+        lossless?.close()
+        lossless = null
         sessionTarget = null
         controlChannel?.close()
         pointerChannel?.close()
+        screenChannel?.close()
         controlChannel = null
         pointerChannel = null
-        peerConnection?.close()
-        peerConnection = null
+        screenChannel = null
+        attempt?.pc?.close()
+        attempt = null
         webSocket?.close(1000, "closed")
         webSocket = null
+        signalSpec = null
         fetchedIce = null
         iceController = null
     }
@@ -417,87 +489,59 @@ class WebRtcClient(
         dc.send(DataChannel.Buffer(ByteBuffer.wrap(bytes), false))
     }
 
+    /** The screen channel carries the host's answers to the picture: unordered, so a lost one holds nothing else back. */
+    private fun sendScreen(payload: Map<String, Any>) {
+        val dc = screenChannel ?: return
+        if (dc.state() != DataChannel.State.OPEN) return
+        val bytes = JSONObject(payload).toString().toByteArray(StandardCharsets.UTF_8)
+        dc.send(DataChannel.Buffer(ByteBuffer.wrap(bytes), false))
+    }
+
     internal fun startPeerConnection(gen: Long, config: AndroidIceConfig) {
-        val servers = ArrayList<PeerConnection.IceServer>()
-        val ice = fetchedIce
-        if (ice != null) {
-            if (config.policy == AndroidIcePolicy.ALL && ice.stunUrls.isNotEmpty()) {
-                servers.add(PeerConnection.IceServer.builder(ice.stunUrls).createIceServer())
-            }
-            for (turn in ice.turnEntries) {
-                servers.add(
-                    PeerConnection.IceServer.builder(turn.urls)
-                        .setUsername(turn.username)
-                        .setPassword(turn.credential)
-                        .createIceServer()
-                )
-            }
-        }
-        val rtcConfig = PeerConnection.RTCConfiguration(servers).apply {
+        val rtcConfig = PeerConnection.RTCConfiguration(iceServers(config)).apply {
             sdpSemantics = PeerConnection.SdpSemantics.UNIFIED_PLAN
             iceTransportsType = if (config.policy == AndroidIcePolicy.ALL) {
                 PeerConnection.IceTransportsType.ALL
             } else {
                 PeerConnection.IceTransportsType.RELAY
             }
+            // Candidates keep coming as the path changes, one transport carries every stream, and RTCP shares the RTP
+            // port: each of these saves checks and handshakes.
+            continualGatheringPolicy = PeerConnection.ContinualGatheringPolicy.GATHER_CONTINUALLY
+            bundlePolicy = PeerConnection.BundlePolicy.MAXBUNDLE
+            rtcpMuxPolicy = PeerConnection.RtcpMuxPolicy.REQUIRE
         }
+        val next = Attempt()
+        val pc = createPeerConnection(rtcConfig, PeerObserver(gen, next))
+            ?: return failConnection("无法建立远程连接，请重试")
+        next.pc = pc
+        attempt = next
+        addChannels(gen, pc)
+        armProbeTimeout(gen)
+        createOffer(gen, next)
+    }
 
-        val offers = unansweredOffers
-        var attempt: PeerConnection? = null
-        val pc = createPeerConnection(rtcConfig, object : PeerConnection.Observer {
-            override fun onSignalingChange(state: PeerConnection.SignalingState) {}
-            override fun onIceConnectionChange(state: PeerConnection.IceConnectionState) {
-                mainHandler.post {
-                    // A state of the direct attempt may still be on its way after the relay has taken over.
-                    if (gen != sessionGen || peerConnection !== attempt) return@post
-                    onIceState(gen, state)
-                }
-            }
-            override fun onIceConnectionReceivingChange(receiving: Boolean) {}
-            override fun onIceGatheringChange(state: PeerConnection.IceGatheringState) {}
-            override fun onIceCandidate(candidate: IceCandidate) {
-                sendSignal(
-                    JSONObject()
-                        .put("type", "ice_candidate")
-                        .put("host_id", activeHostId)
-                        .put("device_id", activeDeviceId)
-                        .put("candidate", candidate.sdp)
-                        .put("sdp_mid", candidate.sdpMid ?: "")
-                        .put("sdp_mline_index", candidate.sdpMLineIndex)
-                )
-            }
-            override fun onIceCandidatesRemoved(candidates: Array<out IceCandidate>) {}
-            override fun onAddStream(stream: MediaStream) {
-                val track = stream.videoTracks.firstOrNull() ?: return
-                if (activeStreamId.isNotEmpty()) {
-                    mainHandler.post {
-                        if (gen == sessionGen) OpenuuVideoRegistry.attachTrack(activeStreamId, track)
-                    }
-                }
-            }
-            override fun onRemoveStream(stream: MediaStream) {}
-            override fun onAddTrack(receiver: RtpReceiver, mediaStreams: Array<out MediaStream>) {
-                val track = receiver.track() as? org.webrtc.VideoTrack ?: return
-                if (activeStreamId.isNotEmpty()) {
-                    mainHandler.post {
-                        if (gen == sessionGen) OpenuuVideoRegistry.attachTrack(activeStreamId, track)
-                    }
-                }
-            }
-            override fun onTrack(transceiver: RtpTransceiver) {}
-            override fun onDataChannel(channel: DataChannel) {
-                registerInboundChannel(gen, channel)
-            }
-            override fun onRenegotiationNeeded() {}
-        }) ?: return failConnection("无法建立远程连接，请重试")
+    private fun iceServers(config: AndroidIceConfig): List<PeerConnection.IceServer> {
+        val ice = fetchedIce ?: return emptyList()
+        val servers = ArrayList<PeerConnection.IceServer>()
+        if (config.policy == AndroidIcePolicy.ALL && ice.stunUrls.isNotEmpty()) {
+            servers.add(PeerConnection.IceServer.builder(ice.stunUrls).createIceServer())
+        }
+        for (turn in ice.turnEntries) {
+            servers.add(
+                PeerConnection.IceServer.builder(turn.urls)
+                    .setUsername(turn.username)
+                    .setPassword(turn.credential)
+                    .createIceServer()
+            )
+        }
+        return servers
+    }
 
-        attempt = pc
-        peerConnection = pc
-
+    private fun addChannels(gen: Long, pc: PeerConnection) {
         val recvInit = RtpTransceiver.RtpTransceiverInit(RtpTransceiver.RtpTransceiverDirection.RECV_ONLY)
         pc.addTransceiver(MediaStreamTrack.MediaType.MEDIA_TYPE_VIDEO, recvInit)
         pc.addTransceiver(MediaStreamTrack.MediaType.MEDIA_TYPE_AUDIO, recvInit)
-
         controlChannel = pc.createDataChannel("control", DataChannel.Init().apply { ordered = true }).also {
             registerInboundChannel(gen, it)
         }
@@ -507,26 +551,28 @@ class WebRtcClient(
         }).also {
             registerInboundChannel(gen, it)
         }
+        if (ScreenNative.loaded) {
+            screenChannel = pc.createDataChannel("screen", DataChannel.Init().apply { ordered = false }).also {
+                registerInboundChannel(gen, it)
+            }
+        }
+    }
 
-        armProbeTimeout(gen, config.policy)
-
-        val offerConstraints = MediaConstraints().apply {
+    private fun createOffer(gen: Long, owner: Attempt) {
+        val constraints = MediaConstraints().apply {
             mandatory.add(MediaConstraints.KeyValuePair("OfferToReceiveVideo", "true"))
             mandatory.add(MediaConstraints.KeyValuePair("OfferToReceiveAudio", "true"))
         }
-        pc.createOffer(object : SdpObserver {
+        owner.pc.createOffer(object : SdpObserver {
             override fun onCreateSuccess(sdp: SessionDescription) {
-                pc.setLocalDescription(object : SdpObserver {
+                owner.pc.setLocalDescription(object : SdpObserver {
                     override fun onCreateSuccess(p0: SessionDescription?) {}
                     override fun onSetSuccess() {
-                        offers.incrementAndGet()
-                        sendSignal(
-                            JSONObject()
-                                .put("type", "offer")
-                                .put("host_id", activeHostId)
-                                .put("device_id", activeDeviceId)
-                                .put("sdp", sdp.description)
-                        )
+                        mainHandler.post {
+                            if (gen != sessionGen || attempt !== owner) return@post
+                            owner.localSdp = sdp.description
+                            flushOffer(owner)
+                        }
                     }
                     override fun onCreateFailure(p0: String?) {}
                     override fun onSetFailure(p0: String?) {}
@@ -535,12 +581,81 @@ class WebRtcClient(
             override fun onSetSuccess() {}
             override fun onCreateFailure(err: String?) {}
             override fun onSetFailure(err: String?) {}
-        }, offerConstraints)
+        }, constraints)
     }
 
-    /** The direct attempt has 9 s to find a path before the relay is tried, the relay 15 s before giving up. */
-    internal fun armProbeTimeout(gen: Long, policy: AndroidIcePolicy) {
-        setDeadline(gen, if (policy == AndroidIcePolicy.ALL) 9_000L else 15_000L) { escalateToRelayIfNeeded(gen) }
+    /** The offer goes out once the host has proved its identity; the candidates follow it. */
+    private fun flushOffer(owner: Attempt) {
+        val sdp = owner.localSdp ?: return
+        if (!identityProven || owner.offerSent) return
+        owner.offerSent = true
+        unansweredOffers.incrementAndGet()
+        sendSignal(
+            JSONObject()
+                .put("type", "offer")
+                .put("host_id", activeHostId)
+                .put("device_id", activeDeviceId)
+                .put("sdp", withHandshake(sdp))
+        )
+        owner.outbound.open()
+    }
+
+    /** The offer as it is sent: the handshake rides in it, the local description does not carry it. */
+    private fun withHandshake(sdp: String): String {
+        val handshake = handshakeMessage() ?: return sdp
+        return HandshakeOffer.withHandshake(sdp, handshake.toString().toByteArray(StandardCharsets.UTF_8))
+    }
+
+    /** The device's challenge answer is on its way: the offer and the candidates may now follow it. */
+    internal fun onChallengeAnswered(gen: Long) {
+        if (gen != sessionGen) return
+        identityProven = true
+        attempt?.let { flushOffer(it) }
+    }
+
+    private fun registerInboundChannel(gen: Long, channel: DataChannel) {
+        channel.registerObserver(object : DataChannel.Observer {
+            override fun onBufferedAmountChange(previousAmount: Long) {}
+            override fun onStateChange() {
+                if (channel.label() != "control") return
+                val state = channel.state()
+                if (state == DataChannel.State.OPEN) {
+                    mainHandler.post {
+                        if (gen == sessionGen && controlChannel === channel) {
+                            sendHandshakeOverControlChannel()
+                            reportConnected(gen)
+                            lossless?.controlOpened()
+                        }
+                    }
+                } else if (state == DataChannel.State.CLOSED) {
+                    // A host that ends the session closes this channel long before ICE notices. A takeover's notice comes
+                    // through the signaling server, and only once the host has set up the other connection, which takes
+                    // it up to 8 s: wait longer than that.
+                    mainHandler.postDelayed({
+                        if (gen == sessionGen && controlChannel === channel && statsRunnable != null) {
+                            failConnection("控制通道已关闭，请重新连接")
+                        }
+                    }, 12_000L)
+                }
+            }
+            override fun onMessage(buffer: DataChannel.Buffer) {
+                if (channel.label() == "screen") {
+                    val bytes = ByteArray(buffer.data.remaining())
+                    buffer.data.get(bytes)
+                    lossless?.screenMessage(bytes)
+                    return
+                }
+                val obj = controlMessageOf(buffer) ?: return
+                val map = jsonObjectToMap(obj)
+                mainHandler.post {
+                    if (gen == sessionGen && controlChannel === channel) onHostMessage(map)
+                }
+            }
+        })
+    }
+
+    internal fun armProbeTimeout(gen: Long) {
+        setDeadline(gen, ATTEMPT_MILLIS) { escalateToRelayIfNeeded(gen) }
     }
 
     /** One deadline runs at a time: what is left of the one before must not cut the next one short. */
@@ -574,9 +689,11 @@ class WebRtcClient(
         // Mac: the host takes a new offer only shortly after the sign-in.
         if (statsRunnable != null) return failConnection("连接已中断，请重新连接")
         if (controller.current.policy != AndroidIcePolicy.ALL) return failConnection("中继连接失败，请检查网络后重试")
+        // The attempt had a relay among its candidates and still failed: another attempt would only repeat it.
+        if (attempt?.relayGathered == true) return failConnection("直连与中继都未能连通，请检查网络后重试")
         val next = runCatching { controller.escalateToRelayAfterDirectFailure() }
             .getOrElse { return failConnection("未配置中继服务器，且当前网络无法直连") }
-        peerConnection?.close()
+        attempt?.pc?.close()
         startPeerConnection(gen, next)
         if (gen != sessionGen) return
         onStatusJson(
@@ -609,121 +726,44 @@ class WebRtcClient(
         statsRunnable?.let { mainHandler.removeCallbacks(it) }
         val task = object : Runnable {
             override fun run() {
-                if (gen != sessionGen) return
-                val pc = peerConnection ?: return
+                val pc = attempt?.pc
+                if (gen != sessionGen || pc == null) return
                 pc.getStats { report ->
-                    var relayed = iceController?.current?.policy == AndroidIcePolicy.RELAY
-                    var rttMs = 0
-                    var fps = 0
-                    var bytesRecv = 0L
-                    var tsUs = 0.0
-
-                    val statsMap = report.statsMap
-                    for (stats in statsMap.values) {
-                        if (stats.type == "candidate-pair") {
-                            val nominated = stats.members["nominated"] as? Boolean == true
-                            val state = stats.members["state"] as? String
-                            if (nominated || state == "succeeded") {
-                                val rttSec = (stats.members["currentRoundTripTime"] as? Number)?.toDouble()
-                                if (rttSec != null) {
-                                    rttMs = (rttSec * 1000.0).roundToInt()
-                                }
-                                val localId = stats.members["localCandidateId"] as? String
-                                val localStats = if (localId != null) statsMap[localId] else null
-                                if (localStats?.members?.get("candidateType") as? String == "relay") {
-                                    relayed = true
-                                }
-                            }
-                        } else if (stats.type == "inbound-rtp" && stats.members["kind"] as? String == "video") {
-                            val f = (stats.members["framesPerSecond"] as? Number)?.toDouble()
-                            if (f != null) fps = f.roundToInt()
-                            val b = (stats.members["bytesReceived"] as? Number)?.toLong()
-                            if (b != null) {
-                                bytesRecv = b
-                                tsUs = stats.timestampUs
-                            }
-                        }
-                    }
-
-                    var kbps = 0
-                    if (prevStatsTimestampUs > 0.0 && tsUs > prevStatsTimestampUs && bytesRecv >= prevVideoBytes) {
-                        val dt = (tsUs - prevStatsTimestampUs) / 1_000_000.0
-                        val db = bytesRecv - prevVideoBytes
-                        kbps = ((db.toDouble() * 8.0) / dt / 1000.0).roundToInt()
-                    }
-                    prevVideoBytes = bytesRecv
-                    prevStatsTimestampUs = tsUs
-
-                    mainHandler.post {
-                        if (gen != sessionGen || peerConnection !== pc) return@post
-                        onStatusJson(
-                            mapOf(
-                                "phase" to "connected",
-                                "path" to route(relayed),
-                                "rttMs" to rttMs,
-                                "fps" to fps,
-                                "bitrateKbps" to kbps,
-                                "lockScreen" to lockScreen,
-                            )
-                        )
-                    }
+                    val sample = statsSample(report)
+                    mainHandler.post { applyStats(gen, pc, sample) }
                 }
                 mainHandler.postDelayed(this, 1_000L)
             }
         }
         statsRunnable = task
-        mainHandler.postDelayed(task, 1_000L)
+        mainHandler.post(task)
     }
 
-    private fun registerInboundChannel(gen: Long, channel: DataChannel) {
-        channel.registerObserver(object : DataChannel.Observer {
-            override fun onBufferedAmountChange(previousAmount: Long) {}
-            override fun onStateChange() {
-                if (channel.label() != "control") return
-                val state = channel.state()
-                if (state == DataChannel.State.OPEN) {
-                    mainHandler.post {
-                        if (gen == sessionGen && controlChannel === channel) {
-                            sendHandshakeOverControlChannel()
-                            reportConnected(gen)
-                        }
-                    }
-                } else if (state == DataChannel.State.CLOSED) {
-                    // A host that ends the session closes this channel long before ICE notices. A takeover's notice comes
-                    // through the signaling server, and only once the host has set up the other connection, which takes
-                    // it up to 8 s: wait longer than that.
-                    mainHandler.postDelayed({
-                        if (gen == sessionGen && controlChannel === channel && statsRunnable != null) {
-                            failConnection("控制通道已关闭，请重新连接")
-                        }
-                    }, 12_000L)
-                }
-            }
-            override fun onMessage(buffer: DataChannel.Buffer) {
-                val obj = controlMessageOf(buffer) ?: return
-                val map = jsonObjectToMap(obj)
-                mainHandler.post {
-                    if (gen == sessionGen && controlChannel === channel) onHostMessage(map)
-                }
-            }
-        })
+    /** The route is the one the transport has selected now, so it follows ICE when the path moves. */
+    private fun applyStats(gen: Long, pc: PeerConnection, sample: StatsSample) {
+        if (gen != sessionGen || attempt?.pc !== pc) return
+        val reading = routeOf(sample.selectedPairId, sample.pairs)
+        val relayedHere = reading?.relayed ?: (iceController?.current?.policy == AndroidIcePolicy.RELAY)
+        val kbps = videoRate.kbps(sample.bytesReceived, sample.timestampUs)
+        onStatusJson(status("connected", route(relayedHere), reading?.rttMs ?: 0, sample.fps, kbps))
     }
+
+    private fun status(phase: String, path: String, rttMs: Int, fps: Int, kbps: Int): Map<String, Any> = mapOf(
+        "phase" to phase,
+        "path" to path,
+        "rttMs" to rttMs,
+        "fps" to fps,
+        "bitrateKbps" to kbps,
+        "lockScreen" to lockScreen,
+    )
 
     /** "connected" means the control channel is open: the UI sends its choices right then. */
     internal fun reportConnected(gen: Long) {
         cancelDeadline()
         startStatsPolling(gen)
-        val path = route(iceController?.current?.policy == AndroidIcePolicy.RELAY)
-        onStatusJson(
-            mapOf(
-                "phase" to "connected",
-                "path" to path,
-                "rttMs" to 0,
-                "fps" to 0,
-                "bitrateKbps" to 0,
-                "lockScreen" to lockScreen,
-            )
-        )
+        // The route is the attempt's own until the first statistics name the path ICE chose.
+        val relayedHere = iceController?.current?.policy == AndroidIcePolicy.RELAY
+        onStatusJson(status("connected", route(relayedHere), 0, 0, 0))
     }
 
     /** hostd's word on the route, or this side's own until it has said. */
@@ -735,6 +775,10 @@ class WebRtcClient(
         // hostd reports is always 0.
         if (type == "path_report") {
             hostRelayed = message["relayed"] as? Boolean
+            return
+        }
+        if (type == "screen_codec") {
+            lossless?.hostAnswered((message["version"] as? Number)?.toInt() ?: 0)
             return
         }
         // The Mac says why before it ends a session on purpose.
@@ -758,102 +802,112 @@ class WebRtcClient(
         onControlJson(message)
     }
 
-    private fun sendHandshakeOverControlChannel() {
-        val vpObj = runCatching { JSONObject(activeViewportJson) }.getOrNull() ?: return
-        val dc = controlChannel ?: return
-        if (dc.state() != DataChannel.State.OPEN) return
-        val payload = JSONObject()
+    /** The handshake message: the device, its platform, and the viewport. Null when the viewport is not JSON. */
+    private fun handshakeMessage(): JSONObject? {
+        val viewport = runCatching { JSONObject(activeViewportJson) }.getOrNull() ?: return null
+        return JSONObject()
             .put("type", "handshake")
             .put("device_id", activeDeviceId)
             .put("platform", "android")
-            .put("viewport", vpObj)
-            .toString()
-            .toByteArray(StandardCharsets.UTF_8)
-        dc.send(DataChannel.Buffer(ByteBuffer.wrap(payload), false))
+            .put("viewport", viewport)
+    }
+
+    private fun sendHandshakeOverControlChannel() {
+        val message = handshakeMessage() ?: return
+        val dc = controlChannel ?: return
+        if (dc.state() != DataChannel.State.OPEN) return
+        dc.send(DataChannel.Buffer(ByteBuffer.wrap(message.toString().toByteArray(StandardCharsets.UTF_8)), false))
     }
 
     internal fun handleInboundSignal(gen: Long, json: JSONObject) {
         when (json.optString("type")) {
-            "connect_challenge" -> {
-                val nonceB64 = json.optString("nonce_b64")
-                val hostPkB64 = json.optString("host_pubkey_b64")
-                val hostSigB64 = json.optString("host_sig_b64")
-                val nonce = runCatching { Base64.decode(nonceB64, Base64.DEFAULT) }.getOrNull()
-                val presentedPk = runCatching { Base64.decode(hostPkB64, Base64.DEFAULT) }.getOrNull()
-                val hostSig = runCatching { Base64.decode(hostSigB64, Base64.DEFAULT) }.getOrNull()
-                if (nonce == null || presentedPk == null || hostSig == null) {
-                    failConnection("被控端握手质询格式无效")
-                    return
-                }
-                if (!AndroidAuthCore.verifyHostHandshake(activePinnedHostPubkey, presentedPk, nonce, activeDeviceId, hostSig)) {
-                    failConnection("被控端 Mac 身份公钥校验不匹配")
-                    return
-                }
-                val auth = authRef ?: return
-                auth.signChallenge(
-                    deviceId = activeDeviceId,
-                    nonceBase64 = nonceB64,
-                    reason = "验证本机身份以连接 Mac",
-                    onSuccess = { signed ->
-                        if (gen != sessionGen) return@signChallenge
-                        sendSignal(
-                            JSONObject()
-                                .put("type", "connect_response")
-                                .put("host_id", activeHostId)
-                                .put("device_id", activeDeviceId)
-                                .put("nonce_b64", nonceB64)
-                                .put("device_sig_b64", signed.signatureB64)
-                        )
-                        val ctrl = iceController ?: return@signChallenge
-                        startPeerConnection(gen, ctrl.current)
-                    },
-                    onError = { err -> if (gen == sessionGen) failConnection(err) }
-                )
-            }
-            "answer" -> {
-                // The direct attempt's answer may arrive after the relay has taken over: applied there, it breaks it.
-                // One that finds no offer waiting is a cancelled session's.
-                if (unansweredOffers.get() == 0 || unansweredOffers.decrementAndGet() > 0) return
-                val sdp = json.optString("sdp")
-                if (sdp.isNotEmpty()) {
-                    peerConnection?.setRemoteDescription(
-                        object : SdpObserver {
-                            override fun onCreateSuccess(p0: SessionDescription?) {}
-                            override fun onSetSuccess() {}
-                            override fun onCreateFailure(p0: String?) {}
-                            override fun onSetFailure(p0: String?) {}
-                        },
-                        SessionDescription(SessionDescription.Type.ANSWER, sdp)
-                    )
-                }
-            }
-            "ice_candidate" -> {
-                val candidate = json.optString("candidate")
-                val mid = json.optString("sdp_mid")
-                val idx = json.optInt("sdp_mline_index", 0)
-                if (candidate.isNotEmpty()) {
-                    peerConnection?.addIceCandidate(IceCandidate(mid, idx, candidate))
-                }
-            }
+            "connect_challenge" -> answerChallenge(gen, json)
+            "answer" -> applyAnswer(json)
+            "ice_candidate" -> addInboundCandidate(json)
             "takeover_notice" -> endSession(TAKEN_OVER)
-            "error" -> {
-                // The host turns down a reconnect the app made by itself: it reads as the session end it stands for.
-                val ended = when (json.optString("code")) {
-                    "session_taken_over" -> TAKEN_OVER
-                    "sharing_stopped" -> CAPTURE_STOPPED
-                    else -> null
-                }
-                val reason = ended ?: json.optString("message").ifEmpty { "连接被拒绝" }
-                // A revocation or a refused reconnect ends a session in any state. Anything else said to a
-                // connected one is about its signaling socket, which it no longer needs.
-                if (ended != null || json.optString("code") == "device_revoked") failConnection(reason) else onSignalingLost(reason)
-            }
+            "error" -> hostError(json)
         }
     }
 
-    private fun sendSignal(obj: JSONObject) {
-        webSocket?.send(obj.toString())
+    /** The host's challenge: its identity is checked against the one pinned for it, then this device signs the nonce. */
+    private fun answerChallenge(gen: Long, json: JSONObject) {
+        val nonceB64 = json.optString("nonce_b64")
+        val hostPkB64 = json.optString("host_pubkey_b64")
+        val hostSigB64 = json.optString("host_sig_b64")
+        val nonce = runCatching { Base64.decode(nonceB64, Base64.DEFAULT) }.getOrNull()
+        val presentedPk = runCatching { Base64.decode(hostPkB64, Base64.DEFAULT) }.getOrNull()
+        val hostSig = runCatching { Base64.decode(hostSigB64, Base64.DEFAULT) }.getOrNull()
+        if (nonce == null || presentedPk == null || hostSig == null) {
+            failConnection("被控端握手质询格式无效")
+            return
+        }
+        if (!AndroidAuthCore.verifyHostHandshake(activePinnedHostPubkey, presentedPk, nonce, activeDeviceId, hostSig)) {
+            failConnection("被控端 Mac 身份公钥校验不匹配")
+            return
+        }
+        val auth = authRef ?: return
+        auth.signChallenge(
+            deviceId = activeDeviceId,
+            nonceBase64 = nonceB64,
+            reason = "验证本机身份以连接 Mac",
+            onSuccess = { signed ->
+                if (gen != sessionGen) return@signChallenge
+                sendSignal(
+                    JSONObject()
+                        .put("type", "connect_response")
+                        .put("host_id", activeHostId)
+                        .put("device_id", activeDeviceId)
+                        .put("nonce_b64", nonceB64)
+                        .put("device_sig_b64", signed.signatureB64)
+                )
+                onChallengeAnswered(gen)
+            },
+            onError = { err -> if (gen == sessionGen) failConnection(err) }
+        )
     }
+
+    /** An answer goes to the oldest offer still waiting. One that finds no offer waiting is a cancelled session's. */
+    private fun applyAnswer(json: JSONObject) {
+        // The direct attempt's answer may arrive after the relay has taken over: applied there, it breaks it.
+        if (unansweredOffers.get() == 0 || unansweredOffers.decrementAndGet() > 0) return
+        val sdp = json.optString("sdp")
+        val owner = attempt ?: return
+        if (sdp.isEmpty()) return
+        owner.pc.setRemoteDescription(
+            object : SdpObserver {
+                override fun onCreateSuccess(p0: SessionDescription?) {}
+                override fun onSetSuccess() {
+                    mainHandler.post { owner.inbound.open() }
+                }
+                override fun onCreateFailure(p0: String?) {}
+                override fun onSetFailure(p0: String?) {}
+            },
+            SessionDescription(SessionDescription.Type.ANSWER, sdp),
+        )
+    }
+
+    private fun addInboundCandidate(json: JSONObject) {
+        val candidate = json.optString("candidate")
+        if (candidate.isEmpty()) return
+        val mid = json.optString("sdp_mid")
+        val index = json.optInt("sdp_mline_index", 0)
+        attempt?.inbound?.send(IceCandidate(mid, index, candidate))
+    }
+
+    private fun hostError(json: JSONObject) {
+        // The host turns down a reconnect the app made by itself: it reads as the session end it stands for.
+        val ended = when (json.optString("code")) {
+            "session_taken_over" -> TAKEN_OVER
+            "sharing_stopped" -> CAPTURE_STOPPED
+            else -> null
+        }
+        val reason = ended ?: json.optString("message").ifEmpty { "连接被拒绝" }
+        // A revocation or a refused reconnect ends a session in any state. Anything else said to a
+        // connected one is about its signaling socket, which it no longer needs.
+        if (ended != null || json.optString("code") == "device_revoked") failConnection(reason) else onSignalingLost(reason)
+    }
+
+    private fun sendSignal(obj: JSONObject) = signalTransport(obj)
 
     private fun jsonObjectToMap(obj: JSONObject): Map<String, Any> {
         val map = LinkedHashMap<String, Any>()
@@ -885,5 +939,83 @@ class WebRtcClient(
             )
         }
         return list
+    }
+
+    /**
+     * One peer connection and what its ICE gathered and was told. A relay attempt replaces the direct one, and the
+     * attempt is the one whose messages are still taken.
+     */
+    private inner class Attempt {
+        lateinit var pc: PeerConnection
+        /** The offer as this attempt set it locally. It goes out with the handshake once the host has proved its identity. */
+        var localSdp: String? = null
+        var offerSent = false
+        /** Whether ICE gathered a relay candidate: then a relay attempt would only repeat it. */
+        var relayGathered = false
+        /** This attempt's candidates, held back until its offer is out. */
+        val outbound = SignalGate<JSONObject> { signalTransport(it) }
+        /** The host's candidates, held back until its answer is applied: a candidate given earlier is dropped. */
+        val inbound = SignalGate<IceCandidate> { pc.addIceCandidate(it) }
+    }
+
+    private inner class PeerObserver(private val gen: Long, private val owner: Attempt) : PeerConnection.Observer {
+        override fun onSignalingChange(state: PeerConnection.SignalingState) {}
+
+        override fun onIceConnectionChange(state: PeerConnection.IceConnectionState) {
+            mainHandler.post {
+                // A state of an attempt that was replaced may still be on its way.
+                if (gen == sessionGen && attempt === owner) onIceState(gen, state)
+            }
+        }
+
+        override fun onIceConnectionReceivingChange(receiving: Boolean) {}
+
+        override fun onIceGatheringChange(state: PeerConnection.IceGatheringState) {}
+
+        override fun onIceCandidate(candidate: IceCandidate) {
+            mainHandler.post {
+                if (gen != sessionGen || attempt !== owner) return@post
+                if (candidate.sdp.contains(" typ relay")) owner.relayGathered = true
+                owner.outbound.send(
+                    JSONObject()
+                        .put("type", "ice_candidate")
+                        .put("host_id", activeHostId)
+                        .put("device_id", activeDeviceId)
+                        .put("candidate", candidate.sdp)
+                        .put("sdp_mid", candidate.sdpMid ?: "")
+                        .put("sdp_mline_index", candidate.sdpMLineIndex)
+                )
+            }
+        }
+
+        override fun onIceCandidatesRemoved(candidates: Array<out IceCandidate>) {}
+
+        override fun onAddStream(stream: MediaStream) {
+            val track = stream.videoTracks.firstOrNull() ?: return
+            if (activeStreamId.isNotEmpty()) {
+                mainHandler.post {
+                    if (gen == sessionGen) OpenuuVideoRegistry.attachTrack(activeStreamId, track)
+                }
+            }
+        }
+
+        override fun onRemoveStream(stream: MediaStream) {}
+
+        override fun onAddTrack(receiver: RtpReceiver, mediaStreams: Array<out MediaStream>) {
+            val track = receiver.track() as? org.webrtc.VideoTrack ?: return
+            if (activeStreamId.isNotEmpty()) {
+                mainHandler.post {
+                    if (gen == sessionGen) OpenuuVideoRegistry.attachTrack(activeStreamId, track)
+                }
+            }
+        }
+
+        override fun onTrack(transceiver: RtpTransceiver) {}
+
+        override fun onDataChannel(channel: DataChannel) {
+            registerInboundChannel(gen, channel)
+        }
+
+        override fun onRenegotiationNeeded() {}
     }
 }

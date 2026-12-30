@@ -39,4 +39,13 @@ class PictureSizeSinkTest {
         sink().onFrame(frameOf(1920, 1080, rotation = 90))
         assertEquals(listOf(1080 to 1920), sizes)
     }
+
+    @Test
+    fun saysThatEveryFrameWasShown() {
+        var shown = 0
+        val counting = PictureSizeSink(renderer, onShown = { shown++ }) { _, _ -> }
+        counting.onFrame(frameOf(2, 2))
+        counting.onFrame(frameOf(2, 2))
+        assertEquals(2, shown)
+    }
 }
