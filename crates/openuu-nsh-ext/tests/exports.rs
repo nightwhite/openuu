@@ -970,6 +970,14 @@ async fn private_service_code_connects_only_the_selected_mac_and_survives_restar
     .await
     .expect("paired identity must survive controller restart and authenticate via ICE/WS");
     assert!(macs[0].0.lock().unwrap().active_controller_id.is_none());
+    // The Mac knows its controller from the offer on, before there is a channel for what comes next.
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !session.state_json().contains("\"connected\"") {
+            tokio::time::sleep(Duration::from_millis(40)).await;
+        }
+    })
+    .await
+    .expect("the session must open");
     // Changing the target display must keep the existing authenticated peer.
     let stream = session.stream_id();
     session.connect(serde_json::json!({"width":1280,"height":720,"scale":1.0,"orientation":"landscape","virtual_display":true}).to_string());
