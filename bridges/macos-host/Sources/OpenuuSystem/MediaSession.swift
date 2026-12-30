@@ -14,7 +14,7 @@ final class MediaDelivery: Sendable {
         var active: Bool
         var closed = false
         var error: Error?
-        var stoppedOnPurpose = false
+        var stoppedByUser = false
         var ready: Set<Track> = []
         var needsIDR: Set<Track> = []
     }
@@ -28,7 +28,7 @@ final class MediaDelivery: Sendable {
     }
 
     var isActive: Bool { state.withLock { $0.active && !$0.closed } }
-    var stoppedOnPurpose: Bool { state.withLock { $0.stoppedOnPurpose } }
+    var stoppedByUser: Bool { state.withLock { $0.stoppedByUser } }
 
     func video(_ track: Track, data: Data, send: @Sendable () -> Void) {
         state.withLock { s in
@@ -61,10 +61,10 @@ final class MediaDelivery: Sendable {
 
     func close(error: Error? = nil, report: @Sendable () -> Void = {}) {
         // Nobody can stop sharing at a locked Mac: what ends there was not stopped by a person.
-        let meant = error.map(MediaBridge.stoppedOnPurpose) == true && !screenLocked()
+        let byUser = error.map(MediaBridge.stoppedByUser) == true && !screenLocked()
         state.withLock { s in
             // Either stream of a pair may be the one to say this, and not the first to end.
-            if meant { s.stoppedOnPurpose = true }
+            if byUser { s.stoppedByUser = true }
             guard !s.closed else { return }
             s.closed = true
             s.error = error
@@ -92,7 +92,7 @@ public final class MediaSession {
     private var streamExclusion: [CGWindowID] = []
     public var pairDisplayID: UInt32? { pair?.displayID }
     /// The person stopped the last window pair. Said until another capture is started.
-    public var pairStoppedByUser: Bool { pairDelivery?.stoppedOnPurpose == true }
+    public var pairStoppedByUser: Bool { pairDelivery?.stoppedByUser == true }
     /// Whether black covers are over this Mac's screens.
     public var privacyScreenOn: Bool { privacy.isEnabled }
     public var desktopCaptureActive: Bool { pair == nil && streams.first?.isCapturing == true }

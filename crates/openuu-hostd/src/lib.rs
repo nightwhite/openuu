@@ -1300,7 +1300,7 @@ impl HostDaemon {
     /// Stops the pair's pictures. `Err(CaptureStopped)`: the person stopped them first, so nothing
     /// is to be captured again, and the pair stays for the next status check to end the session.
     fn stop_pair_media(&mut self) -> Result<(), DaemonError> {
-        // With the pictures down nothing more can happen to them.
+        // Down first, so that nothing ends them between the answer and the restart.
         self.bridge.stop_media()?;
         let (_, desktop) = self.bridge.check_session_status()?;
         self.check_desktop_capture(false, desktop)

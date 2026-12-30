@@ -66,24 +66,29 @@ import Testing
     #expect(!MediaBridge.endedBySystem(NSError(domain: NSCocoaErrorDomain, code: -3805)))
 }
 
-@Test func aWindowPairRemembersThatItsStopWasMeant() {
+@Test func onlyThePersonsOwnStopCountsForAWindowPair() {
     let error = { (code: Int) in NSError(domain: SCStreamErrorDomain, code: code) }
-    #expect(MediaBridge.stoppedOnPurpose(error(-3817)))
-    // A source that is gone, and an encoder's trouble, are nobody's doing.
-    #expect(!MediaBridge.stoppedOnPurpose(error(-3815)))
-    #expect(!MediaBridge.stoppedOnPurpose(MediaBridgeError.osStatus("VTCompressionSessionEncodeFrame", -12902)))
+    #expect(MediaBridge.stoppedByUser(error(-3817)))
+    // What a closed window gives is not known, so no other code may pass for the person.
+    for code in [-3801, -3813, -3815, -3816, -3821, -3899] {
+        #expect(!MediaBridge.stoppedByUser(error(code)), "\(code)")
+    }
+    #expect(!MediaBridge.stoppedByUser(NSError(domain: NSCocoaErrorDomain, code: -3817)))
+}
 
+@Test func aWindowPairRemembersAStopFromEitherStream() {
     let output = MediaDelivery(pair: true, screenLocked: { false })
-    output.close(error: error(-3815))
-    #expect(!output.stoppedOnPurpose)
-    // The other stream can say that it was the person, when the pair is closed already.
-    output.close(error: error(-3817))
-    #expect(output.stoppedOnPurpose)
+    output.close(error: NSError(domain: SCStreamErrorDomain, code: -3815))
+    #expect(!output.stoppedByUser)
+    // The pair is closed by then.
+    output.close(error: NSError(domain: SCStreamErrorDomain, code: -3817))
+    #expect(output.stoppedByUser)
+}
 
-    // Nobody is at a locked Mac to stop anything.
-    let locked = MediaDelivery(pair: true, screenLocked: { true })
-    locked.close(error: error(-3817))
-    #expect(!locked.stoppedOnPurpose)
+@Test func nothingThatEndsAtALockedMacWasStoppedByAnyone() {
+    let output = MediaDelivery(pair: true, screenLocked: { true })
+    output.close(error: NSError(domain: SCStreamErrorDomain, code: -3817))
+    #expect(!output.stoppedByUser)
 }
 
 @Test func thePictureLeavesOutAPointerTheControllerDraws() {

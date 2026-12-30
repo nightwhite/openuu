@@ -56,11 +56,9 @@ struct MockBridge {
     fail_start: AtomicBool,
     /// A window pair is being captured, so no desktop is.
     pair: AtomicBool,
-    /// The person at the Mac stopped that pair.
     pair_stop: AtomicBool,
     /// What the last status query saw of that, which is how the real bridge learns it.
     pair_stop_seen: AtomicBool,
-    /// The person stops the pair while it is still starting.
     stop_as_pair_starts: AtomicBool,
     status_queries: AtomicUsize,
     status_delay_ms: AtomicU64,
@@ -2513,7 +2511,6 @@ async fn a_window_pair_that_ends_by_itself_falls_back_to_the_desktop() {
 
     assert_eq!(connection.pair_result().await, (false, None));
     assert_eq!(calls(&rig, "start_media"), desktops + 1);
-    // The session goes on, and survives a lost connection.
     assert!(!connection.is_closed_by_host());
     phone.prove(true).await;
 
