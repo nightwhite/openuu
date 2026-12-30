@@ -488,6 +488,58 @@ func aPictureThatReturnsToWhatTheReceiverHasIsWholeAtOnce(first: Bool) {
     await session.stop()
 }
 
+/// A large screen is captured whole for the lossless stream, which shows every pixel. Only the video is limited to
+/// what hardware encodes, and the capture follows the codec switch without changing the video's size.
+@Test @MainActor func theLosslessStreamCapturesTheWholeScreenAndOnlyTheVideoIsCapped() async throws {
+    let session = MediaSession(
+        displays: VirtualDisplayManager(helperURL: URL(fileURLWithPath: "/unused")),
+        windows: AXWindowManager(), injector: InputInjector { _ in },
+        power: PowerAssertions(create: { _ in nil }, release: { _ in }, declareUserActivity: { $0 }),
+        sound: noSound(), onVideoFrame: { _, _, _ in }, onError: { _ in })
+    session.waitForDisplayAwake = { _ in true }
+    session.captureRunningForTests = true
+    // What changed, the video's size after it, and the size of the pictures captured.
+    var changes: [String] = []
+    var captured: (width: Int, height: Int)?
+    var video: (width: Int, height: Int)?
+    let note: @MainActor (String) -> Void = { change in
+        changes.append("\(change) \(video!.width)x\(video!.height) of \(captured!.width)x\(captured!.height)")
+    }
+    let capture: @MainActor (String, MediaBridge, Int, Int) -> Void = { change, bridge, width, height in
+        video = (width, height)
+        captured = bridge.fullSize ?? (width, height)
+        note(change)
+    }
+    session.startStream = { bridge, _, width, height, _, _, _ in capture("start", bridge, width, height) }
+    session.reconfigureStream = { bridge, _, width, height, _, _, _ in capture("capture", bridge, width, height) }
+    session.resizeStreamVideo = { _, width, height, _ in
+        video = (width, height)
+        note("video")
+    }
+    session.streamSizes = { _ in (captured, video) }
+    func settled(_ count: Int) async throws {
+        for _ in 0..<400 where changes.count < count { try await Task.sleep(for: .milliseconds(5)) }
+    }
+
+    try await session.startDesktop(reconfigure: false, displayID: 1, encodeWidth: 5120,
+                                   encodeHeight: 2880, bitrateBps: 8_000_000)
+    session.setScreenCodec(true)
+    try await settled(2)
+    // The link falls to a megabit: half the size fits it.
+    session.setBitrate(8_000_000)
+    session.setBitrate(1_000_000)
+    try await settled(3)
+    session.setScreenCodec(false)
+    try await settled(4)
+    #expect(changes == [
+        "start 4096x2304 of 4096x2304",
+        "capture 4096x2304 of 5120x2880",
+        "video 2048x1152 of 5120x2880",
+        "capture 2048x1152 of 2048x1152",
+    ])
+    await session.stop()
+}
+
 /// The controller has been told that the lossless stream is on. The capture can refuse the change to it,
 /// but not a change that was asked for after that.
 @Test @MainActor func aRefusedChangeOfTheCodecLeavesALaterOneAsItWasAsked() async throws {

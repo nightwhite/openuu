@@ -210,6 +210,21 @@ final class ClipPasteboardTests {
         }
     }
 
+    @Test func aTextOnAPasteboardOfItsOwnIsStillReadWhenThePersonIsAsked() throws {
+        board.clearContents()
+        #expect(board.setString("hello", forType: .string))
+        let snapshot = try ClipPasteboard.snapshot(of: board, asking: true)
+        #expect(snapshot?.forms.map { $0.uti } == [NSPasteboard.PasteboardType.string.rawValue])
+    }
+
+    @Test func aFileOnAPasteboardOfItsOwnIsStillReadWhenThePersonIsAsked() throws {
+        board.clearContents()
+        let file = directory.appendingPathComponent("copied.txt").path
+        #expect(board.writeObjects([URL(fileURLWithPath: file) as NSURL]))
+        let snapshot = try ClipPasteboard.snapshot(of: board, asking: true)
+        #expect(snapshot?.files == [file])
+    }
+
     @Test func onlyTheFormsThatAreCarriedAreEverPutOn() throws {
         defer { finish() }
         let file = directory.appendingPathComponent("0")

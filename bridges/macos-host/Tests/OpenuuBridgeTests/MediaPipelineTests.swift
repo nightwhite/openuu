@@ -98,10 +98,9 @@ import Testing
 }
 
 @Test func largeScreensAreScaledDownToWhatHardwareEncodes() {
-    let media = MediaBridge(onVideoFrame: { _, _ in }, onError: { _ in })
     func encoded(_ width: Int, _ height: Int) -> [Int] {
-        let config = media.makeStreamConfig(width: width, height: height, fps: 60)
-        return [config.width, config.height]
+        let size = VideoToolboxH264Encoder.encodableSize(width: width, height: height)
+        return [size.width, size.height]
     }
     #expect(encoded(3600, 2338) == [3600, 2338])
     #expect(encoded(4096, 2304) == [4096, 2304])
@@ -120,6 +119,16 @@ import Testing
             let stretch = Double(size[0] * height) / Double(size[1] * width)
             #expect(abs(stretch - 1) < 0.005, "\(width)x\(height) became \(size)")
         }
+    }
+}
+
+/// The limit of hardware encoding is the video encoder's alone: a capture takes the size it is asked for, so the
+/// lossless stream keeps every pixel of a large screen.
+@Test func aCaptureKeepsEveryPixelOfALargeScreen() {
+    let media = MediaBridge(onVideoFrame: { _, _ in }, onError: { _ in })
+    for size in [[5120, 2880], [4480, 2520], [6144, 3840], [7680, 4320]] {
+        let config = media.makeStreamConfig(width: size[0], height: size[1], fps: 60)
+        #expect([config.width, config.height] == size)
     }
 }
 

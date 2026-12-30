@@ -86,21 +86,24 @@ public enum ClipPasteboard {
         }
         var snapshot = Snapshot()
         snapshot.concealed = types.contains(concealed)
-        let options: [NSPasteboard.ReadingOptionKey: Any] = [.urlReadingFileURLsOnly: true]
-        let copied = try ask(asking) {
-            (board.readObjects(forClasses: [NSURL.self], options: options) as? [NSURL]).flatMap { $0.isEmpty ? nil : $0 }
+        // A type the pasteboard does not list is not read: a nil for it is no refusal.
+        if types.contains(.fileURL) {
+            let options: [NSPasteboard.ReadingOptionKey: Any] = [.urlReadingFileURLsOnly: true]
+            let copied = try ask(asking) {
+                (board.readObjects(forClasses: [NSURL.self], options: options) as? [NSURL]).flatMap { $0.isEmpty ? nil : $0 }
+            }
+            if let urls = copied {
+                // The names and icons that come with copied files are not what was copied.
+                snapshot.files = urls.compactMap { ($0.filePathURL ?? $0 as URL).path }
+                return snapshot.files.isEmpty ? nil : snapshot
+            }
         }
-        if let urls = copied {
-            // The names and icons that come with copied files are not what was copied.
-            snapshot.files = urls.compactMap { ($0.filePathURL ?? $0 as URL).path }
-            return snapshot.files.isEmpty ? nil : snapshot
-        }
-        for form in forms {
+        for form in forms where types.contains(form) {
             if let data = try ask(asking, { board.data(forType: form) }), !data.isEmpty {
                 snapshot.forms.append((form.rawValue, data))
             }
         }
-        if !snapshot.forms.contains(where: { $0.uti == NSPasteboard.PasteboardType.png.rawValue }) {
+        if !snapshot.forms.contains(where: { $0.uti == NSPasteboard.PasteboardType.png.rawValue }), types.contains(.tiff) {
             snapshot.tiff = try ask(asking) { board.data(forType: .tiff) }
         }
         return snapshot.forms.isEmpty && snapshot.tiff == nil ? nil : snapshot

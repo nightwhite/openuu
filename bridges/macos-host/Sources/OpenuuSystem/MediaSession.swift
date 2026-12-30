@@ -278,7 +278,7 @@ public final class MediaSession {
 
     /// The size the desktop is captured at while the lossless stream shows it.
     private func fullSize(width: Int, height: Int) -> (width: Int, height: Int)? {
-        screenCodec ? Self.scaled(width: width, height: height, by: 1) : nil
+        screenCodec ? (width, height) : nil
     }
 
     private var pictureShare: Int {

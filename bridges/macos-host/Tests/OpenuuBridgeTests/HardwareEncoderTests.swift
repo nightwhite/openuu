@@ -182,15 +182,15 @@ private func soon(_ done: () -> Bool) -> Bool {
 
     @Test(arguments: [[5120, 2880], [6144, 3840], [2160, 4320]])
     func largeScreensKeepShowingChanges(screen: [Int]) throws {
-        let media = MediaBridge(onVideoFrame: { _, _ in }, onError: { _ in })
-        let config = media.makeStreamConfig(width: screen[0], height: screen[1], fps: 60)
+        let video = VideoToolboxH264Encoder.encodableSize(width: screen[0], height: screen[1])
         let sent = DispatchSemaphore(value: 0)
         let encoder = try VideoToolboxH264Encoder(
-            width: Int32(config.width), height: Int32(config.height), bitrateBps: 8_000_000,
+            width: Int32(video.width), height: Int32(video.height), bitrateBps: 8_000_000,
             onFrame: { _, _ in sent.signal() },
             onError: { Issue.record("encoder error: \($0)") }
         )
-        let picture = try blankPicture(width: config.width, height: config.height)
+        // The capture is of the whole screen, which is larger than the video: each picture is scaled down.
+        let picture = try blankPicture(width: screen[0], height: screen[1])
         for change in 1...3 {
             encoder.encode(pixelBuffer: picture, pts: CMTime(value: CMTimeValue(change), timescale: 1), forceKeyframe: false)
             #expect(sent.wait(timeout: .now()) == .timedOut, "capture waited for the encoder")

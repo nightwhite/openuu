@@ -706,6 +706,7 @@ public final class MediaBridge: NSObject, SCStreamOutput, SCStreamDelegate, @unc
         var encoder: VideoToolboxH264Encoder?
         var windowOnly = false
         var displayID: CGDirectDisplayID?
+        var filter: SCContentFilter?
         var endedBySystem = false
     }
 
@@ -1065,9 +1066,9 @@ public final class MediaBridge: NSObject, SCStreamOutput, SCStreamDelegate, @unc
         targetFPS = fps
         // The content list is a round trip to ScreenCaptureKit, and the encoder is made meanwhile.
         async let content = Self.desktopFilter(displayID: displayID, excludingWindowIDs: excludingWindowIDs)
-        let config = makeStreamConfig(width: fullSize?.width ?? encodeWidth, height: fullSize?.height ?? encodeHeight, fps: fps)
-        let encoder = try makeEncoder(size: VideoToolboxH264Encoder.encodableSize(width: encodeWidth, height: encodeHeight),
-                                      bitrateBps: bitrateBps)
+        let video = VideoToolboxH264Encoder.encodableSize(width: encodeWidth, height: encodeHeight)
+        let config = makeStreamConfig(width: fullSize?.width ?? video.width, height: fullSize?.height ?? video.height, fps: fps)
+        let encoder = try makeEncoder(size: video, fps: fps, bitrateBps: bitrateBps)
         let filter = try await content
         try await startCapture(filter: filter, config: config, encoder: encoder, displayID: displayID)
     }
@@ -1107,7 +1108,8 @@ public final class MediaBridge: NSObject, SCStreamOutput, SCStreamDelegate, @unc
         targetFPS = fps
         let filter = SCContentFilter(desktopIndependentWindow: window)
         let size = try WindowPair.pixels(for: window.frame, scale: CGFloat(filter.pointPixelScale))
-        let config = makeStreamConfig(width: size.width, height: size.height, fps: targetFPS)
+        let video = VideoToolboxH264Encoder.encodableSize(width: size.width, height: size.height)
+        let config = makeStreamConfig(width: video.width, height: video.height, fps: targetFPS)
         Self.setPixels(of: config, lossless: false)
         config.ignoreShadowsSingleWindow = true
         config.captureResolution = .best
@@ -1115,14 +1117,14 @@ public final class MediaBridge: NSObject, SCStreamOutput, SCStreamDelegate, @unc
         // when NV12 rounding trims one pixel from the destination.
         config.preservesAspectRatio = false
         if #available(macOS 14.2, *) { config.includeChildWindows = false }
-        let encoder = try makeEncoder(size: (config.width, config.height), bitrateBps: bitrateBps)
+        let encoder = try makeEncoder(size: (config.width, config.height), fps: targetFPS, bitrateBps: bitrateBps)
         try await startCapture(filter: filter, config: config, encoder: encoder)
     }
 
     /// `encoder` is made for the video, which is the size of the pictures unless the capture is larger.
-    private func makeEncoder(size: (width: Int, height: Int), bitrateBps: Int) throws -> VideoToolboxH264Encoder {
+    private func makeEncoder(size: (width: Int, height: Int), fps: Int32, bitrateBps: Int) throws -> VideoToolboxH264Encoder {
         try VideoToolboxH264Encoder(
-            width: Int32(size.width), height: Int32(size.height), fps: targetFPS,
+            width: Int32(size.width), height: Int32(size.height), fps: fps,
             bitrateBps: bitrateBps, metrics: metrics, onFrame: onVideoFrame, onError: onError
         )
     }
@@ -1131,7 +1133,7 @@ public final class MediaBridge: NSObject, SCStreamOutput, SCStreamDelegate, @unc
                               encoder: VideoToolboxH264Encoder, displayID: CGDirectDisplayID? = nil) async throws {
         let stream = SCStream(filter: filter, configuration: config, delegate: self)
         try stream.addStreamOutput(self, type: .screen, sampleHandlerQueue: videoQueue)
-        let next = MutableState(stream: stream, config: config, encoder: encoder, windowOnly: filter.style == .window, displayID: displayID)
+        let next = MutableState(stream: stream, config: config, encoder: encoder, windowOnly: filter.style == .window, displayID: displayID, filter: filter)
         // A static window can deliver its only complete frame before startCapture returns.
         encoder.requestKeyframe()
         let lossless = screenCodec && filter.style != .window
@@ -1178,21 +1180,29 @@ public final class MediaBridge: NSObject, SCStreamOutput, SCStreamDelegate, @unc
 
     public func reconfigure(displayID: CGDirectDisplayID, encodeWidth: Int, encodeHeight: Int, bitrateBps: Int = 4_000_000, fps: Int32 = 60, excludingWindowIDs: [CGWindowID] = []) async throws {
         guard let existing = state.withLock({ $0.stream }) else { throw MediaBridgeError.captureStopped }
-        targetFPS = fps
         async let content = Self.desktopFilter(displayID: displayID, excludingWindowIDs: excludingWindowIDs)
-        let config = makeStreamConfig(width: fullSize?.width ?? encodeWidth, height: fullSize?.height ?? encodeHeight, fps: fps)
         let video = VideoToolboxH264Encoder.encodableSize(width: encodeWidth, height: encodeHeight)
-        let nextEncoder = try makeEncoder(size: video, bitrateBps: bitrateBps)
+        let config = makeStreamConfig(width: fullSize?.width ?? video.width, height: fullSize?.height ?? video.height, fps: fps)
+        let nextEncoder = try makeEncoder(size: video, fps: fps, bitrateBps: bitrateBps)
         let filter = try await content
+        let previous = state.withLock { $0.filter }
         try await existing.updateContentFilter(filter)
-        try await existing.updateConfiguration(config)
+        do {
+            try await existing.updateConfiguration(config)
+        } catch {
+            // The new filter stays only with the configuration it goes with.
+            if let previous { try? await existing.updateContentFilter(previous) }
+            throw error
+        }
         try state.withLock { current in
             guard current.stream === existing else { throw MediaBridgeError.captureStopped }
             current.encoder?.retire()
             current.encoder = nextEncoder
             current.config = config
             current.displayID = displayID
+            current.filter = filter
         }
+        targetFPS = fps
         nextEncoder.requestKeyframe()
         // Drop the retained buffer promptly; encoder identity tagging on
         // `lastFrame` already prevents refeed from feeding it to `nextEncoder`
@@ -1220,6 +1230,7 @@ public final class MediaBridge: NSObject, SCStreamOutput, SCStreamDelegate, @unc
             throw MediaBridgeError.captureStopped
         }
         try await existing.updateContentFilter(filter)
+        state.withLock { if $0.stream === existing { $0.filter = filter } }
         videoQueue.async {
             self.lastFrame = nil
             self.captured = nil
@@ -1264,9 +1275,8 @@ public final class MediaBridge: NSObject, SCStreamOutput, SCStreamDelegate, @unc
 
     func makeStreamConfig(width: Int, height: Int, fps: Int32) -> SCStreamConfiguration {
         let config = SCStreamConfiguration()
-        let size = VideoToolboxH264Encoder.encodableSize(width: width, height: height)
-        config.width = size.width
-        config.height = size.height
+        config.width = width
+        config.height = height
         config.scalesToFit = true
         Self.setPixels(of: config, lossless: screenCodec)
         config.minimumFrameInterval = Self.frameInterval(fps)

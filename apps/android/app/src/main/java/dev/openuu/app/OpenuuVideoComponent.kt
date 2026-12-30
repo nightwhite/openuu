@@ -98,8 +98,8 @@ internal object OpenuuVideoRegistry {
 }
 
 /**
- * One stream after the other on [renderer], each telling the size of its picture. The video and the lossless picture both
- * give sizes, from different threads, and a size is told only when it differs from the one told last.
+ * One stream after the other on [renderer], each telling the size of its video when it differs from the one told last.
+ * The video and the lossless picture give their sizes from different threads.
  */
 internal class StreamPicture(
     private val renderer: VideoSink,
@@ -127,9 +127,13 @@ internal class StreamPicture(
         lossless?.let { OpenuuVideoRegistry.unregisterPictureView(streamId, it) }
     }
 
-    /** The size of a lossless picture of the stream, told as the video's size is. */
+    /**
+     * The size of a lossless picture, told only until the video has one. The Mac scales what fingers scroll for the video,
+     * which it may have made smaller.
+     */
+    @Synchronized
     fun losslessSize(width: Int, height: Int) {
-        if (streamId.isNotEmpty()) tell(streamId, width, height)
+        if (streamId.isNotEmpty() && told == null) tell(streamId, width, height)
     }
 
     @Synchronized
