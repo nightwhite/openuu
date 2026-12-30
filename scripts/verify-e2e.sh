@@ -185,6 +185,7 @@ ensure_nsh_cli() {
 
 ensure_bridge_bins() {
   if [[ -z "$BRIDGE_BIN_DIR" ]]; then
+    bash "$ROOT_DIR/bridges/macos-host/scripts/build-screen-codec.sh"
     swift build --package-path "$ROOT_DIR/bridges/macos-host" --product openuu-bridge-host -j "${OPENUU_SWIFT_JOBS:-8}"
     swift build --package-path "$ROOT_DIR/bridges/macos-host" --product openuu-helper -j "${OPENUU_SWIFT_JOBS:-8}"
     BRIDGE_BIN_DIR="$(swift build --package-path "$ROOT_DIR/bridges/macos-host" --show-bin-path)"
@@ -266,6 +267,7 @@ step_swift_macos_unit() {
   # CMIODALExtensionSession). Keep hardware integration cases in local-mac,
   # where the full encoder contract must still pass; the pure keyframe-refeed
   # scheduler test remains in ci-macos.
+  bash "$ROOT_DIR/bridges/macos-host/scripts/build-screen-codec.sh"
   if [[ "$PROFILE" == "ci-macos" ]]; then
     echo "NOT IN PROFILE (ci-macos): VideoToolbox hardware integration (run by local-mac)"
     python3 "$ROOT_DIR/scripts/lib/run_with_timeout.py" "${OPENUU_SWIFT_TEST_TIMEOUT:-300}" \
