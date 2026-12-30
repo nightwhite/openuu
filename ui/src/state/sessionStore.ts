@@ -293,8 +293,9 @@ function letGo(): void {
   if (holding) clickMouseButton(holding, false);
 }
 
-export function sendWheelDelta(dx: number, dy: number): void {
-  activeSession()?.sendWheel(dx, dy, true);
+/** `across` is how wide the whole picture is in the unit of the distances, when they were measured on it. */
+export function sendWheelDelta(dx: number, dy: number, across?: number): void {
+  activeSession()?.sendWheel(dx, dy, true, across);
 }
 
 export function sendShortcutKey(keyCode: number, modifiers = 0): void {

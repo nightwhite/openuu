@@ -211,6 +211,7 @@ final class ClipPasteboardTests {
     }
 
     @Test func aTextOnAPasteboardOfItsOwnIsStillReadWhenThePersonIsAsked() throws {
+        defer { finish() }
         board.clearContents()
         #expect(board.setString("hello", forType: .string))
         let snapshot = try ClipPasteboard.snapshot(of: board, asking: true)
@@ -218,6 +219,7 @@ final class ClipPasteboardTests {
     }
 
     @Test func aFileOnAPasteboardOfItsOwnIsStillReadWhenThePersonIsAsked() throws {
+        defer { finish() }
         board.clearContents()
         let file = directory.appendingPathComponent("copied.txt").path
         #expect(board.writeObjects([URL(fileURLWithPath: file) as NSURL]))

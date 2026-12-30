@@ -55,7 +55,12 @@ fn register_view_input_sink(stream_id: &str, outbound: ControllerSender) {
                     })
                 }
                 crate::view_input::ViewInputEvent::Wheel { dx, dy, precise } => {
-                    OutboundPacket::Pointer(PointerMessage::Wheel { dx, dy, precise })
+                    OutboundPacket::Pointer(PointerMessage::Wheel {
+                        dx,
+                        dy,
+                        precise,
+                        across: None,
+                    })
                 }
                 crate::view_input::ViewInputEvent::Button {
                     x,
@@ -709,7 +714,12 @@ impl OpenuuSession {
         if !dx.is_finite() || !dy.is_finite() {
             return;
         }
-        self.enqueue_pointer(&PointerMessage::Wheel { dx, dy, precise });
+        self.enqueue_pointer(&PointerMessage::Wheel {
+            dx,
+            dy,
+            precise,
+            across: None,
+        });
     }
 
     /// Sends a mouse button press or release on the reliable control channel.

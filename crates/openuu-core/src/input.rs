@@ -41,6 +41,8 @@ pub enum InjectedAction {
         dx: f64,
         dy: f64,
         precise: bool,
+        /// Points of the target in one of the unit of `dx` and `dy`, when the controller tells.
+        scale: Option<f64>,
     },
     Key {
         key_code: u16,
@@ -99,7 +101,12 @@ impl InputStateTracker {
                     dragged_button: self.pressed_buttons.last().copied(),
                 })
             }
-            PointerMessage::Wheel { dx, dy, precise } => {
+            PointerMessage::Wheel {
+                dx,
+                dy,
+                precise,
+                across,
+            } => {
                 if !dx.is_finite() || !dy.is_finite() {
                     return Err(InputError::NonFiniteCoordinate);
                 }
@@ -107,6 +114,7 @@ impl InputStateTracker {
                     dx: *dx,
                     dy: *dy,
                     precise: *precise,
+                    scale: across.map(|width| target.width / width),
                 })
             }
         }
@@ -235,6 +243,41 @@ mod tests {
                 dragged_button: None,
             }
         );
+    }
+
+    /// A finger moves the desktop as far as it moves the picture, whatever size the picture is sent in.
+    #[test]
+    fn a_turn_told_with_the_pictures_width_is_measured_in_the_targets_points() {
+        let mut tracker = InputStateTracker::new();
+        let target = DisplayRect {
+            x: 0.0,
+            y: 0.0,
+            width: 1512.0,
+            height: 982.0,
+        };
+        let mut scale = |across| {
+            let turn = PointerMessage::Wheel {
+                dx: 1.0,
+                dy: -8.0,
+                precise: true,
+                across,
+            };
+            match tracker.apply_pointer(&turn, &target).unwrap() {
+                InjectedAction::Wheel {
+                    dx,
+                    dy,
+                    precise,
+                    scale,
+                } => {
+                    assert_eq!((dx, dy, precise), (1.0, -8.0, true));
+                    scale
+                }
+                other => panic!("{other:?}"),
+            }
+        };
+        assert_eq!(scale(Some(1512.0)), Some(1.0));
+        assert_eq!(scale(Some(378.0)), Some(4.0));
+        assert_eq!(scale(None), None);
     }
 
     #[test]

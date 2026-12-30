@@ -62,17 +62,19 @@ class StreamPictureTest {
         assertEquals(0, fromReceiver.sinks.size)
     }
 
-    /** The Mac scales what fingers scroll for the video, which it may have made smaller than the lossless picture. */
+    /** Fingers are placed on what is on screen, and the Mac may turn its picture with no video in between. */
     @Test
-    fun onlyTheVideoGivesTheSizeOnceThereIsOne() {
+    fun everyChangeOfTheSizeOnScreenIsTold() {
         val track = FakeTrack()
         OpenuuVideoRegistry.attachTrack("first", track)
         picture.show("first")
+        track.play(frameOf(1920, 1080))
         picture.losslessSize(2560, 1440)
-        track.play(frameOf(1280, 720))
         picture.losslessSize(2560, 1440)
-        track.play(frameOf(1280, 720))
-        assertEquals(listOf("first 2560x1440", "first 1280x720"), sizes)
+        picture.losslessSize(1440, 2560)
+        track.play(frameOf(1920, 1080))
+        val told = listOf("first 1920x1080", "first 2560x1440", "first 1440x2560", "first 1920x1080")
+        assertEquals(told, sizes)
     }
 
     /** Two pictures of one size are one size: the app is told it once. */

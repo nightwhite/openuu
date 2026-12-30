@@ -284,7 +284,7 @@ export interface SessionBridge {
   connect(viewportJson: string, config?: SessionConnectionConfig): void;
   disconnect(): void;
   sendPointerMove(x: number, y: number): void;
-  sendWheel(dx: number, dy: number, precise: boolean): void;
+  sendWheel(dx: number, dy: number, precise: boolean, across?: number): void;
   sendMouseButton(x: number, y: number, button: "left" | "right", down?: boolean): void;
   sendKey(keyCode: number, modifiers: number): void;
   sendTextCommit(text: string): void;
@@ -608,8 +608,8 @@ export const openuuBridge = {
         sendPointerMove(x: number, y: number) {
           void host.post("openuu.sendPointer", { type: "mouse_move", x, y });
         },
-        sendWheel(dx: number, dy: number, precise: boolean) {
-          void host.post("openuu.sendPointer", { type: "wheel", dx, dy, precise });
+        sendWheel(dx: number, dy: number, precise: boolean, across?: number) {
+          void host.post("openuu.sendPointer", { type: "wheel", dx, dy, precise, ...(across ? { across } : {}) });
         },
         sendMouseButton(x: number, y: number, button: "left" | "right", down?: boolean) {
           if (down === undefined) {

@@ -470,6 +470,11 @@ func aPictureThatReturnsToWhatTheReceiverHasIsWholeAtOnce(first: Bool) {
     func settled(_ count: Int) async throws {
         for _ in 0..<400 where changes.count < count { try await Task.sleep(for: .milliseconds(5)) }
     }
+    /// A touch controller measures its scrolling by the picture it is shown.
+    func scrolls(_ scale: Double) async throws {
+        for _ in 0..<400 where session.scrollScale != scale { try await Task.sleep(for: .milliseconds(5)) }
+        #expect(session.scrollScale == scale)
+    }
 
     try await session.startDesktop(reconfigure: false, displayID: 1, encodeWidth: 3024,
                                    encodeHeight: 1964, bitrateBps: 8_000_000)
@@ -480,11 +485,13 @@ func aPictureThatReturnsToWhatTheReceiverHasIsWholeAtOnce(first: Bool) {
     session.setBitrate(1_000_000)
     try await settled(2)
     #expect(changes == ["start 3024x1964 of 3024x1964", "video 1512x982 of 3024x1964"])
+    try await scrolls(1)
     // A controller that takes video only gets the capture at the video's size again.
     session.setScreenCodec(false)
     try await settled(3)
     #expect(changes.last == "capture 1512x982 of 1512x982")
     #expect(changes.count == 3)
+    try await scrolls(2)
     await session.stop()
 }
 
@@ -523,6 +530,7 @@ func aPictureThatReturnsToWhatTheReceiverHasIsWholeAtOnce(first: Bool) {
 
     try await session.startDesktop(reconfigure: false, displayID: 1, encodeWidth: 5120,
                                    encodeHeight: 2880, bitrateBps: 8_000_000)
+    #expect(session.scrollScale == 1.25)
     session.setScreenCodec(true)
     try await settled(2)
     // The link falls to a megabit: half the size fits it.
@@ -537,6 +545,8 @@ func aPictureThatReturnsToWhatTheReceiverHasIsWholeAtOnce(first: Bool) {
         "video 2048x1152 of 5120x2880",
         "capture 2048x1152 of 2048x1152",
     ])
+    for _ in 0..<400 where session.scrollScale != 2.5 { try await Task.sleep(for: .milliseconds(5)) }
+    #expect(session.scrollScale == 2.5)
     await session.stop()
 }
 

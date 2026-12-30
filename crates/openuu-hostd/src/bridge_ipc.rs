@@ -329,7 +329,9 @@ fn window_action_request(pid: i32, window_id: u32, action: &InjectedAction) -> V
             },
             "down": pressed,
         }),
-        InjectedAction::Wheel { dx, dy, precise } => json!({
+        InjectedAction::Wheel {
+            dx, dy, precise, ..
+        } => json!({
             "type": "wheel", "dx": dx, "dy": dy, "precise": precise,
         }),
         // The Windows bridge takes no text with a key. Composed text arrives on its own.
@@ -600,12 +602,22 @@ impl SystemBridge for SubprocessSystemBridge {
                     "clicks": clicks,
                 }))
             }
-            InjectedAction::Wheel { dx, dy, precise } => self.send_fire_and_forget(json!({
-                "op": "inject_wheel",
-                "dx": dx,
-                "dy": dy,
-                "precise": precise,
-            })),
+            InjectedAction::Wheel {
+                dx,
+                dy,
+                precise,
+                scale,
+            } => {
+                let points = scale.unwrap_or(1.0);
+                self.send_fire_and_forget(json!({
+                    "op": "inject_wheel",
+                    "dx": dx * points,
+                    "dy": dy * points,
+                    "precise": precise,
+                    // Otherwise the bridge scales them by the picture it sends.
+                    "points": scale.is_some(),
+                }))
+            }
             InjectedAction::Key {
                 key_code,
                 modifiers,
@@ -916,10 +928,12 @@ mod tests {
                 pressed: true,
                 clicks: Some(2),
             },
+            // A window on Windows has no points to measure in.
             InjectedAction::Wheel {
                 dx: 0.0,
                 dy: 3.0,
                 precise: true,
+                scale: Some(4.0),
             },
             InjectedAction::Key {
                 key_code: 55,
@@ -995,6 +1009,45 @@ mod tests {
             "{recorded}"
         );
         assert!(bridge.pending.lock().unwrap().is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_turn_measured_in_points_is_not_scaled_again_by_the_bridge() {
+        let fixture = FakeBridgeFixture::start(|dir| {
+            format!("#!/bin/sh\ncat >> '{}'\n", dir.join("stdin.log").display())
+        });
+        let bridge = fixture.bridge.as_ref().unwrap();
+        let turn = |scale| InjectedAction::Wheel {
+            dx: 1.5,
+            dy: -3.0,
+            precise: true,
+            scale,
+        };
+        bridge.inject_action(&turn(None)).unwrap();
+        bridge.inject_action(&turn(Some(4.0))).unwrap();
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let sent = loop {
+            let log = std::fs::read_to_string(fixture.dir.join("stdin.log")).unwrap_or_default();
+            let turns: Vec<Value> = log
+                .lines()
+                .filter_map(|line| serde_json::from_str(line).ok())
+                .filter(|sent: &Value| sent["op"] == "inject_wheel")
+                .collect();
+            if turns.len() == 2 {
+                break turns;
+            }
+            assert!(std::time::Instant::now() < deadline, "{log}");
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        let expected = [(1.5, -3.0, false), (6.0, -12.0, true)];
+        for (sent, (dx, dy, points)) in sent.iter().zip(expected) {
+            assert_eq!(sent["dx"], json!(dx));
+            assert_eq!(sent["dy"], json!(dy));
+            assert_eq!(sent["precise"], json!(true));
+            assert_eq!(sent["points"], json!(points));
+        }
     }
 
     #[cfg(unix)]

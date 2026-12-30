@@ -25,6 +25,14 @@ public enum DisplayModeNative {
         )
     }
 
+    /// A screen's own pixels. The bounds turn with the screen, and of the mode only the pixels to a point are taken.
+    public static func pixels(of displayID: CGDirectDisplayID) -> (width: Int, height: Int)? {
+        guard let mode = CGDisplayCopyDisplayMode(displayID), mode.width > 0 else { return nil }
+        let points = CGDisplayBounds(displayID).size
+        let density = Double(mode.pixelWidth) / Double(mode.width)
+        return (Int((points.width * density).rounded()), Int((points.height * density).rounded()))
+    }
+
     public static func onlineDisplayIDs() -> [CGDirectDisplayID] {
         var count: UInt32 = 0
         guard CGGetOnlineDisplayList(0, nil, &count) == .success, count > 0 else { return [] }

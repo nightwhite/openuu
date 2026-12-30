@@ -222,10 +222,7 @@ public final class OpenuuVideoView: UIView, NshComponent, RTCVideoRenderer {
             pictureLayer.isHidden = false
         }
         picture = buffer
-        // The Mac scales what fingers scroll for the video, which it may have made smaller than this picture.
-        if videoSize == .zero {
-            noteSize(CGSize(width: CVPixelBufferGetWidth(buffer), height: CVPixelBufferGetHeight(buffer)))
-        }
+        noteSize(CGSize(width: CVPixelBufferGetWidth(buffer), height: CVPixelBufferGetHeight(buffer)))
         return true
     }
 

@@ -7,6 +7,8 @@ pub const MAX_KEY_TEXT_BYTES: usize = 32;
 pub const MAX_CONTROL_FRAME_BYTES: usize = 65_536;
 pub const MAX_POINTER_FRAME_BYTES: usize = 256;
 pub const MAX_WHEEL_DELTA: f64 = 10_000.0;
+/// The widest a controller can say its picture is, in points or in pixels.
+pub const MAX_PICTURE_WIDTH: f64 = 100_000.0;
 pub const MAX_MAC_KEY_CODE: u16 = 0xFF;
 pub const MAX_APP_ID_BYTES: usize = 255;
 pub const WINDOWS_PLATFORM_CAPABILITY_HEADER: &str = "x-openuu-windows-platform";
@@ -416,8 +418,18 @@ pub enum ControlMessage {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum PointerMessage {
-    MouseMove { x: f64, y: f64 },
-    Wheel { dx: f64, dy: f64, precise: bool },
+    MouseMove {
+        x: f64,
+        y: f64,
+    },
+    Wheel {
+        dx: f64,
+        dy: f64,
+        precise: bool,
+        /// How wide the whole picture is in the unit of `dx` and `dy`, from a controller that measures them on it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        across: Option<f64>,
+    },
 }
 
 /// A login password on its way. It never shows in what is logged.
@@ -574,11 +586,12 @@ impl PointerMessage {
             Self::MouseMove { x, y } if !is_valid_unit_coord(*x) || !is_valid_unit_coord(*y) => {
                 return Err(ProtocolError::InvalidCoordinate);
             }
-            Self::Wheel { dx, dy, .. }
+            Self::Wheel { dx, dy, across, .. }
                 if !dx.is_finite()
                     || !dy.is_finite()
                     || dx.abs() > MAX_WHEEL_DELTA
-                    || dy.abs() > MAX_WHEEL_DELTA =>
+                    || dy.abs() > MAX_WHEEL_DELTA
+                    || across.is_some_and(|width| !(1.0..=MAX_PICTURE_WIDTH).contains(&width)) =>
             {
                 return Err(ProtocolError::InvalidWheelDelta);
             }
@@ -591,6 +604,32 @@ impl PointerMessage {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_wheel_may_tell_how_wide_the_picture_is_in_its_own_unit() {
+        let decode = |across: &str| {
+            let text = format!(r#"{{"type":"wheel","dx":0.0,"dy":3.0,"precise":true{across}}}"#);
+            PointerMessage::decode_checked(text.as_bytes())
+        };
+        let wheel = |across| PointerMessage::Wheel {
+            dx: 0.0,
+            dy: 3.0,
+            precise: true,
+            across,
+        };
+        // A Mac, and an app from before this, tell nothing.
+        assert_eq!(decode(""), Ok(wheel(None)));
+        assert_eq!(decode(r#","across":1512.0"#), Ok(wheel(Some(1512.0))));
+        for bad in ["0.0", "-1512.0", "0.5", "1e30"] {
+            assert_eq!(
+                decode(&format!(r#","across":{bad}"#)),
+                Err(ProtocolError::InvalidWheelDelta),
+                "{bad}"
+            );
+        }
+        let sent = serde_json::to_value(wheel(None)).unwrap();
+        assert_eq!(sent.get("across"), None);
+    }
 
     #[test]
     fn pair_controls_validate_both_surfaces_and_scoped_input() {
@@ -951,6 +990,7 @@ mod tests {
             dx: 0.0,
             dy: 1e30,
             precise: true,
+            across: None,
         })
         .unwrap();
         assert_eq!(

@@ -111,11 +111,11 @@ public final class MediaSession {
     private var linkBitrate: Int?
     /// What one picture of the current size may use on a fast link.
     private var pictureBitrate = 4_000_000
-    /// What the wheel distances of a touch controller are multiplied by on this Mac.
+    /// What the wheel distances of a touch controller are multiplied by on this Mac, unless hostd has them in points.
     public private(set) var scrollScale = 1.0
     private var ladder = VideoLadder()
-    /// The desktop hostd last asked for.
-    private var desktop: (displayID: UInt32, width: Int, height: Int)?
+    /// The desktop hostd last asked for, in the screen's own pixels, and the width it was asked for in.
+    private var desktop: (displayID: UInt32, width: Int, height: Int, asked: Int)?
     private var pacer: Task<Void, Never>?
     /// One change of the running capture at a time: each suspends while ScreenCaptureKit works.
     private var changing = false
@@ -148,13 +148,6 @@ public final class MediaSession {
     }
     /// Tests put a fake here: without ScreenCaptureKit there is no running stream to report.
     var captureRunningForTests: Bool?
-
-    /// A touch controller takes two picture pixels for one point of this Mac. A shrunk picture has fewer.
-    static func scrollScale(width: Int, height: Int, showsPointer: Bool, scale: Double = 1) -> Double {
-        // A Mac controller sends its own trackpad's distances.
-        guard showsPointer else { return 1 }
-        return Double(width) / Double(scaled(width: width, height: height, by: scale).width)
-    }
 
     /// The picture at a mode's scale of the largest size up to the asked one that hardware encodes.
     static func scaled(width: Int, height: Int, by scale: Double) -> (width: Int, height: Int) {
@@ -210,7 +203,7 @@ public final class MediaSession {
 
     /// `--encode-bench` at 3024×1964 gets 25 frames a second out of 4 Mbps, 44 out of 8 and 47 out
     /// of 12, where the encoder itself is the limit.
-    public static func desktopBitrate(width: Int, height: Int) -> Int {
+    static func desktopBitrate(width: Int, height: Int) -> Int {
         min(8_000_000, max(4_000_000, width * height * 3 / 2))
     }
 
@@ -281,6 +274,13 @@ public final class MediaSession {
         screenCodec ? (width, height) : nil
     }
 
+    /// hostd asks for two pixels to a point, and a touch controller counts on them when it scrolls. The picture it is
+    /// sent may have fewer.
+    private func setScrollScale(asked: Int, sent: (width: Int, height: Int)) {
+        // A Mac controller sends its own trackpad's distances.
+        scrollScale = showsPointer ? Double(asked) / Double(sent.width) : 1
+    }
+
     private var pictureShare: Int {
         let preferred = ladder.ceiling.map { min(pictureBitrate, $0) } ?? pictureBitrate
         return Self.share(of: preferred, link: linkBitrate, among: max(1, streams.count))
@@ -348,8 +348,7 @@ public final class MediaSession {
                                                     pictureShare, profile.fps, $0)
                     }
                 }
-                scrollScale = Self.scrollScale(width: desktop.width, height: desktop.height,
-                                               showsPointer: showsPointer, scale: profile.scale)
+                setScrollScale(asked: desktop.asked, sent: full ?? size)
             } else {
                 for stream in streams { try await stream.setFrameRate(profile.fps) }
             }
@@ -374,21 +373,23 @@ public final class MediaSession {
         return try await work()
     }
 
-    public func startDesktop(reconfigure: Bool, displayID: UInt32, encodeWidth: Int,
-                             encodeHeight: Int, bitrateBps: Int) async throws {
+    /// `pixels` are the screen's own, when known. One that is not Retina has half of those asked for, and shows nothing
+    /// more at twice its size.
+    public func startDesktop(reconfigure: Bool, displayID: UInt32, encodeWidth: Int, encodeHeight: Int,
+                             pixels: (width: Int, height: Int)? = nil, bitrateBps: Int? = nil) async throws {
+        let asked = (width: encodeWidth, height: encodeHeight)
+        let own = pixels.flatMap { $0.width < asked.width ? $0 : nil } ?? asked
         try await exclusively {
             pairDelivery = nil
             let profile = ladder.profile
-            let size = Self.scaled(width: encodeWidth, height: encodeHeight, by: profile.scale)
-            let scrolls = Self.scrollScale(width: encodeWidth, height: encodeHeight,
-                                           showsPointer: showsPointer, scale: profile.scale)
-            pictureBitrate = bitrateBps
+            let size = Self.scaled(width: own.width, height: own.height, by: profile.scale)
+            pictureBitrate = bitrateBps ?? Self.desktopBitrate(width: own.width, height: own.height)
             power.wakeDisplay()
             _ = await waitForDisplayAwake(displayID)
             // One that has ended, as it can while the Mac locks, takes no new settings: it starts anew.
             if reconfigure, desktopCaptureRunning, let stream = streams.first {
                 stream.showsPointer = showsPointer
-                stream.fullSize = fullSize(width: encodeWidth, height: encodeHeight)
+                stream.fullSize = fullSize(width: own.width, height: own.height)
                 do {
                     try await leavingOutCovers {
                         try await reconfigureStream(stream, displayID, size.width, size.height,
@@ -398,8 +399,8 @@ public final class MediaSession {
                     await privacyExclusionFailed(error)
                     throw error
                 }
-                desktop = (displayID, encodeWidth, encodeHeight)
-                scrollScale = scrolls
+                desktop = (displayID, own.width, own.height, encodeWidth)
+                setScrollScale(asked: encodeWidth, sent: stream.fullSize ?? size)
                 sound.follow(displayID)
                 return
             }
@@ -408,14 +409,14 @@ public final class MediaSession {
             let output = MediaDelivery(pair: false)
             let stream = makeBridge(.primary, output: output, paired: false)
             stream.showsPointer = showsPointer
-            stream.fullSize = fullSize(width: encodeWidth, height: encodeHeight)
+            stream.fullSize = fullSize(width: own.width, height: own.height)
             // Nothing is running yet: this only sets what the capture starts with.
             try await stream.setScreenCodec(screenCodec)
             delivery = output
             streams = [stream]
             metrics = stream.metrics
-            desktop = (displayID, encodeWidth, encodeHeight)
-            scrollScale = scrolls
+            desktop = (displayID, own.width, own.height, encodeWidth)
+            setScrollScale(asked: encodeWidth, sent: stream.fullSize ?? size)
             do {
                 try await leavingOutCovers {
                     try await startStream(stream, displayID, size.width, size.height, pictureShare, profile.fps, $0)

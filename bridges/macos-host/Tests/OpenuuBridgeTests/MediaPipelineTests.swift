@@ -122,21 +122,52 @@ import Testing
     }
 }
 
-/// The limit of hardware encoding is the video encoder's alone: a capture takes the size it is asked for, so the
-/// lossless stream keeps every pixel of a large screen.
+/// The limit of hardware encoding is the video encoder's alone: the lossless stream keeps every pixel of a large screen.
 @Test func aCaptureKeepsEveryPixelOfALargeScreen() {
     let media = MediaBridge(onVideoFrame: { _, _ in }, onError: { _ in })
-    for size in [[5120, 2880], [4480, 2520], [6144, 3840], [7680, 4320]] {
-        let config = media.makeStreamConfig(width: size[0], height: size[1], fps: 60)
-        #expect([config.width, config.height] == size)
+    for (screen, encoded) in [([5120, 2880], [4096, 2304]), ([6144, 3840], [3872, 2420]), ([7680, 4320], [4096, 2304])] {
+        func sizes() -> [[Int]] {
+            let (config, video) = media.desktopConfig(encodeWidth: screen[0], encodeHeight: screen[1], fps: 60)
+            return [[config.width, config.height], [video.width, video.height]]
+        }
+        media.fullSize = (screen[0], screen[1])
+        #expect(sizes() == [screen, encoded])
+        // For video alone, nothing larger is captured than is sent.
+        media.fullSize = nil
+        #expect(sizes() == [encoded, encoded])
     }
 }
 
-@Test @MainActor func touchScrollingAllowsForAShrunkPicture() {
-    #expect(MediaSession.scrollScale(width: 5120, height: 2880, showsPointer: true) == 1.25)
-    #expect(MediaSession.scrollScale(width: 3600, height: 2338, showsPointer: true) == 1)
+/// hostd asks for two pixels to a point, and a touch controller counts on them. A picture too large for hardware has
+/// fewer, and so has a screen that is not Retina: it is captured as it is, not at twice its size.
+@Test @MainActor func touchScrollingAllowsForAPictureWithFewerPixels() async throws {
+    let session = MediaSession(
+        displays: VirtualDisplayManager(helperURL: URL(fileURLWithPath: "/unused")),
+        windows: AXWindowManager(), injector: InputInjector { _ in },
+        power: PowerAssertions(create: { _ in nil }, release: { _ in }, declareUserActivity: { $0 }),
+        sound: noSound(), onVideoFrame: { _, _, _ in }, onError: { _ in })
+    session.waitForDisplayAwake = { _ in true }
+    var captured: [Int] = []
+    session.startStream = { _, _, width, height, _, _, _ in captured = [width, height] }
+    func start(_ width: Int, _ height: Int, pixels: (width: Int, height: Int)? = nil) async throws -> [Int] {
+        try await session.startDesktop(reconfigure: false, displayID: 1, encodeWidth: width, encodeHeight: height,
+                                       pixels: pixels, bitrateBps: 8_000_000)
+        return captured
+    }
+    #expect(try await start(3600, 2338, pixels: (3600, 2338)) == [3600, 2338])
+    #expect(session.scrollScale == 1)
+    #expect(try await start(5120, 2880) == [4096, 2304])
+    #expect(session.scrollScale == 1.25)
+    #expect(try await start(5120, 2880, pixels: (2560, 1440)) == [2560, 1440])
+    #expect(session.scrollScale == 2)
+    // No more is captured than was asked for.
+    #expect(try await start(1178, 2556, pixels: (2356, 5112)) == [1178, 2556])
+    #expect(session.scrollScale == 1)
     // A Mac controller draws the pointer itself and sends its own trackpad's distances.
-    #expect(MediaSession.scrollScale(width: 5120, height: 2880, showsPointer: false) == 1)
+    session.showsPointer = false
+    #expect(try await start(5120, 2880) == [4096, 2304])
+    #expect(session.scrollScale == 1)
+    await session.stop()
 }
 
 @Test @MainActor func picturesShareWhatTheLinkCarries() {

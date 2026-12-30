@@ -342,6 +342,23 @@ test("on an iPad one finger scrolls, a hold is the right button, and a hold that
   expect(buttons(sent)).toEqual(["left down", "left up"]);
 });
 
+test("a scroll says how far it is in widths of the picture, whatever size the picture comes in", async () => {
+  const { app, sent, show, touch } = await connect("ipad_os");
+  const room = app.layout(picture)!;
+  // Two pixels a point, one, four, and a square picture between bars.
+  for (const [width, height, shown] of [
+    [room.width * 2, room.height * 2, room.width], [room.width, room.height, room.width],
+    [room.width * 4, room.height * 4, room.width], [room.height * 2, room.height * 2, room.height],
+  ]) {
+    await show(width, height);
+    sent.length = 0;
+    await touch([finger(1, { type: "down", position: { x: 400, y: 400 } }, { type: "move", position: { x: 400, y: 420 } },
+      { type: "move", position: { x: 400, y: 450 } }, { type: "pause", duration: 200 }, { type: "up" })]);
+    // The finger went 50 points over a picture that is `shown` points wide.
+    near(sent.filter((m) => m.type === "wheel").reduce((sum, m) => sum + m.dy / m.across, 0) * shown, 50);
+  }
+});
+
 test("a swipe that arrives in one move still scrolls on an iPad and moves the pointer on a phone", async () => {
   const ipad = await connect("ipad_os");
   await ipad.touch([finger(1, { type: "down", position: { x: 400, y: 400 } }, { type: "pause", duration: 40 }, { type: "move", position: { x: 400, y: 430 } }, { type: "up" })]);

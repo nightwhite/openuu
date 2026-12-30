@@ -1066,8 +1066,7 @@ public final class MediaBridge: NSObject, SCStreamOutput, SCStreamDelegate, @unc
         targetFPS = fps
         // The content list is a round trip to ScreenCaptureKit, and the encoder is made meanwhile.
         async let content = Self.desktopFilter(displayID: displayID, excludingWindowIDs: excludingWindowIDs)
-        let video = VideoToolboxH264Encoder.encodableSize(width: encodeWidth, height: encodeHeight)
-        let config = makeStreamConfig(width: fullSize?.width ?? video.width, height: fullSize?.height ?? video.height, fps: fps)
+        let (config, video) = desktopConfig(encodeWidth: encodeWidth, encodeHeight: encodeHeight, fps: fps)
         let encoder = try makeEncoder(size: video, fps: fps, bitrateBps: bitrateBps)
         let filter = try await content
         try await startCapture(filter: filter, config: config, encoder: encoder, displayID: displayID)
@@ -1181,8 +1180,7 @@ public final class MediaBridge: NSObject, SCStreamOutput, SCStreamDelegate, @unc
     public func reconfigure(displayID: CGDirectDisplayID, encodeWidth: Int, encodeHeight: Int, bitrateBps: Int = 4_000_000, fps: Int32 = 60, excludingWindowIDs: [CGWindowID] = []) async throws {
         guard let existing = state.withLock({ $0.stream }) else { throw MediaBridgeError.captureStopped }
         async let content = Self.desktopFilter(displayID: displayID, excludingWindowIDs: excludingWindowIDs)
-        let video = VideoToolboxH264Encoder.encodableSize(width: encodeWidth, height: encodeHeight)
-        let config = makeStreamConfig(width: fullSize?.width ?? video.width, height: fullSize?.height ?? video.height, fps: fps)
+        let (config, video) = desktopConfig(encodeWidth: encodeWidth, encodeHeight: encodeHeight, fps: fps)
         let nextEncoder = try makeEncoder(size: video, fps: fps, bitrateBps: bitrateBps)
         let filter = try await content
         let previous = state.withLock { $0.filter }
@@ -1271,6 +1269,14 @@ public final class MediaBridge: NSObject, SCStreamOutput, SCStreamDelegate, @unc
     /// delivery clock and suppresses frames that arrive marginally early (Sunshine sc_capture.mm:269-272).
     static func frameInterval(_ fps: Int32) -> CMTime {
         CMTime(value: 9, timescale: fps * 10)
+    }
+
+    /// A capture of the desktop and the size of the video made from it. The lossless stream shows the desktop at its full
+    /// size, and only the video is held to what hardware encodes.
+    func desktopConfig(encodeWidth: Int, encodeHeight: Int, fps: Int32) -> (config: SCStreamConfiguration, video: (width: Int, height: Int)) {
+        let video = VideoToolboxH264Encoder.encodableSize(width: encodeWidth, height: encodeHeight)
+        let captured = fullSize ?? video
+        return (makeStreamConfig(width: captured.width, height: captured.height, fps: fps), video)
     }
 
     func makeStreamConfig(width: Int, height: Int, fps: Int32) -> SCStreamConfiguration {

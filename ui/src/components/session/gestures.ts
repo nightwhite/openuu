@@ -73,8 +73,10 @@ function pushBy(g: GestureEngine, dx: number, dy: number): void {
 }
 
 function scrollBy(g: GestureEngine, dx: number, dy: number): void {
+  const { width } = g.options.picture();
+  if (!width || (!dx && !dy)) return;
   const zoom = g.options.zoom();
-  if (dx || dy) sendWheelDelta(dx * zoom, dy * zoom);
+  sendWheelDelta(dx * zoom, dy * zoom, width * zoom);
 }
 
 function follow(g: GestureEngine, p: Point): void {
@@ -292,7 +294,7 @@ export function createGestures(options: {
   enabled: () => boolean;
   mode: () => PointerMode;
   picture: () => Box;
-  /** Mac points in one point of the picture, so content follows the finger. */
+  /** Mac points in one point of the picture, for a Mac that does not work them out from the picture's width. */
   zoom: () => number;
 }) {
   const g: GestureEngine = {

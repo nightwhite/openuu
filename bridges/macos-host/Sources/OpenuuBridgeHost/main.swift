@@ -30,6 +30,8 @@ private struct BridgeRequest: Decodable {
     let dx: Double?
     let dy: Double?
     let precise: Bool?
+    /// The wheel distances are in points of this Mac already.
+    let points: Bool?
     let button: BridgeMouseButton?
     let down: Bool?
     let clicks: Int64?
@@ -430,14 +432,16 @@ let decoder = JSONDecoder()
     case "set_bitrate":
         if let bitrate = req.bitrateBps { media.setBitrate(bitrate) }
     case "start_media", "reconfigure_media":
-        let width = req.encodeWidth ?? 960, height = req.encodeHeight ?? 540
+        let screen = DisplayIDResolver.resolve(req.displayID, mainDisplayID: CGMainDisplayID())
         do {
             try await media.startDesktop(
                 reconfigure: req.op == "reconfigure_media",
-                displayID: DisplayIDResolver.resolve(req.displayID, mainDisplayID: CGMainDisplayID()),
-                encodeWidth: width,
-                encodeHeight: height,
-                bitrateBps: req.bitrateBps ?? MediaSession.desktopBitrate(width: width, height: height)
+                displayID: screen,
+                encodeWidth: req.encodeWidth ?? 960,
+                encodeHeight: req.encodeHeight ?? 540,
+                // A virtual display always has the pixels it is asked for.
+                pixels: vdm.ownsDisplay(screen) ? nil : DisplayModeNative.pixels(of: screen),
+                bitrateBps: req.bitrateBps
             )
             writeJsonLine(BridgeResponse(id: req.id, ok: true, data: true, error: nil))
         } catch {
@@ -477,7 +481,7 @@ let decoder = JSONDecoder()
             )
         }
     case "inject_wheel":
-        let scale = media.scrollScale
+        let scale = req.points == true ? 1 : media.scrollScale
         await MainActor.run {
             injector.scroll(dx: (req.dx ?? 0) * scale, dy: (req.dy ?? 0) * scale, precise: req.precise ?? true)
         }
