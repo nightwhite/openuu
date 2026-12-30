@@ -9,6 +9,7 @@ import okhttp3.WebSocket
 import okhttp3.WebSocketListener
 import okio.ByteString
 import org.json.JSONObject
+import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -31,6 +32,8 @@ import java.nio.ByteBuffer
 import java.nio.charset.StandardCharsets
 import java.time.Duration
 import java.util.Base64
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 
 private const val HANDSHAKE_PREFIX = "a=openuu-handshake:"
@@ -518,11 +521,12 @@ class ConnectionWiringTest {
         assertEquals(2, connections.size)
     }
 
-    /** An offer that cannot be made ends the attempt, as a peer connection that cannot be set up does. */
+    /** An offer that cannot be made ends the attempt as soon as it is refused, as a peer connection that cannot be set up does. */
     @Test
     fun anAttemptWhoseOfferCannotBeMadeStillEnds() {
-        client(offerFails = true).startDirect()
-        advance(15)
+        val client = client(offerFails = true)
+        client.startPeerConnection(0, client.iceController!!.current)
+        idle()
         assertEquals(listOf("无法建立远程连接，请重试"), failures())
     }
 
@@ -566,9 +570,201 @@ class ConnectionWiringTest {
         assertEquals(2, sockets.size)
     }
 
+    /** A token the service has forgotten is replaced once, as an expired one is, and the attempt goes on. */
+    @Test
+    fun aForgottenTokenIsReplacedOnceLikeAnExpiredOne() {
+        accountClient().connectAccount("stored") { refreshes.incrementAndGet(); "fresh" }
+        waitUntil { sockets.size == 1 && connections.size == 1 }
+        sockets.single().open()
+        idle()
+        sockets.single().receive(forgotten)
+        waitUntil { sockets.size == 2 || failures().isNotEmpty() }
+        assertEquals(emptyList<Any>(), failures())
+        assertEquals(1, refreshes.get())
+        sockets[1].open()
+        idle()
+        assertEquals(listOf("fresh"), sockets[1].sentOfType("auth_session").map { it.getString("session_token") })
+    }
+
+    /** Any other refusal of the account's session is shown as it is, and no fresh token is asked for. */
+    @Test
+    fun otherUnauthorizedRefusalsAreShownAtOnce() {
+        accountClient().connectAccount("stored") { refreshes.incrementAndGet(); "fresh" }
+        waitUntil { sockets.size == 1 && connections.size == 1 }
+        sockets.single().open()
+        idle()
+        sockets.single().receive(otherRefusal)
+        idle()
+        assertEquals(listOf("session device_id mismatch"), failures())
+        assertEquals(0, refreshes.get())
+    }
+
+    /** A refresh that hands back the refused token is tried once, and the second refusal is shown. */
+    @Test
+    fun aRefreshReturningTheRefusedTokenIsTriedOnceThenShown() {
+        accountClient().connectAccount("stored") { refreshes.incrementAndGet(); "stored" }
+        waitUntil { sockets.size == 1 && connections.size == 1 }
+        sockets.single().open()
+        idle()
+        sockets.single().receive(expired)
+        waitUntil { sockets.size == 2 }
+        sockets[1].open()
+        idle()
+        sockets[1].receive(expired)
+        waitUntil { failures().isNotEmpty() || sockets.size > 2 }
+        assertEquals(listOf("session token expired"), failures())
+        assertEquals(1, refreshes.get())
+        assertEquals(2, sockets.size)
+    }
+
+    /** The connection nodes refuse the stored token: it is refreshed once, and the attempt goes on with the fresh one. */
+    @Test
+    fun aRefusedConnectionNodesRequestIsRefreshedOnceAndTheAttemptGoesOn() {
+        accountClient().refusing("stored").connectAccount("stored") { refreshes.incrementAndGet(); "fresh" }
+        waitUntil { sockets.size == 2 && connections.size == 1 }
+        assertEquals(1, refreshes.get())
+        assertEquals(emptyList<Any>(), failures())
+        sockets[1].open()
+        idle()
+        assertEquals(listOf("fresh"), sockets[1].sentOfType("auth_session").map { it.getString("session_token") })
+    }
+
+    /**
+     * The connection nodes refuse the stored token, and while its refresh waits for the person the socket is refused with the
+     * token the service forgot. That is one prompt, and the attempt goes on.
+     */
+    @Test
+    fun aForgottenTokenWhileARefreshAsksForAFingerprintPromptsOnce() {
+        accountClient().refusing("stored").connectAccount("stored") {
+            refreshes.incrementAndGet()
+            gate.await(30, TimeUnit.SECONDS)
+            "fresh"
+        }
+        waitUntil { sockets.size == 1 && refreshes.get() == 1 }
+        sockets.single().open()
+        idle()
+        sockets.single().receive(forgotten)
+        idle()
+        assertEquals(emptyList<Any>(), failures())
+        gate.countDown()
+        waitUntil { sockets.size == 2 && connections.size == 1 }
+        assertEquals(1, refreshes.get())
+        assertEquals(emptyList<Any>(), failures())
+    }
+
+    /** A refresh may take longer than the Mac's challenge is waited for. The next socket has its own 15 s. */
+    @Test
+    fun aRefreshLongerThanTheChallengeWaitDoesNotEndTheAttempt() {
+        accountClient().refusing("stored").connectAccount("stored") {
+            refreshes.incrementAndGet()
+            gate.await(30, TimeUnit.SECONDS)
+            "fresh"
+        }
+        waitUntil { sockets.size == 1 && refreshes.get() == 1 }
+        sockets.single().open()
+        idle()
+        advance(20)
+        assertEquals(emptyList<Any>(), failures())
+        gate.countDown()
+        waitUntil { sockets.size == 2 && connections.size == 1 }
+        sockets[1].open()
+        idle()
+        advance(14)
+        assertEquals(emptyList<Any>(), failures())
+        advance(1)
+        assertEquals(listOf(authTimedOut), failures())
+    }
+
+    /** A refresh the person never answers ends the attempt two minutes after it began, and the refused socket's wait does not cut it short. */
+    @Test
+    fun aRefreshThatNeverAnswersEndsTheAttemptTwoMinutesLater() {
+        accountClient().connectAccount("stored") {
+            refreshes.incrementAndGet()
+            gate.await(30, TimeUnit.SECONDS)
+            "fresh"
+        }
+        waitUntil { sockets.size == 1 && connections.size == 1 }
+        sockets.single().open()
+        idle()
+        advance(5)
+        sockets.single().receive(expired)
+        waitUntil { refreshes.get() == 1 }
+        advance(20)
+        assertEquals(emptyList<Any>(), failures())
+        advance(99)
+        assertEquals(emptyList<Any>(), failures())
+        advance(1)
+        assertEquals(listOf(authTimedOut), failures())
+    }
+
+    /** A challenge answered while a refresh is under way leaves the refresh's deadline in place. */
+    @Test
+    fun aChallengeAnsweredDuringARefreshKeepsTheRefreshDeadline() {
+        val client = accountClient().refusing("stored")
+        client.connectAccount("stored") {
+            refreshes.incrementAndGet()
+            gate.await(30, TimeUnit.SECONDS)
+            "fresh"
+        }
+        waitUntil { refreshes.get() == 1 }
+        // connect() makes generation 2 on a new client.
+        client.onChallengeAnswered(2)
+        idle()
+        advance(120)
+        assertEquals(listOf(authTimedOut), failures())
+    }
+
+    /** Once connected, the host's challenge is not answered: it gets no signature, and it does not end the session. */
+    @Test
+    fun aChallengeOnAConnectedSessionIsNotAnswered() {
+        accountClient().connectAccount(null)
+        waitUntil { sockets.size == 1 && connections.size == 1 }
+        sockets.single().open()
+        open()
+        assertEquals("connected", statuses.last()["phase"])
+        sockets.single().receive(challenge)
+        idle()
+        assertEquals(emptyList<Any>(), failures())
+        assertEquals(emptyList<JSONObject>(), sockets.single().sentOfType("connect_response"))
+    }
+
+    /** A challenge answered after the session has connected does not start the attempt's clock, which would end it. */
+    @Test
+    fun aChallengeAnsweredAfterTheConnectionDoesNotEndIt() {
+        val client = client()
+        client.startDirect()
+        open()
+        assertEquals("connected", statuses.last()["phase"])
+        client.onChallengeAnswered(0)
+        advance(15)
+        assertEquals(emptyList<Any>(), failures())
+    }
+
+    /** The connection nodes answer a request with [refused] as the service answers a token it has run out of. */
+    private fun WebRtcClient.refusing(refused: String) = apply {
+        val answer = requestIceConfig
+        requestIceConfig = { url, hostId, deviceId, token ->
+            if (token == refused) throw UnauthorizedIceConfigException() else answer(url, hostId, deviceId, token)
+        }
+    }
+
     private val sockets = mutableListOf<FakeSocket>()
     private val refreshes = AtomicInteger()
     private val expired = """{"type":"error","code":"session_expired","message":"session token expired"}"""
+    private val forgotten = """{"type":"error","code":"unauthorized","message":"invalid session token"}"""
+    private val otherRefusal = """{"type":"error","code":"unauthorized","message":"session device_id mismatch"}"""
+    private val authTimedOut = "连接认证超时，请检查网络和目标电脑状态"
+    private val gate = CountDownLatch(1)
+    private val challenge = JSONObject()
+        .put("type", "connect_challenge")
+        .put("nonce_b64", Base64.getEncoder().encodeToString(ByteArray(16)))
+        .put("host_pubkey_b64", Base64.getEncoder().encodeToString(ByteArray(32) { 7 }))
+        .put("host_sig_b64", Base64.getEncoder().encodeToString(ByteArray(64)))
+        .toString()
+
+    /** A refresh the test leaves waiting must not hold its thread. */
+    @After
+    fun releaseRefresh() = gate.countDown()
 
     /** The client with its signaling socket and connection nodes stood in for: the network is not used. */
     private fun accountClient() = client().apply {

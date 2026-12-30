@@ -74,4 +74,15 @@ class StreamPictureTest {
         track.play(frameOf(1280, 720))
         assertEquals(listOf("first 2560x1440", "first 1280x720"), sizes)
     }
+
+    /** Two pictures of one size are one size: the app is told it once. */
+    @Test
+    fun twoPicturesOfTheSameSizeAreTheSizeOnce() {
+        val track = FakeTrack()
+        OpenuuVideoRegistry.attachTrack("first", track)
+        picture.show("first")
+        track.play(frameOf(1920, 1080))
+        track.play(frameOf(1920, 1080))
+        assertEquals(listOf("first 1920x1080"), sizes)
+    }
 }

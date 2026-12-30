@@ -43,8 +43,14 @@ private const val ATTEMPT_MILLIS = 15_000L
 /** The Mac's challenge is waited for this long once the signaling socket has said hello. */
 private const val CHALLENGE_WAIT_MILLIS = 15_000L
 
+/** While a refresh asks the person for a fingerprint or PIN, the attempt waits this long for the answer. */
+private const val REFRESH_WAIT_MILLIS = 120_000L
+
 /** The refusals of the session token that a fresh one can get past: it is out of date, or there is none. */
 private val TOKEN_REFUSALS = setOf("session_expired", "auth_required")
+
+/** The service's word for a token it has forgotten, refused with the code "unauthorized". */
+private const val FORGOTTEN_TOKEN = "invalid session token"
 
 data class FetchedTurnEntry(
     val urls: List<String>,
@@ -58,11 +64,14 @@ data class FetchedIceConfig(
     val turnEntries: List<FetchedTurnEntry>,
 )
 
-private class UnauthorizedIceConfigException : IllegalStateException("登录会话已过期")
+internal class UnauthorizedIceConfigException : IllegalStateException("登录会话已过期")
 
 /** The fresh session token of one connect() call. It may ask the person for a fingerprint, so it is fetched once, for every asker. */
-private class TokenRefresh(refresh: () -> String) {
-    private val result by lazy(LazyThreadSafetyMode.SYNCHRONIZED) { runCatching { refresh() } }
+private class TokenRefresh(private val started: () -> Unit, refresh: () -> String) {
+    private val result by lazy(LazyThreadSafetyMode.SYNCHRONIZED) {
+        started()
+        runCatching { refresh() }
+    }
 
     /** Waits for the token while it is still being fetched: call it on the I/O thread only. */
     fun get(): String = result.getOrThrow()
@@ -116,6 +125,8 @@ class WebRtcClient(
     private var freshToken: TokenRefresh? = null
     /** The socket has been opened again with a fresh token: a refusal after that is shown as it is. */
     private var tokenRetried = false
+    /** A refresh is asking the person: the attempt's deadline is the refresh's until it is over. */
+    private var refreshing = false
     internal var iceController: AndroidIcePolicyController? = null
     private var fetchedIce: FetchedIceConfig? = null
     private var authRef: KeystoreBiometricAuth? = null
@@ -339,7 +350,16 @@ class WebRtcClient(
         val isAccountMode = !deviceCertJson.isNullOrBlank()
         val token = if (isAccountMode) sessionToken else null
         storedToken = token
-        freshToken = if (isAccountMode) refreshSessionToken?.let { TokenRefresh(it) } else null
+        freshToken = if (isAccountMode) {
+            refreshSessionToken?.let { refresh ->
+                TokenRefresh(
+                    started = { mainHandler.post { if (gen == sessionGen) startRefreshWait(gen) } },
+                    refresh = refresh,
+                )
+            }
+        } else {
+            null
+        }
         signalSpec = SignalSpec(wsUrl, hostId, deviceId, deviceCertJson, knownRevocationSeq, resume)
         lossless = LosslessLink(
             streamId = streamId,
@@ -377,6 +397,7 @@ class WebRtcClient(
             val fetched = runCatching { fetchRefreshing(spec, token, refresh) }
             mainHandler.post {
                 if (gen != sessionGen) return@post
+                refreshing = false
                 fetched.onSuccess { (ice, usedToken) ->
                     iceCache.put(IceCacheKey(spec.wsUrl, spec.hostId, spec.deviceId, usedToken), ice)
                     // A refreshed session token has to reach the socket too: the one it opened with is out of date.
@@ -464,7 +485,8 @@ class WebRtcClient(
         if (spec.resume) hello.put("resume", true)
         socket.send(hello.toString())
         // The Mac's challenge is the next thing it says: a Mac that stays silent must not hold the attempt for ever.
-        setDeadline(gen, CHALLENGE_WAIT_MILLIS) { failConnection(AUTH_TIMED_OUT) }
+        // A refresh under way keeps its own deadline.
+        if (!refreshing) setDeadline(gen, CHALLENGE_WAIT_MILLIS) { failConnection(AUTH_TIMED_OUT) }
     }
 
     fun updateViewport(hostId: String, streamId: String, viewportJson: String): Boolean {
@@ -507,6 +529,7 @@ class WebRtcClient(
         socketToken = null
         freshToken = null
         tokenRetried = false
+        refreshing = false
     }
 
     fun sendControl(payload: Map<String, Any?>): Boolean {
@@ -658,10 +681,10 @@ class WebRtcClient(
 
     /** The device's challenge answer is on its way: the offer and the candidates may now follow it. */
     internal fun onChallengeAnswered(gen: Long) {
-        if (gen != sessionGen) return
+        if (gen != sessionGen || statsRunnable != null) return
         identityProven = true
-        // The clock runs even if the offer never goes out.
-        armProbeTimeout(gen)
+        // Without an offer the clock still runs, unless a refresh is holding the deadline.
+        if (!refreshing) armProbeTimeout(gen)
         attempt?.let { flushOffer(gen, it) }
     }
 
@@ -873,7 +896,7 @@ class WebRtcClient(
 
     internal fun handleInboundSignal(gen: Long, json: JSONObject) {
         when (json.optString("type")) {
-            "connect_challenge" -> answerChallenge(gen, json)
+            "connect_challenge" -> if (statsRunnable == null) answerChallenge(gen, json)
             "answer" -> applyAnswer(json)
             "ice_candidate" -> addInboundCandidate(json)
             "takeover_notice" -> endSession(TAKEN_OVER)
@@ -884,7 +907,8 @@ class WebRtcClient(
     /** The host's challenge: its identity is checked against the one pinned for it, then this device signs the nonce. */
     private fun answerChallenge(gen: Long, json: JSONObject) {
         // The Mac's challenge has come: its wait is over, and the answer may take as long as the person needs.
-        cancelDeadline()
+        // A refresh under way keeps its deadline, so the attempt never waits without one.
+        if (!refreshing) cancelDeadline()
         val nonceB64 = json.optString("nonce_b64")
         val hostPkB64 = json.optString("host_pubkey_b64")
         val hostSigB64 = json.optString("host_sig_b64")
@@ -956,10 +980,22 @@ class WebRtcClient(
             else -> null
         }
         val reason = ended ?: json.optString("message").ifEmpty { "连接被拒绝" }
-        if (json.optString("code") in TOKEN_REFUSALS && retryWithFreshToken(gen, reason)) return
+        if (isTokenRefusal(json) && retryWithFreshToken(gen, reason)) return
         // A revocation or a refused reconnect ends a session in any state. Anything else said to a
         // connected one is about its signaling socket, which it no longer needs.
         if (ended != null || json.optString("code") == "device_revoked") failConnection(reason) else onSignalingLost(reason)
+    }
+
+    /** A refusal a fresh session token gets past: an expired one, or one the service has forgotten. */
+    private fun isTokenRefusal(json: JSONObject): Boolean {
+        val code = json.optString("code")
+        return code in TOKEN_REFUSALS || (code == "unauthorized" && json.optString("message") == FORGOTTEN_TOKEN)
+    }
+
+    /** A refresh may ask the person for a fingerprint or PIN: the attempt waits for it, and not for the Mac. */
+    private fun startRefreshWait(gen: Long) {
+        refreshing = true
+        setDeadline(gen, REFRESH_WAIT_MILLIS) { failConnection(AUTH_TIMED_OUT) }
     }
 
     /**
@@ -971,6 +1007,8 @@ class WebRtcClient(
         val refresh = freshToken ?: return false
         if (statsRunnable != null || tokenRetried || socketToken != storedToken) return false
         tokenRetried = true
+        // Set before the refused socket is let go, so its own deadline cannot end the attempt in between.
+        startRefreshWait(gen)
         val refused = webSocket
         webSocket = null
         refused?.close(1000, "token refused")
@@ -978,6 +1016,7 @@ class WebRtcClient(
             val fresh = runCatching { refresh.get() }
             mainHandler.post {
                 if (gen != sessionGen) return@post
+                refreshing = false
                 fresh.onSuccess { reopenSignaling(gen, it) }
                     .onFailure { err -> failConnection(err.message ?: reason) }
             }
