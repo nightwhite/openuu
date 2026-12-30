@@ -150,7 +150,8 @@ is in `src/`; the released behaviour is what `cargo test` on the pristine copy s
   TURN client pads its own, so a frame may come padded or not. A task of its own writes the frames, whole and in
   order. A send hands one over, waits at most 250 ms for room among the 64 that wait, and then loses it, as UDP would.
   So a send that is given up leaves no half frame on the stream, and a server that reads nothing holds up neither what
-  goes over another pair nor the close.
+  goes over another pair nor the close. A stream that takes a frame for 30 s, or fails, ends the reading too, although it
+  may still bring frames: only a failed read makes the agent give the relay up.
 - `gather_candidates_relay`: a `turn:` or `turns:` URL with `transport=tcp` waits 1 s, then dials only
   if no relay candidate exists yet, so a normal session does not hold two allocations. (One whose UDP
   allocation takes longer than that gets both.) The TURN client is given the address the connection reached,
@@ -208,13 +209,14 @@ is in `src/`; the released behaviour is what `cargo test` on the pristine copy s
 - `agent_tcp_relay_test` (2): against the TURN server of the `turn` crate on a loopback TCP port, a relay
   candidate is gathered over TCP, and messages of 1 to 9 bytes cross the relay both ways, over
   indications and over a channel.
-- `turn_tcp` (11) and `port_map` (6, and 1 ignored that asks the real router).
+- `turn_tcp` (12) and `port_map` (6, and 1 ignored that asks the real router).
 - `agent_agree_test` (10): both ends settle on one pair; a dead pair is noticed while the peer is heard on
   another; a loss in one direction, either way, moves both ends to the relay, and they come back once the direct
   path works; every pair is tried again when the selected one is lost; what is kept warm; a told candidate
   replaces the revealed one; a stranger's packets are not remembered; the sockets are let go at the close, also
   those of candidates that come after it. Each failed before the change it is for.
-- Lib tests: on Linux 146 pass and 1 is ignored, three rounds of three; on macOS those of `port_map` come on top.
+- Lib tests: on Linux 147 pass and 1 is ignored; on macOS those of `port_map` come on top. Two fail on a machine that is
+  far too busy: `test_udp_mux`, which counts on no datagram being lost, and the gathering over TCP, whose dial has 3 s.
   `test_udp_mux` needs a machine with IPv6. The 98 released tests all pass. `test_relay_only_connection` moved from
   loopback to vnet (Step 5); the shared helper `gather_and_exchange_candidates` forwards candidates
   announced after the exchange (Step 4).

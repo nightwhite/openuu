@@ -16,7 +16,7 @@ use rustls::pki_types::ServerName;
 use rustls::{ClientConfig, RootCertStore};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadHalf};
 use tokio::net::TcpStream;
-use tokio::sync::{mpsc, Mutex};
+use tokio::sync::{mpsc, watch, Mutex};
 use tokio::time::timeout;
 use tokio_rustls::client::TlsStream;
 use tokio_rustls::TlsConnector;
@@ -41,7 +41,7 @@ const PADDING: [u8; 3] = [0; 3];
 /// datagram is that UDP cannot get rid of: what comes later is worth more than what is late.
 const QUEUED_FRAMES: usize = 64;
 const ROOM_WITHIN: Duration = Duration::from_millis(250);
-/// How long the stream may take for one frame. The agent has given up the connection by then.
+/// How long the stream may take for one frame. After that the connection counts as gone.
 const WRITE_LIMIT: Duration = Duration::from_secs(30);
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -128,6 +128,8 @@ pub(crate) struct FramedConn<S> {
     inbound: Mutex<Inbound<ReadHalf<S>>>,
     /// To the task that writes the frames, until the connection is closed.
     outbound: SyncMutex<Option<mpsc::Sender<Vec<u8>>>>,
+    /// Set when the stream takes no more frames.
+    broken: watch::Receiver<bool>,
     local: SocketAddr,
     peer: SocketAddr,
 }
@@ -141,31 +143,45 @@ impl<S: AsyncRead + AsyncWrite + Send + Unpin + 'static> FramedConn<S> {
     pub(crate) fn new(stream: S, local: SocketAddr, peer: SocketAddr) -> Self {
         let (reader, writer) = tokio::io::split(stream);
         let (outbound, frames) = mpsc::channel(QUEUED_FRAMES);
-        tokio::spawn(write_frames(writer, frames));
+        let (gives_up, broken) = watch::channel(false);
+        tokio::spawn(async move {
+            if !write_frames(writer, frames).await {
+                let _ = gives_up.send(true);
+            }
+        });
         FramedConn {
             inbound: Mutex::new(Inbound {
                 reader,
                 buf: vec![0; MAX_FRAME_LEN],
             }),
             outbound: SyncMutex::new(Some(outbound)),
+            broken,
             local,
             peer,
         }
     }
 }
 
+fn gone() -> io::Error {
+    io::Error::new(io::ErrorKind::BrokenPipe, "the TURN connection is gone")
+}
+
 /// Writes the frames whole and in order, and ends the stream after the last one. A send that is given up halfway must not
-/// leave half a frame behind, so no send writes by itself.
-async fn write_frames<W: AsyncWrite + Unpin>(mut writer: W, mut frames: mpsc::Receiver<Vec<u8>>) {
+/// leave half a frame behind, so no send writes by itself. Returns false when the stream takes no more.
+async fn write_frames<W: AsyncWrite + Unpin>(
+    mut writer: W,
+    mut frames: mpsc::Receiver<Vec<u8>>,
+) -> bool {
     while let Some(frame) = frames.recv().await {
         if !matches!(
             timeout(WRITE_LIMIT, writer.write_all(&frame)).await,
             Ok(Ok(()))
         ) {
-            return;
+            return false;
         }
     }
     let _ = timeout(WRITE_LIMIT, writer.shutdown()).await;
+    true
 }
 
 #[async_trait]
@@ -181,7 +197,12 @@ impl<S: AsyncRead + AsyncWrite + Send + Unpin + 'static> Conn for FramedConn<S> 
     async fn recv(&self, buf: &mut [u8]) -> util::Result<usize> {
         let mut inbound = self.inbound.lock().await;
         let Inbound { reader, buf: frame } = &mut *inbound;
-        let len = read_frame(reader, frame).await?;
+        let mut broken = self.broken.clone();
+        // A stream may still bring frames when it takes none. Only a failed read makes the agent give the relay up.
+        let len = tokio::select! {
+            Ok(_) = broken.wait_for(|broken| *broken) => return Err(gone().into()),
+            len = read_frame(reader, frame) => len?,
+        };
         if len > buf.len() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -200,7 +221,6 @@ impl<S: AsyncRead + AsyncWrite + Send + Unpin + 'static> Conn for FramedConn<S> 
     async fn send(&self, buf: &[u8]) -> util::Result<usize> {
         let frame = [buf, &PADDING[..padding_for(buf)?]].concat();
         let outbound = self.outbound.lock().clone();
-        let gone = || io::Error::new(io::ErrorKind::BrokenPipe, "the TURN connection is gone");
         let outbound = outbound.ok_or_else(gone)?;
         if let Ok(taken) = timeout(ROOM_WITHIN, outbound.send(frame)).await {
             taken.map_err(|_| gone())?;
@@ -341,6 +361,7 @@ fn to_error(e: io::Error) -> Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tokio::io::DuplexStream;
     use tokio::net::TcpListener;
 
     #[tokio::test(start_paused = true)]
@@ -448,8 +469,16 @@ mod tests {
         assert_eq!(conn.recv(&mut buf).await.unwrap(), 24);
     }
 
-    /// Sends frames that nobody reads, until the stream takes no more, and gives up the send it stops at.
-    async fn fill(conn: &FramedConn<TcpStream>) {
+    /// The connection under test over a stream that takes only so much before its server reads, and that server's end.
+    fn narrow_pair() -> (FramedConn<DuplexStream>, DuplexStream) {
+        let (client, server) = tokio::io::duplex(4096);
+        let addr = "127.0.0.1:3478".parse().unwrap();
+        (FramedConn::new(client, addr, addr), server)
+    }
+
+    /// Sends frames that nobody reads, until the stream takes no more, and gives up the send it stops at. On the paused
+    /// clock a send waits only when nothing else can go on.
+    async fn fill(conn: &FramedConn<DuplexStream>) {
         let frame = channel_data(&[9; 1201]);
         while timeout(Duration::from_millis(50), conn.send(&frame))
             .await
@@ -457,9 +486,9 @@ mod tests {
         {}
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn a_send_that_is_given_up_leaves_no_half_frame_on_the_stream() {
-        let (conn, mut server) = pair().await;
+        let (conn, mut server) = narrow_pair();
         fill(&conn).await;
 
         let reading = tokio::spawn(async move {
@@ -482,9 +511,9 @@ mod tests {
         assert_eq!(read.expect("the last frame never came").unwrap(), last);
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn a_server_that_reads_nothing_holds_up_neither_a_send_nor_the_close() {
-        let (conn, _server) = pair().await;
+        let (conn, _server) = narrow_pair();
         fill(&conn).await;
 
         let within = Duration::from_secs(1);
@@ -493,6 +522,16 @@ mod tests {
         let closed = timeout(within, conn.close()).await;
         assert!(closed.expect("the close waits for the server").is_ok());
         assert!(conn.send(&stun(4)).await.is_err(), "nothing goes out after");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_stream_that_takes_nothing_more_ends_the_reading_too() {
+        let (conn, _server) = narrow_pair();
+        fill(&conn).await;
+        let mut buf = vec![0; 2048];
+        let read = timeout(2 * WRITE_LIMIT, conn.recv(&mut buf)).await;
+        assert!(read.expect("the reader waits on").is_err());
+        assert!(conn.recv(&mut buf).await.is_err(), "it reads again");
     }
 
     #[tokio::test]
