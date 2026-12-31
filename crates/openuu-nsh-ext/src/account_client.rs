@@ -11,7 +11,7 @@ use openuu_core::account::{
     QrEnrollmentEnvelope, RevocationEvent, sign_passkey_admin, sign_passkey_bind,
     x25519_public_from_secret,
 };
-use openuu_core::auth::{DeviceSubkeyVerifyingKey, MasterIdentity};
+use openuu_core::auth::{DeviceSubkeyVerifyingKey, MasterIdentity, sign_in_nonce};
 use openuu_core::protocol::{
     DeviceActor, DevicePlatform, DirectoryDeviceSummary, SignalMessage,
     WINDOWS_PLATFORM_CAPABILITY_HEADER,
@@ -675,10 +675,9 @@ impl AccountClient {
         let challenge_id = ch["challenge_id"]
             .as_str()
             .ok_or_else(|| "missing challenge_id".to_string())?;
-        let challenge_bytes = STANDARD
-            .decode(ch["challenge_b64"].as_str().unwrap_or(""))
-            .map_err(|e| e.to_string())?;
-        let sig = master.sign(&challenge_bytes);
+        let challenge = sign_in_nonce(ch["challenge_b64"].as_str().unwrap_or(""))
+            .map_err(|e| format!("认证初始化失败: {e}"))?;
+        let sig = master.sign(&challenge);
 
         let verify_url = signal_http_url(signal_url, "/v2/auth/recovery/verify")?;
         let resp = self
@@ -728,10 +727,9 @@ impl AccountClient {
         let challenge_id = ch["challenge_id"]
             .as_str()
             .ok_or_else(|| "missing challenge_id".to_string())?;
-        let nonce_bytes = STANDARD
-            .decode(ch["nonce_b64"].as_str().unwrap_or(""))
-            .map_err(|e| e.to_string())?;
-        let sig = controller_id.sign(&nonce_bytes);
+        let nonce = sign_in_nonce(ch["nonce_b64"].as_str().unwrap_or(""))
+            .map_err(|e| format!("设备认证失败: {e}"))?;
+        let sig = controller_id.sign(&nonce);
 
         let verify_url = signal_http_url(signal_url, "/v2/auth/device/verify")?;
         let resp = self

@@ -159,7 +159,11 @@ pub struct DelayedLink {
     /// Each stretch of time a connection or a chunk spends on the link, with its connection: from when the
     /// link has it until it is due.
     holds: Arc<Mutex<Vec<(usize, Instant, Instant)>>>,
+    /// What is changed, and into what, in everything the service says.
+    rewrite: Rewrite,
 }
+
+type Rewrite = Arc<Mutex<Option<(&'static str, &'static str)>>>;
 
 /// What the controller needs to read an answer that the link has delivered, with room for a busy processor.
 const SETTLE: Duration = Duration::from_millis(800);
@@ -202,6 +206,13 @@ impl DelayedLink {
         for socket in self.sockets.lock().unwrap().iter() {
             socket.silent.store(true, Ordering::SeqCst);
         }
+    }
+
+    /// From now on everything the service says has `to` where it said `from`, as if the service were in the wrong
+    /// hands. Both are of one length, which the frames around them give.
+    pub fn rewrite(&self, from: &'static str, to: &'static str) {
+        assert_eq!(from.len(), to.len());
+        *self.rewrite.lock().unwrap() = Some((from, to));
     }
 
     /// Chunks the controller sent on silenced WebSockets.
@@ -253,7 +264,7 @@ impl DelayedLink {
     }
 }
 
-/// What one connection of the link needs to be silenced, and the link's record of that.
+/// What one connection of the link needs to be silenced or rewritten, and the link's record of that.
 #[derive(Clone)]
 struct Muting {
     /// Set while the connection is a WebSocket that the service has not answered yet.
@@ -263,6 +274,7 @@ struct Muting {
     dropped: Arc<AtomicUsize>,
     holds: Arc<Mutex<Vec<(usize, Instant, Instant)>>>,
     connection: usize,
+    rewrite: Rewrite,
 }
 
 pub async fn delayed_link(service: SocketAddr, one_way: Duration) -> DelayedLink {
@@ -275,16 +287,18 @@ pub async fn delayed_link(service: SocketAddr, one_way: Duration) -> DelayedLink
         sockets: Arc::default(),
         dropped: Arc::default(),
         holds: Arc::default(),
+        rewrite: Arc::default(),
     };
     let (connections, round_trips, delay) = (
         Arc::clone(&link.connections),
         Arc::clone(&link.round_trips),
         Arc::clone(&link.one_way_micros),
     );
-    let (sockets, dropped, holds) = (
+    let (sockets, dropped, holds, rewrite) = (
         Arc::clone(&link.sockets),
         Arc::clone(&link.dropped),
         Arc::clone(&link.holds),
+        Arc::clone(&link.rewrite),
     );
     tokio::spawn(async move {
         while let Ok((client, _)) = listener.accept().await {
@@ -303,6 +317,7 @@ pub async fn delayed_link(service: SocketAddr, one_way: Duration) -> DelayedLink
                 dropped: Arc::clone(&dropped),
                 holds: Arc::clone(&holds),
                 connection,
+                rewrite: Arc::clone(&rewrite),
             };
             tokio::spawn(async move {
                 // The client's connection is made a round trip after it starts; its data waits for that.
@@ -394,6 +409,13 @@ async fn pass(
                 asked.store(true, Ordering::SeqCst);
             } else if asked.swap(false, Ordering::SeqCst) {
                 round_trips.fetch_add(1, Ordering::SeqCst);
+            }
+            if !asking && let Some((from, to)) = *muting.rewrite.lock().unwrap() {
+                for at in 0..n {
+                    if chunk[at..n].starts_with(from.as_bytes()) {
+                        chunk[at..at + to.len()].copy_from_slice(to.as_bytes());
+                    }
+                }
             }
             let read_at = Instant::now();
             let at = read_at + Duration::from_micros(delay.load(Ordering::SeqCst));

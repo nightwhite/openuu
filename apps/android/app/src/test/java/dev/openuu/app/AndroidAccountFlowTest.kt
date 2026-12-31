@@ -1,5 +1,7 @@
 package dev.openuu.app
 
+import org.bouncycastle.crypto.params.Ed25519PublicKeyParameters
+import org.bouncycastle.crypto.signers.Ed25519Signer
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -305,5 +307,22 @@ class AndroidAccountFlowTest {
                 revokedDeviceIds = setOf(deviceId),
             )
         )
+    }
+
+    @Test
+    fun theAccountKeySignsNothingForAServiceButANonce() {
+        val master = AndroidMasterIdentity.fromSeed(ByteArray(32) { 0x01 })
+        val nonce = ByteArray(32) { 9 }
+        val signature = Base64.getDecoder().decode(master.signSignInNonce(Base64.getEncoder().encodeToString(nonce)))
+        val verifier = Ed25519Signer()
+        verifier.init(false, Ed25519PublicKeyParameters(master.publicKeyRaw, 0))
+        verifier.update(nonce, 0, nonce.size)
+        assertTrue(verifier.verifySignature(signature))
+        // A longer text could be a device certificate that the service made up.
+        for (refused in listOf(ByteArray(0), ByteArray(31), "rsdesk-v2-device-cert: of the service".toByteArray())) {
+            assertThrows(IllegalArgumentException::class.java) {
+                master.signSignInNonce(Base64.getEncoder().encodeToString(refused))
+            }
+        }
     }
 }

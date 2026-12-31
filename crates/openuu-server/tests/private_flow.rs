@@ -570,6 +570,7 @@ async fn fresh_control_socket_must_complete_the_same_host_and_device_challenge()
             host_id,
             device_id,
             sdp: "v=0".into(),
+            answer_sig_b64: Some("c2ln".into()),
         },
     )
     .await;

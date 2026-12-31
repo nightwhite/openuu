@@ -401,6 +401,43 @@ async fn account_client_enforces_biometric_gate_and_signs_passkey_admin_headers(
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// The keys that sign in to a service also sign what others go by: the account's certificates, and the answers of a
+/// Mac. A service in the wrong hands asks for a signature on a text of its own in place of a nonce.
+#[tokio::test]
+async fn a_service_gets_no_signature_on_a_text_of_its_own() {
+    use axum::Router;
+    use axum::routing::post;
+
+    async fn text_of_its_own() -> axum::Json<Value> {
+        let text = STANDARD.encode(b"rsdesk-v2-device-cert: for a device of the service");
+        axum::Json(json!({"challenge_id": "ch", "challenge_b64": text, "nonce_b64": text}))
+    }
+    let signed = std::sync::Arc::new(std::sync::Mutex::new(Vec::<Value>::new()));
+    let keep = std::sync::Arc::clone(&signed);
+    let verify = post(move |body: axum::Json<Value>| async move {
+        keep.lock().unwrap().push(body.0);
+        axum::Json(json!({"session_token": "token"}))
+    });
+    let app = Router::new()
+        .route("/v2/auth/recovery/challenge", post(text_of_its_own))
+        .route("/v2/auth/recovery/verify", verify.clone())
+        .route("/v2/auth/device/challenge", post(text_of_its_own))
+        .route("/v2/auth/device/verify", verify);
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let service = format!("ws://{}/ws", listener.local_addr().unwrap());
+    let serving = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+    let client = AccountClient::new_for_test(fresh_test_dir("own-text"));
+    let account = client.register_with_recovery_key(&service, "Mac", "").await;
+    let device = client.device_session_token(&service, "dev").await;
+    let identity = openuu_core::auth::HostIdentity::generate();
+    let host =
+        openuu_hostd::webrtc_peer::authenticate_host_session(&service, "dev", &identity).await;
+    assert_eq!(*signed.lock().unwrap(), Vec::<Value>::new());
+    assert!(account.is_err() && device.is_err() && host.is_err());
+    serving.abort();
+}
+
 #[tokio::test]
 async fn account_client_rejects_malformed_missing_events_on_revoke_409_conflict() {
     use axum::Router;

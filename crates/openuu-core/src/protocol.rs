@@ -191,6 +191,10 @@ pub enum SignalMessage {
         host_id: String,
         device_id: String,
         sdp: String,
+        /// The host's signature on the offer it took and on this answer (`HostIdentity::sign_answer`). A host from
+        /// before that has none.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        answer_sig_b64: Option<String>,
     },
     IceCandidate {
         host_id: String,

@@ -593,8 +593,17 @@ public struct IOSMasterIdentity: Sendable {
         return "\(upper[..<idx4])·\(upper[idx4..<idx8])"
     }
 
-    public func sign(_ data: Data) throws -> Data {
+    private func sign(_ data: Data) throws -> Data {
         try signingKey.signature(for: data)
+    }
+
+    /// Signs the nonce that a service gives at sign-in. It is signed as it comes, by the key that device
+    /// certificates are signed with, so anything that has not the length of a nonce is refused.
+    public func signSignInNonce(_ nonceB64: String) throws -> String {
+        guard let nonce = Data(base64Encoded: nonceB64), nonce.count == 32 else {
+            throw IOSMasterVaultCryptoError.invalidInputLength
+        }
+        return try sign(nonce).base64EncodedString()
     }
 
     public func signPasskeyBind(challengeId: String, credIdB64Url: String) throws -> String {

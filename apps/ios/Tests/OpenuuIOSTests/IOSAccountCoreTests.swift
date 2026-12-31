@@ -188,6 +188,20 @@ import Testing
     }
 }
 
+@Test func theAccountKeySignsNothingForAServiceButANonce() throws {
+    let master = try IOSMasterIdentity.generate()
+    let nonce = Data(repeating: 9, count: 32)
+    let signature = try #require(Data(base64Encoded: master.signSignInNonce(nonce.base64EncodedString())))
+    let ownerKey = try Curve25519.Signing.PublicKey(rawRepresentation: master.publicKeyRaw)
+    #expect(ownerKey.isValidSignature(signature, for: nonce))
+    // A longer text could be a device certificate that the service made up.
+    for refused in [Data(), Data(repeating: 9, count: 31), Data("rsdesk-v2-device-cert: of the service".utf8)] {
+        #expect(throws: IOSMasterVaultCryptoError.invalidInputLength) {
+            try master.signSignInNonce(refused.base64EncodedString())
+        }
+    }
+}
+
 @Test func iosMasterIdentitySignsCertRevocationAndRoundtripsQrEnrollmentEnvelope() throws {
     let seed = Data(repeating: 0x01, count: 32)
     let master = try IOSMasterIdentity(seed: seed)

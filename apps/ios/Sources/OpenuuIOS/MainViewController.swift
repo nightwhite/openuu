@@ -1266,10 +1266,9 @@ public final class MainViewController: UIViewController {
               let chJson = try JSONSerialization.jsonObject(with: chData) as? [String: Any],
               let challengeId = chJson["challenge_id"] as? String,
               let challengeB64 = chJson["challenge_b64"] as? String,
-              let challengeBytes = Data(base64Encoded: challengeB64) else {
+              let sigB64 = try? master.signSignInNonce(challengeB64) else {
             throw NSError(domain: "openuu", code: 2, userInfo: [NSLocalizedDescriptionKey: "获取账户认证挑战失败"])
         }
-        let sigB64 = try master.sign(challengeBytes).base64EncodedString()
         var vReq = URLRequest(url: verifyURL)
         vReq.httpMethod = "POST"
         vReq.setValue("application/json", forHTTPHeaderField: "Content-Type")

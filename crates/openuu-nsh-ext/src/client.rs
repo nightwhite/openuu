@@ -488,7 +488,9 @@ struct ControllerSession<'a> {
     locked: bool,
     /// The Mac's lock screen takes input, so being locked does not hold input back.
     controllable: bool,
-    /// The Mac said on this connection that it knows the password message.
+    /// The Mac signed the keys that this connection is encrypted with, so it ends there and nowhere before.
+    answer_signed: bool,
+    /// The Mac said on this connection that it knows the password message, and it is that Mac for certain.
     takes_unlock: bool,
     /// The password that went over. Every Mac that takes one answers.
     #[cfg(any(target_os = "macos", test))]
@@ -534,6 +536,7 @@ impl<'a> ControllerSession<'a> {
             opened: false,
             locked: false,
             controllable: false,
+            answer_signed: false,
             takes_unlock: false,
             #[cfg(any(target_os = "macos", test))]
             unlocking: None,
@@ -865,8 +868,9 @@ impl<'a> ControllerSession<'a> {
                 self.emit("locked", locked);
                 self.report();
             }
+            // Without that signature the service could be at the other end, and would be given the password.
             ControlMessage::TakesUnlock => {
-                self.takes_unlock = true;
+                self.takes_unlock = self.answer_signed;
                 self.report();
             }
             #[cfg(any(target_os = "macos", test))]
@@ -1361,9 +1365,10 @@ async fn run_controller_task(
 }
 
 /// What the attempts of a connect start from: the socket on which the host's challenge was answered,
-/// the servers of the relay, and the peer connection of the first attempt.
+/// the key of that host, the servers of the relay, and the peer connection of the first attempt.
 struct SetUp {
     ws: SignalSocket,
+    pinned_host: PinnedHost,
     relay_servers: Vec<RTCIceServer>,
     first: anyhow::Result<Prepared>,
 }
@@ -1444,9 +1449,32 @@ async fn set_up(
     }
     Ok(SetUp {
         ws,
+        pinned_host,
         relay_servers,
         first,
     })
+}
+
+/// The offers that a connect has sent, and what tells the answers of its host from any other.
+struct Offers {
+    host: PinnedHost,
+    host_id: String,
+    device_id: String,
+    sent: Vec<String>,
+}
+
+impl Offers {
+    /// How many offers were sent after the one that the host signed `answer` for. None when it signed it for none of
+    /// them: then somebody on the way made or changed it.
+    fn since(&self, answer: &str, sig_b64: &str) -> Option<usize> {
+        let sig = STANDARD.decode(sig_b64).ok()?;
+        let signed_for = |offer: &String| {
+            self.host
+                .verify_answer(&self.host_id, &self.device_id, offer, answer, &sig)
+                .is_ok()
+        };
+        self.sent.iter().rev().position(signed_for)
+    }
 }
 
 /// The attempts of one connect: a direct one, then, when the first ran out of time with paths still
@@ -1465,6 +1493,7 @@ async fn connect(
     let clipboard_switch = session.clipboard_switch.clone();
     let SetUp {
         mut ws,
+        pinned_host,
         relay_servers,
         first,
     } = tokio::select! {
@@ -1474,6 +1503,12 @@ async fn connect(
     };
     let has_relay = !relay_servers.is_empty();
     let mut prepared = Some(first);
+    let mut offers = Offers {
+        host: pinned_host,
+        host_id: host_id.to_owned(),
+        device_id: config.device_id.clone(),
+        sent: Vec::new(),
+    };
 
     for (policy, open_timeout) in [
         (RTCIceTransportPolicy::All, DIRECT_TIMEOUT),
@@ -1519,7 +1554,15 @@ async fn connect(
                     session.stop.clone(),
                     open_timeout,
                     ready_rx,
-                    send_and_run(attempt, &mut ws, outbound_rx, session, ready_tx, timeline),
+                    send_and_run(
+                        attempt,
+                        &mut ws,
+                        &mut offers,
+                        outbound_rx,
+                        session,
+                        ready_tx,
+                        timeline,
+                    ),
                 )
                 .await
             }
@@ -2009,8 +2052,6 @@ type LocalBases = Arc<Mutex<HashMap<String, IpAddr>>>;
 struct Prepared {
     pc: Arc<RTCPeerConnection>,
     closing: Closing,
-    host_id: String,
-    device_id: String,
     policy: RTCIceTransportPolicy,
     ctrl_dc: Arc<RTCDataChannel>,
     screen_dc: Option<Arc<RTCDataChannel>>,
@@ -2241,8 +2282,6 @@ async fn prepare_peer(
     Ok(Prepared {
         pc,
         closing,
-        host_id: host_id.to_string(),
-        device_id: config.device_id.clone(),
         policy,
         ctrl_dc,
         screen_dc,
@@ -2298,6 +2337,7 @@ async fn pair_states(pc: &RTCPeerConnection) -> Vec<CandidatePairState> {
 async fn run_attempt(
     prepared: Prepared,
     ws: &mut SignalSocket,
+    offers: &Offers,
     outbound_rx: &mut mpsc::UnboundedReceiver<OutboundPacket>,
     session: &mut ControllerSession<'_>,
     ready_tx: oneshot::Sender<()>,
@@ -2479,9 +2519,22 @@ async fn run_attempt(
                 }
                 // Stop reading a socket that is gone; other complaints are passing.
                 Err(reason) => signaling = reason != NETWORK_LOST,
-                Ok(Some(SignalMessage::Answer { sdp, .. })) => {
+                // After a connect to another host was given up, its answer can still come here.
+                Ok(Some(SignalMessage::Answer { host_id, sdp, answer_sig_b64, .. }))
+                    if host_id == offers.host_id =>
+                {
+                    let signed = match answer_sig_b64.map(|sig| offers.since(&sdp, &sig)) {
+                        Some(Some(0)) => true,
+                        // The attempt before this one was given up, and its answer comes now.
+                        Some(Some(_)) => continue,
+                        Some(None) => return Ok(AttemptOutcome::Failed(HOST_IDENTITY_FAILED)),
+                        // An older host signs nothing.
+                        None => false,
+                    };
                     answered_after = offered.elapsed();
+                    // Said only of the answer that is in use: a second one is refused here.
                     pc.set_remote_description(RTCSessionDescription::answer(sdp)?).await?;
+                    session.answer_signed = signed;
                     answered = true;
                     timeline.reach(Step::Answer);
                     for candidate in early_candidates.drain(..) {
@@ -2512,20 +2565,32 @@ async fn run_attempt(
 async fn send_and_run(
     prepared: Prepared,
     ws: &mut SignalSocket,
+    offers: &mut Offers,
     outbound_rx: &mut mpsc::UnboundedReceiver<OutboundPacket>,
     session: &mut ControllerSession<'_>,
     ready_tx: oneshot::Sender<()>,
     timeline: &Timeline,
 ) -> anyhow::Result<AttemptOutcome> {
+    let sdp = carrying_handshake(&prepared.offer_sdp, &prepared.handshake);
+    offers.sent.push(sdp.clone());
     let offer = SignalMessage::Offer {
-        host_id: prepared.host_id.clone(),
-        device_id: prepared.device_id.clone(),
-        sdp: carrying_handshake(&prepared.offer_sdp, &prepared.handshake),
+        host_id: offers.host_id.clone(),
+        device_id: offers.device_id.clone(),
+        sdp,
     };
     if let Err(reason) = send_signal(ws, offer).await {
         return Ok(AttemptOutcome::Failed(reason));
     }
-    run_attempt(prepared, ws, outbound_rx, session, ready_tx, timeline).await
+    run_attempt(
+        prepared,
+        ws,
+        offers,
+        outbound_rx,
+        session,
+        ready_tx,
+        timeline,
+    )
+    .await
 }
 
 /// Whether every candidate pair has failed, and there is at least one. Then no candidate left can carry
@@ -3356,6 +3421,12 @@ mod tests {
             "typed on a Mac that does not know the message"
         );
         session.control(ControlMessage::TakesUnlock);
+        assert!(
+            !session.lets_out(&password()),
+            "typed for a Mac that signed nothing"
+        );
+        session.answer_signed = true;
+        session.control(ControlMessage::TakesUnlock);
         assert!(session.lets_out(&password()));
         // It would wait on the way until that Mac is perhaps unlocked.
         session.stalled = true;
@@ -3383,6 +3454,7 @@ mod tests {
             Arc::default(),
         );
         session.opened = true;
+        session.answer_signed = true;
         session.video_ready(true, Instant::now());
         session.control(ControlMessage::SessionLocked {
             locked: true,
@@ -3484,22 +3556,10 @@ mod tests {
     #[test]
     fn an_unlock_whose_caller_has_gone_is_not_typed() {
         let stop = Notify::new();
-        let (events, _events_rx) = mpsc::unbounded_channel();
-        let mut session = ControllerSession::new(&stop, events, Arc::default(), Arc::default());
-        session.opened = true;
-        session.video_ready(true, Instant::now());
-        session.control(ControlMessage::SessionLocked {
-            locked: true,
-            controllable: true,
-        });
-        session.control(ControlMessage::TakesUnlock);
-        let (typed, answer) = oneshot::channel();
+        let (unlock, answer) = password();
         drop(answer);
         assert!(
-            !session.lets_out(&OutboundPacket::Unlock(Unlock {
-                secret: "pw".into(),
-                typed,
-            })),
+            !at_the_lock_screen(&stop).lets_out(&OutboundPacket::Unlock(unlock)),
             "typed for a caller that is gone"
         );
     }
@@ -3522,8 +3582,33 @@ mod tests {
         session.opened = true;
         session.report();
         assert_eq!(last_state(&mut events_rx)["takesUnlock"], json!(false));
+        session.answer_signed = true;
         session.control(ControlMessage::TakesUnlock);
         assert_eq!(last_state(&mut events_rx)["takesUnlock"], json!(true));
+    }
+
+    #[test]
+    fn an_answer_is_the_hosts_for_the_offer_that_it_signed_it_for() {
+        use openuu_core::auth::HostIdentity;
+
+        let host = HostIdentity::generate();
+        let offers = Offers {
+            host: host.pinned(),
+            host_id: "mac".into(),
+            device_id: "ipad".into(),
+            sent: vec!["direct".into(), "relay".into()],
+        };
+        let signed = |host: &HostIdentity, offer| {
+            STANDARD.encode(host.sign_answer("mac", "ipad", offer, "answer"))
+        };
+        assert_eq!(offers.since("answer", &signed(&host, "relay")), Some(0));
+        // The answer to the attempt before comes late. It is the host's, and is not for this one.
+        assert_eq!(offers.since("answer", &signed(&host, "direct")), Some(1));
+        assert_eq!(offers.since("changed", &signed(&host, "relay")), None);
+        assert_eq!(offers.since("answer", &signed(&host, "another")), None);
+        let other = HostIdentity::generate();
+        assert_eq!(offers.since("answer", &signed(&other, "relay")), None);
+        assert_eq!(offers.since("answer", "not base64!"), None);
     }
 
     #[test]

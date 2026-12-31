@@ -26,6 +26,7 @@ const DEVICE_AUTH_DOMAIN: &[u8] = b"rsdesk-v1-device-auth:";
 // wire-format freeze still verifies.
 const RENAMED_HOST_HANDSHAKE_DOMAIN: &[u8] = b"openuu-v1-host-handshake:";
 const RENAMED_DEVICE_AUTH_DOMAIN: &[u8] = b"openuu-v1-device-auth:";
+const ANSWER_DOMAIN: &[u8] = b"openuu-v1-answer:";
 
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum AuthError {
@@ -45,6 +46,8 @@ pub enum AuthError {
     DeviceRevoked,
     #[error("invalid public key encoding")]
     InvalidPublicKey,
+    #[error("invalid sign-in nonce")]
+    InvalidNonce,
 }
 
 #[derive(Clone)]
@@ -177,6 +180,26 @@ fn device_auth_transcript_with_domain(domain: &[u8], device_id: &str, nonce: &[u
     buf
 }
 
+/// What a host signs of a connection: the two computers, the offer as it came, and its answer as it goes. The keys
+/// that the connection is encrypted with are named in those two, so a service in between that puts in one of its own
+/// changes what was signed. Each part follows its length: a border that moves changes it too.
+fn answer_transcript(host_id: &str, device_id: &str, offer: &str, answer: &str) -> Vec<u8> {
+    let mut buf = ANSWER_DOMAIN.to_vec();
+    for part in [host_id, device_id, offer, answer] {
+        crate::account::push_len_prefixed(&mut buf, part.as_bytes());
+    }
+    buf
+}
+
+/// The nonce that a service wants signed when a computer signs in to it. It is signed as it comes, by the key that
+/// also signs what others go by, so it has the length of a nonce or it is not signed.
+pub fn sign_in_nonce(encoded: &str) -> Result<[u8; 32], AuthError> {
+    let raw = STANDARD
+        .decode(encoded)
+        .map_err(|_| AuthError::InvalidNonce)?;
+    raw.try_into().map_err(|_| AuthError::InvalidNonce)
+}
+
 impl HostIdentity {
     pub fn generate() -> Self {
         Self {
@@ -209,6 +232,16 @@ impl HostIdentity {
     pub fn sign_handshake_nonce(&self, nonce: &[u8; 32], controller_id: &str) -> Vec<u8> {
         let msg = host_handshake_transcript(nonce, controller_id);
         self.signing.sign(&msg).to_bytes().to_vec()
+    }
+
+    pub fn sign_answer(
+        &self,
+        host_id: &str,
+        device_id: &str,
+        offer: &str,
+        answer: &str,
+    ) -> Vec<u8> {
+        self.sign_raw(&answer_transcript(host_id, device_id, offer, answer))
     }
 }
 
@@ -248,6 +281,18 @@ impl PinnedHost {
         );
         vk.verify(&renamed, &signature)
             .map_err(|_| AuthError::InvalidSignature)
+    }
+
+    pub fn verify_answer(
+        &self,
+        host_id: &str,
+        device_id: &str,
+        offer: &str,
+        answer: &str,
+        sig: &[u8],
+    ) -> Result<(), AuthError> {
+        let signed = answer_transcript(host_id, device_id, offer, answer);
+        MasterIdentity::verify_with_pubkey(&self.pubkey, &signed, sig)
     }
 }
 
@@ -548,6 +593,57 @@ mod tests {
             verify_device_challenge(&device_key, &challenge, &nonce, true),
             Err(AuthError::DeviceRevoked)
         );
+    }
+
+    #[test]
+    fn an_answer_is_signed_for_its_offer_and_for_the_two_computers_of_it() {
+        let host = HostIdentity::generate();
+        let sig = host.sign_answer("mac", "ipad", "offer", "answer");
+        let verify = |host: &HostIdentity, parts: [&str; 4]| {
+            let [host_id, device_id, offer, answer] = parts;
+            host.pinned()
+                .verify_answer(host_id, device_id, offer, answer, &sig)
+        };
+        verify(&host, ["mac", "ipad", "offer", "answer"]).unwrap();
+        for changed in [
+            ["mac2", "ipad", "offer", "answer"],
+            ["mac", "ipad2", "offer", "answer"],
+            ["mac", "ipad", "offer2", "answer"],
+            ["mac", "ipad", "offer", "answer2"],
+            // The same letters one after the other, with the borders between the parts moved.
+            ["maci", "pad", "offer", "answer"],
+            ["mac", "ipado", "ffer", "answer"],
+            ["mac", "ipad", "offera", "nswer"],
+        ] {
+            let result = verify(&host, changed);
+            assert_eq!(result, Err(AuthError::InvalidSignature), "{changed:?}");
+        }
+        let other = HostIdentity::generate();
+        assert_eq!(
+            verify(&other, ["mac", "ipad", "offer", "answer"]),
+            Err(AuthError::InvalidSignature)
+        );
+        assert_eq!(
+            host.pinned()
+                .verify_answer("mac", "ipad", "offer", "answer", &sig[1..]),
+            Err(AuthError::InvalidSignature)
+        );
+    }
+
+    #[test]
+    fn a_service_gets_nothing_signed_that_is_not_a_sign_in_nonce() {
+        let nonce = [9u8; 32];
+        assert_eq!(sign_in_nonce(&STANDARD.encode(nonce)), Ok(nonce));
+        // Anything longer could be a text that this key signs for another purpose.
+        let answer = answer_transcript("mac", "ipad", "offer", "answer");
+        for refused in [&answer[..], &[9u8; 31], &[9u8; 33], &[]] {
+            assert_eq!(
+                sign_in_nonce(&STANDARD.encode(refused)),
+                Err(AuthError::InvalidNonce)
+            );
+        }
+        assert_eq!(sign_in_nonce("not base64!"), Err(AuthError::InvalidNonce));
+        assert!(answer_transcript("", "", "", "").len() > nonce.len());
     }
 
     #[test]

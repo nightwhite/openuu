@@ -176,6 +176,7 @@ async fn routes_offer_answer_ice_between_host_and_controller_preserving_pubkey()
         host_id: "mac-studio".into(),
         device_id: "iphone-17".into(),
         sdp: "v=0\r\na=setup:active\r\n".into(),
+        answer_sig_b64: Some("c2ln".into()),
     };
     host_ws
         .send(Message::Text(

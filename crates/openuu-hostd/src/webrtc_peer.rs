@@ -12,7 +12,7 @@ use bytes::Bytes;
 use futures_util::{SinkExt as _, StreamExt as _};
 use openuu_core::account::{DeviceCertificate, RevocationEvent};
 use openuu_core::auth::{
-    DeviceSubkeyVerifyingKey, HostIdentity, SignedChallenge, verify_device_challenge,
+    DeviceSubkeyVerifyingKey, HostIdentity, SignedChallenge, sign_in_nonce, verify_device_challenge,
 };
 use openuu_core::ledger::TrustedDeviceRecord;
 use openuu_core::protocol::{
@@ -457,10 +457,8 @@ async fn authenticate_host_session_checked(
     let nonce_b64 = ch["nonce_b64"]
         .as_str()
         .ok_or_else(|| HostAuthError::Other(anyhow::anyhow!("missing nonce_b64 from signal")))?;
-    let nonce_bytes = STANDARD
-        .decode(nonce_b64)
-        .map_err(|e| HostAuthError::Other(e.into()))?;
-    let sig = identity.sign_raw(&nonce_bytes);
+    let nonce = sign_in_nonce(nonce_b64).map_err(|e| HostAuthError::Other(e.into()))?;
+    let sig = identity.sign_raw(&nonce);
 
     let verify_url =
         signal_url_to_http(signal_url, "/v2/auth/device/verify").map_err(HostAuthError::Other)?;
@@ -2708,7 +2706,10 @@ async fn accept_webrtc_offer(
     )?;
 
     let registry = register_default_interceptors(Registry::new(), &mut engine)?;
-    let settings = (daemon.lock().unwrap().peer_settings)();
+    let (settings, identity) = {
+        let daemon = daemon.lock().unwrap();
+        ((daemon.peer_settings)(), daemon.identity.clone())
+    };
     let api = APIBuilder::new()
         .with_setting_engine(settings)
         .with_media_engine(engine)
@@ -2724,7 +2725,7 @@ async fn accept_webrtc_offer(
     );
 
     let early = early::in_offer(&offer_sdp, &device_id).map(Early::new);
-    let offer = RTCSessionDescription::offer(offer_sdp)?;
+    let offer = RTCSessionDescription::offer(offer_sdp.clone())?;
     let remote = offer.unmarshal()?;
     let bundle = remote
         .attribute("group")
@@ -3308,14 +3309,17 @@ async fn accept_webrtc_offer(
             },
         );
     }
+    let sdp = pc
+        .local_description()
+        .await
+        .map(|d| d.sdp)
+        .unwrap_or_default();
+    let sig = identity.sign_answer(&host_id, &device_id, &offer_sdp, &sdp);
     let answer = SignalMessage::Answer {
         host_id,
         device_id,
-        sdp: pc
-            .local_description()
-            .await
-            .map(|d| d.sdp)
-            .unwrap_or_default(),
+        sdp,
+        answer_sig_b64: Some(STANDARD.encode(sig)),
     };
     let _ = out_tx.send(serde_json::to_string(&answer)?).await;
     tokio::spawn(async move {
@@ -4208,31 +4212,23 @@ mod tests {
         ))
     }
 
-    /// The host accepts the controller's offer; without candidates when the path is flaky.
-    async fn accept_offer(
-        offer_sdp: String,
-        flaky: bool,
-        ice: Vec<RTCIceServer>,
-        context: OfferContext,
-    ) -> anyhow::Result<(
-        Arc<RTCPeerConnection>,
-        Arc<Mutex<Option<Arc<RTCDataChannel>>>>,
-    )> {
-        let offer = if flaky {
-            without_candidates(&offer_sdp)
-        } else {
-            offer_sdp
-        };
-        let (host_pc, host_ctrl, _) = accept_webrtc_offer(offer, ice, context).await?;
-        Ok((host_pc, host_ctrl))
-    }
-
-    /// The host's answer, as it comes back on the signaling channel.
-    async fn expect_answer(out_rx: &mut mpsc::Receiver<String>) -> anyhow::Result<String> {
+    /// The host's answer, as it comes back on the signaling channel: signed for the `offer` that it took.
+    async fn expect_answer(
+        out_rx: &mut mpsc::Receiver<String>,
+        host: &openuu_core::auth::PinnedHost,
+        offer: &str,
+    ) -> anyhow::Result<String> {
         let first = out_rx.recv().await.unwrap();
-        let SignalMessage::Answer { sdp, .. } = serde_json::from_str(&first)? else {
-            panic!("expected the answer, got {first}");
+        let SignalMessage::Answer {
+            host_id,
+            device_id,
+            sdp,
+            answer_sig_b64: Some(sig),
+        } = serde_json::from_str(&first)?
+        else {
+            panic!("expected a signed answer, got {first}");
         };
+        host.verify_answer(&host_id, &device_id, offer, &sdp, &STANDARD.decode(sig)?)?;
         Ok(sdp)
     }
 
@@ -4380,11 +4376,16 @@ mod tests {
             true => Some(direct_host_candidate(&offer_sdp).await?),
             false => None,
         };
+        // Without candidates when the path is flaky: they come once it stands between the two.
+        let offer_sdp = match flaky {
+            true => without_candidates(&offer_sdp),
+            false => offer_sdp,
+        };
+        let identity = daemon.lock().unwrap().identity.pinned();
         let offered = Instant::now();
         tokio::time::sleep(link).await;
-        let (host_pc, host_ctrl) = accept_offer(
-            offer_sdp,
-            flaky,
+        let (host_pc, host_ctrl, _) = accept_webrtc_offer(
+            offer_sdp.clone(),
             ice,
             OfferContext {
                 daemon: Arc::clone(&daemon),
@@ -4400,7 +4401,7 @@ mod tests {
             },
         )
         .await?;
-        let answer_sdp = expect_answer(&mut out_rx).await?;
+        let answer_sdp = expect_answer(&mut out_rx, &identity, &offer_sdp).await?;
         let captured_before_answer = hold_the_answer(&bridge, hold_answer, link).await;
         let answer_after = offered.elapsed();
         let path = match no_answer {

@@ -1362,8 +1362,7 @@ class MainActivity : FragmentActivity() {
             JSONObject(resp.body?.string() ?: "{}")
         }
         val challengeId = chJson.getString("challenge_id")
-        val challengeBytes = Base64.getDecoder().decode(chJson.getString("challenge_b64"))
-        val sigB64 = Base64.getEncoder().encodeToString(master.sign(challengeBytes))
+        val sigB64 = master.signSignInNonce(chJson.getString("challenge_b64"))
         val verifyUrl = AndroidAuthCore.signalHttpUrl(signalUrl, "/v2/auth/recovery/verify")
         val verifyBody = JSONObject()
             .put("challenge_id", challengeId)

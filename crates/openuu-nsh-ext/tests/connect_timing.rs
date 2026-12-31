@@ -1,5 +1,6 @@
 //! A paired Mac reached through the service over a link that delays every message by 100 ms each way:
 //! the connections a connect opens, the round trips it waits for, and the time to its control channel.
+//! The same link stands for a service in the wrong hands, which changes what the Mac says.
 
 #[allow(dead_code)]
 mod common;
@@ -63,6 +64,31 @@ struct Mac {
 struct Device {
     dir: PathBuf,
     paired: serde_json::Value,
+}
+
+impl Device {
+    /// A session with `mac`, ready to connect.
+    fn session(&self, mac: &Mac) -> OpenuuSession {
+        let mut session = OpenuuSession::new(mac.host_id.clone());
+        session
+            .configure(
+                json!({
+                    "signal_url": self.paired["signalUrl"],
+                    "host_pubkey_b64": self.paired["hostPubkeyB64"],
+                    "device_id": self.paired["deviceId"],
+                    "data_dir": self.dir.to_string_lossy(),
+                })
+                .to_string(),
+            )
+            .unwrap();
+        session
+    }
+}
+
+/// The window that every session here asks a picture for.
+fn window() -> String {
+    json!({"width":1280,"height":720,"scale":1.0,"orientation":"landscape","virtual_display":false})
+        .to_string()
 }
 
 struct Run {
@@ -202,31 +228,11 @@ impl Service {
             // Opening takes round trips, and its own round trips must not be counted as the connect's.
             self.link.wait_for_websockets(sockets).await;
         }
-        let mut session = OpenuuSession::new(mac.host_id.clone());
-        session
-            .configure(
-                json!({
-                    "signal_url": device.paired["signalUrl"],
-                    "host_pubkey_b64": device.paired["hostPubkeyB64"],
-                    "device_id": device.paired["deviceId"],
-                    "data_dir": device.dir.to_string_lossy(),
-                })
-                .to_string(),
-            )
-            .unwrap();
+        let mut session = device.session(mac);
         let connections = self.link.connections.load(Ordering::SeqCst);
         let round_trips = self.link.round_trips.load(Ordering::SeqCst);
         let clicked = Instant::now();
-        session.connect(
-            json!({
-                "width": 1280,
-                "height": 720,
-                "scale": 1.0,
-                "orientation": "landscape",
-                "virtual_display": false,
-            })
-            .to_string(),
-        );
+        session.connect(window());
         let state = tokio::time::timeout(CONNECT_GUARD, async {
             loop {
                 let state = session.state_json();
@@ -429,22 +435,8 @@ async fn a_kept_answer_for_a_mac_that_went_offline_says_so_the_answer_would() {
     })
     .await
     .expect("the Mac never went offline");
-    let mut session = OpenuuSession::new(mac.host_id.clone());
-    session
-        .configure(
-            json!({
-                "signal_url": device.paired["signalUrl"],
-                "host_pubkey_b64": device.paired["hostPubkeyB64"],
-                "device_id": device.paired["deviceId"],
-                "data_dir": device.dir.to_string_lossy(),
-            })
-            .to_string(),
-        )
-        .unwrap();
-    session.connect(
-        json!({"width":1280,"height":720,"scale":1.0,"orientation":"landscape","virtual_display":false})
-            .to_string(),
-    );
+    let mut session = device.session(&mac);
+    session.connect(window());
     let state = tokio::time::timeout(Duration::from_secs(10), async {
         loop {
             let state = session.state_json();
@@ -458,6 +450,35 @@ async fn a_kept_answer_for_a_mac_that_went_offline_says_so_the_answer_would() {
     .expect("the connect never failed");
     assert!(state.contains(OFFLINE), "{state}");
     session.disconnect();
+}
+
+/// The keys that a connection is encrypted with are named in the offer and in the answer. A service that puts in
+/// one of its own could read and type along, so one changed letter ends the connect.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_answer_that_the_service_changed_is_not_taken_for_the_macs() {
+    let _turn = ONE_AT_A_TIME.lock().await;
+    const ANOTHER_COMPUTER: &str = "目标电脑身份验证失败，请重新确认设备授权";
+    let mut service = Service::start(Duration::ZERO).await;
+    let mac = service.mac("changed").await;
+    let device = service.device("changed", &mac).await;
+    // The name of the session means nothing to either end: a connect fails for the change alone.
+    service.link.rewrite(r"\r\ns=-\r\n", r"\r\ns=x\r\n");
+    match service.try_connect(&mac, &device, None).await {
+        Ok(_) => panic!("the changed answer was taken"),
+        Err(state) => assert!(state.contains(ANOTHER_COMPUTER), "{state}"),
+    }
+}
+
+/// A Mac from before the signature is reached as it was.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_mac_that_signs_no_answer_is_still_reached() {
+    let _turn = ONE_AT_A_TIME.lock().await;
+    let mut service = Service::start(Duration::ZERO).await;
+    let mac = service.mac("older").await;
+    let device = service.device("older", &mac).await;
+    service.link.rewrite("answer_sig_b64", "not_said_by_it");
+    let reached = service.try_connect(&mac, &device, None).await;
+    assert!(reached.is_ok(), "{:?}", reached.err());
 }
 
 /// What a connect waited for on the link, in round trips: the time something was on the link during the connect,
