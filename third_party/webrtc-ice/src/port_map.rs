@@ -19,19 +19,6 @@ const FIRST_REPLY_LIMIT: Duration = Duration::from_secs(3);
 #[cfg(target_os = "macos")]
 const NO_ERROR: i32 = 0;
 
-/// Whether `external` can be reached from outside: not zero, not private (RFC 1918), not shared
-/// (RFC 6598, carrier-grade NAT), not loopback or link-local.
-#[cfg(target_os = "macos")]
-fn is_reachable(external: Ipv4Addr) -> bool {
-    let [a, b, ..] = external.octets();
-    let shared = a == 100 && b & 0xC0 == 64;
-    !(external.is_unspecified()
-        || external.is_private()
-        || external.is_loopback()
-        || external.is_link_local()
-        || shared)
-}
-
 /// The address a reply maps the port to, or `None` when there is none to use. An error reply has no
 /// mapping, `kDNSServiceErr_DoubleNAT` included. The address and the port of a reply are in network
 /// byte order.
@@ -46,7 +33,8 @@ fn mapped_address(
     }
     let external = Ipv4Addr::from(u32::from_be(external_address));
     let port = u16::from_be(external_port);
-    (port != 0 && is_reachable(external)).then(|| SocketAddrV4::new(external, port))
+    let usable = port != 0 && crate::util::is_global_unicast(external.into());
+    usable.then(|| SocketAddrV4::new(external, port))
 }
 
 #[cfg(target_os = "macos")]
@@ -305,7 +293,7 @@ mod tests {
 
     #[test]
     fn a_reply_without_error_gives_the_mapped_address() {
-        let external = Ipv4Addr::new(198, 51, 100, 7);
+        let external = Ipv4Addr::new(1, 1, 1, 1);
         assert_eq!(
             mapped_address(NO_ERROR, wire(external), 5000u16.to_be()),
             Some(SocketAddrV4::new(external, 5000))
@@ -314,7 +302,7 @@ mod tests {
 
     #[test]
     fn an_error_reply_gives_no_address_double_nat_included() {
-        let external = Ipv4Addr::new(198, 51, 100, 7);
+        let external = Ipv4Addr::new(1, 1, 1, 1);
         let double_nat = -65558;
         let bad_param = -65540;
         assert_eq!(
@@ -328,9 +316,12 @@ mod tests {
     }
 
     #[test]
-    fn a_private_shared_or_zero_external_address_gives_none() {
+    fn an_external_address_that_nobody_outside_can_reach_gives_none() {
         for external in [
             Ipv4Addr::UNSPECIFIED,
+            Ipv4Addr::BROADCAST,
+            Ipv4Addr::new(224, 0, 0, 1),
+            Ipv4Addr::new(198, 51, 100, 7),
             Ipv4Addr::new(10, 0, 0, 1),
             Ipv4Addr::new(172, 16, 5, 4),
             Ipv4Addr::new(192, 168, 1, 1),
@@ -348,7 +339,7 @@ mod tests {
     #[test]
     fn a_zero_port_gives_none() {
         assert_eq!(
-            mapped_address(NO_ERROR, wire(Ipv4Addr::new(198, 51, 100, 7)), 0),
+            mapped_address(NO_ERROR, wire(Ipv4Addr::new(1, 1, 1, 1)), 0),
             None
         );
     }
