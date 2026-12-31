@@ -82,7 +82,8 @@ export function SessionOverlay(props: { touch?: boolean }) {
     <>
       <If when={sessionView() === "connecting"}><Connecting /></If>
       <If when={sessionView() === "ended"}><Ended /></If>
-      <If when={lockScreen()}>
+      {/* What is typed while nothing gets through is dropped. */}
+      <If when={lockScreen() && sessionStats().phase === "connected"}>
         <View class="absolute inset-x-0 top-0 flex-row items-center justify-center gap-2 bg-popover px-4 py-2.5" accessibilityLiveRegion="polite"
           style={{ pointerEvents: "box-none" }}>
           {/* Only the button is in the way of the picture. */}

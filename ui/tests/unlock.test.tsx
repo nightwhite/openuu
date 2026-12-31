@@ -45,7 +45,8 @@ function fakeKeychain(items: Record<string, string>) {
  * hands the password to the Mac: that is the only thing that ever reads it. */
 async function connectMac(options: { saved?: Record<string, string>; prefs?: Record<string, unknown> } = {}) {
   const { keychain, modules } = fakeKeychain({ ...options.saved });
-  const link = { gone: false, calls: 0 };
+  /** `slow`: the password is on its way for a while, and `counted` has the tries that are on record meanwhile. */
+  const link = { gone: false, calls: 0, slow: false, counted: [] as (number | undefined)[] };
   const sent: any[] = [];
   const sessions: any[] = [];
   const ssh: unknown[][] = [];
@@ -67,14 +68,18 @@ async function connectMac(options: { saved?: Record<string, string>; prefs?: Rec
         "openuu.account.loadLocalState": { signedIn: false, state: null },
         "openuu.attachSession": (data: unknown) => { sessions.push(data); return { ok: true }; },
         "openuu.sendControl": (data: unknown) => { sent.push(data); return { ok: true }; },
-        "openuu.typeUnlockSecret": () => {
+        "openuu.typeUnlockSecret": async () => {
           link.calls += 1;
-          if (link.gone) throw new Error("not connected");
+          if (link.gone) throw new Error("not typed");
           keychain.asked += 1;
           const kept = keychain.denies ? undefined : keychain.items[mac.hostId];
           if (!kept) return { ok: false };
           keychain.reads.push(mac.hostId);
           sent.push({ type: "unlock", password: kept });
+          if (link.slow) {
+            await new Promise((written) => setTimeout(written, 50));
+            link.counted.push(saved(app).unlockTries);
+          }
           return { ok: true };
         },
         "openuu.setClipboardSync": { ok: true },
@@ -159,10 +164,11 @@ test("a password that does not unlock the Mac is typed twice, and not once more 
 test("a wrong password is typed twice in all, also when the person unlocks the Mac in between", async () => {
   const { app, sent } = await connectMac({ saved: { [mac.hostId]: "wrong" } });
   await lock(app);
-  // Later than any answer to that password: the person has typed the right one.
-  await app.clock!.runFor(6_001);
+  await app.clock!.runFor(2 * again + 100);
+  expect(app.shows(failed)).toBe(true);
+  // The person types the right one: that says nothing for the saved one.
   await lock(app, false);
-  expect(saved(app).unlockTries).toBe(1);
+  expect(saved(app).unlockTries).toBe(2);
   for (let times = 0; times < 3; times++) {
     await lock(app);
     await app.clock!.runFor(3 * again);
@@ -176,12 +182,20 @@ test("the right password is typed on every lock screen, also for a Mac that is s
   const { app, sent } = await connectMac({ saved: { [mac.hostId]: secret } });
   for (let times = 1; times <= 4; times++) {
     await lock(app);
-    // The longest a Mac was seen to take.
-    await app.clock!.runFor(4_100);
+    // Far longer than a Mac was seen to take, and just before the next try.
+    await app.clock!.runFor(again - 1);
     await lock(app, false);
     expect(keys(sent)).toEqual(Array.from({ length: times }, () => secret));
   }
   expect(saved(app).unlockTries).toBeUndefined();
+});
+
+test("a try counts from when the password goes, so that leaving meanwhile buys no more of them", async () => {
+  const { app, link } = await connectMac({ saved: { [mac.hostId]: "wrong" } });
+  link.slow = true;
+  await lock(app);
+  await app.clock!.runFor(again + 100);
+  expect(link.counted).toEqual([1, 2]);
 });
 
 test("connecting anew or starting the app again buys a wrong password no more tries", async () => {
@@ -236,11 +250,12 @@ test("a password that is gone from the Keychain is no longer called saved", asyn
   await app.waitFor("text:/还没有保存密码/");
 });
 
-test("a password that could not go out because the link was gone is tried again ten seconds later", async () => {
+test("a password that was not typed is no try, and is typed again ten seconds later", async () => {
   const { app, sent, link, phase } = await connectMac({ saved: { [mac.hostId]: secret } });
   link.gone = true;
   await lock(app);
   expect(link.calls).toBe(1);
+  expect(saved(app).unlockTries).toBeUndefined();
   // Not a try, and not asked again with every state report: the next one waits its ten seconds.
   for (let second = 0; second < 9; second++) {
     await phase("connected", { lockScreen: true });
@@ -323,6 +338,9 @@ test("a Mac from before does not take the password: nothing is typed or counted,
   expect(saved(app).unlockTries).toBeUndefined();
   await app.press(unlock);
   await app.waitFor(updateFirst);
+  // Its lock screen can only be watched, and the sheet can still be opened.
+  await phase("locked", { takesUnlock: false });
+  expect(app.shows(updateFirst)).toBe(true);
 });
 
 test("a Windows computer is left alone at its lock screen, and no password is offered for it", async () => {
@@ -379,6 +397,33 @@ test("the password waits for the picture to come back, and stays away from a Mac
   await lock(app, false);
   await app.clock!.runFor(20_000);
   expect(keys(sent)).toEqual([secret]);
+});
+
+test("nobody is asked to type a password while nothing gets through", async () => {
+  const { app, phase } = await connectMac();
+  await phase("connected", { lockScreen: true });
+  expect(app.shows(manual)).toBe(true);
+  for (const away of ["reconnecting", "waiting_video"]) {
+    await phase(away, { lockScreen: true });
+    expect(app.shows(manual)).toBe(false);
+    await phase("connected", { lockScreen: true });
+    expect(app.shows(manual)).toBe(true);
+  }
+});
+
+test("a password that is too long to be typed is refused when it is saved", async () => {
+  const { app, keychain } = await connectMac();
+  await lock(app);
+  await app.press(unlock);
+  await app.type(password, "密".repeat(171));
+  await app.press("保存");
+  await app.waitFor("text:/密码太长/");
+  expect(keychain.items).toEqual({});
+  await app.clear(password);
+  await app.type(password, "密".repeat(170));
+  await app.press("保存");
+  await app.clock!.runFor(300);
+  expect(keychain.items).toEqual({ [mac.hostId]: "密".repeat(170) });
 });
 
 test("a password filled in at the lock screen goes into the Keychain only, and unlocks at once", async () => {

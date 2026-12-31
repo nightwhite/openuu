@@ -392,9 +392,14 @@ pub enum ControlMessage {
     TakesUnlock,
     /// From the controller: the login password of the host, for its lock screen and nothing else. The
     /// host looks at its screen first, types this and Return on a lock screen that takes input, and
-    /// types nothing on a desktop.
+    /// types nothing on a desktop. It answers with `UnlockTried`.
     Unlock {
         password: Password,
+    },
+    /// From the host: what became of an `Unlock`.
+    UnlockTried {
+        /// The password and Return went into the lock screen. Whether it was the right one shows in the lock.
+        entered: bool,
     },
     /// Blacks out the screens of the controlled Mac while the picture still shows its desktop. The
     /// host sends back what now holds. A host that does not know this answers nothing.
@@ -719,6 +724,10 @@ mod tests {
         assert_eq!(
             ControlMessage::decode_checked(br#"{"type":"takes_unlock"}"#).unwrap(),
             ControlMessage::TakesUnlock
+        );
+        assert_eq!(
+            ControlMessage::decode_checked(br#"{"type":"unlock_tried","entered":true}"#).unwrap(),
+            ControlMessage::UnlockTried { entered: true }
         );
     }
 

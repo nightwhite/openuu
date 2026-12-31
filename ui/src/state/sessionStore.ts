@@ -598,9 +598,7 @@ export function changeTextSize(windowId: number, steps: 1 | -1): void {
   sendWindowSwitch(windowId, steps);
 }
 
-/** An unlock this soon after our password went over comes of it. The slowest of a hundred on two Macs took 4 s. */
-const UNLOCK_OURS_MS = 6_000;
-/** From one try to the next. Well past any answer to the last one, or that password would be typed on the desktop. */
+/** From one try to the next. An unlock before that comes of the last one: the slowest of a hundred on two Macs took 4 s. */
 const UNLOCK_AGAIN_MS = 10_000;
 /** The first try may only have woken the display there. A wrong password typed on and on locks the account. */
 const UNLOCK_TRIES = 2;
@@ -616,12 +614,14 @@ const unlockTries = () => prefs().macs[activeHostId()]?.unlockTries ?? 0;
 /** Every try was made and that Mac stayed locked. Nothing is typed again until the password is saved once more. */
 export const unlockRefused = computed<boolean>(() => unlockTries() >= UNLOCK_TRIES && !unlocking());
 /** The Mac of this session is from before the password message: nothing can be typed on its lock screen. */
-export const unlockUnknown = computed<boolean>(() => sessionStats().phase === "connected" && sessionStats().takesUnlock !== true);
+export const unlockUnknown = computed<boolean>(() =>
+  ["connected", "locked"].includes(sessionStats().phase) && sessionStats().takesUnlock !== true);
 export const autoUnlockEnabled = computed<boolean>(() =>
   unlockPasswordSaved() && !unlockRefused() && prefs().macs[activeHostId()]?.autoUnlock !== false);
 export const unlockSheetOpen = signal<boolean>(false);
-/** What was done on the lock screen that is up: when the password went over. The next lock screen starts anew. */
-let unlockRun: { waiting: boolean; typedAt?: number } = { waiting: false };
+/** What was done on the lock screen that is up. `waiting` until the next try, `typed` when that Mac typed the password
+ * of the last one. The next lock screen starts anew. */
+let unlockRun: { waiting: boolean; typed?: boolean } = { waiting: false };
 /** Counts what was learned about the Keychain: an answer that came late does not undo a newer one. */
 let unlockLookup = 0;
 
@@ -630,10 +630,9 @@ function restartUnlocking(): void {
   unlocking.set(false);
 }
 
-/** That Mac is unlocked. If the password that went over just before did it, it is right, and its tries are counted anew. */
+/** That Mac is unlocked. If the password typed just before did it, it is right, and its tries are counted anew. */
 function noteUnlocked(): void {
-  const { typedAt } = unlockRun;
-  if (typedAt !== undefined && Date.now() - typedAt <= UNLOCK_OURS_MS) rememberMac(activeHostId(), { unlockTries: undefined });
+  if (unlockRun.waiting && unlockRun.typed) rememberMac(activeHostId(), { unlockTries: undefined });
   restartUnlocking();
 }
 
@@ -662,10 +661,14 @@ async function unlockByItself(): Promise<void> {
     return;
   }
   run.waiting = true;
+  run.typed = false;
   unlocking.set(true);
-  // The password goes from the Keychain to the Mac inside the session, and never through this screen.
+  // Counted before it goes, so that leaving meanwhile buys a wrong password no more tries.
+  rememberMac(hostId, { unlockTries: tries + 1 });
+  // The password goes from the Keychain to the Mac inside the session, and never through this screen. That Mac says
+  // whether it typed it.
   const typed = await session.typeUnlockSecret().catch(() => null);
-  if (typed) rememberMac(hostId, { unlockTries: tries + 1 });
+  if (!typed && prefs().macs[hostId]?.unlockTries === tries + 1) rememberMac(hostId, { unlockTries: tries || undefined });
   if (run !== unlockRun) return;
   if (typed === false) {
     // Still waiting, so that this lock screen asks no more: each time macOS might ask the person.
@@ -674,7 +677,7 @@ async function unlockByItself(): Promise<void> {
     void recheckUnlockPassword(hostId);
     return;
   }
-  if (typed) run.typedAt = Date.now();
+  if (typed) run.typed = true;
   else unlocking.set(false);
   // Taken or not, the next try waits for this one, and not for the next state report.
   setTimeout(() => {

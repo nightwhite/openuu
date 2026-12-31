@@ -299,20 +299,28 @@ pub enum OutboundPacket {
 #[cfg(any(target_os = "macos", test))]
 pub struct Unlock {
     secret: String,
-    /// Hears whether it was typed.
+    /// Hears whether the other Mac typed it.
     typed: oneshot::Sender<bool>,
 }
 
+/// Hears what the other Mac did with a password that went over. When the answer is lost with the
+/// connection, the password may have been typed.
 #[cfg(any(target_os = "macos", test))]
-impl Unlock {
-    /// The one message that types it on the lock screen, and the sender that hears that it went over.
-    fn take(self) -> (ControlMessage, oneshot::Sender<bool>) {
-        (
-            ControlMessage::Unlock {
-                password: Password(self.secret),
-            },
-            self.typed,
-        )
+struct Unlocking(Option<oneshot::Sender<bool>>);
+
+#[cfg(any(target_os = "macos", test))]
+impl Unlocking {
+    fn hear(&mut self, entered: bool) {
+        if let Some(typed) = self.0.take() {
+            let _ = typed.send(entered);
+        }
+    }
+}
+
+#[cfg(any(target_os = "macos", test))]
+impl Drop for Unlocking {
+    fn drop(&mut self) {
+        self.hear(true);
     }
 }
 
@@ -364,8 +372,9 @@ impl ControllerSender {
             .map_err(|_| "session control channel closed")
     }
 
-    /// Types `secret` on the lock screen of the other Mac. False when no lock screen is up there that
-    /// takes it now, and nothing was typed. A password one message cannot carry is not sent at all.
+    /// Types `secret` on the lock screen of the other Mac, and returns whether that Mac did, or may have:
+    /// true also when the connection ends before it answers. A password one message cannot carry is not
+    /// sent at all.
     #[cfg(any(target_os = "macos", test))]
     pub async fn unlock(&self, secret: String) -> bool {
         if secret.len() > MAX_TEXT_COMMIT_BYTES {
@@ -477,6 +486,9 @@ struct ControllerSession<'a> {
     controllable: bool,
     /// The Mac said on this connection that it knows the password message.
     takes_unlock: bool,
+    /// The password that went over. Every Mac that takes one answers.
+    #[cfg(any(target_os = "macos", test))]
+    unlocking: Option<Unlocking>,
     waiting_video_since: Option<Instant>,
     relayed: bool,
     rtt_ms: u32,
@@ -518,6 +530,8 @@ impl<'a> ControllerSession<'a> {
             locked: false,
             controllable: false,
             takes_unlock: false,
+            #[cfg(any(target_os = "macos", test))]
+            unlocking: None,
             waiting_video_since: None,
             relayed: false,
             rtt_ms: 0,
@@ -597,7 +611,9 @@ impl<'a> ControllerSession<'a> {
         if let OutboundPacket::Unlock(unlock) = packet {
             // On the desktop it could be read, and what waits for the link may only be typed there. A Mac
             // that does not know the message takes nothing, and nothing goes for a caller that has gone.
+            // One at a time: the answer does not say which it is for.
             return self.takes_unlock
+                && self.unlocking.is_none()
                 && self.locked
                 && self.controllable
                 && !self.stalled
@@ -647,6 +663,24 @@ impl<'a> ControllerSession<'a> {
             _ => {}
         }
         true
+    }
+
+    /// Whether this Mac takes the password is said again on each connection, and an answer to one comes on its own.
+    fn connection_opens(&mut self) {
+        self.takes_unlock = false;
+        #[cfg(any(target_os = "macos", test))]
+        {
+            self.unlocking = None;
+        }
+    }
+
+    /// The one message that types the password on the lock screen.
+    #[cfg(any(target_os = "macos", test))]
+    fn unlock(&mut self, unlock: Unlock) -> ControlMessage {
+        self.unlocking = Some(Unlocking(Some(unlock.typed)));
+        ControlMessage::Unlock {
+            password: Password(unlock.secret),
+        }
     }
 
     fn report(&self) {
@@ -824,6 +858,12 @@ impl<'a> ControllerSession<'a> {
             ControlMessage::TakesUnlock => {
                 self.takes_unlock = true;
                 self.report();
+            }
+            #[cfg(any(target_os = "macos", test))]
+            ControlMessage::UnlockTried { entered } => {
+                if let Some(mut unlocking) = self.unlocking.take() {
+                    unlocking.hear(entered);
+                }
             }
             // Of the path this Mac knows more itself: the other one does not measure the round trip.
             ControlMessage::PathReport {
@@ -2277,8 +2317,7 @@ async fn run_attempt(
                 }
                 PeerEvent::Open => {
                     let Some(ready) = ready_tx.take() else { continue };
-                    // Whether this Mac takes the password is said again on each connection.
-                    session.takes_unlock = false;
+                    session.connection_opens();
                     ctrl_dc.send(&handshake.clone().into()).await?;
                     // This Mac shows the lossless screen stream and asks again for what is lost of
                     // it. Other controllers take video only.
@@ -2341,9 +2380,7 @@ async fn run_attempt(
                     OutboundPacket::Pointer(p) => input.pointer(p),
                     #[cfg(any(target_os = "macos", test))]
                     OutboundPacket::Unlock(unlock) => {
-                        let (message, typed) = unlock.take();
-                        input.control(message);
-                        let _ = typed.send(true);
+                        input.control(session.unlock(unlock));
                     }
                 }
             }
@@ -3263,8 +3300,71 @@ mod tests {
         assert!(!session.lets_out(&password()), "typed into an outage");
         session.reconnecting = false;
         assert!(session.lets_out(&password()));
+        locked(&mut session, true, false);
+        assert!(
+            !session.lets_out(&password()),
+            "typed on a lock screen that takes nothing"
+        );
         locked(&mut session, false, false);
         assert!(!session.lets_out(&password()), "typed on the desktop");
+    }
+
+    /// A session with a Mac that shows its lock screen and takes the password there.
+    fn at_the_lock_screen(stop: &Notify) -> ControllerSession<'_> {
+        let mut session = ControllerSession::new(
+            stop,
+            mpsc::unbounded_channel().0,
+            Arc::default(),
+            Arc::default(),
+        );
+        session.opened = true;
+        session.video_ready(true, Instant::now());
+        session.control(ControlMessage::SessionLocked {
+            locked: true,
+            controllable: true,
+        });
+        session.control(ControlMessage::TakesUnlock);
+        session
+    }
+
+    fn password() -> (Unlock, oneshot::Receiver<bool>) {
+        let (typed, answer) = oneshot::channel();
+        let secret = "pw".into();
+        (Unlock { secret, typed }, answer)
+    }
+
+    #[test]
+    fn what_the_mac_did_with_the_password_is_heard_from_the_mac() {
+        let stop = Notify::new();
+        let mut session = at_the_lock_screen(&stop);
+        for entered in [true, false] {
+            let (unlock, mut answer) = password();
+            session.unlock(unlock);
+            // On its way, and not typed yet.
+            assert_eq!(answer.try_recv(), Err(oneshot::error::TryRecvError::Empty));
+            // The answer does not say whose it is, so there is one at a time.
+            assert!(!session.lets_out(&OutboundPacket::Unlock(password().0)));
+            session.control(ControlMessage::UnlockTried { entered });
+            assert_eq!(answer.try_recv(), Ok(entered));
+            assert!(session.lets_out(&OutboundPacket::Unlock(password().0)));
+        }
+    }
+
+    #[test]
+    fn a_password_whose_answer_was_lost_with_the_connection_counts_as_typed() {
+        let stop = Notify::new();
+        let mut session = at_the_lock_screen(&stop);
+        let (unlock, mut answer) = password();
+        session.unlock(unlock);
+        session.connection_opens();
+        assert_eq!(answer.try_recv(), Ok(true));
+        assert!(!session.takes_unlock);
+
+        let mut session = at_the_lock_screen(&stop);
+        let (unlock, mut answer) = password();
+        session.unlock(unlock);
+        drop(session);
+        assert_eq!(answer.try_recv(), Ok(true));
     }
 
     #[test]
@@ -3278,11 +3378,11 @@ mod tests {
         assert!(!format!("{:?}", OutboundPacket::Unlock(unlock)).contains('密'));
 
         let (typed, _) = oneshot::channel();
-        let (message, _) = Unlock {
+        let stop = Notify::new();
+        let message = at_the_lock_screen(&stop).unlock(Unlock {
             secret: secret.clone(),
             typed,
-        }
-        .take();
+        });
         assert_eq!(
             message,
             ControlMessage::Unlock {

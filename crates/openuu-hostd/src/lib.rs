@@ -166,6 +166,10 @@ pub trait SystemBridge: Send + Sync {
     fn restore_display_mode(&self, mode: &SavedDisplayModeRecord) -> Result<bool, DaemonError>;
     fn retire_virtual_display(&self, screen_id: u32) -> Result<bool, DaemonError>;
     fn inject_action(&self, action: &InjectedAction) -> Result<(), DaemonError>;
+    /// As `inject_action`, but does nothing when the lock screen has gone by the time it is there.
+    fn inject_at_lock_screen(&self, action: &InjectedAction) -> Result<(), DaemonError> {
+        self.inject_action(action)
+    }
     /// Whether capture and input reach the lock screen, so that a locked host can still be used.
     fn shows_lock_screen(&self) -> bool {
         false
@@ -938,10 +942,11 @@ impl HostDaemon {
         Ok((heard, at_lock))
     }
 
-    /// Types the password as a `TextCommit` is typed, on the lock screen.
+    /// Types the password on the lock screen. Someone may unlock the Mac until it gets there: then nothing is typed.
     pub(crate) fn type_at_lock_screen(&mut self, password: &str) -> Result<(), DaemonError> {
         self.typed_since_unlocked = true;
-        self.inject_current_action(&InjectedAction::UnicodeText(password.to_owned()))
+        let password = InjectedAction::UnicodeText(password.to_owned());
+        self.bridge.inject_at_lock_screen(&password)
     }
 
     /// Presses Return on the lock screen, down and up.
@@ -954,8 +959,8 @@ impl HostDaemon {
             down,
             text: None,
         };
-        let pressed = self.inject_current_action(&press(true));
-        let released = self.inject_current_action(&press(false));
+        let pressed = self.bridge.inject_at_lock_screen(&press(true));
+        let released = self.bridge.inject_at_lock_screen(&press(false));
         pressed.and(released)
     }
 

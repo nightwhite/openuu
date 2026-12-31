@@ -760,9 +760,9 @@ impl OpenuuSession {
         Ok(())
     }
 
-    /// Types the login password kept for this session's Mac on its lock screen. The password goes from
-    /// the Keychain straight to that Mac and is never given to the screen. False when the Keychain
-    /// gave none; an error when no lock screen took it.
+    /// Types the login password kept for this session's Mac on its lock screen, and waits for that Mac to
+    /// say so. The password goes from the Keychain straight to that Mac and is never given to the screen.
+    /// False when the Keychain gave none; an error when no lock screen took it.
     pub async fn type_unlock_secret(this: Instance<Self>) -> Result<bool, String> {
         #[cfg(target_os = "macos")]
         {

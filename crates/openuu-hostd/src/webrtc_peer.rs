@@ -891,7 +891,7 @@ async fn send_heard(reply: &RTCDataChannel, heard: Option<ControlMessage>) {
 
 /// What an unlock from the controller does: a look at the lock screen, the password typed there, and after a wait
 /// Return pressed if the Mac still shows the lock screen. A desktop gets nothing typed. What a look changes is sent
-/// to the controller at once. The password is never logged.
+/// to the controller at once. The password is never logged. Returns whether both went in.
 async fn unlock_lock_screen(
     daemon: &Arc<Mutex<HostDaemon>>,
     alive: &AtomicBool,
@@ -899,9 +899,9 @@ async fn unlock_lock_screen(
     device: &str,
     password: &str,
     reply: &RTCDataChannel,
-) {
+) -> bool {
     if !alive.load(Ordering::Acquire) {
-        return;
+        return false;
     }
     let status = read_lock_status(daemon).await;
     let (heard, typed) = {
@@ -917,27 +917,29 @@ async fn unlock_lock_screen(
     };
     send_heard(reply, heard).await;
     if !typed || !alive.load(Ordering::Acquire) {
-        return;
+        return false;
     }
     tokio::time::sleep(UNLOCK_WAIT).await;
     let status = read_lock_status(daemon).await;
-    let heard = {
+    let (heard, pressed) = {
         let mut d = daemon.lock().unwrap();
         match d.look_at_lock(generation, device, status) {
             Ok((heard, true)) => {
-                if let Err(err) = d.press_return_at_lock_screen() {
+                let pressed = d.press_return_at_lock_screen();
+                if let Err(err) = &pressed {
                     eprintln!("[openuu-hostd] unlock: {err}");
                 }
-                heard
+                (heard, pressed.is_ok())
             }
-            Ok((heard, false)) => heard,
+            Ok((heard, false)) => (heard, false),
             Err(err) => {
                 eprintln!("[openuu-hostd] unlock: {err}");
-                None
+                (None, false)
             }
         }
     };
     send_heard(reply, heard).await;
+    pressed
 }
 
 async fn teardown_active_session(
@@ -2941,7 +2943,7 @@ async fn accept_webrtc_offer(
                                     let worker_reply = Arc::clone(&dc_reply);
                                     let worker_unlocking = Arc::clone(&unlocking);
                                     tokio::spawn(async move {
-                                        unlock_lock_screen(
+                                        let entered = unlock_lock_screen(
                                             &worker_daemon,
                                             &worker_alive,
                                             peer_generation,
@@ -2951,6 +2953,8 @@ async fn accept_webrtc_offer(
                                         )
                                         .await;
                                         worker_unlocking.store(false, Ordering::SeqCst);
+                                        let answer = ControlMessage::UnlockTried { entered };
+                                        send_heard(&worker_reply, Some(answer)).await;
                                     });
                                 }
                                 return;
@@ -3373,6 +3377,8 @@ mod tests {
         stopped_answers: AtomicUsize,
         commits: Mutex<Vec<(u32, String)>>,
         injected: Mutex<Vec<InjectedAction>>,
+        /// When each of them came, and whether it was for the lock screen alone.
+        injected_at: Mutex<Vec<(Instant, bool)>>,
         bitrates: Mutex<Vec<u32>>,
         screen_codec: Mutex<Vec<bool>>,
         screen_acks: Mutex<Vec<u32>>,
@@ -3431,6 +3437,7 @@ mod tests {
                 stopped_answers: AtomicUsize::new(0),
                 commits: Mutex::new(Vec::new()),
                 injected: Mutex::default(),
+                injected_at: Mutex::default(),
                 bitrates: Mutex::new(Vec::new()),
                 resets: AtomicUsize::new(0),
                 keep_awake: Mutex::default(),
@@ -3564,6 +3571,18 @@ mod tests {
         }
         fn inject_action(&self, action: &InjectedAction) -> Result<(), DaemonError> {
             self.injected.lock().unwrap().push(action.clone());
+            self.injected_at
+                .lock()
+                .unwrap()
+                .push((Instant::now(), false));
+            Ok(())
+        }
+        fn inject_at_lock_screen(&self, action: &InjectedAction) -> Result<(), DaemonError> {
+            self.injected.lock().unwrap().push(action.clone());
+            self.injected_at
+                .lock()
+                .unwrap()
+                .push((Instant::now(), true));
             Ok(())
         }
         fn start_media(&self, _: u32, _: u32, _: u32) -> Result<(), DaemonError> {
@@ -5220,29 +5239,34 @@ mod tests {
         }
     }
 
-    /// Waits until the bridge has been asked for `count` actions.
-    async fn wait_for_injected(peers: &MediaPeers, count: usize) -> anyhow::Result<()> {
-        timeout(Duration::from_secs(5), async {
-            while peers.bridge.injected.lock().unwrap().len() < count {
-                tokio::time::sleep(Duration::from_millis(10)).await;
+    /// What the controller hears of the lock until the answer to its password, which is the last.
+    async fn heard_of_the_unlock(peers: &mut MediaPeers) -> anyhow::Result<Vec<ControlMessage>> {
+        let mut heard = Vec::new();
+        timeout(Duration::from_secs(30), async {
+            loop {
+                match peers.replies.recv().await {
+                    Some(Ok(answer @ ControlMessage::UnlockTried { .. })) => {
+                        heard.push(answer);
+                        return Ok(heard);
+                    }
+                    Some(Ok(lock @ ControlMessage::SessionLocked { .. })) => heard.push(lock),
+                    Some(_) => {}
+                    None => anyhow::bail!("the control channel closed"),
+                }
             }
         })
-        .await?;
-        Ok(())
+        .await?
     }
 
     #[tokio::test]
     async fn a_password_is_typed_at_a_locked_mac_and_return_is_pressed_after_a_wait()
     -> anyhow::Result<()> {
-        let peers = locked_mac_handshaken().await?;
+        let mut peers = locked_mac_handshaken().await?;
         send_unlock(&peers, "hunter2").await?;
-        wait_for_injected(&peers, 1).await?;
-        tokio::time::sleep(Duration::from_millis(150)).await;
         assert_eq!(
-            *peers.bridge.injected.lock().unwrap(),
-            [InjectedAction::UnicodeText("hunter2".into())]
+            heard_of_the_unlock(&mut peers).await?,
+            [ControlMessage::UnlockTried { entered: true }]
         );
-        wait_for_injected(&peers, 3).await?;
         assert_eq!(
             *peers.bridge.injected.lock().unwrap(),
             [
@@ -5251,15 +5275,21 @@ mod tests {
                 return_key(false),
             ]
         );
+        let at = peers.bridge.injected_at.lock().unwrap().clone();
+        assert!(at[1].0 - at[0].0 >= UNLOCK_WAIT, "{at:?}");
+        assert!(
+            at.iter().all(|(_, at_lock_screen)| *at_lock_screen),
+            "it could be typed on a desktop"
+        );
         peers.close().await
     }
 
     #[tokio::test]
     async fn a_second_password_while_one_is_under_way_is_dropped() -> anyhow::Result<()> {
-        let peers = locked_mac_handshaken().await?;
+        let mut peers = locked_mac_handshaken().await?;
         send_unlock(&peers, "hunter2").await?;
         send_unlock(&peers, "hunter2").await?;
-        wait_for_injected(&peers, 3).await?;
+        heard_of_the_unlock(&mut peers).await?;
         tokio::time::sleep(Duration::from_millis(600)).await;
         assert_eq!(
             *peers.bridge.injected.lock().unwrap(),
@@ -5278,18 +5308,17 @@ mod tests {
         let mut peers = locked_mac_handshaken().await?;
         peers.bridge.locked.store(false, Ordering::SeqCst);
         send_unlock(&peers, "hunter2").await?;
-        let locked = timeout(Duration::from_secs(2), async {
-            loop {
-                match peers.replies.recv().await {
-                    Some(Ok(ControlMessage::SessionLocked { locked, .. })) => return locked,
-                    Some(_) => {}
-                    None => panic!("the control channel closed"),
-                }
-            }
-        })
-        .await?;
-        assert!(!locked, "the controller was not told that the Mac is open");
-        tokio::time::sleep(Duration::from_millis(500)).await;
+        // First that the Mac is open, then that nothing was typed.
+        assert_eq!(
+            heard_of_the_unlock(&mut peers).await?,
+            [
+                ControlMessage::SessionLocked {
+                    locked: false,
+                    controllable: false
+                },
+                ControlMessage::UnlockTried { entered: false },
+            ]
+        );
         assert!(
             peers.bridge.injected.lock().unwrap().is_empty(),
             "a password was typed at an open desktop"

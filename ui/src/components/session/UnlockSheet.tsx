@@ -8,6 +8,8 @@ import { Button, Field, FieldLabel, IconButton, Notice, Switch, ThemedInput } fr
 /** What the SSH command takes as a login name: the short names macOS gives its accounts. */
 const LOGIN_NAME = /^(?!-)[A-Za-z0-9._-]{1,64}$/;
 const SWITCH = "锁屏时自动解锁";
+/** In UTF-8: one message to that Mac carries no more. */
+const LONGEST_PASSWORD = 512;
 
 const close = () => unlockSheetOpen.set(false);
 
@@ -40,6 +42,10 @@ function Credentials() {
     const name = username().trim();
     if (name && !LOGIN_NAME.test(name)) {
       error.set("登录用户名只能包含英文字母、数字、点、下划线和短横线，而且不能以短横线开头");
+      return;
+    }
+    if (new TextEncoder().encode(password()).length > LONGEST_PASSWORD) {
+      error.set("密码太长，没法自动输入");
       return;
     }
     void run(() => saveUnlockCredentials(name, password() || null), "没能把密码存进这台 Mac 的钥匙串，请再试一次", close);

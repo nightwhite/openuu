@@ -348,6 +348,59 @@ fn window_action_request(pid: i32, window_id: u32, action: &InjectedAction) -> V
     json!({"op": "inject_window_action", "pid": pid, "windowID": window_id, "action": action})
 }
 
+fn input_request(action: &InjectedAction) -> Value {
+    match action {
+        InjectedAction::Move { x, y, .. } => json!({"op": "inject_move", "x": x, "y": y}),
+        InjectedAction::Button {
+            x,
+            y,
+            button,
+            pressed,
+            clicks,
+        } => json!({
+            "op": "inject_button",
+            "x": x,
+            "y": y,
+            "button": match button {
+                MouseButtonKind::Left => "left",
+                MouseButtonKind::Right => "right",
+                MouseButtonKind::Middle => "middle",
+            },
+            "down": pressed,
+            "clicks": clicks,
+        }),
+        InjectedAction::Wheel {
+            dx,
+            dy,
+            precise,
+            scale,
+        } => {
+            let points = scale.unwrap_or(1.0);
+            json!({
+                "op": "inject_wheel",
+                "dx": dx * points,
+                "dy": dy * points,
+                "precise": precise,
+                // Otherwise the bridge scales them by the picture it sends.
+                "points": scale.is_some(),
+            })
+        }
+        InjectedAction::Key {
+            key_code,
+            modifiers,
+            down,
+            text,
+        } => json!({
+            "op": "inject_key",
+            "keyCode": key_code,
+            "modifiers": modifiers,
+            "down": down,
+            "text": text,
+        }),
+        InjectedAction::UnicodeText(text) => json!({"op": "inject_text", "text": text}),
+    }
+}
+
 fn modes_from_plan(plan: &DisplayModePlan) -> (Vec<BridgeModeSpec>, i64, u32, u32) {
     let modes: Vec<BridgeModeSpec> = plan
         .registration_order
@@ -577,63 +630,13 @@ impl SystemBridge for SubprocessSystemBridge {
     }
 
     fn inject_action(&self, action: &InjectedAction) -> Result<(), DaemonError> {
-        match action {
-            InjectedAction::Move { x, y, .. } => {
-                self.send_fire_and_forget(json!({"op": "inject_move", "x": x, "y": y}))
-            }
-            InjectedAction::Button {
-                x,
-                y,
-                button,
-                pressed,
-                clicks,
-            } => {
-                let b = match button {
-                    MouseButtonKind::Left => "left",
-                    MouseButtonKind::Right => "right",
-                    MouseButtonKind::Middle => "middle",
-                };
-                self.send_fire_and_forget(json!({
-                    "op": "inject_button",
-                    "x": x,
-                    "y": y,
-                    "button": b,
-                    "down": pressed,
-                    "clicks": clicks,
-                }))
-            }
-            InjectedAction::Wheel {
-                dx,
-                dy,
-                precise,
-                scale,
-            } => {
-                let points = scale.unwrap_or(1.0);
-                self.send_fire_and_forget(json!({
-                    "op": "inject_wheel",
-                    "dx": dx * points,
-                    "dy": dy * points,
-                    "precise": precise,
-                    // Otherwise the bridge scales them by the picture it sends.
-                    "points": scale.is_some(),
-                }))
-            }
-            InjectedAction::Key {
-                key_code,
-                modifiers,
-                down,
-                text,
-            } => self.send_fire_and_forget(json!({
-                "op": "inject_key",
-                "keyCode": key_code,
-                "modifiers": modifiers,
-                "down": down,
-                "text": text,
-            })),
-            InjectedAction::UnicodeText(text) => {
-                self.send_fire_and_forget(json!({"op": "inject_text", "text": text}))
-            }
-        }
+        self.send_fire_and_forget(input_request(action))
+    }
+
+    fn inject_at_lock_screen(&self, action: &InjectedAction) -> Result<(), DaemonError> {
+        let mut request = input_request(action);
+        request["onlyLocked"] = true.into();
+        self.send_fire_and_forget(request)
     }
 
     fn captures_windows(&self) -> bool {
@@ -1048,6 +1051,46 @@ mod tests {
             assert_eq!(sent["precise"], json!(true));
             assert_eq!(sent["points"], json!(points));
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn what_is_for_the_lock_screen_alone_is_marked_for_the_bridge() {
+        let fixture = FakeBridgeFixture::start(|dir| {
+            format!("#!/bin/sh\ncat >> '{}'\n", dir.join("stdin.log").display())
+        });
+        let bridge = fixture.bridge.as_ref().unwrap();
+        let password = InjectedAction::UnicodeText("hunter2".into());
+        let key = InjectedAction::Key {
+            key_code: 0x24,
+            modifiers: 0,
+            down: true,
+            text: None,
+        };
+        bridge.inject_action(&password).unwrap();
+        bridge.inject_at_lock_screen(&password).unwrap();
+        bridge.inject_at_lock_screen(&key).unwrap();
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let sent = loop {
+            let log = std::fs::read_to_string(fixture.dir.join("stdin.log")).unwrap_or_default();
+            let sent: Vec<Value> = log
+                .lines()
+                .filter_map(|line| serde_json::from_str(line).ok())
+                .filter(|sent: &Value| sent["op"].as_str().unwrap().starts_with("inject_"))
+                .collect();
+            if sent.len() == 3 {
+                break sent;
+            }
+            assert!(std::time::Instant::now() < deadline, "{log}");
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        let marked = |at: usize, op: &str| (sent[at]["op"] == op, &sent[at]["onlyLocked"]);
+        assert_eq!(marked(0, "inject_text"), (true, &Value::Null));
+        assert_eq!(marked(1, "inject_text"), (true, &json!(true)));
+        assert_eq!(marked(2, "inject_key"), (true, &json!(true)));
+        assert_eq!(sent[1]["text"], "hunter2");
+        assert_eq!(sent[2]["keyCode"], 0x24);
     }
 
     #[cfg(unix)]
