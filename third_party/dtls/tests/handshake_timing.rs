@@ -782,7 +782,7 @@ async fn forged_handshake_messages_do_not_deafen_a_session_that_is_up() {
     for to_client in [false, true] {
         let flood = Flood {
             to_client,
-            // 249 of them leave less than 40 bytes of the 2,000,000 that messages are kept in.
+            // 250 of them are more than the 2,000,000 bytes that messages are kept in.
             what: Forged::Later(8032),
             start: Duration::from_millis(1000),
             datagrams: 260,

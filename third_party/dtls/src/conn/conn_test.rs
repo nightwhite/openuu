@@ -2393,32 +2393,55 @@ async fn test_renegotiation_info() -> Result<()> {
 }
 
 /// Records of the next epoch wait until they can be read. Nobody vouches for them yet, so only so many do.
-#[tokio::test]
-async fn only_so_many_records_wait_for_the_next_epoch() {
-    let (decrypted_tx, _decrypted_rx) = mpsc::channel(1);
-    let (handshake_tx, _handshake_rx) = mpsc::channel(1);
-    let (_handshake_done_tx, handshake_done_rx) = mpsc::channel(1);
-    let (packet_tx, _packet_rx) = mpsc::channel(1);
-    let mut ctx = ConnReaderContext {
+/// What reads the datagrams of a client that has no key yet.
+fn client_reader(handshake_done_rx: mpsc::Receiver<()>) -> ConnReaderContext {
+    ConnReaderContext {
         is_client: true,
         replay_protection_window: DEFAULT_REPLAY_PROTECTION_WINDOW,
         replay_detector: vec![],
-        decrypted_tx,
+        decrypted_tx: mpsc::channel(1).0,
         encrypted_packets: vec![],
         fragment_buffer: FragmentBuffer::new(),
         cache: HandshakeCache::new(),
         cipher_suite: Arc::new(Mutex::new(None)),
         remote_epoch: Arc::new(AtomicU16::new(0)),
-        handshake_tx,
+        handshake_tx: mpsc::channel(1).0,
         handshake_done_rx,
-        packet_tx: Arc::new(packet_tx),
+        packet_tx: Arc::new(mpsc::channel(1).0),
         last_flight: Arc::new(Mutex::new(None)),
         answer_interval: Duration::from_millis(50),
-    };
-    let record = |epoch: u8, number: u32| {
-        let header = [&[23, 0xfe, 0xfd, 0, epoch, 0, 0][..], &number.to_be_bytes(), &[0, 4]];
-        [&header.concat()[..], &[7; 4]].concat()
-    };
+    }
+}
+
+fn data_record(epoch: u8, number: u32) -> Vec<u8> {
+    let header = [&[23, 0xfe, 0xfd, 0, epoch, 0, 0][..], &number.to_be_bytes(), &[0, 4]];
+    [&header.concat()[..], &[7; 4]].concat()
+}
+
+/// A newer record that is read first moves the window against repeats, and the older ones could count as old.
+#[tokio::test]
+async fn what_waited_for_the_handshake_is_read_before_what_comes_next() -> Result<()> {
+    let (peer, own) = pipe();
+    let own: Arc<dyn util::Conn + Send + Sync> = Arc::new(own);
+    let (handshake_done_tx, handshake_done_rx) = mpsc::channel(1);
+    drop(handshake_done_tx);
+    let mut ctx = client_reader(handshake_done_rx);
+    let (local_epoch, completed) = (Arc::default(), Arc::default());
+    let (_queue_tx, mut queue_rx) = mpsc::channel(1);
+    peer.send(&data_record(1, 1000)).await?;
+    for number in 0..50 {
+        ctx.keep_early(data_record(1, number));
+        DTLSConn::read_and_buffer(&mut ctx, &own, &mut queue_rx, &mut [0; 100], &local_epoch, &completed).await?;
+        assert!(ctx.encrypted_packets.is_empty(), "a datagram was read first");
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn only_so_many_records_wait_for_the_next_epoch() {
+    let (_handshake_done_tx, handshake_done_rx) = mpsc::channel(1);
+    let mut ctx = client_reader(handshake_done_rx);
+    let record = data_record;
     for number in 0..1000 {
         DTLSConn::handle_incoming_packet(&mut ctx, record(1, number), true, &mut false).await;
     }

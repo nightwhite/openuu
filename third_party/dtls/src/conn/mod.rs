@@ -819,7 +819,8 @@ impl DTLSConn {
         handshake_completed_successfully: &Arc<AtomicBool>,
     ) -> Result<()> {
         let n = tokio::select! {
-            // The handshake is done: what came too early can be read now.
+            biased;
+            // The handshake is done: what came too early can be read now, and before what is newer.
             _ = ctx.handshake_done_rx.recv(), if !ctx.encrypted_packets.is_empty() => {
                 let early = std::mem::take(&mut ctx.encrypted_packets);
                 return DTLSConn::handle_queued_packets(ctx, local_epoch, handshake_completed_successfully, early).await;

@@ -654,9 +654,14 @@ async fn test_assoc_reliable_retransmission() -> Result<()> {
     assert_eq!(n, MSG2.len(), "unexpected length of received data");
 
     // A task of the association brings the packets to the bridge.
-    while br.len(0).await == 0 {
-        tokio::time::sleep(Duration::from_millis(1)).await;
-    }
+    let brought = async {
+        while br.len(0).await == 0 {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(10), brought)
+        .await
+        .expect("no packet reached the bridge");
     log::debug!("dropping packet");
     br.drop_offset(0, 0, 1).await; // drop the first packet (second one should be sacked)
 

@@ -162,13 +162,42 @@ fn test_fragment_buffer_overflow() -> Result<()> {
         0x00, 0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x03, 0xfe, 0xff, 0x00,
     ])?;
 
-    let big_buffer = vec![0; 2_000_000];
+    let mut big_buffer = vec![0; 2_000_000];
+    big_buffer[..3].copy_from_slice(&[0x16, 0xfe, 0xfd]);
     let result = fragment_buffer.push(&big_buffer);
 
     assert!(
-        result.is_err(),
-        "Pushing a buffer of size 2MB should have caused FragmentBuffer::push to return an error"
+        matches!(result, Err(Error::ErrFragmentBufferOverflow { .. })),
+        "Pushing a buffer of size 2MB should have overflowed the buffer: {result:?}"
     );
 
+    // Data takes no room here, however little is left.
+    big_buffer[0] = 0x17;
+    assert!(!fragment_buffer.push(&big_buffer)?);
+
+    Ok(())
+}
+
+/// Parts of messages that will never be needed do not fill the buffer, or the repeats of the peer would find no room.
+#[test]
+fn a_finished_handshake_keeps_no_part_and_sees_every_repeat() -> Result<()> {
+    let part = |message: u8, length: u16| {
+        let mut record = vec![0x16, 0xfe, 0xfd, 0, 0, 0, 0, 0, 0, 0, 0];
+        record.extend((length + 12).to_be_bytes());
+        let [high, low] = length.to_be_bytes();
+        record.extend([0x0f, 0, high, low, 0, message, 0, 0, 0, 0, high, low]);
+        record.extend(vec![0; length.into()]);
+        record
+    };
+    let mut buffer = FragmentBuffer::new();
+    buffer.push(&part(0, 4))?;
+    buffer.pop()?;
+    buffer.complete();
+    for _ in 0..300 {
+        assert!(buffer.push(&part(5, 8000))?);
+    }
+    assert!(!buffer.take_repeated());
+    assert!(buffer.push(&part(0, 4))?);
+    assert!(buffer.take_repeated());
     Ok(())
 }
