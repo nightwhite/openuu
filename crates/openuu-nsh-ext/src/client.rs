@@ -1,9 +1,9 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::net::IpAddr;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, Instant};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
@@ -32,6 +32,7 @@ use webrtc::api::{API, APIBuilder};
 use webrtc::data_channel::data_channel_init::RTCDataChannelInit;
 use webrtc::data_channel::data_channel_state::RTCDataChannelState;
 use webrtc::ice_transport::ice_candidate::RTCIceCandidateInit;
+use webrtc::ice_transport::ice_candidate_type::RTCIceCandidateType;
 use webrtc::ice_transport::ice_connection_state::RTCIceConnectionState;
 use webrtc::ice_transport::ice_server::RTCIceServer;
 use webrtc::interceptor::registry::Registry;
@@ -48,8 +49,9 @@ use webrtc::rtp_transceiver::rtp_codec::{
     RTCRtpCodecCapability, RTCRtpCodecParameters, RTPCodecType,
 };
 use webrtc::rtp_transceiver::rtp_transceiver_direction::RTCRtpTransceiverDirection;
-use webrtc::stats::StatsReportType;
+use webrtc::stats::{StatsReport, StatsReportType};
 
+use crate::awake;
 use crate::ice_cache::{self, IceBundle};
 use crate::input_writer::InputWriter;
 use crate::offer::carrying_handshake;
@@ -441,6 +443,8 @@ const ICE_GRACE: Duration = Duration::from_secs(25);
 const PICTURE_TIMEOUT: Duration = Duration::from_secs(15);
 /// The other Mac gives up a peer that is silent for this long.
 const HOST_WAITS: Duration = Duration::from_secs(30);
+/// This Mac slept this long during an attempt: the attempt is given up, so that the next one starts.
+const SLEPT_AWAY: Duration = Duration::from_secs(30);
 /// This Mac lost an address and got another, and the other one was not heard for this long: it is on
 /// another network.
 const CARRIED_AFTER: Duration = Duration::from_secs(2);
@@ -496,9 +500,10 @@ struct ControllerSession<'a> {
     bitrate_kbps: u32,
     /// The network is gone for now; the session waits for it.
     reconnecting: bool,
-    /// When the Mac was last heard on the control channel. The second clock goes on while this Mac sleeps.
+    /// When the Mac was last heard on the control channel, on this clock and on the one that goes on while
+    /// this Mac sleeps.
     heard: Instant,
-    heard_by_clock: SystemTime,
+    heard_awake: Duration,
     /// The addresses of this Mac while the other one was heard.
     addresses: HashSet<IpAddr>,
     /// Since when nothing sent on the control channel gets there although the Mac is heard.
@@ -539,7 +544,7 @@ impl<'a> ControllerSession<'a> {
             bitrate_kbps: 0,
             reconnecting: false,
             heard: Instant::now(),
-            heard_by_clock: SystemTime::now(),
+            heard_awake: awake::now(),
             addresses: HashSet::new(),
             one_way_since: None,
             stalled: false,
@@ -763,18 +768,20 @@ impl<'a> ControllerSession<'a> {
     /// The Mac was heard on the control channel, while this one had these `addresses`.
     fn hear(&mut self, addresses: HashSet<IpAddr>) {
         self.heard = Instant::now();
-        self.heard_by_clock = SystemTime::now();
+        self.heard_awake = awake::now();
         self.addresses = addresses;
     }
 
     /// Whether a new session is a quicker way back to the Mac than waiting for this one: this Mac slept for longer than
-    /// the other one waits, was carried to another network, or nothing it sends gets there any more.
+    /// the other one waits, was carried to another network, or nothing it sends gets there any more. `in_use` is
+    /// the address the session leaves from, when it is known: only the going of that one is a network gone.
     fn way_gone(
         &mut self,
+        in_use: Option<IpAddr>,
         addresses: &HashSet<IpAddr>,
         unanswered: bool,
         now: Instant,
-        clock: SystemTime,
+        clock: Duration,
     ) -> bool {
         let quiet = now.saturating_duration_since(self.heard);
         let one_way = unanswered && quiet < CARRIED_AFTER;
@@ -782,12 +789,15 @@ impl<'a> ControllerSession<'a> {
         self.one_way_since = since;
         let stuck = since.is_some_and(|since| now.duration_since(since) >= ONE_WAY_FOR);
 
-        let by_clock = clock
-            .duration_since(self.heard_by_clock)
-            .unwrap_or_default();
+        let by_clock = clock.saturating_sub(self.heard_awake);
         let overslept = by_clock.saturating_sub(quiet) >= HOST_WAITS;
 
-        let left = !self.addresses.is_subset(addresses);
+        // The address in use going is a network gone, and another one going is not, while that one is there.
+        // One that this Mac was not heard with cannot be told apart from the others: any going counts then.
+        let left = match in_use {
+            Some(base) if self.addresses.contains(&base) => !addresses.contains(&base),
+            _ => !self.addresses.is_subset(addresses),
+        };
         let arrived = !addresses.is_subset(&self.addresses);
         let moved = left && (quiet >= CUT_OFF_AFTER || arrived && quiet >= CARRIED_AFTER);
         stuck || overslept || moved
@@ -1546,12 +1556,27 @@ async fn supervise_attempt(
     ready: oneshot::Receiver<()>,
     attempt: impl std::future::Future<Output = anyhow::Result<AttemptOutcome>>,
 ) -> AttemptOutcome {
+    let started = (Instant::now(), awake::now());
     tokio::select! {
         biased;
         _ = stop => AttemptOutcome::Stopped,
         // A successful handshake disables this arm for the rest of the attempt.
         Err(_) = timeout(open_timeout, ready) => AttemptOutcome::NegotiationFailed,
+        // Asleep for long: what was set up has not waited for this Mac, so the attempt makes way for a new one.
+        () = slept_away(started, awake::now) => AttemptOutcome::NegotiationFailed,
         result = attempt => result.unwrap_or(AttemptOutcome::NegotiationFailed),
+    }
+}
+
+/// Completes once this Mac has slept for `SLEPT_AWAY` since `started`: the clock that counts sleep has gone on
+/// further than `Instant`, which stands still in sleep.
+async fn slept_away(started: (Instant, Duration), clock: impl Fn() -> Duration) {
+    let mut every = interval(Duration::from_secs(1));
+    loop {
+        every.tick().await;
+        if awake::slept(clock().saturating_sub(started.1), started.0.elapsed()) >= SLEPT_AWAY {
+            return;
+        }
     }
 }
 
@@ -1976,6 +2001,9 @@ impl Drop for Closing {
     }
 }
 
+/// The base address of each local candidate of an attempt, by the stats id that its candidate pairs name it with.
+type LocalBases = Arc<Mutex<HashMap<String, IpAddr>>>;
+
 /// One attempt's peer connection, made while the challenge is on its way: its channels, its handlers and
 /// its local offer. Nothing of it reaches the host before the offer does, which is after the challenge.
 struct Prepared {
@@ -1993,6 +2021,7 @@ struct Prepared {
     handshake: Vec<u8>,
     offer_sdp: String,
     wait_for_desktop: bool,
+    local_bases: LocalBases,
     _clipboard: Option<openuu_core::clipboard::Running>,
 }
 
@@ -2065,7 +2094,14 @@ async fn prepare_peer(
     let (sig_out_tx, sig_out_rx) = mpsc::unbounded_channel::<String>();
     let ice_host = host_id.to_string();
     let ice_dev = config.device_id.clone();
+    let local_bases = LocalBases::default();
+    let bases = Arc::clone(&local_bases);
     pc.on_ice_candidate(Box::new(move |cand| {
+        if let Some(c) = &cand
+            && let Some(base) = candidate_base(c.typ, &c.address, &c.related_address)
+        {
+            bases.lock().unwrap().insert(c.stats_id.clone(), base);
+        }
         let tx = sig_out_tx.clone();
         let h = ice_host.clone();
         let d = ice_dev.clone();
@@ -2219,6 +2255,7 @@ async fn prepare_peer(
         // Window-only hosts need an app selection before they can send video.
         wait_for_desktop: cfg!(target_os = "macos")
             && config.target_platform == Some(openuu_core::protocol::DevicePlatform::MacOs),
+        local_bases,
         _clipboard,
     })
 }
@@ -2277,6 +2314,7 @@ async fn run_attempt(
         mut sig_out_rx,
         handshake,
         wait_for_desktop,
+        local_bases,
         ..
     } = prepared;
     let offered = Instant::now();
@@ -2396,11 +2434,12 @@ async fn run_attempt(
                 if session.picture_overdue(Instant::now()) {
                     return Ok(AttemptOutcome::Failed("未能显示远程画面，请重新连接"));
                 }
-                let now = (Instant::now(), SystemTime::now());
-                if session.way_gone(&own_addresses(), input.stalled(), now.0, now.1) {
+                let now = (Instant::now(), awake::now());
+                let stats = pc.get_stats().await;
+                let in_use = base_in_use(&stats, &local_bases);
+                if session.way_gone(in_use, &own_addresses(), input.stalled(), now.0, now.1) {
                     return Ok(AttemptOutcome::Failed(NETWORK_LOST));
                 }
-                let stats = pc.get_stats().await;
                 for report in stats.reports.values() {
                     if let StatsReportType::CandidatePair(cp) = report
                         && cp.nominated
@@ -2496,6 +2535,32 @@ fn all_paths_failed(states: &[CandidatePairState]) -> bool {
         && states
             .iter()
             .all(|state| *state == CandidatePairState::Failed)
+}
+
+/// The address of this Mac that a local candidate is reached at: a host candidate is its own, a server- or
+/// peer-reflexive one comes from the address it was made from, and a relayed one has none.
+fn candidate_base(
+    typ: RTCIceCandidateType,
+    address: &str,
+    related_address: &str,
+) -> Option<IpAddr> {
+    let base = match typ {
+        RTCIceCandidateType::Host => address,
+        RTCIceCandidateType::Srflx | RTCIceCandidateType::Prflx => related_address,
+        _ => return None,
+    };
+    base.parse().ok()
+}
+
+/// The address of this Mac that the nominated pair of `stats` leaves from, when that is known.
+fn base_in_use(stats: &StatsReport, bases: &LocalBases) -> Option<IpAddr> {
+    let bases = bases.lock().unwrap();
+    stats.reports.values().find_map(|report| match report {
+        StatsReportType::CandidatePair(pair) if pair.nominated => {
+            bases.get(&pair.local_candidate_id).copied()
+        }
+        _ => None,
+    })
 }
 
 /// The addresses that another computer may reach this Mac at.
@@ -3473,13 +3538,13 @@ mod tests {
         let phone = of(&["172.20.10.2"]);
         let both = of(&["192.168.1.5", "172.20.10.2"]);
         session.hear(home.clone());
-        let (heard, clock) = (session.heard, session.heard_by_clock);
+        let (heard, clock) = (session.heard, session.heard_awake);
         // This Mac has the addresses `here`, `awake` seconds after the other one was heard, and slept
         // `asleep` seconds more.
         let mut gone = |here: &HashSet<IpAddr>, awake: u64, asleep: u64| {
             let past = Duration::from_secs(awake);
             let by_clock = past + Duration::from_secs(asleep);
-            session.way_gone(here, false, heard + past, clock + by_clock)
+            session.way_gone(None, here, false, heard + past, clock + by_clock)
         };
         assert!(!gone(&home, 0, 0));
         // Silence alone says nothing: ICE waits for the network to come back.
@@ -3502,7 +3567,7 @@ mod tests {
         let stop = Notify::new();
         let (events, _events_rx) = mpsc::unbounded_channel();
         let mut session = ControllerSession::new(&stop, events, Arc::default(), Arc::default());
-        let (start, clock) = (session.heard, session.heard_by_clock);
+        let (start, clock) = (session.heard, session.heard_awake);
         // The Mac is heard every second. Nothing sent to it is answered in the seconds listed.
         let mut over = |unanswered: &dyn Fn(u64) -> bool, silent: &dyn Fn(u64) -> bool| {
             for second in 0..40 {
@@ -3510,7 +3575,7 @@ mod tests {
                 if !silent(second) {
                     session.heard = now;
                 }
-                if session.way_gone(&HashSet::new(), unanswered(second), now, clock) {
+                if session.way_gone(None, &HashSet::new(), unanswered(second), now, clock) {
                     return Some(second);
                 }
             }
@@ -3523,6 +3588,95 @@ mod tests {
         // An outage: it has as long as at first once the Mac is heard again.
         let outage = |second| (5..20).contains(&second);
         assert_eq!(over(&|second| second >= 5, &outage), Some(30));
+    }
+
+    /// The second, within a minute, at which a session gives up its way: this Mac was heard with `heard`
+    /// addresses, and then was silent while the addresses were `here`.
+    fn gives_up_at(
+        in_use: Option<IpAddr>,
+        heard: &HashSet<IpAddr>,
+        here: &HashSet<IpAddr>,
+    ) -> Option<u64> {
+        let stop = Notify::new();
+        let (events, _events_rx) = mpsc::unbounded_channel();
+        let mut session = ControllerSession::new(&stop, events, Arc::default(), Arc::default());
+        session.hear(heard.clone());
+        let (start, clock) = (session.heard, session.heard_awake);
+        (0..=60).find(|&second| {
+            let past = Duration::from_secs(second);
+            session.way_gone(in_use, here, false, start + past, clock + past)
+        })
+    }
+
+    #[test]
+    fn a_way_gone_is_judged_by_the_address_in_use() {
+        let of = |addresses: &[&str]| -> HashSet<IpAddr> {
+            addresses.iter().map(|a| a.parse().unwrap()).collect()
+        };
+        let home: IpAddr = "192.168.1.5".parse().unwrap();
+        let (home_only, phone) = (of(&["192.168.1.5"]), of(&["172.20.10.2"]));
+        let both = of(&["192.168.1.5", "172.20.10.2"]);
+        // The address in use is still there: another one going, or one coming, changes nothing.
+        assert_eq!(gives_up_at(Some(home), &both, &home_only), None);
+        assert_eq!(
+            gives_up_at(Some(home), &both, &of(&["192.168.1.5", "10.0.0.9"])),
+            None
+        );
+        // The address in use goes: after 5 s of silence the way is given up, and not after 4 s.
+        assert_eq!(gives_up_at(Some(home), &both, &phone), Some(5));
+        // Another network comes in its place: 2 s are enough.
+        assert_eq!(gives_up_at(Some(home), &home_only, &phone), Some(2));
+        // No address in use is known, as for a relayed pair: any address going is a network gone.
+        assert_eq!(gives_up_at(None, &both, &home_only), Some(5));
+        assert_eq!(gives_up_at(None, &both, &phone), Some(5));
+        // An address in use that this Mac was not heard with cannot be told apart from the others: as before, any going counts.
+        let unheard: IpAddr = "10.9.9.9".parse().unwrap();
+        assert_eq!(gives_up_at(Some(unheard), &both, &home_only), Some(5));
+    }
+
+    #[test]
+    fn a_candidate_is_reached_from_the_address_it_was_made_from() {
+        let ip = |address: &str| Some(address.parse::<IpAddr>().unwrap());
+        assert_eq!(
+            candidate_base(RTCIceCandidateType::Host, "192.168.1.5", ""),
+            ip("192.168.1.5")
+        );
+        assert_eq!(
+            candidate_base(RTCIceCandidateType::Srflx, "203.0.113.7", "192.168.1.5"),
+            ip("192.168.1.5")
+        );
+        assert_eq!(
+            candidate_base(RTCIceCandidateType::Prflx, "203.0.113.7", "172.20.10.2"),
+            ip("172.20.10.2")
+        );
+        // A relayed candidate is reached through the relay, from no address of this Mac.
+        assert_eq!(
+            candidate_base(RTCIceCandidateType::Relay, "198.51.100.1", "192.168.1.5"),
+            None
+        );
+        assert_eq!(
+            candidate_base(RTCIceCandidateType::Host, "not an address", ""),
+            None
+        );
+    }
+
+    /// The clock that counts sleep is 40 s on while `Instant` has barely moved: this Mac slept.
+    #[tokio::test]
+    async fn an_attempt_that_slept_for_the_span_is_given_up() {
+        let started = (Instant::now(), Duration::ZERO);
+        let slept = || Duration::from_secs(40);
+        assert!(
+            timeout(Duration::from_secs(1), slept_away(started, slept))
+                .await
+                .is_ok()
+        );
+        // Asleep for less than the span: the attempt goes on.
+        let slept = || Duration::from_secs(20);
+        assert!(
+            timeout(Duration::from_millis(1500), slept_away(started, slept))
+                .await
+                .is_err()
+        );
     }
 
     fn connect_config(signal_url: &str) -> ClientConnectConfig {

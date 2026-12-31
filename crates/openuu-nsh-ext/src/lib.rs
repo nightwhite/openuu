@@ -1,4 +1,5 @@
 pub mod account_client;
+mod awake;
 mod client;
 mod clipboard;
 mod host_ipc;

@@ -9,6 +9,7 @@ use openuu_core::service::{SERVICE_KEY_HEADER, ServiceSettings};
 use serde::Deserialize;
 use webrtc::ice_transport::ice_server::RTCIceServer;
 
+use crate::awake;
 use crate::client::ws_to_http_url;
 
 /// A credential is not handed out in its last minute: a connect that reaches for the relay after
@@ -164,8 +165,9 @@ pub(crate) struct Key {
 }
 
 struct Kept {
-    /// In Unix seconds, as an `Instant` stands still while this Mac sleeps.
-    until: u64,
+    /// When it was kept, and how long it may be used, on the clock that goes on while this Mac sleeps.
+    since: Duration,
+    lasts: Duration,
     bundle: IceBundle,
 }
 
@@ -177,13 +179,15 @@ fn kept_map() -> std::sync::MutexGuard<'static, BTreeMap<Key, Kept>> {
 
 /// The kept answer for `key`, if it is still usable.
 pub(crate) fn kept(key: &Key) -> Option<IceBundle> {
-    kept_at(key, now_unix())
+    kept_at(key, awake::now())
 }
 
-fn kept_at(key: &Key, now_unix: u64) -> Option<IceBundle> {
+/// The kept answer for `key` at `now`, on the clock that goes on while this Mac sleeps. A reading before the
+/// answer was kept has not passed anything: the answer is dropped.
+fn kept_at(key: &Key, now: Duration) -> Option<IceBundle> {
     let mut map = kept_map();
     match map.get(key) {
-        Some(entry) if now_unix < entry.until => Some(entry.bundle.clone()),
+        Some(entry) if awake::fresh(entry.since, now, entry.lasts) => Some(entry.bundle.clone()),
         Some(_) => {
             map.remove(key);
             None
@@ -194,16 +198,16 @@ fn kept_at(key: &Key, now_unix: u64) -> Option<IceBundle> {
 
 /// Keeps `bundle` for `key` as long as it is usable. An answer that is already spent is not kept.
 pub(crate) fn keep(key: Key, bundle: &IceBundle) {
-    let now = now_unix();
-    let until = now + keep_for(bundle, now).as_secs();
+    let lasts = keep_for(bundle, now_unix());
     let mut map = kept_map();
-    if until == now {
+    if lasts.is_zero() {
         map.remove(&key);
     } else {
         map.insert(
             key,
             Kept {
-                until,
+                since: awake::now(),
+                lasts,
                 bundle: bundle.clone(),
             },
         );
@@ -277,16 +281,59 @@ mod tests {
         }
     }
 
-    /// The service tells the expiry by the clock, which goes on while this Mac sleeps.
+    /// The service tells the expiry by the clock. The answer is kept on the clock that goes on while this Mac
+    /// sleeps, for as long as its credentials last.
     #[test]
-    fn a_kept_answer_ends_by_the_clock() {
-        let (key, now) = (key_of("asleep"), now_unix());
+    fn a_kept_answer_is_kept_for_as_long_as_its_credentials_last() {
+        let key = key_of("kept");
+        let before = awake::now();
         keep(
             key.clone(),
-            &bundle_with_username(&format!("{}:device", now + 3600)),
+            &bundle_with_username(&format!("{}:device", now_unix() + 3600)),
         );
-        assert!(kept_at(&key, now + 3500).is_some());
-        assert!(kept_at(&key, now + 3600).is_none());
+        let after = awake::now();
+        let map = kept_map();
+        let entry = &map[&key];
+        assert!(entry.since >= before && entry.since <= after);
+        assert!(
+            entry.lasts > Duration::from_secs(3500) && entry.lasts <= Duration::from_secs(3540)
+        );
+    }
+
+    #[test]
+    fn a_kept_answer_is_spent_when_its_lasting_has_gone_by_on_the_clock() {
+        let key = key_of("spent");
+        let (since, lasts) = (Duration::from_secs(1000), Duration::from_secs(3540));
+        let bundle = bundle_with_username("1600:device");
+        kept_map().insert(
+            key.clone(),
+            Kept {
+                since,
+                lasts,
+                bundle,
+            },
+        );
+        assert!(kept_at(&key, since + lasts - Duration::from_secs(1)).is_some());
+        assert!(kept_at(&key, since + lasts).is_none());
+        assert!(!kept_map().contains_key(&key));
+    }
+
+    /// A clock that reads earlier than the keeping has not passed anything: the answer is not trusted.
+    #[test]
+    fn a_kept_answer_read_before_it_was_kept_is_dropped() {
+        let key = key_of("backward");
+        let since = Duration::from_secs(1000);
+        let bundle = bundle_with_username("1600:device");
+        kept_map().insert(
+            key.clone(),
+            Kept {
+                since,
+                lasts: Duration::from_secs(3540),
+                bundle,
+            },
+        );
+        assert!(kept_at(&key, since - Duration::from_secs(5)).is_none());
+        assert!(!kept_map().contains_key(&key));
     }
 
     #[test]

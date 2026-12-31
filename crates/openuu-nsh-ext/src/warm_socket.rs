@@ -2,7 +2,7 @@
 //! connect can send its hello at once. It carries nothing until a connect takes it.
 
 use std::sync::{Arc, Mutex, PoisonError};
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, Instant};
 
 use futures_util::{SinkExt as _, StreamExt as _};
 use openuu_core::service::ServiceSettings;
@@ -10,6 +10,7 @@ use tokio::sync::{mpsc, oneshot};
 use tokio::time::{interval_at, sleep};
 use tokio_tungstenite::tungstenite::Message;
 
+use crate::awake;
 use crate::client::{SignalSocket, open_signal, spawn_background};
 
 /// The service closes a socket that is silent for 50 s, so it is pinged well before that.
@@ -127,12 +128,12 @@ async fn idle(
 ) -> Idle {
     let mut ping = interval_at(tokio::time::Instant::now() + PING_EVERY, PING_EVERY);
     let mut awaiting_pong = false;
-    let mut heard = SystemTime::now();
+    let mut heard = awake::now();
     loop {
         tokio::select! {
             order = orders.recv() => {
                 return match order {
-                    Some(reply) if may_be_open(heard, SystemTime::now()) => {
+                    Some(reply) if may_be_open(heard, awake::now()) => {
                         let _ = reply.send(Some(socket));
                         Idle::Taken
                     }
@@ -144,7 +145,7 @@ async fn idle(
                 };
             }
             frame = socket.next() => {
-                heard = SystemTime::now();
+                heard = awake::now();
                 match frame {
                     Some(Ok(Message::Pong(_))) => awaiting_pong = false,
                     Some(Ok(_)) => {}
@@ -155,7 +156,7 @@ async fn idle(
                 if lapsed(seen) {
                     return Idle::Stop;
                 }
-                if awaiting_pong || !may_be_open(heard, SystemTime::now()) {
+                if awaiting_pong || !may_be_open(heard, awake::now()) {
                     return Idle::Dead;
                 }
                 if socket.send(Message::Ping(Default::default())).await.is_err() {
@@ -169,8 +170,8 @@ async fn idle(
 
 /// Whether a socket that was last heard at `heard` can still be open: every ping is answered. The clock
 /// goes on while this Mac sleeps, and the network drops the socket meanwhile.
-fn may_be_open(heard: SystemTime, now: SystemTime) -> bool {
-    now.duration_since(heard).unwrap_or_default() < 2 * PING_EVERY
+fn may_be_open(heard: Duration, now: Duration) -> bool {
+    awake::fresh(heard, now, 2 * PING_EVERY)
 }
 
 /// Waits before the next try, still answering takes with none. False once the slot is gone.
@@ -197,13 +198,18 @@ mod tests {
     /// The service answers every ping. What was not answered while this Mac slept is only seen by the clock.
     #[test]
     fn a_socket_not_heard_for_two_pings_is_not_given_out() {
-        let heard = SystemTime::now();
+        let heard = awake::now();
         let after = |seconds| heard + Duration::from_secs(seconds);
         assert!(may_be_open(heard, heard));
         assert!(may_be_open(heard, after(16)));
         assert!(!may_be_open(heard, after(30)));
         assert!(!may_be_open(heard, after(3600)));
-        // The clock was set back.
-        assert!(may_be_open(after(5), heard));
+    }
+
+    /// A clock that reads earlier than the last hearing has not passed anything: the socket is not trusted.
+    #[test]
+    fn a_socket_read_before_it_was_heard_is_not_given_out() {
+        let heard = Duration::from_secs(1000);
+        assert!(!may_be_open(heard, heard - Duration::from_secs(5)));
     }
 }
