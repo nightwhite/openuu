@@ -30,6 +30,8 @@ pub struct Sent {
     bytes: usize,
     /// The receiver has every frame up to this one.
     have: Option<u32>,
+    /// The last frame that went out.
+    newest: Option<u32>,
 }
 
 impl Sent {
@@ -43,6 +45,7 @@ impl Sent {
             self.frames.clear();
             self.bytes = 0;
         }
+        self.newest = seq_of(frame);
         self.bytes += frame.len();
         self.frames.push_back(frame.to_vec());
         while self.bytes > Self::MOST && self.frames.len() > 1 {
@@ -58,6 +61,10 @@ impl Sent {
 
     /// The receiver has every frame up to `seq`.
     pub fn acked(&mut self, seq: u32) {
+        if self.newest.is_none_or(|newest| after(seq, newest)) {
+            // It never went out: this is of the stream before, which numbered its frames differently.
+            return;
+        }
         if self.have.is_none_or(|have| after(seq, have)) {
             self.have = Some(seq);
         }
@@ -391,6 +398,28 @@ mod tests {
         // An answer that comes late does not bring back what a later one let go.
         sent.acked(first);
         assert_eq!(sent.again(first, first + 1), Some(Vec::new()));
+    }
+
+    /// The stream starts anew when the screen changes its size, with numbers of its own. What the receiver still says
+    /// of the one before must not let go of what it lacks of this one.
+    #[test]
+    fn what_the_receiver_says_of_another_stream_lets_go_of_nothing() {
+        let mut encoder = Encoder::new(WIDTH, HEIGHT);
+        let mut sent = Sent::default();
+        // Nothing went out yet.
+        sent.acked(3);
+        let frames = stream(&mut encoder, 1, 3);
+        for frame in &frames {
+            sent.keep(frame);
+        }
+        let first = seq_of(&frames[0]).unwrap();
+        sent.acked(first + 1000);
+        assert_eq!(
+            sent.again(first + 1, first + 1),
+            Some(vec![frames[1].as_slice()])
+        );
+        sent.acked(first + 2);
+        assert_eq!(sent.again(first + 1, first + 2), Some(Vec::new()));
     }
 
     #[test]
