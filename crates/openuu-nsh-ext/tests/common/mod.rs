@@ -14,7 +14,7 @@ use openuu_hostd::{BridgePermissions, DaemonError, SystemBridge, WindowSnapshot}
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{Notify, mpsc};
+use tokio::sync::mpsc;
 
 #[derive(Default)]
 pub struct LoopbackBridge {
@@ -152,15 +152,117 @@ pub struct DelayedLink {
     pub round_trips: Arc<AtomicUsize>,
     /// The one-way delay in microseconds, read for every chunk.
     pub one_way_micros: Arc<AtomicU64>,
-    cut: Arc<Notify>,
+    /// The WebSockets the link has carried, each with its flags.
+    sockets: Arc<Mutex<Vec<Socket>>>,
+    /// Chunks the controller sent on silenced WebSockets: they go nowhere.
+    dropped: Arc<AtomicUsize>,
+    /// Each stretch of time a connection or a chunk spends on the link, with its connection: from when the
+    /// link has it until it is due.
+    holds: Arc<Mutex<Vec<(usize, Instant, Instant)>>>,
+}
+
+/// What the controller needs to read an answer that the link has delivered, with room for a busy processor.
+const SETTLE: Duration = Duration::from_millis(800);
+
+/// One WebSocket of the link: silenced once `silent` is set, and open once the answer to its upgrade has reached
+/// the controller.
+#[derive(Clone)]
+struct Socket {
+    silent: Arc<AtomicBool>,
+    open: Arc<AtomicBool>,
+    connection: usize,
+    accepted: Instant,
 }
 
 impl DelayedLink {
-    /// Closes every connection the link carries now, as a network that drops them would. Connections
-    /// made after this are not affected.
-    pub fn cut(&self) {
-        self.cut.notify_waiters();
+    /// Waits until the link has carried `count` WebSockets and the answer to every upgrade has reached the
+    /// controller, then gives the controller SETTLE to read its answer. Under load a socket opens later than
+    /// any fixed wait would allow.
+    pub async fn wait_for_websockets(&self, count: usize) {
+        tokio::time::timeout(Duration::from_secs(15), async {
+            loop {
+                let open = {
+                    let sockets = self.sockets.lock().unwrap();
+                    sockets.len() >= count && sockets.iter().all(|s| s.open.load(Ordering::SeqCst))
+                };
+                if open {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("the link did not carry {count} open WebSockets"));
+        tokio::time::sleep(SETTLE).await;
     }
+
+    /// Silences every WebSocket the link carries now: what is sent either way is dropped, and nothing
+    /// is closed, so the controller hears nothing back on it. WebSockets opened after this are not affected.
+    pub fn silence_websockets(&self) {
+        for socket in self.sockets.lock().unwrap().iter() {
+            socket.silent.store(true, Ordering::SeqCst);
+        }
+    }
+
+    /// Chunks the controller sent on silenced WebSockets.
+    pub fn dropped(&self) -> usize {
+        self.dropped.load(Ordering::SeqCst)
+    }
+
+    /// The WebSockets accepted at or after `at`, by connection. A warm socket that a connect takes is followed by a
+    /// socket of its own, which the connect does not wait for.
+    pub fn sockets_accepted_after(&self, at: Instant) -> Vec<usize> {
+        self.sockets
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|socket| socket.accepted >= at)
+            .map(|socket| socket.connection)
+            .collect()
+    }
+
+    /// The time between `from` and `to` during which something was on the link: the stretches it held that are
+    /// due by `to`, laid over each other, except those of the connections in `skip`. What the link delays is what
+    /// this counts; the time the processor and the service take between two messages is not on the link.
+    pub fn busy_between(&self, from: Instant, to: Instant, skip: &[usize]) -> Duration {
+        let mut spans: Vec<(Instant, Instant)> = self
+            .holds
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(connection, _, end)| !skip.contains(connection) && *end > from && *end <= to)
+            .map(|(_, start, end)| ((*start).max(from), *end))
+            .collect();
+        spans.sort();
+        let mut total = Duration::ZERO;
+        let mut current: Option<(Instant, Instant)> = None;
+        for (start, end) in spans {
+            current = match current {
+                Some((first, last)) if start <= last => Some((first, last.max(end))),
+                Some((first, last)) => {
+                    total += last - first;
+                    Some((start, end))
+                }
+                None => Some((start, end)),
+            };
+        }
+        if let Some((first, last)) = current {
+            total += last - first;
+        }
+        total
+    }
+}
+
+/// What one connection of the link needs to be silenced, and the link's record of that.
+#[derive(Clone)]
+struct Muting {
+    /// Set while the connection is a WebSocket that the service has not answered yet.
+    awaiting: Arc<AtomicBool>,
+    socket: Socket,
+    sockets: Arc<Mutex<Vec<Socket>>>,
+    dropped: Arc<AtomicUsize>,
+    holds: Arc<Mutex<Vec<(usize, Instant, Instant)>>>,
+    connection: usize,
 }
 
 pub async fn delayed_link(service: SocketAddr, one_way: Duration) -> DelayedLink {
@@ -170,23 +272,47 @@ pub async fn delayed_link(service: SocketAddr, one_way: Duration) -> DelayedLink
         connections: Arc::new(AtomicUsize::new(0)),
         round_trips: Arc::new(AtomicUsize::new(0)),
         one_way_micros: Arc::new(AtomicU64::new(one_way.as_micros() as u64)),
-        cut: Arc::new(Notify::new()),
+        sockets: Arc::default(),
+        dropped: Arc::default(),
+        holds: Arc::default(),
     };
     let (connections, round_trips, delay) = (
         Arc::clone(&link.connections),
         Arc::clone(&link.round_trips),
         Arc::clone(&link.one_way_micros),
     );
-    let cut = Arc::clone(&link.cut);
+    let (sockets, dropped, holds) = (
+        Arc::clone(&link.sockets),
+        Arc::clone(&link.dropped),
+        Arc::clone(&link.holds),
+    );
     tokio::spawn(async move {
         while let Ok((client, _)) = listener.accept().await {
-            connections.fetch_add(1, Ordering::SeqCst);
+            let connection = connections.fetch_add(1, Ordering::SeqCst);
             round_trips.fetch_add(1, Ordering::SeqCst);
             let (delay, round_trips) = (Arc::clone(&delay), Arc::clone(&round_trips));
-            let cut = Arc::clone(&cut);
+            let muting = Muting {
+                awaiting: Arc::new(AtomicBool::new(false)),
+                socket: Socket {
+                    silent: Arc::new(AtomicBool::new(false)),
+                    open: Arc::new(AtomicBool::new(false)),
+                    connection,
+                    accepted: Instant::now(),
+                },
+                sockets: Arc::clone(&sockets),
+                dropped: Arc::clone(&dropped),
+                holds: Arc::clone(&holds),
+                connection,
+            };
             tokio::spawn(async move {
                 // The client's connection is made a round trip after it starts; its data waits for that.
                 let handshake = Duration::from_micros(2 * delay.load(Ordering::SeqCst));
+                let began = Instant::now();
+                muting
+                    .holds
+                    .lock()
+                    .unwrap()
+                    .push((muting.connection, began, began + handshake));
                 tokio::time::sleep(handshake).await;
                 let Ok(server) = TcpStream::connect(service).await else {
                     return;
@@ -201,17 +327,29 @@ pub async fn delayed_link(service: SocketAddr, one_way: Duration) -> DelayedLink
                     true,
                     Arc::clone(&asked),
                     Arc::clone(&round_trips),
+                    muting.clone(),
                 );
-                let to_controller =
-                    pass(server_read, client_write, delay, false, asked, round_trips);
-                tokio::select! {
-                    _ = async { tokio::join!(to_service, to_controller) } => {}
-                    _ = cut.notified() => {}
-                }
+                let to_controller = pass(
+                    server_read,
+                    client_write,
+                    delay,
+                    false,
+                    asked,
+                    round_trips,
+                    muting,
+                );
+                tokio::join!(to_service, to_controller);
             });
         }
     });
     link
+}
+
+/// Whether a chunk from the controller opens a WebSocket: its upgrade request.
+fn is_websocket_request(chunk: &[u8]) -> bool {
+    String::from_utf8_lossy(chunk)
+        .to_ascii_lowercase()
+        .contains("upgrade: websocket")
 }
 
 /// Carries one direction. `asking` is the controller's side: a chunk from it is a request, and the
@@ -223,33 +361,68 @@ async fn pass(
     asking: bool,
     asked: Arc<AtomicBool>,
     round_trips: Arc<AtomicUsize>,
+    muting: Muting,
 ) {
-    let (queue, mut due) = mpsc::unbounded_channel::<(Instant, Vec<u8>)>();
+    let (queue, mut due) = mpsc::unbounded_channel::<(Instant, Vec<u8>, Option<Socket>)>();
     let read = async move {
         let mut chunk = vec![0; 65_536];
+        let mut first = true;
         while let Ok(n) = from.read(&mut chunk).await {
             if n == 0 {
                 break;
+            }
+            if asking && first && is_websocket_request(&chunk[..n]) {
+                muting.awaiting.store(true, Ordering::SeqCst);
+                muting.sockets.lock().unwrap().push(muting.socket.clone());
+            }
+            first = false;
+            // The answer to the upgrade opens the WebSocket once the controller has received it.
+            let opens =
+                if !asking && muting.awaiting.load(Ordering::SeqCst) && ends_head(&chunk[..n]) {
+                    muting.awaiting.store(false, Ordering::SeqCst);
+                    Some(muting.socket.clone())
+                } else {
+                    None
+                };
+            if muting.socket.silent.load(Ordering::SeqCst) {
+                if asking {
+                    muting.dropped.fetch_add(1, Ordering::SeqCst);
+                }
+                continue;
             }
             if asking {
                 asked.store(true, Ordering::SeqCst);
             } else if asked.swap(false, Ordering::SeqCst) {
                 round_trips.fetch_add(1, Ordering::SeqCst);
             }
-            let at = Instant::now() + Duration::from_micros(delay.load(Ordering::SeqCst));
-            if queue.send((at, chunk[..n].to_vec())).is_err() {
+            let read_at = Instant::now();
+            let at = read_at + Duration::from_micros(delay.load(Ordering::SeqCst));
+            muting
+                .holds
+                .lock()
+                .unwrap()
+                .push((muting.connection, read_at, at));
+            if queue.send((at, chunk[..n].to_vec(), opens)).is_err() {
                 break;
             }
         }
     };
     let write = async move {
-        while let Some((at, bytes)) = due.recv().await {
+        while let Some((at, bytes, opens)) = due.recv().await {
             tokio::time::sleep_until(at.into()).await;
             if to.write_all(&bytes).await.is_err() {
                 break;
+            }
+            if let Some(socket) = opens {
+                socket.open.store(true, Ordering::SeqCst);
             }
         }
         let _ = to.shutdown().await;
     };
     tokio::join!(read, write);
+}
+
+/// Whether a chunk from the service holds the blank line that ends the head of its answer.
+fn ends_head(chunk: &[u8]) -> bool {
+    chunk.windows(4).any(|window| window == b"\r\n\r\n")
 }
