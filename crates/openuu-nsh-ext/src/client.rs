@@ -58,8 +58,6 @@ use crate::offer::carrying_handshake;
 use crate::timeline::{Step, Timeline};
 use crate::warm_socket;
 use webrtc::data_channel::RTCDataChannel;
-use webrtc::ice::candidate::CandidatePairState;
-use webrtc::ice_transport::ice_gatherer_state::RTCIceGathererState;
 
 fn runtime() -> &'static Runtime {
     static RT: OnceLock<Runtime> = OnceLock::new();
@@ -1607,11 +1605,6 @@ async fn connect(
             AttemptOutcome::Stopped => return Ok(()),
             AttemptOutcome::Failed(reason) => return Err(reason),
             AttemptOutcome::NegotiationFailed if session.opened => return Err(NETWORK_LOST),
-            // Every path failed: a relay-only attempt would meet the same paths, so the outcome is
-            // said now rather than after the time-out.
-            AttemptOutcome::PathsExhausted => {
-                return Err(if has_relay { RELAY_FAILED } else { NO_RELAY });
-            }
             AttemptOutcome::NegotiationFailed => {}
         }
     }
@@ -1622,8 +1615,6 @@ async fn connect(
 enum AttemptOutcome {
     Stopped,
     NegotiationFailed,
-    /// Every candidate pair failed before a path opened: nothing is left to try.
-    PathsExhausted,
     Failed(&'static str),
 }
 
@@ -1938,8 +1929,6 @@ impl AudioPlayerGuard {
 
 enum PeerEvent {
     Ice(RTCIceConnectionState),
-    /// The local candidates of the attempt are all gathered.
-    Gathered,
     /// What the host is told of the screen stream: what arrived of it, and what is missing.
     Screen(ControlMessage),
     Open,
@@ -2031,11 +2020,6 @@ fn controller_api() -> webrtc::error::Result<API> {
         .with_interceptor_registry(registry)
         .build())
 }
-
-/// How long a candidate that has just arrived keeps the attempt from being given up on.
-const REMOTE_QUIET: Duration = Duration::from_secs(1);
-/// How often the candidate pairs are looked at while no path is open yet.
-const PROBE_EVERY: Duration = Duration::from_millis(200);
 
 /// Closes a peer connection when it is let go of, wherever the connect ends. One that is only dropped
 /// keeps its sockets and its tasks.
@@ -2213,13 +2197,6 @@ async fn prepare_peer(
         }
         Box::pin(async {})
     }));
-    let tx = peer_tx.clone();
-    pc.on_ice_gathering_state_change(Box::new(move |state| {
-        if matches!(state, RTCIceGathererState::Complete) {
-            let _ = tx.send(PeerEvent::Gathered);
-        }
-        Box::pin(async {})
-    }));
 
     let stream_video = stream_id.to_string();
     let pc_for_tracks = Arc::downgrade(&pc);
@@ -2353,19 +2330,6 @@ async fn send_screen(
     Ok(())
 }
 
-/// The states of the candidate pairs of a connection, as its stats report them.
-async fn pair_states(pc: &RTCPeerConnection) -> Vec<CandidatePairState> {
-    let stats = pc.get_stats().await;
-    stats
-        .reports
-        .values()
-        .filter_map(|report| match report {
-            StatsReportType::CandidatePair(pair) => Some(pair.state),
-            _ => None,
-        })
-        .collect()
-}
-
 /// Runs a prepared attempt once its offer has gone out: applies the answer, the candidates and the
 /// picture, and says when the attempt is over.
 async fn run_attempt(
@@ -2397,22 +2361,18 @@ async fn run_attempt(
     // Candidates that come before the answer is applied wait here; they are added once it is.
     let mut early_candidates: Vec<RTCIceCandidateInit> = Vec::new();
     let mut early_screen: Vec<ControlMessage> = Vec::new();
-    let mut gathered = false;
-    let mut last_remote: Option<Instant> = None;
     let mut answered_after = Duration::MAX;
     let mut shown = false;
     let mut picture_ready = !wait_for_desktop;
     let mut recover_by: Option<Instant> = None;
     let mut signaling = true;
     let mut stats_tick = interval(Duration::from_secs(1));
-    let mut probe = interval(PROBE_EVERY);
     loop {
         tokio::select! {
             _ = async { tokio::time::sleep_until(recover_by.unwrap().into()).await }, if recover_by.is_some() => {
                 return Ok(AttemptOutcome::Failed(NETWORK_LOST));
             }
             Some(event) = peer_rx.recv() => match event {
-                PeerEvent::Gathered => gathered = true,
                 PeerEvent::Ice(state) => {
                     if matches!(state, RTCIceConnectionState::Connected | RTCIceConnectionState::Completed) {
                         timeline.reach(Step::Ice);
@@ -2538,15 +2498,6 @@ async fn run_attempt(
                     }
                 }
             }
-            // Before a path opens, the pairs tell whether any is still left to try. When all of them have
-            // failed, and the candidates of the Mac have stopped coming, the attempt is over at once.
-            _ = probe.tick(), if !session.opened && gathered && answered => {
-                let states = pair_states(&pc).await;
-                let quiet = !last_remote.is_some_and(|at| at.elapsed() < REMOTE_QUIET);
-                if all_paths_failed(&states) && quiet {
-                    return Ok(AttemptOutcome::PathsExhausted);
-                }
-            }
             inbound = ws.next(), if signaling => match controller_signal(inbound) {
                 Err(reason) if signal_ends_session(reason, session.opened) => {
                     return Ok(AttemptOutcome::Failed(reason));
@@ -2576,7 +2527,6 @@ async fn run_attempt(
                     }
                 }
                 Ok(Some(SignalMessage::IceCandidate { candidate, sdp_mid, sdp_mline_index, .. })) => {
-                    last_remote = Some(Instant::now());
                     let init = RTCIceCandidateInit {
                         candidate,
                         sdp_mid,
@@ -2625,15 +2575,6 @@ async fn send_and_run(
         timeline,
     )
     .await
-}
-
-/// Whether every candidate pair has failed, and there is at least one. Then no candidate left can carry
-/// the session, so the attempt is over.
-fn all_paths_failed(states: &[CandidatePairState]) -> bool {
-    !states.is_empty()
-        && states
-            .iter()
-            .all(|state| *state == CandidatePairState::Failed)
 }
 
 /// The address of this Mac that a local candidate is reached at: a host candidate is its own, a server- or
@@ -2685,8 +2626,6 @@ pub fn block_on_future<F: std::future::Future>(fut: F) -> F::Output {
 
 #[cfg(test)]
 mod tests {
-    use webrtc::ice::candidate::CandidatePairState::{Failed, InProgress, Succeeded, Waiting};
-
     #[test]
     fn a_refused_kept_answer_says_what_the_answer_would_have_said() {
         assert_eq!(
@@ -2717,15 +2656,6 @@ mod tests {
         assert_eq!(kept_refusal(offline, true), HOST_ABSENT);
         assert_eq!(kept_refusal(offline, false), offline);
         assert_eq!(kept_refusal(NETWORK_LOST, true), NETWORK_LOST);
-    }
-
-    #[test]
-    fn an_attempt_is_over_once_every_path_has_failed_and_not_before() {
-        assert!(!all_paths_failed(&[]));
-        assert!(!all_paths_failed(&[Failed, InProgress]));
-        assert!(!all_paths_failed(&[Failed, Waiting]));
-        assert!(!all_paths_failed(&[Succeeded, Failed]));
-        assert!(all_paths_failed(&[Failed, Failed]));
     }
 
     use openuu_screen::{OFFER_AGAIN, RESEND_EVERY, SCREEN_ACK_EVERY, later};
