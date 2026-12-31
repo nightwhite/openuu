@@ -35,6 +35,7 @@ import java.nio.charset.StandardCharsets
 import java.security.SecureRandom
 import java.time.Duration
 import java.util.Base64
+import java.util.concurrent.CompletableFuture
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
@@ -763,6 +764,23 @@ class ConnectionWiringTest {
         assertEquals(0, refreshes.get())
     }
 
+    /** The service may take its time before the fingerprint is asked for. A refresh hears when nobody waits for it any more. */
+    @Test
+    fun aRefreshHearsThatItsAttemptIsOver() {
+        val client = accountClient().refusing("stored")
+        val wantedThen = CompletableFuture<Boolean>()
+        client.connectAccount("stored") { wanted ->
+            if (wanted()) refreshes.incrementAndGet()
+            gate.await(30, TimeUnit.SECONDS)
+            wantedThen.complete(wanted())
+            "fresh"
+        }
+        waitUntil { refreshes.get() == 1 }
+        client.disconnect()
+        gate.countDown()
+        assertEquals(false, wantedThen.get(10, TimeUnit.SECONDS))
+    }
+
     /** A refresh still waiting for the person does not hold the next attempt: its hello sets the 15 s, as any hello does. */
     @Test
     fun aNewAttemptIsTimedFromItsOwnHelloWhileAnOldRefreshIsHeld() {
@@ -966,7 +984,7 @@ class ConnectionWiringTest {
     private fun WebRtcClient.connectAccount(
         token: String?,
         hostKey: ByteArray = ByteArray(32) { 7 },
-        refresh: (() -> String)? = null,
+        refresh: ((wanted: () -> Boolean) -> String)? = null,
     ) = connect(
         signalUrl = "wss://signal.example.com/ws",
         hostId = "mac-studio",

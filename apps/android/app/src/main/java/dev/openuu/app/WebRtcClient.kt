@@ -343,7 +343,7 @@ class WebRtcClient(
         sessionToken: String? = null,
         deviceCertJson: String? = null,
         knownRevocationSeq: Long? = null,
-        refreshSessionToken: (() -> String)? = null,
+        refreshSessionToken: ((wanted: () -> Boolean) -> String)? = null,
     ) {
         disconnect()
         val wsUrl = runCatching { AndroidAuthCore.normalizeWsUrl(signalUrl) }.getOrElse {
@@ -367,7 +367,7 @@ class WebRtcClient(
             refreshSessionToken?.let { refresh ->
                 TokenRefresh(
                     started = { mainHandler.post { if (gen == sessionGen) startRefreshWait(gen) } },
-                    refresh = refresh,
+                    refresh = { refresh { gen == sessionGen } },
                 )
             }
         } else {
