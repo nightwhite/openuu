@@ -94,6 +94,8 @@ fn window() -> String {
 struct Run {
     connections: usize,
     round_trips: usize,
+    /// Something went over a WebSocket that was open before the click.
+    kept_socket: bool,
     elapsed: Duration,
     /// The time during the connect that something was on the link. See `DelayedLink::busy_between`.
     busy: Duration,
@@ -257,6 +259,7 @@ impl Service {
         let run = Run {
             connections: self.link.connections.load(Ordering::SeqCst) - connections,
             round_trips: self.link.round_trips.load(Ordering::SeqCst) - round_trips,
+            kept_socket: self.link.older_websocket_used_since(clicked),
             elapsed: connected - clicked,
             busy: self.link.busy_between(clicked, connected, &replaced),
         };
@@ -312,9 +315,12 @@ fn limit_of(state: &str) -> String {
     }
 }
 
-/// The reason a warm connect is no measure of its kept socket: it opened a socket of its own after the kept one,
-/// because the kept socket's answer came after its limit.
+/// The reason a warm connect is no measure of its kept socket: it did not use it, or it opened a socket of its own
+/// after it, because the kept socket's answer came after its limit.
 fn fell_back(run: &Run) -> Option<String> {
+    if !run.kept_socket {
+        return Some("it did not use the kept socket".into());
+    }
     (run.connections > 1).then(|| {
         format!(
             "the kept socket's answer came after its 2 s limit, and {} connections were opened",

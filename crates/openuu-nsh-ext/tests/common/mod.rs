@@ -232,6 +232,20 @@ impl DelayedLink {
             .collect()
     }
 
+    /// Whether anything went over a WebSocket after `at` that was there before: the kept socket, when a connect takes it.
+    pub fn older_websocket_used_since(&self, at: Instant) -> bool {
+        let sockets = self.sockets.lock().unwrap();
+        let older = |connection| {
+            sockets
+                .iter()
+                .any(|socket| socket.connection == connection && socket.accepted < at)
+        };
+        let holds = self.holds.lock().unwrap();
+        holds
+            .iter()
+            .any(|(connection, start, _)| *start >= at && older(*connection))
+    }
+
     /// The time between `from` and `to` during which something was on the link: the stretches it held that are
     /// due by `to`, laid over each other, except those of the connections in `skip`. What the link delays is what
     /// this counts; the time the processor and the service take between two messages is not on the link.

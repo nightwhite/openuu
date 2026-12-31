@@ -402,7 +402,7 @@ pub enum ControlMessage {
     },
     /// From the host: what became of an `Unlock`.
     UnlockTried {
-        /// The password and Return went into the lock screen. Whether it was the right one shows in the lock.
+        /// The password and Return were passed on for the lock screen. Whether it was the right one shows in the lock.
         entered: bool,
     },
     /// Blacks out the screens of the controlled Mac while the picture still shows its desktop. The

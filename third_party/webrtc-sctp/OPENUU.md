@@ -51,6 +51,8 @@ and through `ui/.cargo/config.toml` for the workspace nsh writes to build the ap
   window by its remaining fragments while something else waits behind it, which cannot go between
   them. Bytes acknowledged while the window is not full are no longer added to
   `partial_bytes_acked`, which would otherwise grow for a whole transfer, and a timeout resets it.
+  `test_assoc_congestion_control_congestion_avoidance` ends slow start at half the receiver's buffer
+  now: with the whole of it the window was full only when the reader was never a packet behind.
 - `src/association/association_internal.rs`: until all that was sent by a timeout is acknowledged,
   what is found missing is resent without cutting the window again (RFC 6582 3.2). A second timeout
   does not lower the slow-start threshold again (RFC 5681 3.1). Upstream left the window at a few

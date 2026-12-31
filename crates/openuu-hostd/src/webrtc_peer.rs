@@ -6533,17 +6533,14 @@ mod tests {
         let before = sent();
         let down = Arc::clone(&peers.path.as_ref().unwrap().down);
         down.store(true, Ordering::SeqCst);
-        for seq in 2..=4u32 {
-            frame[2..6].copy_from_slice(&seq.to_le_bytes());
-            peers.bridge.emit_screen(frame.clone());
-        }
-        // One frame and a little fit into what waits for the link.
-        eventually("the second frame counts in part", || {
-            sent() > before + whole
-        })
-        .await;
+        // Several times what fits into the channel while nothing leaves it.
+        frame.resize(2 * screen_link::BACKLOG, 0);
+        frame[2..6].copy_from_slice(&2u32.to_le_bytes());
+        let whole = frame.len() as u64;
+        peers.bridge.emit_screen(frame);
+        eventually("the part that went counts", || sent() > before).await;
         tokio::time::sleep(Duration::from_millis(200)).await;
-        assert!(sent() < before + 3 * whole, "all of it counts");
+        assert!(sent() < before + whole, "all of it counts");
         down.store(false, Ordering::SeqCst);
         peers.close().await
     }

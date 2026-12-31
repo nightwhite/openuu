@@ -298,9 +298,9 @@ let decoder = JSONDecoder()
         writeJsonLine(BridgeResponse<Bool>(id: req.id, ok: false, data: nil, error: "pair_input required"))
         return
     }
-    // The login password, and Return behind it: on a desktop the one would show and the other go to an app. A key that
-    // is down is always let go.
-    if req.onlyLocked == true, req.down != false, !SecurityAndPermissions.isScreenLocked() { return }
+    guard SecurityAndPermissions.mayType(onlyLocked: req.onlyLocked, down: req.down, locked: SecurityAndPermissions.isScreenLocked()) else {
+        return
+    }
     if req.op.hasPrefix("inject_") || req.op == "pair_input" { power.noteRemoteInput() }
 
     switch req.op {

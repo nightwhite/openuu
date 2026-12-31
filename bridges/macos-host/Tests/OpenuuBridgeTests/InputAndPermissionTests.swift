@@ -3,6 +3,23 @@ import Testing
 @testable import OpenuuBridgeCore
 @testable import OpenuuSystem
 
+@Test func aPasswordIsTypedOnALockScreenAndNowhereElse() {
+    let mayType = { (onlyLocked: Bool?, down: Bool?, locked: Bool) in
+        SecurityAndPermissions.mayType(onlyLocked: onlyLocked, down: down, locked: locked)
+    }
+    // The password has no `down`; Return behind it goes down and up.
+    for down in [nil, true] {
+        #expect(mayType(true, down, true))
+        #expect(!mayType(true, down, false))
+    }
+    // A key that is down is let go on a desktop too.
+    #expect(mayType(true, false, false))
+    // Everything else goes where the person sees it.
+    for onlyLocked in [nil, false] {
+        #expect(mayType(onlyLocked, true, false) && mayType(onlyLocked, nil, false))
+    }
+}
+
 @Test func dragMoveSynthesizesDraggedEventType() {
     #expect(PointerMath.eventTypeForMove(activeButton: .left) == .leftMouseDragged)
     #expect(PointerMath.eventTypeForMove(activeButton: .right) == .rightMouseDragged)
