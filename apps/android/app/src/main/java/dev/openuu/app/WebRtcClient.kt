@@ -139,7 +139,8 @@ class WebRtcClient(
     private var deadline: Runnable? = null
     private var statsRunnable: Runnable? = null
     private var videoRate = VideoRate()
-    private var sessionGen = 0L
+    // Read by the I/O thread before it asks for a fresh session token.
+    @Volatile private var sessionGen = 0L
     /** What hostd says of the route, once it has. It sees both ends of the path, this side only its own. */
     private var hostRelayed: Boolean? = null
     /** hostd has answered the handshake with its windows. */
@@ -174,6 +175,18 @@ class WebRtcClient(
     /** Tests put the connection nodes of their own here: the real ones are fetched over the network. */
     internal var requestIceConfig: (String, String, String, String?) -> FetchedIceConfig =
         { signalUrl, hostId, deviceId, sessionToken -> fetchIceConfig(signalUrl, hostId, deviceId, sessionToken) }
+
+    /** Tests put the signing of the Mac's challenge of their own here: the real one asks the person for a fingerprint or PIN. */
+    internal var signChallenge: (String, String, (KeystoreBiometricAuth.SignedDeviceChallenge) -> Unit, (String) -> Unit) -> Unit =
+        { deviceId, nonceB64, onSuccess, onError ->
+            authRef?.signChallenge(
+                deviceId = deviceId,
+                nonceBase64 = nonceB64,
+                reason = "验证本机身份以连接 Mac",
+                onSuccess = onSuccess,
+                onError = onError,
+            )
+        }
 
     fun fetchOnlineHosts(signalUrl: String): List<Map<String, Any>> {
         val url = AndroidAuthCore.signalHttpUrl(signalUrl, "/v1/hosts")
@@ -394,7 +407,7 @@ class WebRtcClient(
         }
         val refresh = freshToken
         ioExecutor.execute {
-            val fetched = runCatching { fetchRefreshing(spec, token, refresh) }
+            val fetched = runCatching { fetchRefreshing(gen, spec, token, refresh) }
             mainHandler.post {
                 if (gen != sessionGen) return@post
                 refreshing = false
@@ -412,13 +425,15 @@ class WebRtcClient(
 
     /** The connection nodes with the session token they were fetched with. A token the service refuses is refreshed once. */
     private fun fetchRefreshing(
+        gen: Long,
         spec: SignalSpec,
         token: String?,
         refresh: TokenRefresh?,
     ): Pair<FetchedIceConfig, String?> = try {
         requestIceConfig(spec.wsUrl, spec.hostId, spec.deviceId, token) to token
     } catch (err: UnauthorizedIceConfigException) {
-        if (refresh == null) throw err
+        // An attempt that is over asks the person for nothing.
+        if (refresh == null || gen != sessionGen) throw err
         val refreshed = refresh.get()
         requestIceConfig(spec.wsUrl, spec.hostId, spec.deviceId, refreshed) to refreshed
     }
@@ -661,7 +676,7 @@ class WebRtcClient(
         if (!identityProven || owner.offerSent) return
         owner.offerSent = true
         // The attempt's time starts with its offer: what the person does before it is not the network's.
-        armProbeTimeout(gen)
+        if (!refreshing) armProbeTimeout(gen)
         unansweredOffers.incrementAndGet()
         sendSignal(
             JSONObject()
@@ -749,7 +764,7 @@ class WebRtcClient(
             // The path works: the attempt's time no longer moves it to the relay. The control channel may open later
             // than that, but not for ever.
             PeerConnection.IceConnectionState.CONNECTED,
-            PeerConnection.IceConnectionState.COMPLETED -> if (statsRunnable == null) {
+            PeerConnection.IceConnectionState.COMPLETED -> if (statsRunnable == null && !refreshing) {
                 setDeadline(gen, 30_000L) { failConnection("控制通道未能打开，请重新连接") }
             }
             PeerConnection.IceConnectionState.FAILED -> escalateToRelayIfNeeded(gen)
@@ -923,12 +938,10 @@ class WebRtcClient(
             failConnection("被控端 Mac 身份公钥校验不匹配")
             return
         }
-        val auth = authRef ?: return
-        auth.signChallenge(
-            deviceId = activeDeviceId,
-            nonceBase64 = nonceB64,
-            reason = "验证本机身份以连接 Mac",
-            onSuccess = { signed ->
+        signChallenge(
+            activeDeviceId,
+            nonceB64,
+            { signed ->
                 if (gen != sessionGen) return@signChallenge
                 sendSignal(
                     JSONObject()
@@ -940,7 +953,7 @@ class WebRtcClient(
                 )
                 onChallengeAnswered(gen)
             },
-            onError = { err -> if (gen == sessionGen) failConnection(err) }
+            { err -> if (gen == sessionGen) failConnection(err) },
         )
     }
 
@@ -1013,10 +1026,14 @@ class WebRtcClient(
         webSocket = null
         refused?.close(1000, "token refused")
         ioExecutor.execute {
+            // An attempt that is over asks the person for nothing.
+            if (gen != sessionGen) return@execute
             val fresh = runCatching { refresh.get() }
             mainHandler.post {
                 if (gen != sessionGen) return@post
                 refreshing = false
+                // A connected session needs no signaling, so the end of its refresh neither reopens it nor ends it.
+                if (statsRunnable != null) return@post
                 fresh.onSuccess { reopenSignaling(gen, it) }
                     .onFailure { err -> failConnection(err.message ?: reason) }
             }
@@ -1027,6 +1044,8 @@ class WebRtcClient(
     /** The signaling socket is open with [token] afterwards; one that is open with it already is kept. */
     private fun reopenSignaling(gen: Long, token: String?) {
         if (webSocket != null && token == socketToken) return
+        // The refresh's wait ends here: the opening has the socket's own limits, and its hello sets the challenge wait.
+        cancelDeadline()
         openSignaling(gen, token)
     }
 

@@ -8,6 +8,8 @@ import okhttp3.Response
 import okhttp3.WebSocket
 import okhttp3.WebSocketListener
 import okio.ByteString
+import org.bouncycastle.crypto.params.Ed25519PrivateKeyParameters
+import org.bouncycastle.crypto.signers.Ed25519Signer
 import org.json.JSONObject
 import org.junit.After
 import org.junit.Assert.assertEquals
@@ -30,6 +32,7 @@ import org.webrtc.SdpObserver
 import org.webrtc.SessionDescription
 import java.nio.ByteBuffer
 import java.nio.charset.StandardCharsets
+import java.security.SecureRandom
 import java.time.Duration
 import java.util.Base64
 import java.util.concurrent.CountDownLatch
@@ -584,6 +587,11 @@ class ConnectionWiringTest {
         sockets[1].open()
         idle()
         assertEquals(listOf("fresh"), sockets[1].sentOfType("auth_session").map { it.getString("session_token") })
+        // The reopened socket waits for its challenge for 15 s, as any new connect does.
+        advance(14)
+        assertEquals(emptyList<Any>(), failures())
+        advance(1)
+        assertEquals(listOf(authTimedOut), failures())
     }
 
     /** Any other refusal of the account's session is shown as it is, and no fresh token is asked for. */
@@ -627,6 +635,10 @@ class ConnectionWiringTest {
         sockets[1].open()
         idle()
         assertEquals(listOf("fresh"), sockets[1].sentOfType("auth_session").map { it.getString("session_token") })
+        advance(14)
+        assertEquals(emptyList<Any>(), failures())
+        advance(1)
+        assertEquals(listOf(authTimedOut), failures())
     }
 
     /**
@@ -740,10 +752,176 @@ class ConnectionWiringTest {
         assertEquals(emptyList<Any>(), failures())
     }
 
-    /** The connection nodes answer a request with [refused] as the service answers a token it has run out of. */
-    private fun WebRtcClient.refusing(refused: String) = apply {
+    /** A person who disconnects while the connection nodes are asked for is not asked for a fingerprint for that attempt. */
+    @Test
+    fun aDisconnectedAttemptAsksForNoFingerprint() {
+        val client = accountClient().refusing("stored", iceGate)
+        client.connectAccount("stored") { refreshes.incrementAndGet(); "fresh" }
+        client.disconnect()
+        iceGate.countDown()
+        settle()
+        assertEquals(0, refreshes.get())
+    }
+
+    /** A refresh still waiting for the person does not hold the next attempt: its hello sets the 15 s, as any hello does. */
+    @Test
+    fun aNewAttemptIsTimedFromItsOwnHelloWhileAnOldRefreshIsHeld() {
+        val client = accountClient().refusing("stored")
+        client.connectAccount("stored") { refreshes.incrementAndGet(); gate.await(30, TimeUnit.SECONDS); "fresh" }
+        waitUntil { refreshes.get() == 1 }
+        client.disconnect()
+        // The next attempt's connection nodes wait, so its hello is the first thing to set the wait.
+        val answer = client.requestIceConfig
+        client.requestIceConfig = { url, hostId, deviceId, token ->
+            iceGate.await(30, TimeUnit.SECONDS)
+            answer(url, hostId, deviceId, token)
+        }
+        client.connectAccount(null)
+        waitUntil { sockets.size == 2 }
+        sockets[1].open()
+        idle()
+        advance(14)
+        assertEquals(emptyList<Any>(), failures())
+        advance(1)
+        assertEquals(listOf(authTimedOut), failures())
+    }
+
+    /** The opening of a socket that a refresh reopens is not cut short by the refresh's two minutes. */
+    @Test
+    fun aRefreshEndingLateLeavesTheOpeningItsOwnTime() {
+        accountClient().connectAccount("stored") { refreshes.incrementAndGet(); gate.await(30, TimeUnit.SECONDS); "fresh" }
+        waitUntil { sockets.size == 1 && connections.size == 1 }
+        sockets.single().open()
+        idle()
+        sockets.single().receive(expired)
+        waitUntil { refreshes.get() == 1 }
+        advance(119)
+        assertEquals(emptyList<Any>(), failures())
+        gate.countDown()
+        waitUntil { sockets.size == 2 }
+        advance(10)
+        assertEquals(emptyList<Any>(), failures())
+    }
+
+    /** A session that has connected while its refresh was open is left alone when the person answers the refresh. */
+    @Test
+    fun aPromptAnsweredAfterTheSessionConnectedLeavesItAlone() {
+        accountClient().connectAccount("stored") { refreshes.incrementAndGet(); gate.await(30, TimeUnit.SECONDS); "fresh" }
+        waitUntil { sockets.size == 1 && connections.size == 1 }
+        sockets.single().open()
+        idle()
+        sockets.single().receive(expired)
+        waitUntil { refreshes.get() == 1 }
+        open()
+        assertEquals("connected", statuses.last()["phase"])
+        gate.countDown()
+        settle()
+        assertEquals(1, sockets.size)
+        assertEquals(emptyList<Any>(), failures())
+        assertEquals("connected", statuses.last()["phase"])
+    }
+
+    /** A session that has connected while its refresh was open is left alone when the refresh is cancelled. */
+    @Test
+    fun aPromptCancelledAfterTheSessionConnectedLeavesItAlone() {
+        accountClient().connectAccount("stored") {
+            refreshes.incrementAndGet()
+            gate.await(30, TimeUnit.SECONDS)
+            throw IllegalStateException("prompt cancelled")
+        }
+        waitUntil { sockets.size == 1 && connections.size == 1 }
+        sockets.single().open()
+        idle()
+        sockets.single().receive(expired)
+        waitUntil { refreshes.get() == 1 }
+        open()
+        assertEquals("connected", statuses.last()["phase"])
+        gate.countDown()
+        settle()
+        assertEquals(1, sockets.size)
+        assertEquals(emptyList<Any>(), failures())
+        assertEquals("connected", statuses.last()["phase"])
+    }
+
+    /** An offer that goes out during a refresh does not start the attempt's 15 s over the refresh's two minutes. */
+    @Test
+    fun anOfferGoingOutDuringARefreshDoesNotCutItShort() {
+        val client = accountClient()
+        client.connectAccount("stored") { refreshes.incrementAndGet(); gate.await(30, TimeUnit.SECONDS); "fresh" }
+        waitUntil { sockets.size == 1 && connections.size == 1 }
+        sockets.single().open()
+        idle()
+        sockets.single().receive(expired)
+        waitUntil { refreshes.get() == 1 }
+        // connect() makes generation 2 on a new client.
+        client.onChallengeAnswered(2)
+        idle()
+        advance(15)
+        assertEquals(1, connections.size)
+        assertEquals(emptyList<Any>(), failures())
+        advance(104)
+        assertEquals(emptyList<Any>(), failures())
+        advance(1)
+        assertEquals(listOf(authTimedOut), failures())
+    }
+
+    /** A connection that comes up during a refresh does not cut its two minutes short with the 30 s for the control channel. */
+    @Test
+    fun aConnectionUpDuringARefreshDoesNotCutItShort() {
+        accountClient().connectAccount("stored") { refreshes.incrementAndGet(); gate.await(30, TimeUnit.SECONDS); "fresh" }
+        waitUntil { sockets.size == 1 && connections.size == 1 }
+        sockets.single().open()
+        idle()
+        sockets.single().receive(expired)
+        waitUntil { refreshes.get() == 1 }
+        iceOfFirstAttempt(PeerConnection.IceConnectionState.CONNECTED)
+        advance(30)
+        assertEquals(emptyList<Any>(), failures())
+        advance(89)
+        assertEquals(emptyList<Any>(), failures())
+        advance(1)
+        assertEquals(listOf(authTimedOut), failures())
+    }
+
+    /** A challenge that comes during a refresh is taken without taking the refresh's two minutes away. */
+    @Test
+    fun aChallengeThatArrivesDuringARefreshKeepsTheRefreshWait() {
+        val hostKeys = Ed25519PrivateKeyParameters(SecureRandom())
+        val hostPub = hostKeys.generatePublicKey().encoded
+        val nonce = ByteArray(32) { 5 }
+        val signer = Ed25519Signer()
+        signer.init(true, hostKeys)
+        val payload = AndroidAuthCore.hostHandshakePayload(nonce, "android-1")
+        signer.update(payload, 0, payload.size)
+        val signedChallenge = JSONObject()
+            .put("type", "connect_challenge")
+            .put("nonce_b64", Base64.getEncoder().encodeToString(nonce))
+            .put("host_pubkey_b64", Base64.getEncoder().encodeToString(hostPub))
+            .put("host_sig_b64", Base64.getEncoder().encodeToString(signer.generateSignature()))
+            .toString()
+        val client = accountClient().refusing("stored")
+        // The fingerprint prompt for the signing stays open in this test.
+        client.signChallenge = { _, _, _, _ -> }
+        client.connectAccount("stored", hostPub) { refreshes.incrementAndGet(); gate.await(30, TimeUnit.SECONDS); "fresh" }
+        waitUntil { refreshes.get() == 1 }
+        sockets.single().open()
+        idle()
+        sockets.single().receive(signedChallenge)
+        idle()
+        advance(119)
+        assertEquals(emptyList<Any>(), failures())
+        advance(1)
+        assertEquals(listOf(authTimedOut), failures())
+    }
+
+    /**
+     * The connection nodes answer a request with [refused] as the service answers a token it has run out of. A request waits
+     * for [hold] first, when one is given.
+     */
+    private fun WebRtcClient.refusing(refused: String, hold: CountDownLatch? = null) = apply {
         val answer = requestIceConfig
         requestIceConfig = { url, hostId, deviceId, token ->
+            hold?.await(30, TimeUnit.SECONDS)
             if (token == refused) throw UnauthorizedIceConfigException() else answer(url, hostId, deviceId, token)
         }
     }
@@ -755,6 +933,7 @@ class ConnectionWiringTest {
     private val otherRefusal = """{"type":"error","code":"unauthorized","message":"session device_id mismatch"}"""
     private val authTimedOut = "连接认证超时，请检查网络和目标电脑状态"
     private val gate = CountDownLatch(1)
+    private val iceGate = CountDownLatch(1)
     private val challenge = JSONObject()
         .put("type", "connect_challenge")
         .put("nonce_b64", Base64.getEncoder().encodeToString(ByteArray(16)))
@@ -762,9 +941,12 @@ class ConnectionWiringTest {
         .put("host_sig_b64", Base64.getEncoder().encodeToString(ByteArray(64)))
         .toString()
 
-    /** A refresh the test leaves waiting must not hold its thread. */
+    /** A refresh or a request the test leaves waiting must not hold its thread. */
     @After
-    fun releaseRefresh() = gate.countDown()
+    fun releaseRefresh() {
+        gate.countDown()
+        iceGate.countDown()
+    }
 
     /** The client with its signaling socket and connection nodes stood in for: the network is not used. */
     private fun accountClient() = client().apply {
@@ -777,12 +959,19 @@ class ConnectionWiringTest {
         }
     }
 
-    /** A connect as an account's device makes it: with a session token, and a way to fetch a fresh one. */
-    private fun WebRtcClient.connectAccount(token: String?, refresh: (() -> String)? = null) = connect(
+    /**
+     * A connect as an account's device makes it: with a session token, the Mac's key it is pinned to, and a way to fetch a
+     * fresh token.
+     */
+    private fun WebRtcClient.connectAccount(
+        token: String?,
+        hostKey: ByteArray = ByteArray(32) { 7 },
+        refresh: (() -> String)? = null,
+    ) = connect(
         signalUrl = "wss://signal.example.com/ws",
         hostId = "mac-studio",
         deviceId = "android-1",
-        hostPubkeyB64 = Base64.getEncoder().encodeToString(ByteArray(32) { 7 }),
+        hostPubkeyB64 = Base64.getEncoder().encodeToString(hostKey),
         streamId = "stream",
         viewportJson = "{}",
         auth = KeystoreBiometricAuth(Robolectric.buildActivity(FragmentActivity::class.java).setup().get()),
@@ -799,5 +988,14 @@ class ConnectionWiringTest {
             Thread.sleep(5)
         }
         idle()
+    }
+
+    /** Lets the background work and the main thread finish, for a check that nothing happens. */
+    private fun settle() {
+        val end = System.currentTimeMillis() + 300
+        while (System.currentTimeMillis() < end) {
+            idle()
+            Thread.sleep(5)
+        }
     }
 }
