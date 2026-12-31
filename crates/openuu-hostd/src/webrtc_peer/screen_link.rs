@@ -1,7 +1,7 @@
 //! The lossless screen stream beside the video (contract C3): the way the controller agreed to
 //! read it, and the "screen" data channel that carries it when that is the way.
 
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
@@ -15,7 +15,7 @@ use super::MediaTelemetry;
 use crate::SystemBridge;
 use crate::rate_control::RateControl;
 
-/// Bytes not yet on their way on the channel beyond which a frame is not sent.
+/// A frame is not taken while more bytes than this wait for the session's screen task.
 pub(super) const BACKLOG: usize = 1 << 20;
 
 /// How the controller reads the screen stream.
@@ -56,11 +56,6 @@ pub(super) fn way_for(version: u8) -> Way {
 #[derive(Default)]
 pub(super) struct ScreenLink {
     state: Mutex<State>,
-    /// Held while the messages of one frame go out. The controller puts only a few frames together at a time, so the
-    /// messages of many must not come mixed.
-    sending: tokio::sync::Mutex<()>,
-    /// Bytes of the frames taken for the session's screen task that are not on their way yet.
-    waiting: AtomicUsize,
 }
 
 #[derive(Default)]
@@ -69,6 +64,30 @@ struct State {
     channel: Option<Arc<RTCDataChannel>>,
     /// The frames the controller lacks that were not sent, as the first and last of one range.
     lacking: Option<(u32, u32)>,
+    /// Bytes of the frames taken for the session's screen task that it has not come to yet.
+    waiting: usize,
+    /// Frames were refused, and are to be asked for once fewer wait.
+    refused: bool,
+}
+
+impl State {
+    fn lack(&mut self, seq: u32) {
+        self.lacking = Some(match self.lacking {
+            None => (seq, seq),
+            Some((first, last)) => (
+                if openuu_screen::later(first, seq) {
+                    seq
+                } else {
+                    first
+                },
+                if openuu_screen::later(seq, last) {
+                    seq
+                } else {
+                    last
+                },
+            ),
+        });
+    }
 }
 
 impl ScreenLink {
@@ -104,22 +123,14 @@ impl ScreenLink {
 
     /// Notes that the controller lacks the frame numbered `seq`, which was not sent.
     pub(super) fn lack(&self, seq: u32) {
+        self.state.lock().unwrap().lack(seq);
+    }
+
+    /// The screen task has come to a frame of `len` bytes. Returns whether those refused before may be asked for now.
+    fn come_to(&self, len: usize) -> bool {
         let mut state = self.state.lock().unwrap();
-        state.lacking = Some(match state.lacking {
-            None => (seq, seq),
-            Some((first, last)) => (
-                if openuu_screen::later(first, seq) {
-                    seq
-                } else {
-                    first
-                },
-                if openuu_screen::later(seq, last) {
-                    seq
-                } else {
-                    last
-                },
-            ),
-        });
+        state.waiting -= len;
+        state.waiting <= BACKLOG / 2 && std::mem::take(&mut state.refused)
     }
 
     pub(super) fn take_lacking(&self) -> Option<(u32, u32)> {
@@ -143,8 +154,8 @@ fn ask_for_lacking(link: &ScreenLink, bridge: &Arc<dyn SystemBridge>, alive: &At
     });
 }
 
-/// Takes a frame for the session's screen task, which sends the frames in the order they are taken. A frame that is
-/// taken while more than `BACKLOG` bytes wait is noted as lacking instead.
+/// Takes a frame for the session's screen task, which sends the frames in the order they are taken. While more than
+/// `BACKLOG` bytes wait, a frame is noted as lacking instead, and asked for once fewer do.
 pub(super) fn enqueue(
     link: &ScreenLink,
     frames: &mpsc::UnboundedSender<(u32, Vec<u8>)>,
@@ -154,16 +165,22 @@ pub(super) fn enqueue(
         eprintln!("[openuu-hostd] screen stream: a frame without its number was dropped");
         return;
     };
-    if link.waiting.load(Ordering::SeqCst) > BACKLOG {
-        link.lack(seq);
+    let mut state = link.state.lock().unwrap();
+    if state.waiting > BACKLOG {
+        state.lack(seq);
+        state.refused = true;
         return;
     }
-    let len = frame.len();
-    link.waiting.fetch_add(len, Ordering::SeqCst);
-    if frames.send((seq, frame)).is_err() {
-        // The session's task has ended, so the session has too.
-        link.waiting.fetch_sub(len, Ordering::SeqCst);
-    }
+    state.waiting += frame.len();
+    // The task ends only with the session: then nothing waits for these any more.
+    let _ = frames.send((seq, frame));
+}
+
+/// What the frames of a session count for, as pictures of `ssrc`.
+pub(super) struct Counts {
+    pub(super) telemetry: Arc<MediaTelemetry>,
+    pub(super) rate: Arc<Mutex<RateControl>>,
+    pub(super) ssrc: u32,
 }
 
 /// Sends the frames of one session over its channel, one after another in the order they were taken, until the
@@ -171,11 +188,10 @@ pub(super) fn enqueue(
 pub(super) async fn send_frames(
     link: Arc<ScreenLink>,
     mut frames: mpsc::UnboundedReceiver<(u32, Vec<u8>)>,
+    bridge: Arc<dyn SystemBridge>,
     alive: Arc<AtomicBool>,
     mut ended: watch::Receiver<bool>,
-    telemetry: Arc<MediaTelemetry>,
-    rate: Arc<Mutex<RateControl>>,
-    ssrc: u32,
+    counts: Counts,
 ) {
     loop {
         let (seq, frame) = tokio::select! {
@@ -185,37 +201,31 @@ pub(super) async fn send_frames(
             },
             _ = ended.wait_for(|done| *done) => break,
         };
-        link.waiting.fetch_sub(frame.len(), Ordering::SeqCst);
+        let ask = link.come_to(frame.len());
         if !alive.load(Ordering::Acquire) {
             break;
         }
-        send_one(&link, seq, frame, &alive, &telemetry, &rate, ssrc).await;
+        send_one(&link, seq, frame, &alive, &counts).await;
+        if ask {
+            ask_for_lacking(&link, &bridge, &alive);
+        }
     }
 }
 
-/// Sends one frame, counted by `rate` among the pictures of `ssrc`. A frame that cannot go is noted as lacking, so the
-/// bridge can send it again once the channel takes messages.
+/// Sends one frame, which waits for as long as the channel has no room. A frame that cannot go is noted as lacking, so
+/// the bridge can send it again once the channel is open.
 async fn send_one(
     link: &ScreenLink,
     seq: u32,
     frame: Vec<u8>,
     alive: &AtomicBool,
-    telemetry: &MediaTelemetry,
-    rate: &Mutex<RateControl>,
-    ssrc: u32,
+    counts: &Counts,
 ) {
     let channel = link.state.lock().unwrap().channel.clone();
-    let Some(channel) = channel else {
+    let Some(channel) = channel.filter(|c| c.ready_state() == RTCDataChannelState::Open) else {
         link.lack(seq);
         return;
     };
-    let _sending = link.sending.lock().await;
-    if channel.ready_state() != RTCDataChannelState::Open
-        || channel.buffered_amount().await > BACKLOG
-    {
-        link.lack(seq);
-        return;
-    }
     for message in messages(&frame, CHUNK) {
         // Checked before each chunk, so nothing goes out once the session has ended.
         if !alive.load(Ordering::Acquire) {
@@ -228,14 +238,20 @@ async fn send_one(
         }
         // Counted as it goes: a large frame takes seconds on a slow link, and all that time the video is not to give
         // way. No packets of the video's: the reports tell of the loss among those alone.
-        rate.lock()
+        counts
+            .rate
+            .lock()
             .unwrap()
-            .sent_screen(Instant::now(), ssrc, len, 0);
-        telemetry
+            .sent_screen(Instant::now(), counts.ssrc, len, 0);
+        counts
+            .telemetry
             .video_bytes
             .fetch_add(len as u64, Ordering::Relaxed);
     }
-    telemetry.video_frames.fetch_add(1, Ordering::Relaxed);
+    counts
+        .telemetry
+        .video_frames
+        .fetch_add(1, Ordering::Relaxed);
 }
 
 #[cfg(test)]

@@ -2870,20 +2870,21 @@ async fn accept_webrtc_offer(
                     Box::pin(async {})
                 }));
             }
-            // The channel keeps this handler: a strong link in it would keep the channel, and so the link, alive for ever.
+            // The channel keeps this handler: a strong link to either in it would keep both alive for ever.
             let screen = Arc::downgrade(&screen);
-            let dc_reply = Arc::clone(&dc);
+            let dc_reply = Arc::downgrade(&dc);
             dc.on_message(Box::new(move |msg| {
                 let bridge = Arc::clone(&bridge);
                 let daemon = Arc::clone(&daemon);
                 let alive = Arc::clone(&alive);
-                let dc_reply = Arc::clone(&dc_reply);
+                let dc_reply = dc_reply.upgrade();
                 let expected_dev = expected_dev.clone();
                 let label = label.clone();
                 let screen = screen.clone();
                 let early = early.clone();
                 let unlocking = Arc::clone(&unlocking);
                 Box::pin(async move {
+                    let Some(dc_reply) = dc_reply else { return };
                     if !alive.load(Ordering::Acquire) {
                         return;
                     }
@@ -3160,12 +3161,16 @@ async fn accept_webrtc_offer(
     tokio::spawn(screen_link::send_frames(
         Arc::clone(&screen),
         screen_taken,
+        Arc::clone(&bridge),
         Arc::clone(&peer_alive),
         shutdown_rx.clone(),
-        Arc::clone(&telemetry),
-        Arc::clone(&video.rate),
-        video.ssrc,
+        screen_link::Counts {
+            telemetry: Arc::clone(&telemetry),
+            rate: Arc::clone(&video.rate),
+            ssrc: video.ssrc,
+        },
     ));
+    let mut media_ended = shutdown_rx.clone();
     tokio::spawn(async move {
         let mut opus = OpusPayloader;
         let mut a_seq = rand::random::<u16>();
@@ -3176,7 +3181,11 @@ async fn accept_webrtc_offer(
             if !alive_media.load(Ordering::Relaxed) {
                 break;
             }
-            let ev = match media_rx.recv().await {
+            let ev = tokio::select! {
+                ev = media_rx.recv() => ev,
+                _ = media_ended.wait_for(|done| *done) => break,
+            };
+            let ev = match ev {
                 Ok(ev) => ev,
                 Err(broadcast::error::RecvError::Lagged(_)) => {
                     // The controller cannot notice frames dropped here, and later ones build on them.
@@ -3801,6 +3810,7 @@ mod tests {
 
     struct MediaPeers {
         host_pc: Arc<RTCPeerConnection>,
+        host_ctrl: Arc<Mutex<Option<Arc<RTCDataChannel>>>>,
         client_pc: Arc<RTCPeerConnection>,
         peer_alive: Arc<AtomicBool>,
         bridge: Arc<PliTestBridge>,
@@ -4204,14 +4214,17 @@ mod tests {
         flaky: bool,
         ice: Vec<RTCIceServer>,
         context: OfferContext,
-    ) -> anyhow::Result<Arc<RTCPeerConnection>> {
+    ) -> anyhow::Result<(
+        Arc<RTCPeerConnection>,
+        Arc<Mutex<Option<Arc<RTCDataChannel>>>>,
+    )> {
         let offer = if flaky {
             without_candidates(&offer_sdp)
         } else {
             offer_sdp
         };
-        let (host_pc, ..) = accept_webrtc_offer(offer, ice, context).await?;
-        Ok(host_pc)
+        let (host_pc, host_ctrl, _) = accept_webrtc_offer(offer, ice, context).await?;
+        Ok((host_pc, host_ctrl))
     }
 
     /// The host's answer, as it comes back on the signaling channel.
@@ -4369,7 +4382,7 @@ mod tests {
         };
         let offered = Instant::now();
         tokio::time::sleep(link).await;
-        let host_pc = accept_offer(
+        let (host_pc, host_ctrl) = accept_offer(
             offer_sdp,
             flaky,
             ice,
@@ -4405,6 +4418,7 @@ mod tests {
         };
         Ok(MediaPeers {
             host_pc,
+            host_ctrl,
             client_pc: client.pc,
             peer_alive,
             bridge,
@@ -5193,10 +5207,10 @@ mod tests {
         timeout(Duration::from_secs(4), closing)
             .await
             .expect("the close did not end")?;
-        assert_eq!(
-            peers.client_pc.connection_state(),
-            webrtc::peer_connection::peer_connection_state::RTCPeerConnectionState::Closed
-        );
+        eventually("the peer is closed", || {
+            peers.client_pc.connection_state() == RTCPeerConnectionState::Closed
+        })
+        .await;
         Ok(())
     }
 
@@ -6531,6 +6545,91 @@ mod tests {
         assert!(sent() < before + 3 * whole, "all of it counts");
         down.store(false, Ordering::SeqCst);
         peers.close().await
+    }
+
+    /// The frames that found too many waiting are asked for once those have gone, also when nothing follows them: the
+    /// screen may stand still from then on.
+    #[tokio::test]
+    async fn screen_frames_refused_in_a_burst_are_asked_for_once_it_has_gone() -> anyhow::Result<()>
+    {
+        let mut peers = connect_with(Connect {
+            flaky: true,
+            ..Default::default()
+        })
+        .await?;
+        peers.start_session().await?;
+        peers
+            .send(ControlMessage::ScreenCodec {
+                version: openuu_screen::CHANNEL_EXCHANGE,
+            })
+            .await?;
+        timeout(Duration::from_secs(15), peers.replies.recv()).await?;
+        let mut frames = open_screen_channel(&peers.client_pc).await?;
+        let mut frame = encoded_picture();
+        frame[2..6].copy_from_slice(&1u32.to_le_bytes());
+        peers.bridge.emit_screen(frame.clone());
+        timeout(Duration::from_secs(10), frames.recv()).await?;
+        let asked = &peers.bridge.screen_resends;
+        asked.lock().unwrap().clear();
+
+        let down = Arc::clone(&peers.path.as_ref().unwrap().down);
+        down.store(true, Ordering::SeqCst);
+        let last = 4 + (screen_link::BACKLOG / frame.len()) as u32;
+        for seq in 2..=last {
+            frame[2..6].copy_from_slice(&seq.to_le_bytes());
+            peers.bridge.emit_screen(frame.clone());
+        }
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(
+            *asked.lock().unwrap(),
+            [],
+            "asked for while the link is choked"
+        );
+        down.store(false, Ordering::SeqCst);
+        eventually("the refused frames are asked for", || {
+            !asked.lock().unwrap().is_empty()
+        })
+        .await;
+        let (from, to) = asked.lock().unwrap()[0];
+        assert!(from > 2 && to == last, "{from}..={to} of 2..={last}");
+        peers.close().await
+    }
+
+    /// A host runs for weeks and sees many sessions: one that has ended leaves nothing behind.
+    #[tokio::test]
+    async fn what_a_session_held_is_free_once_it_has_ended() -> anyhow::Result<()> {
+        let mut peers = connect_media_peers(false).await?;
+        peers.start_session().await?;
+        peers
+            .send(ControlMessage::ScreenCodec {
+                version: openuu_screen::CHANNEL_EXCHANGE,
+            })
+            .await?;
+        timeout(Duration::from_secs(15), peers.replies.recv()).await?;
+        let mut frames = open_screen_channel(&peers.client_pc).await?;
+        peers.bridge.emit_screen(encoded_picture());
+        timeout(Duration::from_secs(10), frames.recv()).await?;
+
+        let MediaPeers {
+            host_pc,
+            client_pc,
+            host_ctrl,
+            media_tx,
+            bridge,
+            ..
+        } = peers;
+        let control = Arc::downgrade(host_ctrl.lock().unwrap().as_ref().unwrap());
+        let peer = Arc::downgrade(&host_pc);
+        drop(host_ctrl);
+        close_peer(host_pc).await?;
+        client_pc.close().await?;
+        eventually("the peer is free", || peer.strong_count() == 0).await;
+        eventually("its control channel is free", || {
+            control.strong_count() == 0
+        })
+        .await;
+        drop((media_tx, bridge));
+        Ok(())
     }
 
     /// A screen link is not kept alive by the channel it hands its frames to.
