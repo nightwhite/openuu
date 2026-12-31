@@ -11,6 +11,9 @@ use crate::record_layer::record_layer_header::*;
 
 // 2 mb max buffer size
 const FRAGMENT_BUFFER_MAX_SIZE: usize = 2_000_000;
+/// What a fragment counts for at least. Putting a message together takes a step of the stack for each of its fragments,
+/// and each is looked for among all of them, so there may only be so many.
+const FRAGMENT_MIN_SIZE: usize = 2_000;
 
 pub(crate) struct Fragment {
     record_layer_header: RecordLayerHeader,
@@ -20,7 +23,7 @@ pub(crate) struct Fragment {
 
 impl Fragment {
     fn size(&self) -> usize {
-        std::mem::size_of::<Self>() + self.data.len()
+        (std::mem::size_of::<Self>() + self.data.len()).max(FRAGMENT_MIN_SIZE)
     }
 }
 
@@ -29,7 +32,7 @@ pub(crate) struct FragmentBuffer {
     cache: HashMap<u16, Vec<Fragment>>,
 
     current_message_sequence_number: u16,
-    /// Set when a pushed message had been popped already: the peer sent it again.
+    /// Set when a message of the last push had been popped already: the peer sent it again.
     repeated: bool,
     /// What the kept fragments take. One without a body takes memory too.
     size: usize,
@@ -57,7 +60,7 @@ impl FragmentBuffer {
         }
     }
 
-    /// Whether a message pushed since the last call had been popped already.
+    /// Whether a message of the last push had been popped already.
     pub(crate) fn take_repeated(&mut self) -> bool {
         std::mem::take(&mut self.repeated)
     }
@@ -66,6 +69,7 @@ impl FragmentBuffer {
     // when it returns true it means the FragmentBuffer has inserted and the buffer shouldn't be handled
     // when an error returns it is fatal, and the DTLS connection should be stopped
     pub fn push(&mut self, mut buf: &[u8]) -> Result<bool> {
+        self.repeated = false;
         let mut reader = Cursor::new(buf);
         let record_layer_header = RecordLayerHeader::unmarshal(&mut reader)?;
 

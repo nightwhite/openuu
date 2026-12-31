@@ -53,8 +53,10 @@ through `[patch.crates-io]` in `Cargo.toml`, `crates/openuu-nsh-ext/Cargo.toml` 
   anyone can send them, and they stayed for good: when 2 MB of them had gathered, the released crate refused every
   record from then on, data too, and the session was deaf without ending.
 - Data never waits for room among the parts, also during the handshake: what a record holds is looked at first.
-- The size of the parts is counted as they come and go, with what a part takes without its content. It was added up from
-  all parts for every record, and parts without content counted as nothing.
+- The size of the parts is counted as they come and go. It was added up from all parts for every record, and parts
+  without content counted as nothing.
+- A part counts for 2,000 bytes at least, so at most about 1,000 are kept: a message is put together with a step of the
+  stack for each of its parts.
 - At most 100 records wait that came before they can be read. There was no limit.
 
 ## What came too early is read (`src/conn/mod.rs`)

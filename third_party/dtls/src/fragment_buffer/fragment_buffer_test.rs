@@ -201,3 +201,45 @@ fn a_finished_handshake_keeps_no_part_and_sees_every_repeat() -> Result<()> {
     assert!(buffer.take_repeated());
     Ok(())
 }
+
+/// Anyone can send parts of a message during the handshake. However small they are, there is room for only so many, and
+/// as many as there is room for are put together.
+#[test]
+fn only_so_many_parts_are_kept() -> Result<()> {
+    let part = |offset: u16, of: u16| {
+        let mut record = vec![0x16, 0xfe, 0xfd, 0, 0, 0, 0, 0, 0, 0, 0, 0, 13];
+        let ([high, low], [at_high, at_low]) = (of.to_be_bytes(), offset.to_be_bytes());
+        record.extend([0x0b, 0, high, low, 0, 0, 0, at_high, at_low, 0, 0, 1, 7]);
+        record
+    };
+    let mut buffer = FragmentBuffer::new();
+    let room = (0..u16::MAX).find(|at| buffer.push(&part(*at, u16::MAX)).is_err());
+    let room = room.expect("there is room for any number");
+    assert!((500..=1_000).contains(&room), "{room} parts are kept");
+
+    let mut buffer = FragmentBuffer::new();
+    for at in 0..room {
+        buffer.push(&part(at, room))?;
+    }
+    assert_eq!(buffer.pop()?.0.len(), 12 + usize::from(room));
+    Ok(())
+}
+
+/// A record that is broken behind a repeated message says nothing about the one after it.
+#[test]
+fn a_repeat_counts_for_its_own_record_only() -> Result<()> {
+    let hello = |message: u8| {
+        let mut record = vec![0x16, 0xfe, 0xfd, 0, 0, 0, 0, 0, 0, 0, 0, 0, 12];
+        record.extend([0x0e, 0, 0, 0, 0, message, 0, 0, 0, 0, 0, 0]);
+        record
+    };
+    let mut buffer = FragmentBuffer::new();
+    buffer.push(&hello(0))?;
+    buffer.pop()?;
+    let mut broken = hello(0);
+    broken.push(0x0e);
+    assert!(buffer.push(&broken).is_err());
+    assert!(buffer.push(&hello(1))?);
+    assert!(!buffer.take_repeated());
+    Ok(())
+}
