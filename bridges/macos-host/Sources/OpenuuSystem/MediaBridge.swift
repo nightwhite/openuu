@@ -991,6 +991,9 @@ public final class MediaBridge: NSObject, SCStreamOutput, SCStreamDelegate, @unc
         timer.setEventHandler { [weak self] in self?.tickScreen() }
         screenTimer = timer
         timer.resume()
+        // The capture may have given its first picture for the codec before this, and it went as video. On a screen at
+        // rest no other comes.
+        if let last = lastFrame?.image, !stream.picture(last) { tickScreen() }
     }
 
     /// Must execute on `videoQueue`.
@@ -1044,11 +1047,16 @@ public final class MediaBridge: NSObject, SCStreamOutput, SCStreamDelegate, @unc
         keyframeRequested && !takenByLossless
     }
 
+    /// Tests: the lossless stream begins on a running capture.
+    func beginScreenStreamForTests(width: Int, height: Int) {
+        videoQueue.async { self.installScreenStream(true, size: (width, height)) }
+    }
+
     /// Tests: a picture the capture hands over, as `didOutputSampleBuffer` hands it on.
     func handOverCaptureForTests(_ image: CVPixelBuffer, encoder: VideoToolboxH264Encoder) {
+        beginScreenStreamForTests(width: CVPixelBufferGetWidth(image), height: CVPixelBufferGetHeight(image))
         nonisolated(unsafe) let image = image
         videoQueue.async {
-            self.installScreenStream(true, size: (CVPixelBufferGetWidth(image), CVPixelBufferGetHeight(image)))
             self.captured = Captured(image: image, pts: .zero, encoder: encoder, entryUs: 0)
             self.takeCaptured()
         }

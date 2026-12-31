@@ -454,4 +454,28 @@ private func soon(_ done: () -> Bool) -> Bool {
         #expect(ContinuousClock.now < deadline)
         await bridge.stop()
     }
+
+    /// The capture can give its first picture for the codec before the stream is there, and that one goes as video. On a
+    /// screen at rest no other comes. One made for the video alone is not the codec's to read.
+    @Test func aPictureThatCameBeforeTheStreamIsSentByIt() async throws {
+        let frames = OSAllocatedUnfairLock(initialState: [Data]())
+        let bridge = MediaBridge(
+            onVideoFrame: { _, _ in },
+            onError: { _ in },
+            onScreenFrame: { data, _ in frames.withLock { $0.append(data) } }
+        )
+        bridge.screenTickInterval = .seconds(60)
+        let encoder = try VideoToolboxH264Encoder(width: 256, height: 256, onFrame: { _, _ in }, onError: { _ in })
+        func begin(after picture: CVPixelBuffer) {
+            bridge.seedForKeyframeRefeedTest(encoder: encoder, lastFrame: picture, lastPtsUs: 0)
+            bridge.beginScreenStreamForTests(width: 256, height: 256)
+            // Waits for what was queued before it.
+            bridge.seedForKeyframeRefeedTest(encoder: encoder, lastFrame: picture, lastPtsUs: 0)
+        }
+        begin(after: try blankPicture(width: 256, height: 256))
+        #expect(frames.withLock { $0.isEmpty })
+        begin(after: buffer(width: 256, height: 256))
+        #expect(frames.withLock { $0.count } == 1)
+        await bridge.stop()
+    }
 }
