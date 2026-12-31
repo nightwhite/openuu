@@ -101,6 +101,7 @@ pub struct SubprocessSystemBridge {
     next_id: AtomicU64,
     /// What the bridge was last told, to say again to one that replaces it.
     keep_awake: AtomicBool,
+    video_mode: Mutex<VideoMode>,
     screen_codec: AtomicBool,
     /// The desktop capture ended without anyone stopping it: the bridge was replaced, or the
     /// system ended the capture. Cleared once it captures again.
@@ -126,6 +127,7 @@ impl SubprocessSystemBridge {
             checking: Mutex::new(()),
             next_id: AtomicU64::new(1),
             keep_awake: AtomicBool::new(false),
+            video_mode: Mutex::default(),
             screen_codec: AtomicBool::new(false),
             capture_lost: AtomicBool::new(false),
             pair_stopped: AtomicBool::new(false),
@@ -227,15 +229,25 @@ impl SubprocessSystemBridge {
             &self.media_tx,
         )?;
         self.capture_lost.store(true, Ordering::Relaxed);
-        for (op, holds) in [
-            ("keep_awake", &self.keep_awake),
-            ("set_screen_codec", &self.screen_codec),
+        let mode = *self.video_mode.lock().unwrap();
+        for (holds, mut said) in [
+            (
+                self.keep_awake.load(Ordering::Relaxed),
+                json!({"op": "keep_awake", "enabled": true}),
+            ),
+            (
+                mode != VideoMode::default(),
+                json!({"op": "set_video_mode", "mode": mode}),
+            ),
+            (
+                self.screen_codec.load(Ordering::Relaxed),
+                json!({"op": "set_screen_codec", "enabled": true}),
+            ),
         ] {
-            if holds.load(Ordering::Relaxed) {
+            if holds {
                 // A bridge that does not take this has ended, and the next write finds that out.
-                let id = self.next_id.fetch_add(1, Ordering::Relaxed);
-                let line = json!({"op": op, "enabled": true, "id": id});
-                let _ = writeln!(process.stdin, "{line}").and_then(|()| process.stdin.flush());
+                said["id"] = json!(self.next_id.fetch_add(1, Ordering::Relaxed));
+                let _ = writeln!(process.stdin, "{said}").and_then(|()| process.stdin.flush());
             }
         }
         let stopped = MediaEvent::Error("the capture program restarted".into());
@@ -766,12 +778,14 @@ impl SystemBridge for SubprocessSystemBridge {
     }
 
     fn reset_video(&self) -> Result<(), DaemonError> {
-        // The next controller has yet to say that it reads the screen stream.
+        // The next controller starts on auto, and has yet to say that it reads the screen stream.
+        *self.video_mode.lock().unwrap() = VideoMode::default();
         self.screen_codec.store(false, Ordering::Relaxed);
         self.send_fire_and_forget(json!({"op": "reset_video"}))
     }
 
     fn set_video_mode(&self, mode: VideoMode) -> Result<(), DaemonError> {
+        *self.video_mode.lock().unwrap() = mode;
         self.send_fire_and_forget(json!({"op": "set_video_mode", "mode": mode}))
     }
 
@@ -1206,10 +1220,10 @@ mod tests {
     }
 
     /// It can be replaced within a session, on a locked Mac, and the controller says only once what
-    /// it reads.
+    /// it reads and which pictures the person there chose.
     #[cfg(unix)]
     #[test]
-    fn a_bridge_that_replaces_another_is_told_again_of_the_screen_codec_until_the_next_peer() {
+    fn a_bridge_that_replaces_another_is_told_again_of_the_pictures_until_the_next_peer() {
         let fixture = FakeBridgeFixture::start(|dir| {
             format!(
                 "#!/bin/sh\nwhile IFS= read -r line; do\n  printf '%s\\n' \"$line\" >> '{}'\ndone\n",
@@ -1225,7 +1239,8 @@ mod tests {
                 if log.lines().count() >= count && log.ends_with('\n') {
                     let told = |line| {
                         let line: Value = serde_json::from_str(line).unwrap();
-                        format!("{} {}", line["op"].as_str().unwrap(), line["enabled"])
+                        let what = line.get("mode").unwrap_or(&line["enabled"]);
+                        format!("{} {what}", line["op"].as_str().unwrap())
                     };
                     break log.lines().map(told).collect::<Vec<_>>();
                 }
@@ -1243,15 +1258,23 @@ mod tests {
         };
 
         bridge.set_screen_codec(true).unwrap();
-        sent(1);
+        bridge.set_video_mode(VideoMode::Smooth).unwrap();
+        sent(2);
         replace_bridge();
-        assert_eq!(sent(3)[1..], ["set_screen_codec true", "set_bitrate null"]);
+        assert_eq!(
+            sent(5)[2..],
+            [
+                "set_video_mode \"smooth\"",
+                "set_screen_codec true",
+                "set_bitrate null"
+            ]
+        );
 
-        // The next controller has not said yet what it reads.
+        // The next controller has chosen nothing, and has not said yet what it reads.
         bridge.reset_video().unwrap();
-        sent(4);
+        sent(6);
         replace_bridge();
-        assert_eq!(sent(5)[3..], ["reset_video null", "set_bitrate null"]);
+        assert_eq!(sent(7)[5..], ["reset_video null", "set_bitrate null"]);
     }
 
     #[cfg(unix)]
