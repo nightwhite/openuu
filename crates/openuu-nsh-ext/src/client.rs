@@ -453,7 +453,7 @@ const ICE_GRACE: Duration = Duration::from_secs(25);
 const PICTURE_TIMEOUT: Duration = Duration::from_secs(15);
 /// The other Mac gives up a peer that is silent for this long.
 const HOST_WAITS: Duration = Duration::from_secs(30);
-/// This Mac slept this long during an attempt: the attempt is given up, so that the next one starts.
+/// This Mac slept this long at a stretch during an attempt: the attempt is given up, so that the next one starts.
 const SLEPT_AWAY: Duration = Duration::from_secs(30);
 /// This Mac lost an address and got another, and the other one was not heard for this long: it is on
 /// another network.
@@ -1624,27 +1624,30 @@ async fn supervise_attempt(
     ready: oneshot::Receiver<()>,
     attempt: impl std::future::Future<Output = anyhow::Result<AttemptOutcome>>,
 ) -> AttemptOutcome {
-    let started = (Instant::now(), awake::now());
     tokio::select! {
         biased;
         _ = stop => AttemptOutcome::Stopped,
         // A successful handshake disables this arm for the rest of the attempt.
         Err(_) = timeout(open_timeout, ready) => AttemptOutcome::NegotiationFailed,
         // Asleep for long: what was set up has not waited for this Mac, so the attempt makes way for a new one.
-        () = slept_away(started, awake::now) => AttemptOutcome::NegotiationFailed,
+        () = slept_away(awake::now) => AttemptOutcome::NegotiationFailed,
         result = attempt => result.unwrap_or(AttemptOutcome::NegotiationFailed),
     }
 }
 
-/// Completes once this Mac has slept for `SLEPT_AWAY` since `started`: the clock that counts sleep has gone on
-/// further than `Instant`, which stands still in sleep.
-async fn slept_away(started: (Instant, Duration), clock: impl Fn() -> Duration) {
+/// Completes once this Mac has slept for `SLEPT_AWAY` at a stretch: from one look to the next the clock that counts
+/// sleep has gone on that much further than `Instant`, which stands still in sleep. Short sleeps do not add up: a
+/// session that outlived each of them is well.
+async fn slept_away(clock: impl Fn() -> Duration) {
     let mut every = interval(Duration::from_secs(1));
+    let mut looked = (Instant::now(), clock());
     loop {
         every.tick().await;
-        if awake::slept(clock().saturating_sub(started.1), started.0.elapsed()) >= SLEPT_AWAY {
+        let now = (Instant::now(), clock());
+        if awake::slept(now.1.saturating_sub(looked.1), now.0 - looked.0) >= SLEPT_AWAY {
             return;
         }
+        looked = now;
     }
 }
 
@@ -3750,20 +3753,21 @@ mod tests {
         );
     }
 
-    /// The clock that counts sleep is 40 s on while `Instant` has barely moved: this Mac slept.
+    /// The clock that counts sleep is further on at every look while `Instant` has barely moved: this Mac slept.
     #[tokio::test]
     async fn an_attempt_that_slept_for_the_span_is_given_up() {
-        let started = (Instant::now(), Duration::ZERO);
-        let slept = || Duration::from_secs(40);
+        let sleeps = |seconds: u32| {
+            let looks = std::cell::Cell::new(0);
+            move || Duration::from_secs(1) * seconds * looks.replace(looks.get() + 1)
+        };
         assert!(
-            timeout(Duration::from_secs(1), slept_away(started, slept))
+            timeout(Duration::from_secs(1), slept_away(sleeps(40)))
                 .await
                 .is_ok()
         );
-        // Asleep for less than the span: the attempt goes on.
-        let slept = || Duration::from_secs(20);
+        // Asleep for less than the span, and again, and again: the attempt goes on.
         assert!(
-            timeout(Duration::from_millis(1500), slept_away(started, slept))
+            timeout(Duration::from_millis(2500), slept_away(sleeps(20)))
                 .await
                 .is_err()
         );
