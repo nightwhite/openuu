@@ -6162,6 +6162,8 @@ mod tests {
             bridge_bin: Default::default(),
             helper_bin: Default::default(),
         };
+        // Made first: the host gives up a service that answers no ping for a second, and this can take that long.
+        let (sdp, client) = client_offer(false, false, Some(&viewport_handshake()), false).await?;
         let host = tokio::spawn(run_signaling_loop(daemon, config, broadcast::channel(4).0));
         let mut ws = timeout(Duration::from_secs(10), bare_service(listener)).await??;
         let text =
@@ -6195,7 +6197,6 @@ mod tests {
             device_sig_b64: STANDARD.encode(controller.sign(&transcript)),
         }))
         .await?;
-        let (sdp, client) = client_offer(false, false, Some(&viewport_handshake()), false).await?;
         ws.send(text(&SignalMessage::Offer {
             host_id: "host-test".into(),
             device_id: "dev-test".into(),
@@ -6427,7 +6428,8 @@ mod tests {
 
         let mut frames = open_screen_channel(&peers.client_pc).await?;
         let frame = encoded_picture();
-        assert!(openuu_screen::channel::messages(&frame, openuu_screen::channel::CHUNK).len() > 1);
+        let messages = openuu_screen::channel::messages(&frame, openuu_screen::channel::CHUNK);
+        assert!(messages.len() > 1);
         peers.bridge.emit_screen(frame.clone());
         let received = timeout(Duration::from_secs(10), frames.recv()).await?;
         assert_eq!(received, Some(frame.clone()));
@@ -6438,7 +6440,7 @@ mod tests {
         .await;
         assert_eq!(
             telemetry.video_bytes.load(Ordering::Relaxed),
-            bytes_before + frame.len() as u64
+            bytes_before + messages.iter().map(Vec::len).sum::<usize>() as u64
         );
         peers.close().await
     }
@@ -6484,6 +6486,50 @@ mod tests {
         .await;
         assert_eq!(missing, HashSet::new(), "frames that never came");
         assert_eq!(*peers.bridge.screen_resends.lock().unwrap(), []);
+        peers.close().await
+    }
+
+    /// A large frame takes seconds on a slow link. What the rate and the person are told is what went out so far.
+    #[tokio::test]
+    async fn a_screen_frame_that_waits_for_the_link_counts_as_far_as_it_went() -> anyhow::Result<()>
+    {
+        let mut peers = connect_with(Connect {
+            flaky: true,
+            ..Default::default()
+        })
+        .await?;
+        peers.start_session().await?;
+        peers
+            .send(ControlMessage::ScreenCodec {
+                version: openuu_screen::CHANNEL_EXCHANGE,
+            })
+            .await?;
+        timeout(Duration::from_secs(15), peers.replies.recv()).await?;
+        let mut frames = open_screen_channel(&peers.client_pc).await?;
+        let mut frame = encoded_picture();
+        frame[2..6].copy_from_slice(&1u32.to_le_bytes());
+        peers.bridge.emit_screen(frame.clone());
+        timeout(Duration::from_secs(10), frames.recv()).await?;
+        let telemetry = Arc::clone(&peers.telemetry);
+        let sent = || telemetry.video_bytes.load(Ordering::Relaxed);
+        let whole = frame.len() as u64;
+        eventually("the first frame is counted", || sent() >= whole).await;
+
+        let before = sent();
+        let down = Arc::clone(&peers.path.as_ref().unwrap().down);
+        down.store(true, Ordering::SeqCst);
+        for seq in 2..=4u32 {
+            frame[2..6].copy_from_slice(&seq.to_le_bytes());
+            peers.bridge.emit_screen(frame.clone());
+        }
+        // One frame and a little fit into what waits for the link.
+        eventually("the second frame counts in part", || {
+            sent() > before + whole
+        })
+        .await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(sent() < before + 3 * whole, "all of it counts");
+        down.store(false, Ordering::SeqCst);
         peers.close().await
     }
 

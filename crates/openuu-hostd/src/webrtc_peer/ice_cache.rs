@@ -4,9 +4,10 @@
 
 use std::future::Future;
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use tokio::task::JoinHandle;
+use tokio::time::Instant;
 use webrtc::ice_transport::ice_server::RTCIceServer;
 
 use super::IceFetchError;
@@ -349,7 +350,7 @@ mod service_tests {
 
     /// Hellos that find no answer ask in the background, one after another as each fails: the service is asked
     /// once, and again only a second later.
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn hellos_ask_a_failing_service_at_most_once_a_second() {
         let asked = Arc::new(AtomicUsize::new(0));
         let mut cache = IceCache::default();

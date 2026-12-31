@@ -216,24 +216,26 @@ async fn send_one(
         link.lack(seq);
         return;
     }
-    // No packets of the video's: the reports tell of the loss among those alone.
-    rate.lock()
-        .unwrap()
-        .sent_screen(Instant::now(), ssrc, frame.len(), 0);
     for message in messages(&frame, CHUNK) {
         // Checked before each chunk, so nothing goes out once the session has ended.
         if !alive.load(Ordering::Acquire) {
             return;
         }
+        let len = message.len();
         if channel.send(&Bytes::from(message)).await.is_err() {
             link.lack(seq);
             return;
         }
+        // Counted as it goes: a large frame takes seconds on a slow link, and all that time the video is not to give
+        // way. No packets of the video's: the reports tell of the loss among those alone.
+        rate.lock()
+            .unwrap()
+            .sent_screen(Instant::now(), ssrc, len, 0);
+        telemetry
+            .video_bytes
+            .fetch_add(len as u64, Ordering::Relaxed);
     }
     telemetry.video_frames.fetch_add(1, Ordering::Relaxed);
-    telemetry
-        .video_bytes
-        .fetch_add(frame.len() as u64, Ordering::Relaxed);
 }
 
 #[cfg(test)]
