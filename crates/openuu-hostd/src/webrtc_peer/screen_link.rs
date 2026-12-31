@@ -155,7 +155,8 @@ fn ask_for_lacking(link: &ScreenLink, bridge: &Arc<dyn SystemBridge>, alive: &At
 }
 
 /// Takes a frame for the session's screen task, which sends the frames in the order they are taken. While more than
-/// `BACKLOG` bytes wait, a frame is noted as lacking instead, and asked for once fewer do.
+/// `BACKLOG` bytes wait, a frame is noted as lacking instead. So are those behind it until it is asked for, or they
+/// would overtake it and the controller would ask for the gap as well.
 pub(super) fn enqueue(
     link: &ScreenLink,
     frames: &mpsc::UnboundedSender<(u32, Vec<u8>)>,
@@ -166,7 +167,7 @@ pub(super) fn enqueue(
         return;
     };
     let mut state = link.state.lock().unwrap();
-    if state.waiting > BACKLOG {
+    if state.refused || state.waiting > BACKLOG {
         state.lack(seq);
         state.refused = true;
         return;
@@ -205,10 +206,10 @@ pub(super) async fn send_frames(
         if !alive.load(Ordering::Acquire) {
             break;
         }
-        send_one(&link, seq, frame, &alive, &counts).await;
         if ask {
             ask_for_lacking(&link, &bridge, &alive);
         }
+        send_one(&link, seq, frame, &alive, &counts).await;
     }
 }
 
@@ -266,6 +267,31 @@ mod tests {
         assert_eq!(way_for(openuu_screen::CHANNEL_EXCHANGE), Way::Channel);
         // A version from the future is answered with the newest exchange this host speaks.
         assert_eq!(way_for(u8::MAX), Way::Channel);
+    }
+
+    /// A frame taken behind a refused one would overtake it, and the controller would ask for the gap as well.
+    #[test]
+    fn nothing_is_taken_behind_a_refused_frame_until_it_is_asked_for() {
+        let link = ScreenLink::default();
+        let (frames, mut taken) = mpsc::unbounded_channel();
+        let half = BACKLOG / 2;
+        let put = |seq: u32| {
+            let mut frame = vec![0; half];
+            frame[2..6].copy_from_slice(&seq.to_le_bytes());
+            enqueue(&link, &frames, frame);
+        };
+        (1..=4).for_each(put);
+        // Three wait, more than there is room for. With two there would be room for the fifth.
+        assert!(!link.come_to(half));
+        put(5);
+        assert!(link.come_to(half));
+        assert_eq!(link.take_lacking(), Some((4, 5)));
+        put(6);
+        let mut order = Vec::new();
+        while let Ok((seq, _)) = taken.try_recv() {
+            order.push(seq);
+        }
+        assert_eq!(order, [1, 2, 3, 6]);
     }
 
     #[test]
