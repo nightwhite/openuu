@@ -48,7 +48,7 @@ impl Outgoing {
                 break;
             }
             if let Some(source) = source {
-                named_as_listed(&source.path, &source.stamp)?;
+                not_replaced(source)?;
             }
             index += 1;
         }
@@ -166,6 +166,10 @@ impl Sender {
         if out.offset >= length {
             if let Some((file, listed)) = &out.file {
                 unchanged(file, listed)?;
+            }
+            // Most apps save by putting a new file in place of the old, which stays as it was for the one who reads it.
+            if let Some((_, Some(source))) = out.entries.get(out.entry as usize) {
+                not_replaced(source)?;
             }
             out.advance()?;
         }
@@ -436,6 +440,15 @@ fn named_as_listed(path: &Path, listed: &Stamp) -> Result<(), Error> {
         Ok(())
     } else {
         Err(Error::Changed)
+    }
+}
+
+/// Whether nothing else has taken the place of a listed file whose contents are known. Its deletion changes nothing
+/// of what was listed.
+fn not_replaced(source: &Source) -> Result<(), Error> {
+    match named_as_listed(&source.path, &source.stamp) {
+        Err(Error::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        looked => looked,
     }
 }
 
@@ -896,6 +909,40 @@ mod tests {
         assert!(drain(&mut sender, |_| {}).is_err());
     }
 
+    /// Most apps save a file by putting a new one in its place.
+    #[test]
+    fn a_file_replaced_while_it_is_sent_fails_the_copy_and_one_deleted_does_not() {
+        for replaced in [true, false] {
+            let from = Scratch::new();
+            let (file, other) = (from.0.join("note"), from.0.join("other"));
+            std::fs::write(&file, vec![1u8; 300_000]).unwrap();
+            std::fs::write(&other, vec![2u8; 300_000]).unwrap();
+            let mut sender = Sender::new(16 << 20);
+            sender
+                .start(
+                    &Clip {
+                        files: vec![file.clone()],
+                        ..Clip::default()
+                    },
+                    0,
+                )
+                .unwrap();
+            // The first chunk is the list, and the next ones are of the file.
+            let result = drain(&mut sender, |chunk| {
+                if chunk == 1 {
+                    match replaced {
+                        true => std::fs::rename(&other, &file).unwrap(),
+                        false => std::fs::remove_file(&file).unwrap(),
+                    }
+                }
+            });
+            match replaced {
+                true => assert!(matches!(result, Err(Error::Changed)), "{result:?}"),
+                false => assert!(result.is_ok(), "{result:?}"),
+            }
+        }
+    }
+
     #[cfg(unix)]
     #[test]
     fn a_file_swapped_for_a_link_after_it_was_listed_is_not_followed() {
@@ -987,6 +1034,28 @@ mod tests {
                 0,
             )
             .unwrap();
+        let result = drain(&mut sender, |_| {});
+        assert!(result.is_ok(), "{result:?}");
+    }
+
+    /// Programs keep empty files as locks, which come and go.
+    #[test]
+    fn an_empty_file_deleted_after_it_was_listed_is_sent_as_it_was_listed() {
+        let from = Scratch::new();
+        let (lock, text) = (from.0.join("lock"), from.0.join("text"));
+        std::fs::write(&lock, "").unwrap();
+        std::fs::write(&text, "hello").unwrap();
+        let mut sender = Sender::new(16 << 20);
+        sender
+            .start(
+                &Clip {
+                    files: vec![lock.clone(), text],
+                    ..Clip::default()
+                },
+                0,
+            )
+            .unwrap();
+        std::fs::remove_file(&lock).unwrap();
         let result = drain(&mut sender, |_| {});
         assert!(result.is_ok(), "{result:?}");
     }

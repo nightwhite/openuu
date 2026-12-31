@@ -242,6 +242,15 @@ impl<E: FnMut(Event)> State<E> {
         self.discard();
     }
 
+    /// Gives up the copy made here, and says why at both ends. It takes a number all the same, so that what the other
+    /// side copied without knowing of it is not put over it.
+    fn give_up(&mut self, reason: Reason) {
+        self.stop_sending();
+        self.explain(reason);
+        let id = self.sender.pass();
+        self.say(Frame::Unsent { id, reason });
+    }
+
     /// Ends what is under way, both ways.
     fn stop(&mut self) {
         self.epoch += 1;
@@ -422,12 +431,8 @@ impl<E: FnMut(Event)> State<E> {
                 return;
             }
         };
-        // Whoever waits for it is at either end, and what is on its way is older. It takes a number
-        // all the same, so that what the other side copied without knowing of it is not put over it.
-        self.stop_sending();
-        self.explain(failed);
-        let id = self.sender.pass();
-        self.say(Frame::Unsent { id, reason: failed });
+        // What is on its way is older.
+        self.give_up(failed);
     }
 
     /// Carries on with what waited, for as long as no read is out: the copy that needs the
@@ -898,8 +903,7 @@ pub async fn sync<S, F>(
                 Ok(None) => break,
                 Err(e) => {
                     eprintln!("openuu clipboard: {e}");
-                    state.explain(Reason::Failed);
-                    state.stop_sending();
+                    state.give_up(Reason::Failed);
                     break;
                 }
             }
@@ -1724,6 +1728,27 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_copy_that_fails_on_the_way_is_said_to_have_failed_where_it_was_going() {
+        let p = pair_over(true, Duration::from_millis(2));
+        settle().await;
+        let from = Scratch::new();
+        let file = from.0.join("log");
+        std::fs::write(&file, vec![1u8; 4 << 20]).unwrap();
+        p.host.copy_file(file.clone());
+        some_arrived(&p).await;
+        // It grows while it is on its way.
+        std::fs::write(&file, vec![1u8; (4 << 20) + 1]).unwrap();
+        tokio::time::timeout(Duration::from_secs(20), async {
+            while !told(&p, Event::Failed) {
+                settle().await;
+            }
+        })
+        .await
+        .expect("nothing said that the copy failed");
+        assert!(p.controller.files.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
     async fn a_newer_copy_on_the_receiving_side_stops_what_was_coming() {
         let p = pair_over(true, Duration::from_millis(2));
         settle().await;
@@ -1998,6 +2023,10 @@ mod tests {
         }
         // The copy is held in the write, which takes it only when released.
         settle().await;
+        assert!(
+            board.write_gate.lock().unwrap().is_none(),
+            "the copy did not reach the write"
+        );
         drop(running);
         release.send(()).unwrap();
         settle().await;
