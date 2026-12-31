@@ -509,10 +509,12 @@ func aPictureThatReturnsToWhatTheReceiverHasIsWholeAtOnce(first: Bool) {
     var changes: [String] = []
     var captured: (width: Int, height: Int)?
     var video: (width: Int, height: Int)?
+    var stream: MediaBridge?
     let note: @MainActor (String) -> Void = { change in
         changes.append("\(change) \(video!.width)x\(video!.height) of \(captured!.width)x\(captured!.height)")
     }
     let capture: @MainActor (String, MediaBridge, Int, Int) -> Void = { change, bridge, width, height in
+        stream = bridge
         video = (width, height)
         captured = bridge.fullSize ?? (width, height)
         note(change)
@@ -531,12 +533,17 @@ func aPictureThatReturnsToWhatTheReceiverHasIsWholeAtOnce(first: Bool) {
     try await session.startDesktop(reconfigure: false, displayID: 1, encodeWidth: 5120,
                                    encodeHeight: 2880, bitrateBps: 8_000_000)
     #expect(session.scrollScale == 1.25)
+    // The controller has seen video. It measures its scrolling by that until other video comes, whatever size the
+    // lossless picture has and the video would have.
+    stream?.noteVideo(width: 4096)
     session.setScreenCodec(true)
     try await settled(2)
+    #expect(session.scrollScale == 1.25)
     // The link falls to a megabit: half the size fits it.
     session.setBitrate(8_000_000)
     session.setBitrate(1_000_000)
     try await settled(3)
+    #expect(session.scrollScale == 1.25)
     session.setScreenCodec(false)
     try await settled(4)
     #expect(changes == [
@@ -545,8 +552,12 @@ func aPictureThatReturnsToWhatTheReceiverHasIsWholeAtOnce(first: Bool) {
         "video 2048x1152 of 5120x2880",
         "capture 2048x1152 of 2048x1152",
     ])
-    for _ in 0..<400 where session.scrollScale != 2.5 { try await Task.sleep(for: .milliseconds(5)) }
+    stream?.noteVideo(width: 2048)
     #expect(session.scrollScale == 2.5)
+    // The next controller has seen nothing yet.
+    session.resetVideo()
+    for _ in 0..<400 where session.scrollScale != 1.25 { try await Task.sleep(for: .milliseconds(5)) }
+    #expect(session.scrollScale == 1.25)
     await session.stop()
 }
 

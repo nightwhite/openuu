@@ -222,7 +222,9 @@ public final class OpenuuVideoView: UIView, NshComponent, RTCVideoRenderer {
             pictureLayer.isHidden = false
         }
         picture = buffer
-        noteSize(CGSize(width: CVPixelBufferGetWidth(buffer), height: CVPixelBufferGetHeight(buffer)))
+        let size = CGSize(width: CVPixelBufferGetWidth(buffer), height: CVPixelBufferGetHeight(buffer))
+        // A Mac from before goes by the video's width when a finger scrolls, so only another shape is news.
+        if !sameShape(videoSize, size) { noteSize(size) }
         return true
     }
 

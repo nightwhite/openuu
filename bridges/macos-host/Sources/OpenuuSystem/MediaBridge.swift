@@ -708,6 +708,7 @@ public final class MediaBridge: NSObject, SCStreamOutput, SCStreamDelegate, @unc
         var displayID: CGDirectDisplayID?
         var filter: SCContentFilter?
         var endedBySystem = false
+        var videoWidth: Int?
     }
 
     public let metrics = MediaPipelineMetrics()
@@ -776,6 +777,11 @@ public final class MediaBridge: NSObject, SCStreamOutput, SCStreamDelegate, @unc
     var pictureSize: (width: Int, height: Int)? {
         state.withLock { current in current.config.map { ($0.width, $0.height) } }
     }
+
+    /// The width of the video that went out last. Nil when none has gone to this controller yet.
+    var lastVideoWidth: Int? { state.withLock { $0.videoWidth } }
+
+    func noteVideo(width: Int?) { state.withLock { $0.videoWidth = width } }
 
     /// The size of the video now sent.
     var videoSize: (width: Int, height: Int)? {
@@ -883,6 +889,7 @@ public final class MediaBridge: NSObject, SCStreamOutput, SCStreamDelegate, @unc
         let ptsUs = KeyframeRefeedPolicy.refeedPtsUs(nowUs: Int64(now / 1_000), lastSubmittedPtsUs: lastSubmittedPtsUs)
         let pts = CMTime(value: ptsUs, timescale: 1_000_000)
         encoder.encode(pixelBuffer: image, pts: pts, forceKeyframe: false)
+        noteVideo(width: encoder.size.width)
         lastEncodeUptimeNs = now
         lastSubmittedPtsUs = ptsUs
     }
@@ -1005,6 +1012,7 @@ public final class MediaBridge: NSObject, SCStreamOutput, SCStreamDelegate, @unc
     /// Must execute on `videoQueue`.
     private func submit(_ image: CVPixelBuffer, pts: CMTime, to encoder: VideoToolboxH264Encoder, entryUs: UInt64) {
         encoder.encode(pixelBuffer: image, pts: pts, forceKeyframe: false)
+        noteVideo(width: encoder.size.width)
         metrics.recordSubmit(captureToSubmitUs: MediaPipelineMetrics.nowUs() &- entryUs)
         // Retain for idle/PLI re-feed (pointer-only, no copy) tagged
         // with its encoder and stamp liveness for the timer. All live

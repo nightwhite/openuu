@@ -13,6 +13,7 @@ import org.webrtc.SurfaceViewRenderer
 import org.webrtc.VideoSink
 import org.webrtc.VideoTrack
 import java.util.concurrent.ConcurrentHashMap
+import kotlin.math.abs
 
 internal object OpenuuVideoRegistry {
     private val renderers = ConcurrentHashMap<String, VideoSink>()
@@ -99,7 +100,8 @@ internal object OpenuuVideoRegistry {
 
 /**
  * One stream after the other on [renderer], each telling the size of its picture. The video and the lossless picture both
- * give sizes, from different threads, and a size is told only when it differs from the one told last.
+ * give sizes, from different threads, and a size is told only when it differs from the one told last. A Mac from before goes
+ * by the video's width when a finger scrolls, so of the lossless picture only another shape is told.
  */
 internal class StreamPicture(
     private val renderer: VideoSink,
@@ -127,17 +129,22 @@ internal class StreamPicture(
         lossless?.let { OpenuuVideoRegistry.unregisterPictureView(streamId, it) }
     }
 
-    /** The size of a lossless picture of the stream, told as the video's size is. */
     fun losslessSize(width: Int, height: Int) {
-        if (streamId.isNotEmpty()) tell(streamId, width, height)
+        if (streamId.isNotEmpty()) tell(streamId, width, height, lossless = true)
     }
 
     @Synchronized
-    private fun tell(id: String, width: Int, height: Int) {
+    private fun tell(id: String, width: Int, height: Int, lossless: Boolean = false) {
         val size = Triple(id, width, height)
-        if (size == told) return
+        if (size == told || lossless && told?.let { sameShape(it.second, it.third, width, height) } == true) return
         told = size
         onPictureSize(id, width, height)
+    }
+
+    /** The sides of a picture that was scaled are rounded. */
+    private fun sameShape(width: Int, height: Int, otherWidth: Int, otherHeight: Int): Boolean {
+        val across = width.toLong() * otherHeight
+        return abs(across - otherWidth.toLong() * height) < across / 100
     }
 
     /** A new stream tells its size even when it is the size of the stream before. */

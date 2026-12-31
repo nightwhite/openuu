@@ -354,8 +354,11 @@ test("a scroll says how far it is in widths of the picture, whatever size the pi
     sent.length = 0;
     await touch([finger(1, { type: "down", position: { x: 400, y: 400 } }, { type: "move", position: { x: 400, y: 420 } },
       { type: "move", position: { x: 400, y: 450 } }, { type: "pause", duration: 200 }, { type: "up" })]);
+    const wheel = sent.filter((m) => m.type === "wheel");
     // The finger went 50 points over a picture that is `shown` points wide.
-    near(sent.filter((m) => m.type === "wheel").reduce((sum, m) => sum + m.dy / m.across, 0) * shown, 50);
+    near(wheel.reduce((sum, m) => sum + m.dy / m.across, 0) * shown, 50);
+    // A Mac from before knows only the distance, and takes it for half pixels of the picture.
+    near(wheel.reduce((sum, m) => sum + m.dy, 0), 50 * width / 2 / shown);
   }
 });
 

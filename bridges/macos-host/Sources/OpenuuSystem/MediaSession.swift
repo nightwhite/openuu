@@ -112,7 +112,15 @@ public final class MediaSession {
     /// What one picture of the current size may use on a fast link.
     private var pictureBitrate = 4_000_000
     /// What the wheel distances of a touch controller are multiplied by on this Mac, unless hostd has them in points.
-    public private(set) var scrollScale = 1.0
+    /// hostd asks for two pixels to a point, and the controller counts on them. The picture it goes by may have fewer:
+    /// the last video it was sent, or the lossless picture when it has seen no video.
+    public var scrollScale: Double {
+        // A Mac controller sends its own trackpad's distances.
+        guard showsPointer, let scrolled else { return 1 }
+        return Double(scrolled.asked) / Double(streams.first?.lastVideoWidth ?? scrolled.shown)
+    }
+    /// The width the desktop was asked for in, and the one it is shown in.
+    private var scrolled: (asked: Int, shown: Int)?
     private var ladder = VideoLadder()
     /// The desktop hostd last asked for, in the screen's own pixels, and the width it was asked for in.
     private var desktop: (displayID: UInt32, width: Int, height: Int, asked: Int)?
@@ -229,6 +237,7 @@ public final class MediaSession {
     public func resetVideo() {
         ladder = VideoLadder()
         ladder.resizes = pair == nil
+        streams.first?.noteVideo(width: nil)
         setScreenCodec(false)
         applySoon()
     }
@@ -272,13 +281,6 @@ public final class MediaSession {
     /// The size the desktop is captured at while the lossless stream shows it.
     private func fullSize(width: Int, height: Int) -> (width: Int, height: Int)? {
         screenCodec ? (width, height) : nil
-    }
-
-    /// hostd asks for two pixels to a point, and a touch controller counts on them when it scrolls. The picture it is
-    /// sent may have fewer.
-    private func setScrollScale(asked: Int, sent: (width: Int, height: Int)) {
-        // A Mac controller sends its own trackpad's distances.
-        scrollScale = showsPointer ? Double(asked) / Double(sent.width) : 1
     }
 
     private var pictureShare: Int {
@@ -348,7 +350,7 @@ public final class MediaSession {
                                                     pictureShare, profile.fps, $0)
                     }
                 }
-                setScrollScale(asked: desktop.asked, sent: full ?? size)
+                scrolled = (desktop.asked, (full ?? size).width)
             } else {
                 for stream in streams { try await stream.setFrameRate(profile.fps) }
             }
@@ -400,7 +402,7 @@ public final class MediaSession {
                     throw error
                 }
                 desktop = (displayID, own.width, own.height, encodeWidth)
-                setScrollScale(asked: encodeWidth, sent: stream.fullSize ?? size)
+                scrolled = (encodeWidth, (stream.fullSize ?? size).width)
                 sound.follow(displayID)
                 return
             }
@@ -416,7 +418,7 @@ public final class MediaSession {
             streams = [stream]
             metrics = stream.metrics
             desktop = (displayID, own.width, own.height, encodeWidth)
-            setScrollScale(asked: encodeWidth, sent: stream.fullSize ?? size)
+            scrolled = (encodeWidth, (stream.fullSize ?? size).width)
             do {
                 try await leavingOutCovers {
                     try await startStream(stream, displayID, size.width, size.height, pictureShare, profile.fps, $0)

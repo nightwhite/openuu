@@ -62,19 +62,32 @@ class StreamPictureTest {
         assertEquals(0, fromReceiver.sinks.size)
     }
 
-    /** Fingers are placed on what is on screen, and the Mac may turn its picture with no video in between. */
+    /**
+     * Fingers are placed on what is on screen, and the Mac may turn its picture with no video in between. A Mac from before
+     * goes by the video's width when a finger scrolls, so a lossless picture of the same shape changes nothing.
+     */
     @Test
-    fun everyChangeOfTheSizeOnScreenIsTold() {
+    fun aLosslessPictureTellsOnlyAnotherShape() {
         val track = FakeTrack()
         OpenuuVideoRegistry.attachTrack("first", track)
         picture.show("first")
-        track.play(frameOf(1920, 1080))
+        track.play(frameOf(2268, 1472))
+        picture.losslessSize(3024, 1964)
+        picture.losslessSize(1964, 3024)
+        picture.losslessSize(1964, 3024)
+        track.play(frameOf(2268, 1472))
+        assertEquals(listOf("first 2268x1472", "first 1964x3024", "first 2268x1472"), sizes)
+    }
+
+    /** Without any video yet, the lossless picture is what there is to go by. */
+    @Test
+    fun aLosslessPictureThatComesFirstTellsItsSize() {
+        val track = FakeTrack()
+        OpenuuVideoRegistry.attachTrack("first", track)
+        picture.show("first")
         picture.losslessSize(2560, 1440)
-        picture.losslessSize(2560, 1440)
-        picture.losslessSize(1440, 2560)
         track.play(frameOf(1920, 1080))
-        val told = listOf("first 1920x1080", "first 2560x1440", "first 1440x2560", "first 1920x1080")
-        assertEquals(told, sizes)
+        assertEquals(listOf("first 2560x1440", "first 1920x1080"), sizes)
     }
 
     /** Two pictures of one size are one size: the app is told it once. */

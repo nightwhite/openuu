@@ -814,3 +814,8 @@ public func showImmediately(_ sample: CMSampleBuffer) {
     let attachments = CMSampleBufferGetSampleAttachmentsArray(sample, createIfNecessary: true)
     (attachments as? [NSMutableDictionary])?.first?[kCMSampleAttachmentKey_DisplayImmediately as String] = true
 }
+
+/// Whether two pictures have the same shape. The sides of one that was scaled are rounded.
+public func sameShape(_ one: CGSize, _ other: CGSize) -> Bool {
+    abs(one.width * other.height - other.width * one.height) < one.width * other.height / 100
+}

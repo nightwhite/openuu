@@ -148,7 +148,9 @@ import Testing
         sound: noSound(), onVideoFrame: { _, _, _ in }, onError: { _ in })
     session.waitForDisplayAwake = { _ in true }
     var captured: [Int] = []
-    session.startStream = { _, _, width, height, _, _, _ in captured = [width, height] }
+    session.startStream = { bridge, _, width, height, _, _, _ in
+        captured = bridge.fullSize.map { [$0.width, $0.height] } ?? [width, height]
+    }
     func start(_ width: Int, _ height: Int, pixels: (width: Int, height: Int)? = nil) async throws -> [Int] {
         try await session.startDesktop(reconfigure: false, displayID: 1, encodeWidth: width, encodeHeight: height,
                                        pixels: pixels, bitrateBps: 8_000_000)
@@ -160,6 +162,10 @@ import Testing
     #expect(session.scrollScale == 1.25)
     #expect(try await start(5120, 2880, pixels: (2560, 1440)) == [2560, 1440])
     #expect(session.scrollScale == 2)
+    session.setScreenCodec(true)
+    #expect(try await start(5120, 2880, pixels: (2560, 1440)) == [2560, 1440])
+    #expect(try await start(5120, 2880) == [5120, 2880])
+    session.setScreenCodec(false)
     // No more is captured than was asked for.
     #expect(try await start(1178, 2556, pixels: (2356, 5112)) == [1178, 2556])
     #expect(session.scrollScale == 1)
