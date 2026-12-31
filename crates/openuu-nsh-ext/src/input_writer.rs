@@ -133,7 +133,12 @@ impl Waiting {
                 .turns
                 .drain(..)
                 .fold((0.0, 0.0), |(x, y), (_, dx, dy)| (add(x, dx), add(y, dy)));
-            PointerMessage::Wheel { dx, dy, precise }
+            PointerMessage::Wheel {
+                dx,
+                dy,
+                precise,
+                across: None,
+            }
         });
         let waiting = [self.aimed.take(), wheel, self.newest.take()];
         for message in waiting.into_iter().flatten() {
@@ -213,12 +218,15 @@ async fn write(
                 Some(OutboundPacket::Pointer(position @ PointerMessage::MouseMove { .. })) => {
                     waiting.newest = Some(position);
                 }
-                Some(OutboundPacket::Pointer(PointerMessage::Wheel { dx, dy, precise })) => {
+                Some(OutboundPacket::Pointer(PointerMessage::Wheel { dx, dy, precise, .. })) => {
                     waiting.turn(dx, dy, precise, &pointer).await;
                     if pointer.buffered().await <= POINTER_BUDGET {
                         waiting.send(&pointer).await;
                     }
                 }
+                // The session loop hands over the messages that type it.
+                #[cfg(any(target_os = "macos", test))]
+                Some(OutboundPacket::Unlock(_)) => {}
                 Some(OutboundPacket::Control(message)) => {
                     // The move happened first, so a click or key must follow it.
                     waiting.send(&pointer).await;
@@ -337,7 +345,12 @@ mod tests {
     }
 
     fn wheel(dx: f64, dy: f64, precise: bool) -> PointerMessage {
-        PointerMessage::Wheel { dx, dy, precise }
+        PointerMessage::Wheel {
+            dx,
+            dy,
+            precise,
+            across: None,
+        }
     }
 
     fn key() -> ControlMessage {
@@ -406,11 +419,7 @@ mod tests {
         let (input, pointer, sent) = writer();
         pointer.buffered.store(1 << 20, Ordering::Relaxed);
         input.pointer(moved(1));
-        input.pointer(PointerMessage::Wheel {
-            dx: 0.0,
-            dy: 3.0,
-            precise: true,
-        });
+        input.pointer(wheel(0.0, 3.0, true));
         input.pointer(moved(2));
         input.control(ControlMessage::MouseButton {
             x: 2.0,

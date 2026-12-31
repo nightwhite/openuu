@@ -1,5 +1,6 @@
-import { Clipboard, effect, signal, Text, View } from "nsh";
+import { Clipboard, computed, effect, signal, Text, View } from "nsh";
 import { openuuBridge, type PairedHost } from "../../state/bridge";
+import { prefs } from "../../state/prefs";
 import { REMOVED_HERE, sshError } from "../../state/serviceErrors";
 import { Button, Card, Notice } from "../UiPrimitives";
 
@@ -8,6 +9,8 @@ export function SshCommand(props: { asked: () => PairedHost; onClose: () => void
   const command = signal("");
   const error = signal("");
   const copied = signal(false);
+  /** The login name there, once it was filled in for this Mac. */
+  const username = computed(() => prefs().macs[props.asked().hostId]?.username ?? "");
   /** Only the answer to what was asked last is shown. */
   let asking = 0;
   const ask = (way: Promise<string>) => {
@@ -21,10 +24,10 @@ export function SshCommand(props: { asked: () => PairedHost; onClose: () => void
     );
   };
   effect(() => {
-    ask(openuuBridge.sshCommand(props.asked().hostId));
+    ask(openuuBridge.sshCommand(props.asked().hostId, username()));
     return () => { asking++; };
   });
-  const allow = () => ask(openuuBridge.allowSshCommand(props.asked().hostId));
+  const allow = () => ask(openuuBridge.allowSshCommand(props.asked().hostId, username()));
   const copy = () => {
     const mine = asking;
     const notCopied = () => {
@@ -48,7 +51,7 @@ export function SshCommand(props: { asked: () => PairedHost; onClose: () => void
             <Text class="text-foreground" style={{ fontSize: 13, fontFamily: "monospace" }}>{command()}</Text>
           </View>
           <Text class="text-muted-foreground" style={{ fontSize: 14 }}>
-            把“用户名”换成那台 Mac 的登录名。连不上时检查：那台开着“共享这台 Mac”，打开了 SSH 开关和系统的“远程登录”。
+            {command().includes("用户名") ? "把“用户名”换成那台 Mac 的登录名。" : ""}连不上时检查：那台开着“共享这台 Mac”，打开了 SSH 开关和系统的“远程登录”。
           </Text>
         </If>
         <If when={error()}>{(text) => <Notice>{text()}</Notice>}</If>

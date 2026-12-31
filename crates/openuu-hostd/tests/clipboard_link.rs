@@ -148,6 +148,10 @@ impl Pasteboard for Board {
         Count::Open(self.count.load(Ordering::SeqCst))
     }
 
+    fn asks(&self) -> bool {
+        false
+    }
+
     fn read(&self, _: &Path) -> Result<Option<Clip>, String> {
         Ok(self.file.lock().unwrap().clone().map(|file| Clip {
             files: vec![file],

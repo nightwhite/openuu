@@ -11,7 +11,7 @@ use openuu_core::account::{
     QrEnrollmentEnvelope, RevocationEvent, sign_passkey_admin, sign_passkey_bind,
     x25519_public_from_secret,
 };
-use openuu_core::auth::{DeviceSubkeyVerifyingKey, MasterIdentity};
+use openuu_core::auth::{DeviceSubkeyVerifyingKey, MasterIdentity, sign_in_nonce};
 use openuu_core::protocol::{
     DeviceActor, DevicePlatform, DirectoryDeviceSummary, SignalMessage,
     WINDOWS_PLATFORM_CAPABILITY_HEADER,
@@ -367,6 +367,19 @@ fn read_master_seed_file(data_dir: &Path) -> Result<[u8; 32], String> {
     }
 }
 
+/// Forgets the login passwords that were kept for unlocking devices that are no longer trusted.
+fn forget_unlock_secrets(data_dir: &Path, removed: &[String]) {
+    // The Keychain holds those of the app itself, whatever other data directory is in use.
+    #[cfg(target_os = "macos")]
+    if data_dir == crate::host_ipc::default_data_dir() {
+        for device_id in removed {
+            let _ = crate::mac_ffi::keychain_delete(device_id);
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    let _ = (data_dir, removed);
+}
+
 pub fn wipe_local_account_files(data_dir: &Path) {
     let _guard = account_state_io_lock().lock().unwrap();
     // The migration copies rather than moves, so a migrated install can still
@@ -462,12 +475,23 @@ pub struct AccountClient {
     owner_authorizer: Option<OwnerAuthorizer>,
 }
 
+/// The one HTTP client of the account calls: its connections are kept between calls. Redirects are
+/// followed as they always were.
+fn account_http() -> reqwest::Client {
+    static CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
+    CLIENT
+        .get_or_init(|| {
+            reqwest::Client::builder()
+                .timeout(Duration::from_secs(10))
+                .build()
+                .expect("reqwest client")
+        })
+        .clone()
+}
+
 impl AccountClient {
     pub fn new(data_dir: PathBuf) -> Self {
-        let http = reqwest::Client::builder()
-            .timeout(Duration::from_secs(10))
-            .build()
-            .expect("reqwest client");
+        let http = account_http();
         #[cfg(target_os = "macos")]
         let seed_store = if std::env::var("OPENUU_TEST_FILE_KEYSTORE").as_deref() == Ok("1") {
             MasterSeedStore::IsolatedFile
@@ -485,10 +509,7 @@ impl AccountClient {
     }
 
     pub fn new_for_test(data_dir: PathBuf) -> Self {
-        let http = reqwest::Client::builder()
-            .timeout(Duration::from_secs(10))
-            .build()
-            .expect("reqwest client");
+        let http = account_http();
         Self {
             data_dir,
             http,
@@ -654,10 +675,9 @@ impl AccountClient {
         let challenge_id = ch["challenge_id"]
             .as_str()
             .ok_or_else(|| "missing challenge_id".to_string())?;
-        let challenge_bytes = STANDARD
-            .decode(ch["challenge_b64"].as_str().unwrap_or(""))
-            .map_err(|e| e.to_string())?;
-        let sig = master.sign(&challenge_bytes);
+        let challenge = sign_in_nonce(ch["challenge_b64"].as_str().unwrap_or(""))
+            .map_err(|e| format!("认证初始化失败: {e}"))?;
+        let sig = master.sign(&challenge);
 
         let verify_url = signal_http_url(signal_url, "/v2/auth/recovery/verify")?;
         let resp = self
@@ -707,10 +727,9 @@ impl AccountClient {
         let challenge_id = ch["challenge_id"]
             .as_str()
             .ok_or_else(|| "missing challenge_id".to_string())?;
-        let nonce_bytes = STANDARD
-            .decode(ch["nonce_b64"].as_str().unwrap_or(""))
-            .map_err(|e| e.to_string())?;
-        let sig = controller_id.sign(&nonce_bytes);
+        let nonce = sign_in_nonce(ch["nonce_b64"].as_str().unwrap_or(""))
+            .map_err(|e| format!("设备认证失败: {e}"))?;
+        let sig = controller_id.sign(&nonce);
 
         let verify_url = signal_http_url(signal_url, "/v2/auth/device/verify")?;
         let resp = self
@@ -1420,10 +1439,13 @@ impl AccountClient {
         let summary: DirectoryDeviceSummary = resp.json().await.map_err(|e| e.to_string())?;
         if device_id == state.device_id {
             state.display_name = trimmed.to_string();
-            let _ = crate::host_ipc::call_hostd(json!({
-                "op": "update_host_name",
-                "display_name": trimmed,
-            }));
+            let _ = crate::host_ipc::call_hostd_in_dir(
+                &self.data_dir,
+                json!({
+                    "op": "update_host_name",
+                    "display_name": trimmed,
+                }),
+            );
         }
         let _ = update_existing_account_state(&self.data_dir, |s| {
             if device_id == s.device_id {
@@ -1528,13 +1550,20 @@ impl AccountClient {
             }
             s.cached_devices.retain(|d| d.device_id != target_device_id);
         })?;
-        let _ = crate::host_ipc::call_hostd(json!({
-            "op": "sync_revocations",
-            "events": [ev],
-        }));
+        forget_unlock_secrets(&self.data_dir, std::slice::from_ref(&ev.revoked_device_id));
+        let _ = crate::host_ipc::call_hostd_in_dir(
+            &self.data_dir,
+            json!({
+                "op": "sync_revocations",
+                "events": [ev],
+            }),
+        );
 
         if target_device_id == state.device_id {
-            let _ = crate::host_ipc::call_hostd(json!({ "op": "unbind_account" }));
+            let _ = crate::host_ipc::call_hostd_in_dir(
+                &self.data_dir,
+                json!({ "op": "unbind_account" }),
+            );
             self.wipe_local_account_for_client();
         }
 
@@ -1774,7 +1803,10 @@ async fn run_directory_stream_loop(
         let token = match token_res {
             Ok(t) => t,
             Err(e) if e == "device_revoked" => {
-                let _ = crate::host_ipc::call_hostd(json!({ "op": "unbind_account" }));
+                let _ = crate::host_ipc::call_hostd_in_dir(
+                    &data_dir,
+                    json!({ "op": "unbind_account" }),
+                );
                 wipe_local_account_files(&data_dir);
                 #[cfg(target_os = "macos")]
                 if data_dir == crate::host_ipc::default_data_dir() {
@@ -1968,7 +2000,7 @@ async fn run_directory_stream_loop(
                                 }
                             }
                             if self_hit {
-                                let _ = crate::host_ipc::call_hostd(json!({ "op": "unbind_account" }));
+                                let _ = crate::host_ipc::call_hostd_in_dir(&data_dir, json!({ "op": "unbind_account" }));
                                 wipe_local_account_files(&data_dir);
                                 #[cfg(target_os = "macos")]
                                 if data_dir == crate::host_ipc::default_data_dir() {
@@ -1994,6 +2026,7 @@ async fn run_directory_stream_loop(
                                     break;
                                 };
                                 state = updated;
+                                forget_unlock_secrets(&data_dir, &newly_revoked);
                                 if let Ok(ack_json) = serde_json::to_string(&SignalMessage::RevocationAck {
                                     applied_seq: state.max_revocation_seq,
                                 }) {
@@ -2007,7 +2040,7 @@ async fn run_directory_stream_loop(
                             }
                         }
                         SignalMessage::Error { code, .. } if code == "device_revoked" => {
-                            let _ = crate::host_ipc::call_hostd(json!({ "op": "unbind_account" }));
+                            let _ = crate::host_ipc::call_hostd_in_dir(&data_dir, json!({ "op": "unbind_account" }));
                             wipe_local_account_files(&data_dir);
                             #[cfg(target_os = "macos")]
                             if data_dir == crate::host_ipc::default_data_dir() {

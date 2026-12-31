@@ -24,6 +24,12 @@ public enum SecurityAndPermissions {
         return PermissionStatus(screenRecording: screen, accessibility: ax, screenLocked: locked)
     }
 
+    /// Whether a request is carried out that may be meant for the lock screen alone: the login password, and Return
+    /// behind it. On a desktop the one would show and the other go to an app. A key that is down is always let go.
+    public static func mayType(onlyLocked: Bool?, down: Bool?, locked: @autoclosure () -> Bool) -> Bool {
+        onlyLocked != true || down == false || locked()
+    }
+
     public static func isScreenLocked() -> Bool {
         guard let dict = CGSessionCopyCurrentDictionary() as? [String: Any] else {
             return false

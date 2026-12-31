@@ -5,15 +5,26 @@ members = [
     "crates/openuu-server",
     "crates/openuu-hostd",
     "crates/openuu-mesh",
+    "crates/openuu-screen",
+    "crates/openuu-screen-jni",
 ]
 # A patched copy of an upstream crate, not a member so it is not linted.
-exclude = ["third_party/webrtc-sctp"]
+exclude = ["third_party/webrtc-sctp", "third_party/dtls", "third_party/turn", "third_party/webrtc-ice"]
 
 # webrtc-sctp 0.13.0 changed to ride out network outages
 # (third_party/webrtc-sctp/OPENUU.md). Also patched in
 # crates/openuu-nsh-ext/Cargo.toml and ui/.cargo/config.toml.
 [patch.crates-io]
 webrtc-sctp = { path = "third_party/webrtc-sctp" }
+# webrtc-ice 0.14.0 with path switching and the opening TTL (third_party/webrtc-ice/OPENUU.md).
+# Also patched in crates/openuu-nsh-ext/Cargo.toml and ui/.cargo/config.toml.
+webrtc-ice = { path = "third_party/webrtc-ice" }
+# dtls 0.13.0 with a faster handshake (third_party/dtls/OPENUU.md). Also patched in
+# crates/openuu-nsh-ext/Cargo.toml and ui/.cargo/config.toml.
+dtls = { path = "third_party/dtls" }
+# turn 0.11.0 with per-peer permission refresh (third_party/turn/OPENUU.md). Also patched in
+# crates/openuu-nsh-ext/Cargo.toml and ui/.cargo/config.toml.
+turn = { path = "third_party/turn" }
 
 [workspace.package]
 version = "0.1.0"

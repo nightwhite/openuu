@@ -86,6 +86,11 @@ public enum IOSSignalRefusal: Equatable, Sendable {
         ["host_offline", "host_syncing", "ice_config_failed", "controller_conflict"].contains(code ?? "")
     }
 
+    /// The service no longer takes this device's session token, which may only have run out.
+    public static func deniesPass(code: String?) -> Bool {
+        ["unauthorized", "session_expired"].contains(code ?? "")
+    }
+
     public static func of(code: String?, message: String?, service: Bool, retried: Int) -> IOSSignalRefusal {
         switch code {
         case "controller_conflict": return retried < 3 ? .retry : .fail("这台设备上一次的连接还没结束，请稍后再试")
@@ -808,4 +813,9 @@ public struct HardwareRepeatLedger {
 public func showImmediately(_ sample: CMSampleBuffer) {
     let attachments = CMSampleBufferGetSampleAttachmentsArray(sample, createIfNecessary: true)
     (attachments as? [NSMutableDictionary])?.first?[kCMSampleAttachmentKey_DisplayImmediately as String] = true
+}
+
+/// Whether two pictures have the same shape. The sides of one that was scaled are rounded.
+public func sameShape(_ one: CGSize, _ other: CGSize) -> Bool {
+    abs(one.width * other.height - other.width * one.height) < one.width * other.height / 100
 }

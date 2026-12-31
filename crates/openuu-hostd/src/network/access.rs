@@ -277,7 +277,16 @@ mod tests {
         tokio::task::yield_now().await;
         let plain = TcpSocket::new_v4().unwrap();
         assert!(plain.bind(address).is_err(), "nothing stayed behind");
-        let again = Listener::open(address.port(), |stream| async move { drop(stream) });
+        // Both ends are closed, and the system takes a moment to finish with a connection.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
+        let again = loop {
+            match Listener::open(address.port(), |stream| async move { drop(stream) }) {
+                Err(_) if tokio::time::Instant::now() < deadline => {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+                opened => break opened,
+            }
+        };
         assert_eq!(again.unwrap().address, address);
     }
 

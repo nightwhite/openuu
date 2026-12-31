@@ -14,9 +14,17 @@ let package = Package(
         .target(name: "CGVirtualDisplayBridge"),
         .target(name: "OpenuuBridgeCore"),
         .target(name: "OpenuuPasteboard"),
+        // The Rust screen codec, linked from what scripts/build-screen-codec.sh builds.
+        .target(
+            name: "COpenuuScreen",
+            linkerSettings: [
+                .unsafeFlags(["-L\(Context.packageDirectory)/.screen-codec"]),
+                .linkedLibrary("openuu_screen"),
+            ]
+        ),
         .target(
             name: "OpenuuSystem",
-            dependencies: ["OpenuuBridgeCore", "CGVirtualDisplayBridge"]
+            dependencies: ["OpenuuBridgeCore", "CGVirtualDisplayBridge", "COpenuuScreen"]
         ),
         .executableTarget(
             name: "OpenuuHelper",

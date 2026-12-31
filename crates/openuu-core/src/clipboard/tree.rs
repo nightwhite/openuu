@@ -5,6 +5,7 @@ use super::{Clip, MAX_FILE_BYTES, MAX_REP_BYTES};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::time::SystemTime;
 
 /// Copied folders with more in them than this are not sent.
 const MAX_ENTRIES: usize = 20_000;
@@ -41,22 +42,62 @@ pub enum Error {
     TooBig(u64),
     #[error("not a clip that can be written: {0}")]
     Invalid(String),
+    #[error("a file changed while it was copied")]
+    Changed,
     #[error(transparent)]
     Io(#[from] std::io::Error),
 }
 
+/// What tells a file apart: where it is, how big it is and when it was last written. A file that
+/// has another stamp than the one it was listed with is not the file that was listed.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(super) struct Stamp {
+    #[cfg(unix)]
+    dev: u64,
+    #[cfg(unix)]
+    ino: u64,
+    size: u64,
+    modified: Option<SystemTime>,
+}
+
+impl Stamp {
+    pub(super) fn of(meta: &std::fs::Metadata) -> Self {
+        #[cfg(unix)]
+        use std::os::unix::fs::MetadataExt;
+        Self {
+            #[cfg(unix)]
+            dev: meta.dev(),
+            #[cfg(unix)]
+            ino: meta.ino(),
+            size: meta.len(),
+            modified: meta.modified().ok(),
+        }
+    }
+}
+
+/// The file that the contents of an entry are read from, and its stamp when it was listed.
+#[derive(Debug, Clone)]
+pub(super) struct Source {
+    pub path: PathBuf,
+    pub stamp: Stamp,
+}
+
 /// The entries of `clip`, each with the file its contents come from.
-pub(super) fn list(clip: &Clip) -> Result<Vec<(Entry, Option<PathBuf>)>, Error> {
+pub(super) fn list(clip: &Clip) -> Result<Vec<(Entry, Option<Source>)>, Error> {
     let mut out = Vec::new();
     for (index, rep) in clip.reps.iter().enumerate() {
-        let size = std::fs::metadata(&rep.path)?.len();
+        let meta = std::fs::metadata(&rep.path)?;
         let entry = Entry {
             path: index.to_string(),
             kind: Kind::Rep(rep.uti.clone()),
-            size,
+            size: meta.len(),
             quarantine: None,
         };
-        out.push((entry, Some(rep.path.clone())));
+        let source = Source {
+            path: rep.path.clone(),
+            stamp: Stamp::of(&meta),
+        };
+        out.push((entry, Some(source)));
     }
     let mut taken = HashSet::new();
     for file in &clip.files {
@@ -88,7 +129,7 @@ fn unused(taken: &mut HashSet<String>, name: &str) -> String {
     free
 }
 
-fn walk(from: &Path, path: String, out: &mut Vec<(Entry, Option<PathBuf>)>) -> Result<(), Error> {
+fn walk(from: &Path, path: String, out: &mut Vec<(Entry, Option<Source>)>) -> Result<(), Error> {
     if out.len() >= MAX_ENTRIES {
         return Err(Error::Invalid("too many files".into()));
     }
@@ -120,7 +161,11 @@ fn walk(from: &Path, path: String, out: &mut Vec<(Entry, Option<PathBuf>)>) -> R
             size: meta.len(),
             quarantine: quarantine(from),
         };
-        out.push((entry, Some(from.to_path_buf())));
+        let source = Source {
+            path: from.to_path_buf(),
+            stamp: Stamp::of(&meta),
+        };
+        out.push((entry, Some(source)));
     } else if meta.is_symlink()
         && let Ok(target) = std::fs::read_link(from)
         && let Some(target) = target.to_str()
@@ -291,6 +336,33 @@ pub(super) fn set_quarantine(_: &Path, _: &str) -> std::io::Result<()> {
 pub(super) fn below(root: &Path, path: &str) -> PathBuf {
     path.split('/')
         .fold(root.to_path_buf(), |at, part| at.join(part))
+}
+
+/// Creates `path`, and what is missing above it, for its owner alone to read.
+#[cfg(unix)]
+pub(super) fn make_private(path: &Path) -> std::io::Result<()> {
+    use std::os::unix::fs::DirBuilderExt;
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(path)
+}
+
+#[cfg(not(unix))]
+pub(super) fn make_private(path: &Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(path)
+}
+
+/// Makes the existing directory `path` readable by its owner alone.
+#[cfg(unix)]
+pub(super) fn restrict(path: &Path) -> std::io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))
+}
+
+#[cfg(not(unix))]
+pub(super) fn restrict(_: &Path) -> std::io::Result<()> {
+    Ok(())
 }
 
 #[cfg(test)]

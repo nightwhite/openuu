@@ -227,10 +227,14 @@ public final class VideoToolboxH264Encoder: @unchecked Sendable {
         var newest = 0
         var waiting: Picture?
         var encoding: Int?
+        /// Skipped pictures that are still to be handed in again.
+        var retries = 0
         var retired = false
     }
 
     private let session: VTCompressionSession
+    /// The size of the pictures it puts out. Larger ones handed in are scaled to it.
+    let size: (width: Int, height: Int)
     private let fps: Int32
     private let onFrame: @Sendable (Data, Int64) -> Void
     private let onError: @Sendable (Error) -> Void
@@ -288,6 +292,7 @@ public final class VideoToolboxH264Encoder: @unchecked Sendable {
         onFrame: @escaping @Sendable (Data, Int64) -> Void,
         onError: @escaping @Sendable (Error) -> Void
     ) throws {
+        self.size = (Int(width), Int(height))
         self.fps = fps
         self.onFrame = onFrame
         self.onError = onError
@@ -455,6 +460,16 @@ public final class VideoToolboxH264Encoder: @unchecked Sendable {
         }
     }
 
+    /// Takes back the pictures that have not begun to be encoded: something else shows what they
+    /// hold. The one being encoded still comes out.
+    func withdraw() {
+        line.withLock {
+            // A skipped picture about to be handed in again is no longer the newest.
+            $0.newest += 1
+            $0.waiting = nil
+        }
+    }
+
     public func requestKeyframe() {
         keyframeState.withLock { $0 = true }
     }
@@ -477,6 +492,7 @@ public final class VideoToolboxH264Encoder: @unchecked Sendable {
 
     private func handIn(_ picture: Picture, retry: Bool = false) {
         let replaced = line.withLock { line -> Bool in
+            if retry { line.retries -= 1 }
             if line.retired || (retry && picture.number != line.newest) { return false }
             let replaced = line.waiting != nil
             line.newest += 1
@@ -500,6 +516,7 @@ public final class VideoToolboxH264Encoder: @unchecked Sendable {
         let delayNs = Int(KeyframeRefeedPolicy.delayNs(elapsedNs: 0, targetFPS: fps))
         var again = picture
         again.pts = picture.pts + CMTime(value: CMTimeValue(delayNs), timescale: 1_000_000_000)
+        line.withLock { $0.retries += 1 }
         submitQueue.asyncAfter(deadline: .now() + .nanoseconds(delayNs)) { [weak self, again] in
             self?.handIn(again, retry: true)
         }
@@ -597,6 +614,11 @@ public final class VideoToolboxH264Encoder: @unchecked Sendable {
         }
     }
 
+    /// No picture waits, is being encoded, or is about to be handed in again.
+    var idle: Bool {
+        line.withLock { $0.waiting == nil && $0.encoding == nil && $0.retries == 0 }
+    }
+
     public func flush() throws {
         // The picture being encoded, then the one that waits.
         for _ in 0..<2 {
@@ -636,6 +658,13 @@ public final class VideoToolboxH264Encoder: @unchecked Sendable {
         if let failure { throw failure }
         return bytes
     }
+
+    /// The first encoder a process makes takes well over a second while the hardware encoder loads; the
+    /// later ones take a few milliseconds. Making one at launch, off the main thread, keeps that load out of
+    /// the first picture. Best effort: a session that fails here fails again, with its error, when used.
+    public static func warmUp() {
+        _ = try? VideoToolboxH264Encoder(width: 320, height: 240, onFrame: { _, _ in }, onError: { _ in })
+    }
 }
 
 /// Pure refeed decisions kept outside `MediaBridge` so the hosted CI profile
@@ -664,22 +693,28 @@ enum KeyframeRefeedPolicy {
 }
 
 public final class MediaBridge: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked Sendable {
+    private struct Captured {
+        let image: CVPixelBuffer
+        let pts: CMTime
+        var encoder: VideoToolboxH264Encoder
+        let entryUs: UInt64
+    }
+
     private struct MutableState {
         var stream: SCStream?
         var config: SCStreamConfiguration?
         var encoder: VideoToolboxH264Encoder?
         var windowOnly = false
         var displayID: CGDirectDisplayID?
-        var sound: OpusEncoder?
+        var filter: SCContentFilter?
         var endedBySystem = false
+        var videoWidth: Int?
     }
 
     public let metrics = MediaPipelineMetrics()
     private let state = OSAllocatedUnfairLock(initialState: MutableState())
     private let videoQueue = DispatchQueue(label: "dev.openuu.capture.video", qos: .userInteractive)
-    private let audioQueue = DispatchQueue(label: "dev.openuu.capture.audio", qos: .userInteractive)
     private let onVideoFrame: @Sendable (Data, Int64) -> Void
-    private let onAudioPcm: @Sendable (Data, Int64) -> Void
     private let onError: @Sendable (Error) -> Void
     /// Static-frame gating: ScreenCaptureKit frame-status driven, zero pixel
     /// reads. See StaticFrameGate for why CPU pixel-diffing was measured and
@@ -705,16 +740,31 @@ public final class MediaBridge: NSObject, SCStreamOutput, SCStreamDelegate, @unc
     public var idleRefeedIntervalNs: UInt64 = 1_000_000_000
     /// Whether desktop pictures include the pointer. Takes effect at the next start or reconfigure.
     var showsPointer = true
+    /// Whether the controller reads the lossless screen stream (`ScreenStream`). Desktop only.
+    private(set) var screenCodec = false
+    private let onScreenFrame: @Sendable (Data, Int64) -> Void
+    /// Only on `videoQueue`.
+    private var screen: ScreenStream?
+    private var screenTimer: DispatchSourceTimer?
+    /// How often the lossless stream is ticked besides by its own events. Set before the capture starts.
+    var screenTickInterval: DispatchTimeInterval = .milliseconds(30)
+    /// The newest captured picture the lossless stream has yet to take, with all that changed since
+    /// the last one it took. Only on `videoQueue`.
+    private var captured: Captured?
+    private var takesCaptured = false
+    /// The size the desktop is captured at for the lossless stream, which shows it as it is, while
+    /// the video may be smaller. Set before the capture starts or changes.
+    var fullSize: (width: Int, height: Int)?
     /// Capture+encode frame-rate target. Configurable for the benchmark.
     public private(set) var targetFPS: Int32 = 60
 
     public init(
         onVideoFrame: @escaping @Sendable (Data, Int64) -> Void,
-        onAudioPcm: @escaping @Sendable (Data, Int64) -> Void,
-        onError: @escaping @Sendable (Error) -> Void
+        onError: @escaping @Sendable (Error) -> Void,
+        onScreenFrame: @escaping @Sendable (Data, Int64) -> Void = { _, _ in }
     ) {
+        self.onScreenFrame = onScreenFrame
         self.onVideoFrame = onVideoFrame
-        self.onAudioPcm = onAudioPcm
         self.onError = onError
         super.init()
     }
@@ -723,9 +773,40 @@ public final class MediaBridge: NSObject, SCStreamOutput, SCStreamDelegate, @unc
         state.withLock { $0.encoder }?.setBitrate(bps)
     }
 
-    /// The size of the pictures now sent.
+    /// The size of the pictures now captured.
     var pictureSize: (width: Int, height: Int)? {
         state.withLock { current in current.config.map { ($0.width, $0.height) } }
+    }
+
+    /// The width of the video that went out last. Nil when none has gone to this controller yet.
+    var lastVideoWidth: Int? { state.withLock { $0.videoWidth } }
+
+    func noteVideo(width: Int?) { state.withLock { $0.videoWidth = width } }
+
+    /// The size of the video now sent.
+    var videoSize: (width: Int, height: Int)? {
+        state.withLock { $0.encoder?.size }
+    }
+
+    /// Sends the video at another size while the capture stays as it is: the encoder scales the
+    /// pictures. Costs a keyframe, but no pause in the capture.
+    func resizeVideo(width: Int, height: Int, bitrateBps: Int) throws {
+        let size = VideoToolboxH264Encoder.encodableSize(width: width, height: height)
+        let next = try VideoToolboxH264Encoder(
+            width: Int32(size.width), height: Int32(size.height), fps: targetFPS,
+            bitrateBps: bitrateBps, metrics: metrics, onFrame: onVideoFrame, onError: onError
+        )
+        try state.withLock { current in
+            guard current.stream != nil else { throw MediaBridgeError.captureStopped }
+            current.encoder?.retire()
+            current.encoder = next
+        }
+        next.requestKeyframe()
+        videoQueue.async {
+            // The retained picture is of the capture's size, which any encoder takes.
+            if let frame = self.lastFrame { self.lastFrame = (frame.image, next) }
+            self.refeedLastFrameOnVideoQueue(expectedEncoder: next, requirePendingKeyframe: true, recordAsIdle: false)
+        }
     }
 
     /// Sends more or fewer pictures a second. The size stays, so no keyframe is due.
@@ -782,6 +863,8 @@ public final class MediaBridge: NSObject, SCStreamOutput, SCStreamDelegate, @unc
         requirePendingKeyframe: Bool,
         recordAsIdle: Bool
     ) {
+        // While the lossless stream works it is the only picture, and video never goes out.
+        if let screen, !screen.failed { return }
         guard let frame = lastFrame,
               let encoder = state.withLock({ $0.encoder })
         else { return }
@@ -792,18 +875,201 @@ public final class MediaBridge: NSObject, SCStreamOutput, SCStreamDelegate, @unc
             requirePendingKeyframe: requirePendingKeyframe,
             hasPendingKeyframe: encoder.hasPendingKeyframeRequest
         ) else { return }
-        // Synthetic, monotonically advancing pts: downstream converts
-        // pts deltas into RTP timestamps, so a re-fed frame must not
-        // reuse the original pts (a zero delta would look like a
-        // duplicate). Only deltas matter, never the absolute epoch.
+        encodeRetained(frame.image, with: encoder)
+        if recordAsIdle {
+            metrics.recordIdleRefeed()
+        }
+    }
+
+    /// Must execute on `videoQueue`. A synthetic, monotonically advancing pts: downstream converts
+    /// pts deltas into RTP timestamps, so a picture sent again must not reuse its original pts (a
+    /// zero delta would look like a duplicate). Only deltas matter, never the absolute epoch.
+    private func encodeRetained(_ image: CVPixelBuffer, with encoder: VideoToolboxH264Encoder) {
         let now = DispatchTime.now().uptimeNanoseconds
         let ptsUs = KeyframeRefeedPolicy.refeedPtsUs(nowUs: Int64(now / 1_000), lastSubmittedPtsUs: lastSubmittedPtsUs)
         let pts = CMTime(value: ptsUs, timescale: 1_000_000)
-        encoder.encode(pixelBuffer: frame.image, pts: pts, forceKeyframe: false)
+        encoder.encode(pixelBuffer: image, pts: pts, forceKeyframe: false)
+        noteVideo(width: encoder.size.width)
         lastEncodeUptimeNs = now
         lastSubmittedPtsUs = ptsUs
-        if recordAsIdle {
-            metrics.recordIdleRefeed()
+    }
+
+    /// Sends the lossless screen stream beside the video, or stops. The capture changes to BGRA,
+    /// which the codec reads; the video encoder takes either. The codec takes pictures only once the
+    /// capture delivers BGRA, and a change that the capture refuses leaves the stream as it was.
+    func setScreenCodec(_ enabled: Bool) async throws {
+        guard enabled != screenCodec else { return }
+        let running = state.withLock { current -> (SCStream, SCStreamConfiguration)? in
+            guard !current.windowOnly, let stream = current.stream, let config = current.config else { return nil }
+            return (stream, config)
+        }
+        guard let (stream, config) = running else {
+            screenCodec = enabled
+            videoQueue.async { self.installScreenStream(false) }
+            return
+        }
+        if enabled {
+            Self.setPixels(of: config, lossless: true)
+            do {
+                try await stream.updateConfiguration(config)
+            } catch {
+                Self.setPixels(of: config, lossless: false)
+                throw error
+            }
+            screenCodec = true
+            videoQueue.async { self.installScreenStream(true, size: (config.width, config.height)) }
+        } else {
+            screenCodec = false
+            videoQueue.async { self.installScreenStream(false) }
+            Self.setPixels(of: config, lossless: false)
+            do {
+                try await stream.updateConfiguration(config)
+            } catch {
+                // The capture is still BGRA, which the video encoder takes too.
+                Self.setPixels(of: config, lossless: true)
+                throw error
+            }
+        }
+    }
+
+    /// What the controller received of the lossless stream.
+    func screenAcknowledged(_ seq: UInt32) {
+        videoQueue.async {
+            guard let screen = self.screen else { return }
+            screen.acknowledged(seq, now: Self.seconds())
+            self.tickScreen()
+        }
+    }
+
+    /// The controller lacks these frames of the lossless stream.
+    func screenResend(first: UInt32, last: UInt32) {
+        videoQueue.async {
+            self.screen?.resend(first: first, last: last)
+            self.tickScreen()
+        }
+    }
+
+    /// The controller can make nothing of the lossless stream as it is.
+    func screenRestart() {
+        videoQueue.async {
+            self.screen?.refresh()
+            self.tickScreen()
+        }
+    }
+
+    private static func seconds() -> Double {
+        Double(DispatchTime.now().uptimeNanoseconds) / 1e9
+    }
+
+    private static func setPixels(of config: SCStreamConfiguration, lossless: Bool) {
+        if lossless {
+            // sRGB on both ends: the codec carries the values as they are.
+            config.pixelFormat = kCVPixelFormatType_32BGRA
+            config.colorSpaceName = CGColorSpace.sRGB
+        } else {
+            // NV12 video-range: what VideoToolbox encodes natively — capture hands
+            // the buffer straight to the encoder with no format conversion.
+            config.pixelFormat = kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
+        }
+    }
+
+    /// Must execute on `videoQueue`.
+    private func installScreenStream(_ install: Bool, size: (width: Int, height: Int)? = nil) {
+        screenTimer?.cancel()
+        screenTimer = nil
+        screen = nil
+        captured = nil
+        guard install else { return }
+        let onScreenFrame = onScreenFrame
+        let stream = ScreenStream { data in
+            onScreenFrame(data, Int64(DispatchTime.now().uptimeNanoseconds / 1_000))
+        }
+        if let size { stream.prepare(width: size.width, height: size.height) }
+        screen = stream
+        let timer = DispatchSource.makeTimerSource(queue: videoQueue)
+        timer.schedule(deadline: .now() + screenTickInterval, repeating: screenTickInterval)
+        timer.setEventHandler { [weak self] in self?.tickScreen() }
+        screenTimer = timer
+        timer.resume()
+        // The capture may have given its first picture for the codec before this, and it went as video. On a screen at
+        // rest no other comes.
+        if let last = lastFrame?.image, !stream.picture(last) { tickScreen() }
+    }
+
+    /// Must execute on `videoQueue`.
+    private func takeCaptured() {
+        takesCaptured = false
+        guard let picture = captured else { return }
+        captured = nil
+        // The lossless stream takes the change first, and says whether video must carry it too.
+        if let screen, !screen.picture(picture.image) {
+            lastFrame = (picture.image, picture.encoder)
+            lastEncodeUptimeNs = DispatchTime.now().uptimeNanoseconds
+            // Made at once: the codec's tick comes up to a whole interval later.
+            tickScreen()
+            return
+        }
+        submit(picture.image, pts: picture.pts, to: picture.encoder, entryUs: picture.entryUs)
+    }
+
+    /// Must execute on `videoQueue`.
+    private func submit(_ image: CVPixelBuffer, pts: CMTime, to encoder: VideoToolboxH264Encoder, entryUs: UInt64) {
+        encoder.encode(pixelBuffer: image, pts: pts, forceKeyframe: false)
+        noteVideo(width: encoder.size.width)
+        metrics.recordSubmit(captureToSubmitUs: MediaPipelineMetrics.nowUs() &- entryUs)
+        // Retain for idle/PLI re-feed (pointer-only, no copy) tagged
+        // with its encoder and stamp liveness for the timer. All live
+        // on videoQueue — no lock.
+        lastFrame = (image, encoder)
+        lastEncodeUptimeNs = DispatchTime.now().uptimeNanoseconds
+        lastSubmittedPtsUs = max(lastSubmittedPtsUs,
+                                 CMTimeConvertScale(pts, timescale: 1_000_000, method: .default).value)
+    }
+
+    /// Must execute on `videoQueue`.
+    private func tickScreen() {
+        guard let image = screen?.tick(now: Self.seconds()),
+              let encoder = state.withLock({ $0.encoder }) else { return }
+        encodeRetained(image, with: encoder)
+    }
+
+    /// Says what a captured picture holds. The capture is BGRA only as sRGB, and the video encoder
+    /// keeps the tones only of a picture that says so: untagged, mid greys come out lighter.
+    static func tagCaptured(_ image: CVPixelBuffer) {
+        guard CVPixelBufferGetPixelFormatType(image) == kCVPixelFormatType_32BGRA,
+              let space = CGColorSpace(name: CGColorSpace.sRGB) else { return }
+        CVBufferSetAttachment(image, kCVImageBufferCGColorSpaceKey, space, .shouldPropagate)
+    }
+
+    /// Whether the static-frame gate must encode a picture although the screen is static: a pending video
+    /// keyframe asks for it only when video is what goes out.
+    static func forcesEncode(keyframeRequested: Bool, takenByLossless: Bool) -> Bool {
+        keyframeRequested && !takenByLossless
+    }
+
+    /// Tests: the lossless stream begins on a running capture.
+    func beginScreenStreamForTests(width: Int, height: Int) {
+        videoQueue.async { self.installScreenStream(true, size: (width, height)) }
+    }
+
+    /// Tests: a picture the capture hands over, as `didOutputSampleBuffer` hands it on.
+    func handOverCaptureForTests(_ image: CVPixelBuffer, encoder: VideoToolboxH264Encoder) {
+        beginScreenStreamForTests(width: CVPixelBufferGetWidth(image), height: CVPixelBufferGetHeight(image))
+        nonisolated(unsafe) let image = image
+        videoQueue.async {
+            self.captured = Captured(image: image, pts: .zero, encoder: encoder, entryUs: 0)
+            self.takeCaptured()
+        }
+    }
+
+    /// Tests: the capture has changed, as at the end of `reconfigure`, while `waiting` waits to be taken.
+    func goOnForTests(with encoder: VideoToolboxH264Encoder, newSize: (width: Int, height: Int)?,
+                      waiting: CVPixelBuffer? = nil) {
+        state.withLock { $0.encoder = encoder }
+        videoQueue.sync {
+            self.captured = waiting.map { Captured(image: $0, pts: .zero, encoder: encoder, entryUs: 0) }
+            self.goOn(with: encoder, newSize: newSize)
+            self.takeCaptured()
         }
     }
 
@@ -825,9 +1091,12 @@ public final class MediaBridge: NSObject, SCStreamOutput, SCStreamDelegate, @unc
     public func start(displayID: CGDirectDisplayID, encodeWidth: Int, encodeHeight: Int, bitrateBps: Int = 4_000_000, fps: Int32 = 60, excludingWindowIDs: [CGWindowID] = []) async throws {
         await stop()
         targetFPS = fps
-        let filter = try await Self.desktopFilter(displayID: displayID, excludingWindowIDs: excludingWindowIDs)
-        let config = makeStreamConfig(width: encodeWidth, height: encodeHeight, fps: fps)
-        try await startCapture(filter: filter, config: config, bitrateBps: bitrateBps, displayID: displayID)
+        // The content list is a round trip to ScreenCaptureKit, and the encoder is made meanwhile.
+        async let content = Self.desktopFilter(displayID: displayID, excludingWindowIDs: excludingWindowIDs)
+        let (config, video) = desktopConfig(encodeWidth: encodeWidth, encodeHeight: encodeHeight, fps: fps)
+        let encoder = try makeEncoder(size: video, fps: fps, bitrateBps: bitrateBps)
+        let filter = try await content
+        try await startCapture(filter: filter, config: config, encoder: encoder, displayID: displayID)
     }
 
     /// The filter for a desktop capture, leaving out the privacy screen covers. ScreenCaptureKit can
@@ -865,32 +1134,37 @@ public final class MediaBridge: NSObject, SCStreamOutput, SCStreamDelegate, @unc
         targetFPS = fps
         let filter = SCContentFilter(desktopIndependentWindow: window)
         let size = try WindowPair.pixels(for: window.frame, scale: CGFloat(filter.pointPixelScale))
-        let config = makeStreamConfig(width: size.width, height: size.height, fps: targetFPS)
+        let video = VideoToolboxH264Encoder.encodableSize(width: size.width, height: size.height)
+        let config = makeStreamConfig(width: video.width, height: video.height, fps: targetFPS)
+        Self.setPixels(of: config, lossless: false)
         config.ignoreShadowsSingleWindow = true
         config.captureResolution = .best
-        config.capturesAudio = false
         // Keep the whole normalized input rectangle mapped to the window even
         // when NV12 rounding trims one pixel from the destination.
         config.preservesAspectRatio = false
         if #available(macOS 14.2, *) { config.includeChildWindows = false }
-        try await startCapture(filter: filter, config: config, bitrateBps: bitrateBps)
+        let encoder = try makeEncoder(size: (config.width, config.height), fps: targetFPS, bitrateBps: bitrateBps)
+        try await startCapture(filter: filter, config: config, encoder: encoder)
     }
 
-    private func startCapture(filter: SCContentFilter, config: SCStreamConfiguration, bitrateBps: Int, displayID: CGDirectDisplayID? = nil) async throws {
-        let encoder = try VideoToolboxH264Encoder(
-            width: Int32(config.width), height: Int32(config.height), fps: targetFPS,
+    /// `encoder` is made for the video, which is the size of the pictures unless the capture is larger.
+    private func makeEncoder(size: (width: Int, height: Int), fps: Int32, bitrateBps: Int) throws -> VideoToolboxH264Encoder {
+        try VideoToolboxH264Encoder(
+            width: Int32(size.width), height: Int32(size.height), fps: fps,
             bitrateBps: bitrateBps, metrics: metrics, onFrame: onVideoFrame, onError: onError
         )
+    }
+
+    private func startCapture(filter: SCContentFilter, config: SCStreamConfiguration,
+                              encoder: VideoToolboxH264Encoder, displayID: CGDirectDisplayID? = nil) async throws {
         let stream = SCStream(filter: filter, configuration: config, delegate: self)
         try stream.addStreamOutput(self, type: .screen, sampleHandlerQueue: videoQueue)
-        var next = MutableState(stream: stream, config: config, encoder: encoder, windowOnly: filter.style == .window, displayID: displayID)
-        if config.capturesAudio {
-            next.sound = OpusEncoder()
-            try stream.addStreamOutput(self, type: .audio, sampleHandlerQueue: audioQueue)
-        }
+        let next = MutableState(stream: stream, config: config, encoder: encoder, windowOnly: filter.style == .window, displayID: displayID, filter: filter)
         // A static window can deliver its only complete frame before startCapture returns.
         encoder.requestKeyframe()
-        state.withLock { [next] in $0 = next }
+        let lossless = screenCodec && filter.style != .window
+        videoQueue.async { self.installScreenStream(lossless, size: lossless ? (config.width, config.height) : nil) }
+        state.withLock { $0 = next }
         do {
             try await stream.startCapture()
             startIdleRefeedTimer()
@@ -932,34 +1206,53 @@ public final class MediaBridge: NSObject, SCStreamOutput, SCStreamDelegate, @unc
 
     public func reconfigure(displayID: CGDirectDisplayID, encodeWidth: Int, encodeHeight: Int, bitrateBps: Int = 4_000_000, fps: Int32 = 60, excludingWindowIDs: [CGWindowID] = []) async throws {
         guard let existing = state.withLock({ $0.stream }) else { throw MediaBridgeError.captureStopped }
-        targetFPS = fps
-        let filter = try await Self.desktopFilter(displayID: displayID, excludingWindowIDs: excludingWindowIDs)
-        let config = makeStreamConfig(width: encodeWidth, height: encodeHeight, fps: fps)
-        let nextEncoder = try VideoToolboxH264Encoder(
-            width: Int32(config.width),
-            height: Int32(config.height),
-            fps: fps,
-            bitrateBps: bitrateBps,
-            metrics: metrics,
-            onFrame: onVideoFrame,
-            onError: onError
-        )
+        async let content = Self.desktopFilter(displayID: displayID, excludingWindowIDs: excludingWindowIDs)
+        let (config, video) = desktopConfig(encodeWidth: encodeWidth, encodeHeight: encodeHeight, fps: fps)
+        let nextEncoder = try makeEncoder(size: video, fps: fps, bitrateBps: bitrateBps)
+        let filter = try await content
+        let previous = state.withLock { $0.filter }
+        let size = (width: config.width, height: config.height)
+        let resized = pictureSize.map { $0 != size } ?? false
         try await existing.updateContentFilter(filter)
-        try await existing.updateConfiguration(config)
+        do {
+            try await existing.updateConfiguration(config)
+        } catch {
+            // The new filter stays only with the configuration it goes with.
+            if let previous { try? await existing.updateContentFilter(previous) }
+            throw error
+        }
         try state.withLock { current in
             guard current.stream === existing else { throw MediaBridgeError.captureStopped }
             current.encoder?.retire()
             current.encoder = nextEncoder
             current.config = config
             current.displayID = displayID
+            current.filter = filter
         }
+        targetFPS = fps
         nextEncoder.requestKeyframe()
         // Drop the retained buffer promptly; encoder identity tagging on
         // `lastFrame` already prevents refeed from feeding it to `nextEncoder`
         // before this block executes.
-        videoQueue.async {
-            self.lastFrame = nil
-            self.lastEncodeUptimeNs = DispatchTime.now().uptimeNanoseconds
+        videoQueue.async { self.goOn(with: nextEncoder, newSize: resized ? size : nil) }
+    }
+
+    /// Must execute on `videoQueue`, once the running capture has changed. What is kept of it shows an earlier size or
+    /// filter and never goes out again. Only a picture of the new size is kept: it can come before the change is
+    /// through, and on a screen at rest no other comes.
+    private func goOn(with encoder: VideoToolboxH264Encoder, newSize: (width: Int, height: Int)?) {
+        func isNew(_ image: CVPixelBuffer?) -> Bool {
+            guard let image, let newSize else { return false }
+            return (CVPixelBufferGetWidth(image), CVPixelBufferGetHeight(image)) == newSize
+        }
+        lastEncodeUptimeNs = DispatchTime.now().uptimeNanoseconds
+        if isNew(captured?.image) { captured?.encoder = encoder } else { captured = nil }
+        if isNew(lastFrame?.image) {
+            lastFrame?.encoder = encoder
+            refeedLastFrameOnVideoQueue(expectedEncoder: encoder, requirePendingKeyframe: true, recordAsIdle: false)
+        } else {
+            lastFrame = nil
+            screen?.forget()
         }
     }
 
@@ -978,8 +1271,11 @@ public final class MediaBridge: NSObject, SCStreamOutput, SCStreamDelegate, @unc
             throw MediaBridgeError.captureStopped
         }
         try await existing.updateContentFilter(filter)
+        state.withLock { if $0.stream === existing { $0.filter = filter } }
         videoQueue.async {
             self.lastFrame = nil
+            self.captured = nil
+            self.screen?.forget()
             self.lastEncodeUptimeNs = DispatchTime.now().uptimeNanoseconds
         }
         requestKeyframe()
@@ -1000,6 +1296,7 @@ public final class MediaBridge: NSObject, SCStreamOutput, SCStreamDelegate, @unc
             videoQueue.async {
                 self.idleTimer?.cancel()
                 self.idleTimer = nil
+                self.installScreenStream(false)
                 self.lastFrame = nil
                 self.lastSubmittedPtsUs = 0
             }
@@ -1017,20 +1314,22 @@ public final class MediaBridge: NSObject, SCStreamOutput, SCStreamDelegate, @unc
         CMTime(value: 9, timescale: fps * 10)
     }
 
+    /// A capture of the desktop and the size of the video made from it. The lossless stream shows the desktop at its full
+    /// size, and only the video is held to what hardware encodes.
+    func desktopConfig(encodeWidth: Int, encodeHeight: Int, fps: Int32) -> (config: SCStreamConfiguration, video: (width: Int, height: Int)) {
+        let video = VideoToolboxH264Encoder.encodableSize(width: encodeWidth, height: encodeHeight)
+        let captured = fullSize ?? video
+        return (makeStreamConfig(width: captured.width, height: captured.height, fps: fps), video)
+    }
+
     func makeStreamConfig(width: Int, height: Int, fps: Int32) -> SCStreamConfiguration {
         let config = SCStreamConfiguration()
-        let size = VideoToolboxH264Encoder.encodableSize(width: width, height: height)
-        config.width = size.width
-        config.height = size.height
+        config.width = width
+        config.height = height
         config.scalesToFit = true
-        // NV12 video-range: what VideoToolbox encodes natively — capture hands
-        // the buffer straight to the encoder with no format conversion.
-        config.pixelFormat = kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
+        Self.setPixels(of: config, lossless: screenCodec)
         config.minimumFrameInterval = Self.frameInterval(fps)
         config.showsCursor = showsPointer
-        config.capturesAudio = true
-        config.sampleRate = 48_000
-        config.channelCount = 2
         // WindowServer only delivers while it has a free surface, so the pool
         // must exceed what the pipeline holds at once (in-flight capture frame
         // + the buffer VT retains while encoding). 8 is the documented maximum
@@ -1091,7 +1390,8 @@ public final class MediaBridge: NSObject, SCStreamOutput, SCStreamDelegate, @unc
             let verdict = staticGate.evaluate(
                 statusRaw: statusRaw,
                 hasPixels: true, // image non-nil already guaranteed above
-                forceEncode: activeEncoder.hasPendingKeyframeRequest
+                forceEncode: Self.forcesEncode(keyframeRequested: activeEncoder.hasPendingKeyframeRequest,
+                                               takenByLossless: screen?.failed == false && !windowOnly)
             )
             switch verdict {
             case .skipNoNewContent:
@@ -1103,26 +1403,20 @@ public final class MediaBridge: NSObject, SCStreamOutput, SCStreamDelegate, @unc
                 break
             }
 
-            let rawPtsUs = CMTimeConvertScale(
-                sample.presentationTimeStamp,
-                timescale: 1_000_000,
-                method: .default
-            ).value
-            activeEncoder.encode(
-                pixelBuffer: image,
-                pts: sample.presentationTimeStamp,
-                forceKeyframe: false
-            )
-            metrics.recordSubmit(captureToSubmitUs: MediaPipelineMetrics.nowUs() &- captureEntryUs)
-            // Retain for idle/PLI re-feed (pointer-only, no copy) tagged
-            // with its encoder and stamp liveness for the timer. All live
-            // on videoQueue — no lock.
-            lastFrame = (image, activeEncoder)
-            lastEncodeUptimeNs = DispatchTime.now().uptimeNanoseconds
-            lastSubmittedPtsUs = max(lastSubmittedPtsUs, rawPtsUs)
-        case .audio:
-            guard let sound = state.withLock({ $0.stream === stream ? $0.sound : nil }) else { return }
-            for packet in sound.encode(sample) { onAudioPcm(packet.data, packet.ptsUs) }
+            Self.tagCaptured(image)
+            if screen != nil, !windowOnly {
+                // A lossless frame can take longer to make than the next picture takes to come, and
+                // the pictures that came meanwhile wait in this queue. Each of them only replaces
+                // this one, so that the frame is made of the newest.
+                captured = Captured(image: image, pts: sample.presentationTimeStamp,
+                                    encoder: activeEncoder, entryUs: captureEntryUs)
+                if !takesCaptured {
+                    takesCaptured = true
+                    videoQueue.async { [weak self] in self?.takeCaptured() }
+                }
+                return
+            }
+            submit(image, pts: sample.presentationTimeStamp, to: activeEncoder, entryUs: captureEntryUs)
         default:
             break
         }

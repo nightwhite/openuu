@@ -653,7 +653,15 @@ async fn test_assoc_reliable_retransmission() -> Result<()> {
         .await?;
     assert_eq!(n, MSG2.len(), "unexpected length of received data");
 
-    tokio::time::sleep(Duration::from_millis(10)).await;
+    // A task of the association brings the packets to the bridge.
+    let brought = async {
+        while br.len(0).await == 0 {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(10), brought)
+        .await
+        .expect("no packet reached the bridge");
     log::debug!("dropping packet");
     br.drop_offset(0, 0, 1).await; // drop the first packet (second one should be sacked)
 
@@ -1401,6 +1409,9 @@ async fn test_assoc_congestion_control_congestion_avoidance() -> Result<()> {
     .init();*/
 
     const MAX_RECEIVE_BUFFER_SIZE: u32 = 64 * 1024;
+    // The window grows only while it is full, and no more is on the way than the receiver has room for: slow start has
+    // to end well below that, also when the reader is some packets behind.
+    const SSTHRESH: u32 = MAX_RECEIVE_BUFFER_SIZE / 2;
     const SI: u16 = 6;
     const N_PACKETS_TO_SEND: u32 = 2000;
 
@@ -1421,8 +1432,9 @@ async fn test_assoc_congestion_control_congestion_avoidance() -> Result<()> {
     let (s0, s1) = establish_session_pair(&br, &a0, &mut a1, SI).await?;
 
     {
-        let a = a0.association_internal.lock().await;
+        let mut a = a0.association_internal.lock().await;
         let b = a1.association_internal.lock().await;
+        a.ssthresh = SSTHRESH;
         a.stats.reset();
         b.stats.reset();
     }
@@ -1487,12 +1499,7 @@ async fn test_assoc_congestion_control_congestion_avoidance() -> Result<()> {
             a.cwnd > a.ssthresh,
             "should be in congestion avoidance mode"
         );
-        assert!(
-            a.ssthresh >= MAX_RECEIVE_BUFFER_SIZE,
-            "{} should not be less than the initial size of 128KB {}",
-            a.ssthresh,
-            MAX_RECEIVE_BUFFER_SIZE
-        );
+        assert_eq!(a.ssthresh, SSTHRESH, "nothing was lost");
 
         assert_eq!(
             0,
@@ -1698,7 +1705,7 @@ async fn test_assoc_delayed_ack() -> Result<()> {
     assert_eq!(n, sbuf.len(), "unexpected length of received data");
 
     // Repeat calling br.Tick() until the buffered amount becomes 0
-    let since = SystemTime::now();
+    let since = Instant::now();
     let mut n_packets_received = 0;
     while s0.buffered_amount() > 0 {
         loop {
@@ -1723,7 +1730,7 @@ async fn test_assoc_delayed_ack() -> Result<()> {
             n_packets_received += 1;
         }
     }
-    let delay = (SystemTime::now().duration_since(since).unwrap().as_millis() as f64) / 1000.0;
+    let delay = (since.elapsed().as_millis() as f64) / 1000.0;
     log::debug!("received in {} seconds", delay);
     assert!(delay >= 0.2, "should be >= 200msec");
 

@@ -6,6 +6,7 @@ use tokio::sync::{Mutex, Semaphore};
 use util::sync::RwLock;
 
 use crate::chunk::chunk_payload_data::ChunkPayloadData;
+use crate::error::{Error, Result};
 
 // TODO: benchmark performance between multiple Atomic+Mutex vs one Mutex<PendingQueueInternal>
 
@@ -62,6 +63,17 @@ impl Lane {
         let c = self.unordered_queue.read().front().cloned();
         c.or_else(|| self.ordered_queue.read().front().cloned())
     }
+
+    /// Waits for room for `len` bytes, which the caller then has. Fails once the queue is closed.
+    async fn room_for(&self, len: usize) -> Result<()> {
+        let permits = self
+            .semaphore
+            .acquire_many(len as u32)
+            .await
+            .map_err(|_| Error::ErrPendingQueueClosed)?;
+        permits.forget();
+        Ok(())
+    }
 }
 
 /// A queue for both ordered and unordered chunks, bulk apart from the rest, which goes first.
@@ -96,21 +108,27 @@ impl PendingQueue {
     }
 
     /// Appends a chunk to the back of the pending queue.
-    pub(crate) async fn push(&self, c: ChunkPayloadData) {
+    pub(crate) async fn push(&self, c: ChunkPayloadData) -> Result<()> {
         let user_data_len = c.user_data.len();
         let lane = &self.lanes[usize::from(c.bulk)];
 
         {
             let _sem_lock = lane.semaphore_lock.lock().await;
-            let permits = lane.semaphore.acquire_many(user_data_len as u32).await;
-            // unwrap ok because we never close the semaphore unless we have dropped self
-            permits.unwrap().forget();
+            lane.room_for(user_data_len).await?;
 
             lane.queue(c.unordered).write().push_back(c);
         }
 
         self.n_bytes.fetch_add(user_data_len, Ordering::SeqCst);
         self.queue_len.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    }
+
+    /// Ends the queue: what waits for room, and every later append or push, fails.
+    pub(crate) fn close(&self) {
+        for lane in &self.lanes {
+            lane.semaphore.close();
+        }
     }
 
     /// Appends chunks to the back of the pending queue.
@@ -118,9 +136,9 @@ impl PendingQueue {
     /// # Panics
     ///
     /// If it's a mix of unordered and ordered chunks.
-    pub(crate) async fn append(&self, chunks: Vec<ChunkPayloadData>) {
+    pub(crate) async fn append(&self, chunks: Vec<ChunkPayloadData>) -> Result<()> {
         let Some(first) = chunks.first() else {
-            return;
+            return Ok(());
         };
         let lane = &self.lanes[usize::from(first.bulk)];
 
@@ -132,31 +150,26 @@ impl PendingQueue {
             self.append_large(lane, chunks).await
         } else {
             let _sem_lock = lane.semaphore_lock.lock().await;
-            let permits = lane
-                .semaphore
-                .acquire_many(total_user_data_len as u32)
-                .await;
-            // unwrap ok because we never close the semaphore unless we have dropped self
-            permits.unwrap().forget();
+            lane.room_for(total_user_data_len).await?;
             self.append_unlimited(lane, chunks, total_user_data_len);
+            Ok(())
         }
     }
 
     // If this is a very large message we append chunks one by one to allow progress while we are appending
-    async fn append_large(&self, lane: &Lane, chunks: Vec<ChunkPayloadData>) {
+    async fn append_large(&self, lane: &Lane, chunks: Vec<ChunkPayloadData>) -> Result<()> {
         // lock this for the whole duration
         let _sem_lock = lane.semaphore_lock.lock().await;
 
         for chunk in chunks.into_iter() {
             let user_data_len = chunk.user_data.len();
-            let permits = lane.semaphore.acquire_many(user_data_len as u32).await;
-            // unwrap ok because we never close the semaphore unless we have dropped self
-            permits.unwrap().forget();
+            lane.room_for(user_data_len).await?;
 
             lane.queue(chunk.unordered).write().push_back(chunk);
             self.n_bytes.fetch_add(user_data_len, Ordering::SeqCst);
             self.queue_len.fetch_add(1, Ordering::SeqCst);
         }
+        Ok(())
     }
 
     /// Assumes that A) enough permits have been acquired and forget from the semaphore and that the semaphore_lock is held

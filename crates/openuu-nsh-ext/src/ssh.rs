@@ -44,11 +44,22 @@ pub(crate) fn peer<'a>(status: &'a Value, host_id: &str) -> Option<&'a Value> {
     peers.iter().find(|peer| peer["host_id"] == host_id)
 }
 
-/// What to type to get there, through `port` here.
-pub(crate) fn command(port: u64, peer_id: &str) -> String {
+/// Whether `name` is a short name macOS gives an account. Nothing else goes into a command that is
+/// copied into a terminal: the shell or `ssh` could take it for more than a name.
+fn is_login_name(name: &str) -> bool {
+    (1..=64).contains(&name.len())
+        && !name.starts_with('-')
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+}
+
+/// What to type to get there, through `port` here, as `user` where that is known.
+pub(crate) fn command(port: u64, peer_id: &str, user: Option<&str>) -> String {
     // The same address and port range stand for different computers over time.
     let alias = peer_id.get(..12).unwrap_or(peer_id);
-    format!("ssh -p {port} -o HostKeyAlias=openuu-{alias} 用户名@127.0.0.1")
+    let user = user.filter(|name| is_login_name(name)).unwrap_or("用户名");
+    format!("ssh -p {port} -o HostKeyAlias=openuu-{alias} {user}@127.0.0.1")
 }
 
 const NOT_ON_THE_NETWORK: &str = "这台 Mac 还不在设备网络里。两台要用同一个服务器，并且配对过";
@@ -70,15 +81,15 @@ fn find(dir: &Path, host_id: &str) -> Result<String, String> {
     Ok(peer_id.to_string())
 }
 
-/// A way to the SSH server of the paired Mac `host_id`, and what to type to use it.
-pub(crate) fn forward(dir: &Path, host_id: &str) -> Result<String, String> {
+/// A way to the SSH server of the paired Mac `host_id`, and what to type to use it as `user`.
+pub(crate) fn forward(dir: &Path, host_id: &str, user: Option<&str>) -> Result<String, String> {
     let peer_id = find(dir, host_id)?;
     let reply = ask(
         dir,
         json!({"op": "network_ssh_forward", "peer_id": peer_id}),
     )?;
     let port = reply["local_port"].as_u64().ok_or(NO_ANSWER)?;
-    Ok(json!({"command": command(port, &peer_id)}).to_string())
+    Ok(json!({"command": command(port, &peer_id, user)}).to_string())
 }
 
 /// Lets a Mac that was removed here be reached again. It stays removed: nothing opens to it.
@@ -194,10 +205,14 @@ mod tests {
                 let _ = writeln!(stream, "{reply}");
             }
         });
-        let reply: Value = serde_json::from_str(&forward(&dir, "studio").unwrap()).unwrap();
-        assert_eq!(reply["command"], command(42005, "abcdefghijklmnop"));
-        assert_eq!(forward(&dir, "office"), Err(NOT_ON_THE_NETWORK.into()));
-        assert_eq!(forward(&dir, "old"), Err(REMOVED_HERE.into()));
+        for user in [None, Some("wang")] {
+            let reply = forward(&dir, "studio", user).unwrap();
+            let reply: Value = serde_json::from_str(&reply).unwrap();
+            assert_eq!(reply["command"], command(42005, "abcdefghijklmnop", user));
+        }
+        let refused = |host_id| forward(&dir, host_id, None).unwrap_err();
+        assert_eq!(refused("office"), NOT_ON_THE_NETWORK);
+        assert_eq!(refused("old"), REMOVED_HERE);
         assert_eq!(allow_again(&dir, "old"), Ok(()));
         assert_eq!(allow_again(&dir, "office"), Err(NOT_ON_THE_NETWORK.into()));
         assert_eq!(state(&dir).unwrap()["allowed"], true);
@@ -245,8 +260,43 @@ mod tests {
     #[test]
     fn the_command_keeps_each_mac_s_key_apart() {
         assert_eq!(
-            command(42001, "abcdefghijklmnop"),
+            command(42001, "abcdefghijklmnop", None),
             "ssh -p 42001 -o HostKeyAlias=openuu-abcdefghijkl 用户名@127.0.0.1"
         );
+    }
+
+    #[test]
+    fn the_command_names_the_account_when_that_is_known() {
+        let long = "a".repeat(64);
+        for user in ["wang", "wang.xiao_2-b", "_guest", long.as_str()] {
+            assert_eq!(
+                command(42001, "abcdefghijklmnop", Some(user)),
+                format!("ssh -p 42001 -o HostKeyAlias=openuu-abcdefghijkl {user}@127.0.0.1")
+            );
+        }
+    }
+
+    #[test]
+    fn only_a_login_name_gets_into_the_command() {
+        let too_long = "a".repeat(65);
+        for user in [
+            "",
+            "a b",
+            "a@b",
+            "-x",
+            "-oProxyCommand=x",
+            "a;ls",
+            "$(ls)",
+            "a'b",
+            "a\nb",
+            "王",
+            &too_long,
+        ] {
+            assert_eq!(
+                command(42001, "abcdefghijklmnop", Some(user)),
+                command(42001, "abcdefghijklmnop", None),
+                "{user:?}"
+            );
+        }
     }
 }

@@ -177,8 +177,10 @@ pub async fn paired_host_status(dir: &Path, host_id: &str) -> Result<String, Str
     let Some(host) = profile.hosts.iter().find(|h| h.host_id == host_id) else {
         return Ok("unknown".into());
     };
-    let response = http(&profile)?
+    let admission = admission_header(&profile).map_err(|_| "服务密钥无效")?;
+    let response = crate::ice_cache::client()
         .get(format!("{}/v1/ice-config", profile.server_url()))
+        .header(SERVICE_KEY_HEADER, admission)
         .query(&[("host_id", &host.host_id)])
         .timeout(Duration::from_secs(5))
         .send()
@@ -186,7 +188,7 @@ pub async fn paired_host_status(dir: &Path, host_id: &str) -> Result<String, Str
     let status = match response {
         Ok(r) if r.status() == reqwest::StatusCode::FORBIDDEN => "offline",
         Ok(r) if r.status() == reqwest::StatusCode::OK => {
-            if r.json::<client::IceConfigPayload>().await.is_ok() {
+            if r.json::<crate::ice_cache::IceConfigPayload>().await.is_ok() {
                 "online"
             } else {
                 "unknown"
@@ -194,6 +196,9 @@ pub async fn paired_host_status(dir: &Path, host_id: &str) -> Result<String, Str
         }
         _ => "unknown",
     };
+    if status == "online" {
+        crate::warm_socket::keep(&profile);
+    }
     Ok(status.into())
 }
 

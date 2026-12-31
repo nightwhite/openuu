@@ -9,6 +9,13 @@ import os
 @MainActor
 public final class NativeH264DisplayView: NSView {
     public private(set) var displayLayer = AVSampleBufferDisplayLayer()
+    /// Shows the lossless screen stream over the video, while it is the newer of the two.
+    let pictureLayer = CALayer()
+    private var shownPicture: CVPixelBuffer?
+    /// Counts pictures, so that a video frame only hides the picture it came after.
+    private var pictureCount = 0
+    /// Video takes a few milliseconds to reach the screen; the newer picture stays until it has.
+    static let pictureStays = 0.04
 
     /// Called for every input event captured in this view.
     ///
@@ -53,6 +60,12 @@ public final class NativeH264DisplayView: NSView {
         displayLayer.videoGravity = .resizeAspect
         displayLayer.zPosition = -1 // Below the composed text.
         layer?.addSublayer(displayLayer)
+        pictureLayer.contentsGravity = .resizeAspect
+        pictureLayer.zPosition = -0.5
+        pictureLayer.isHidden = true
+        // Pictures replace one another at once, without Core Animation's fade.
+        pictureLayer.actions = ["contents": NSNull(), "hidden": NSNull(), "bounds": NSNull(), "position": NSNull()]
+        layer?.addSublayer(pictureLayer)
         composition.drawsBackground = true
         composition.backgroundColor = .textBackgroundColor
         composition.isHidden = true
@@ -140,6 +153,7 @@ public final class NativeH264DisplayView: NSView {
     public override func layout() {
         super.layout()
         displayLayer.frame = bounds
+        pictureLayer.frame = bounds
         composition.frame = compositionFrame
     }
 
@@ -173,6 +187,7 @@ public final class NativeH264DisplayView: NSView {
         releaseHeldInput()
         lastClick = nil
         videoSize = .zero
+        hidePicture()
         displayLayer.removeFromSuperlayer()
         displayLayer = AVSampleBufferDisplayLayer()
         displayLayer.videoGravity = .resizeAspect
@@ -188,8 +203,35 @@ public final class NativeH264DisplayView: NSView {
 
     var pictureReady: Bool {
         guard window != nil, !displayLayer.bounds.isEmpty, !decoderFailed else { return false }
+        if !pictureLayer.isHidden { return true }
         if #available(macOS 14.4, *) { return displayLayer.isReadyForDisplay }
         return displayLayer.sampleBufferRenderer.status == .rendering
+    }
+
+    /// A picture of the lossless screen stream: newer than any video frame so far.
+    func show(picture: CVPixelBuffer) {
+        pictureCount += 1
+        shownPicture = picture
+        videoSize = CGSize(width: CVPixelBufferGetWidth(picture), height: CVPixelBufferGetHeight(picture))
+        pictureLayer.contents = CVPixelBufferGetIOSurface(picture)?.takeUnretainedValue()
+        pictureLayer.isHidden = false
+    }
+
+    private func hidePicture() {
+        pictureCount += 1
+        pictureLayer.isHidden = true
+        pictureLayer.contents = nil
+        shownPicture = nil
+    }
+
+    private func hidePictureSoon() {
+        guard !pictureLayer.isHidden else { return }
+        let count = pictureCount
+        DispatchQueue.main.asyncAfter(deadline: .now() + Self.pictureStays) { [weak self] in
+            MainActor.assumeIsolated {
+                if let self, self.pictureCount == count { self.hidePicture() }
+            }
+        }
     }
 
     public func enqueue(_ sampleBuffer: CMSampleBuffer) {
@@ -203,6 +245,7 @@ public final class NativeH264DisplayView: NSView {
         let attachments = CMSampleBufferGetSampleAttachmentsArray(sampleBuffer, createIfNecessary: true)
         (attachments as? [NSMutableDictionary])?.first?[kCMSampleAttachmentKey_DisplayImmediately as String] = true
         displayLayer.sampleBufferRenderer.enqueue(sampleBuffer)
+        hidePictureSoon()
     }
 
     // MARK: - Input capture

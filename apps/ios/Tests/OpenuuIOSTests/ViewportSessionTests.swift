@@ -239,3 +239,12 @@ final class IOSServiceTests: XCTestCase {
         XCTAssertEqual(try IOSPairTarget.legacyTarget(in: [presence], hostId: "").hostId, hostId)
     }
 }
+
+@Test func aPictureScaledForASlowLinkKeepsTheShapeOfItsScreen() {
+    let screen = CGSize(width: 3024, height: 1964)
+    #expect(sameShape(CGSize(width: 2268, height: 1472), screen))
+    #expect(!sameShape(CGSize(width: 1964, height: 3024), screen))
+    #expect(!sameShape(CGSize(width: 2560, height: 1440), CGSize(width: 2560, height: 1600)))
+    // Before any picture.
+    #expect(!sameShape(.zero, screen))
+}

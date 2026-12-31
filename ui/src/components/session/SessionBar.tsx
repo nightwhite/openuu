@@ -1,7 +1,7 @@
 import { fontScale, type JSX, Text, View } from "nsh";
 import { Button as Pressable } from "nsh/base";
 import { ChevronDown, Eye, type IconNode, LoaderCircle, MousePointerClick, Unplug } from "lucide";
-import { activeHostName, clipboardMoving } from "../../state/sessionStore";
+import { activeHostName } from "../../state/sessionStore";
 import { connectingText, routeDetail, routeText, type SessionView, sessionView } from "../../state/sessionView";
 import { Icon } from "../Icon";
 
@@ -33,11 +33,6 @@ function SessionStatus(props: { detailed: boolean }) {
         {() => <Icon icon={looks[sessionView()].icon} size={14} class={looks[sessionView()].tint} />}
         <Text class={looks[sessionView()].text} style={{ flexShrink: 1, fontSize: 13, fontWeight: "600", numberOfLines: 1 }}>{words()}</Text>
       </View>
-      <If when={clipboardMoving() !== ""}>
-        <Text class="text-muted-foreground" style={{ fontSize: 13, numberOfLines: 1, fontVariant: ["tabular-nums"] }}>
-          {clipboardMoving()}
-        </Text>
-      </If>
       <If when={sessionView() === "ready"}>
         <Text class="text-muted-foreground" style={{ fontSize: 13, numberOfLines: 1, fontVariant: ["tabular-nums"] }}>{routeText()}</Text>
         <If when={props.detailed && routeDetail() !== ""}>

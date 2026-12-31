@@ -30,6 +30,10 @@ private struct BridgeRequest: Decodable {
     let dx: Double?
     let dy: Double?
     let precise: Bool?
+    /// The wheel distances are in points of this Mac already.
+    let points: Bool?
+    /// Only for the lock screen. Someone may have unlocked this Mac since the request was made.
+    let onlyLocked: Bool?
     let button: BridgeMouseButton?
     let down: Bool?
     let clicks: Int64?
@@ -45,6 +49,9 @@ private struct BridgeRequest: Decodable {
     let directory: String?
     let clip: Clip?
     let count: Int?
+    let seq: UInt32?
+    let first: UInt32?
+    let last: UInt32?
 }
 
 private struct DisplayRectPayload: Encodable {
@@ -126,7 +133,6 @@ if args.contains("--encode-selftest") {
             counter.frames += 1
             counter.bytes += data.count
         },
-        onAudioPcm: { _, _ in },
         onError: { err in
             FileHandle.standardError.write(Data("capture-bench error: \(err)\n".utf8))
         }
@@ -236,19 +242,19 @@ let injector = InputInjector()
 let power = PowerAssertions()
 let media = MediaSession(
     displays: vdm, windows: axm, injector: injector, power: power,
+    sound: SoundCapture { data, ptsMicros in
+        let payload: [String: String] = [
+            "event": "audio_opus",
+            "pts_us": String(ptsMicros),
+            "opus_b64": data.base64EncodedString(),
+        ]
+        writeJsonLine(payload)
+    },
     onVideoFrame: { event, data, ptsMicros in
         let payload: [String: String] = [
             "event": event,
             "pts_us": String(ptsMicros),
             "h264_b64": data.base64EncodedString(),
-        ]
-        writeJsonLine(payload)
-    },
-    onAudioPcm: { data, ptsMicros in
-        let payload: [String: String] = [
-            "event": "audio_opus",
-            "pts_us": String(ptsMicros),
-            "opus_b64": data.base64EncodedString(),
         ]
         writeJsonLine(payload)
     },
@@ -258,8 +264,17 @@ let media = MediaSession(
             "error": "\(err)",
         ]
         writeJsonLine(payload)
+    },
+    onScreenFrame: { data, ptsMicros in
+        let payload: [String: String] = [
+            "event": "screen_frame",
+            "pts_us": String(ptsMicros),
+            "data_b64": data.base64EncodedString(),
+        ]
+        writeJsonLine(payload)
     }
 )
+DispatchQueue.global(qos: .utility).async { VideoToolboxH264Encoder.warmUp() }
 
 private struct RequestHeader: Decodable {
     let id: UInt64
@@ -281,6 +296,9 @@ let decoder = JSONDecoder()
     }
     if media.pairDisplayID != nil && req.op.hasPrefix("inject_") {
         writeJsonLine(BridgeResponse<Bool>(id: req.id, ok: false, data: nil, error: "pair_input required"))
+        return
+    }
+    guard SecurityAndPermissions.mayType(onlyLocked: req.onlyLocked, down: req.down, locked: SecurityAndPermissions.isScreenLocked()) else {
         return
     }
     if req.op.hasPrefix("inject_") || req.op == "pair_input" { power.noteRemoteInput() }
@@ -406,19 +424,29 @@ let decoder = JSONDecoder()
         media.showsPointer = req.visible ?? true
     case "reset_video":
         media.resetVideo()
+    case "set_screen_codec":
+        media.setScreenCodec(req.enabled ?? false)
+    case "screen_ack":
+        if let seq = req.seq { media.screenAcknowledged(seq) }
+    case "screen_resend":
+        if let first = req.first, let last = req.last { media.screenResend(first: first, last: last) }
+    case "screen_restart":
+        media.screenRestart()
     case "set_video_mode":
         media.setVideoMode(req.mode.flatMap(VideoMode.init(rawValue:)) ?? .auto)
     case "set_bitrate":
         if let bitrate = req.bitrateBps { media.setBitrate(bitrate) }
     case "start_media", "reconfigure_media":
-        let width = req.encodeWidth ?? 960, height = req.encodeHeight ?? 540
+        let screen = DisplayIDResolver.resolve(req.displayID, mainDisplayID: CGMainDisplayID())
         do {
             try await media.startDesktop(
                 reconfigure: req.op == "reconfigure_media",
-                displayID: DisplayIDResolver.resolve(req.displayID, mainDisplayID: CGMainDisplayID()),
-                encodeWidth: width,
-                encodeHeight: height,
-                bitrateBps: req.bitrateBps ?? MediaSession.desktopBitrate(width: width, height: height)
+                displayID: screen,
+                encodeWidth: req.encodeWidth ?? 960,
+                encodeHeight: req.encodeHeight ?? 540,
+                // A virtual display always has the pixels it is asked for.
+                pixels: vdm.ownsDisplay(screen) ? nil : DisplayModeNative.pixels(of: screen),
+                bitrateBps: req.bitrateBps
             )
             writeJsonLine(BridgeResponse(id: req.id, ok: true, data: true, error: nil))
         } catch {
@@ -458,7 +486,7 @@ let decoder = JSONDecoder()
             )
         }
     case "inject_wheel":
-        let scale = media.scrollScale
+        let scale = req.points == true ? 1 : media.scrollScale
         await MainActor.run {
             injector.scroll(dx: (req.dx ?? 0) * scale, dy: (req.dy ?? 0) * scale, precise: req.precise ?? true)
         }
@@ -494,6 +522,11 @@ let decoder = JSONDecoder()
         let id = req.id
         pasteboardQueue.async {
             writeJsonLine(BridgeResponse(id: id, ok: true, data: NSPasteboard.general.changeCount, error: nil))
+        }
+    case "clipboard_asks":
+        let id = req.id
+        pasteboardQueue.async {
+            writeJsonLine(BridgeResponse(id: id, ok: true, data: ClipPasteboard.asks(.general), error: nil))
         }
     case "clipboard_read":
         let id = req.id, directory = req.directory ?? ""

@@ -196,7 +196,10 @@ public final class MainViewController: UIViewController {
             let deviceId = try self.serviceStore.persistentDeviceId()
             let profile = IOSServiceProfile(service: service, deviceId: deviceId, previous: previous)
             try self.serviceStore.saveServiceProfile(profile)
-            if self.webRtc.usesService, previous?.service != service { self.webRtc.disconnect() }
+            if previous?.service != service {
+                self.webRtc.forgetPrepared()
+                if self.webRtc.usesService { self.webRtc.disconnect() }
+            }
             return IOSServiceProfile.settings(profile)
         }
 
@@ -252,13 +255,15 @@ public final class MainViewController: UIViewController {
             ]
         }
 
-        app.handle("openuu.listOnlineHosts") { data in
+        app.handle("openuu.listOnlineHosts") { [weak self] data in
             guard let dict = data as? [String: Any],
                   let sigStr = dict["signalUrl"] as? String,
                   let sigUrl = OpenuuSignalURLMapper.wsURL(from: sigStr) else {
                 throw NSError(domain: "openuu", code: 1, userInfo: [NSLocalizedDescriptionKey: "信令地址无效"])
             }
-            return try await WebRtcClient.fetchOnlineHosts(signalURL: sigUrl)
+            let hosts = try await WebRtcClient.fetchOnlineHosts(signalURL: sigUrl)
+            self?.warmConnection(signalURL: sigUrl, hosts: hosts)
+            return hosts
         }
 
         app.handle("openuu.pair") { [weak self] data in
@@ -1045,6 +1050,7 @@ public final class MainViewController: UIViewController {
             guard let self else { return ["ok": true] }
             self.stopAccountDirectoryStream()
             if !self.webRtc.usesService { self.webRtc.disconnect() }
+            self.webRtc.forgetPrepared()
             self.keyStore.wipeAllAccountMaterial(cache: self.accountCache)
             return ["ok": true]
         }
@@ -1132,6 +1138,26 @@ public final class MainViewController: UIViewController {
         app.handle("openuu.placeIme") { [weak self] data, _ in
             guard let self, let point = data as? [String: Any], let x = point["x"] as? Double, let y = point["y"] as? Double else { return }
             self.imeField.move(to: CGPoint(x: x, y: y))
+        }
+    }
+
+    /// The list of Macs is on the screen: the signaling socket is opened and the connection nodes of each listed Mac are
+    /// asked for now, so that a tap finds both ready. Only what needs no prompt is used, and a failure shows nothing.
+    private func warmConnection(signalURL: URL, hosts: [[String: Any]]) {
+        let hostIds = hosts.compactMap { $0["host_id"] as? String }
+        if let profile = (try? serviceStore.loadServiceProfile()) ?? nil, profile.service.signalURL == signalURL {
+            webRtc.warmSignaling(signalURL: signalURL, service: profile.service)
+            webRtc.prefetchConnectionNodes(signalURL: signalURL, hostIds: hostIds, deviceId: profile.deviceId,
+                                           sessionToken: nil, service: profile.service)
+        } else if let snap = accountCache.load(), OpenuuSignalURLMapper.wsURL(from: snap.signalUrl) == signalURL {
+            let token = keyStore.loadSessionToken() ?? snap.sessionToken
+            webRtc.warmSignaling(signalURL: signalURL, service: nil)
+            webRtc.prefetchConnectionNodes(signalURL: signalURL, hostIds: hostIds, deviceId: snap.deviceId,
+                                           sessionToken: token.isEmpty ? nil : token, service: nil)
+        } else if let deviceId = try? keyStore.persistentDeviceId() {
+            webRtc.warmSignaling(signalURL: signalURL, service: nil)
+            webRtc.prefetchConnectionNodes(signalURL: signalURL, hostIds: hostIds, deviceId: deviceId,
+                                           sessionToken: nil, service: nil)
         }
     }
 
@@ -1240,10 +1266,9 @@ public final class MainViewController: UIViewController {
               let chJson = try JSONSerialization.jsonObject(with: chData) as? [String: Any],
               let challengeId = chJson["challenge_id"] as? String,
               let challengeB64 = chJson["challenge_b64"] as? String,
-              let challengeBytes = Data(base64Encoded: challengeB64) else {
+              let sigB64 = try? master.signSignInNonce(challengeB64) else {
             throw NSError(domain: "openuu", code: 2, userInfo: [NSLocalizedDescriptionKey: "获取账户认证挑战失败"])
         }
-        let sigB64 = try master.sign(challengeBytes).base64EncodedString()
         var vReq = URLRequest(url: verifyURL)
         vReq.httpMethod = "POST"
         vReq.setValue("application/json", forHTTPHeaderField: "Content-Type")

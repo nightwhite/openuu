@@ -78,6 +78,11 @@ mod mac {
             }
         }
 
+        fn asks(&self) -> bool {
+            // SAFETY: takes nothing and gives back a flag.
+            unsafe { mac_ffi::openuu_mac_clipboard_asks() }
+        }
+
         fn read(&self, directory: &Path) -> Result<Option<Clip>, String> {
             let directory =
                 CString::new(directory.as_os_str().as_bytes()).map_err(|e| e.to_string())?;
@@ -113,7 +118,9 @@ pub(crate) fn told(event: Event) -> Value {
         Event::Receiving { done, total } => {
             json!({"state": "receiving", "done": done, "total": total})
         }
+        Event::Done { sending } => json!({"state": "done", "sending": sending}),
         Event::Idle => json!({"state": "idle"}),
+        Event::Waiting => json!({"state": "waiting"}),
         Event::TooBig => json!({"state": "too_big"}),
         Event::Failed => json!({"state": "failed"}),
     }
@@ -146,6 +153,9 @@ mod tests {
     impl Pasteboard for Board {
         fn change_count(&self) -> Count {
             Count::Open(self.0.lock().unwrap().0)
+        }
+        fn asks(&self) -> bool {
+            false
         }
         fn read(&self, dir: &Path) -> Result<Option<Clip>, String> {
             std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;

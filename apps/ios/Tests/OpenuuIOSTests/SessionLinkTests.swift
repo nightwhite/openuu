@@ -150,6 +150,16 @@ import Testing
     #expect(reason(["type": "session_locked", "reason": "taken_over"]) == nil)
 }
 
+/// A token or connection nodes kept from before may only have run out. No other refusal is worth a fresh start.
+@Test func onlyAnExpiredPassIsWorthAFreshStart() {
+    for code in ["unauthorized", "session_expired"] {
+        #expect(IOSSignalRefusal.deniesPass(code: code), "\(code)")
+    }
+    for code in ["device_revoked", "host_offline", "host_locked", "controller_conflict", nil] {
+        #expect(!IOSSignalRefusal.deniesPass(code: code), "\(code ?? "none")")
+    }
+}
+
 @Test func onlyARefusalThatPassesByItselfIsTriedAgainLater() {
     for code in ["host_offline", "host_syncing", "ice_config_failed", "controller_conflict"] {
         #expect(IOSSignalRefusal.passes(code: code), "\(code)")

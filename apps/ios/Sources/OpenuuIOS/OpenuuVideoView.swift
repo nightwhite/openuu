@@ -1,4 +1,5 @@
 import AVFoundation
+import CoreVideo
 @preconcurrency import CoreMedia
 import NativeShell
 import UIKit
@@ -12,6 +13,13 @@ public final class OpenuuVideoRegistry {
     public static let shared = OpenuuVideoRegistry()
     private var views: [String: WeakViewBox] = [:]
     private var activeTracks: [String: RTCVideoTrack] = [:]
+    /// The session that shows a stream's lossless picture hears when video is shown and when the view that shows it changes.
+    private var pictureListeners: [String: PictureListener] = [:]
+
+    struct PictureListener {
+        let videoShown: () -> Void
+        let targetChanged: () -> Void
+    }
 
     private struct WeakViewBox {
         weak var view: OpenuuVideoView?
@@ -24,6 +32,8 @@ public final class OpenuuVideoRegistry {
         for (otherId, box) in views where otherId != streamId && box.view === view {
             views.removeValue(forKey: otherId)
             activeTracks[otherId]?.remove(view)
+            view.hidePicture()
+            pictureTargetChanged(streamId: otherId)
         }
         view.noteNewPicture()
         if let previous = views[streamId]?.view {
@@ -32,6 +42,7 @@ public final class OpenuuVideoRegistry {
         }
         views[streamId] = WeakViewBox(view: view)
         activeTracks[streamId]?.add(view)
+        pictureTargetChanged(streamId: streamId)
     }
 
     func replaceView(for id: String, with view: OpenuuVideoView?) -> OpenuuVideoView? {
@@ -40,7 +51,9 @@ public final class OpenuuVideoRegistry {
             register(view: view, streamId: id)
         } else if let previous = views.removeValue(forKey: id)?.view {
             previous.noteNewPicture()
+            previous.hidePicture()
             activeTracks[id]?.remove(previous)
+            pictureTargetChanged(streamId: id)
         }
         return old
     }
@@ -66,6 +79,31 @@ public final class OpenuuVideoRegistry {
            let view = views[streamId]?.view {
             track.remove(view)
         }
+        // The session's picture ends with it, as the video does.
+        if let view = views[streamId]?.view {
+            view.noteNewPicture()
+            view.hidePicture()
+        }
+        pictureTargetChanged(streamId: streamId)
+    }
+
+    func listenForPictures(streamId: String, _ listener: PictureListener) {
+        pictureListeners[streamId] = listener
+    }
+
+    func stopListeningForPictures(streamId: String) {
+        pictureListeners.removeValue(forKey: streamId)
+    }
+
+    /// Every video frame shown, so that a picture made before it cannot be shown over it.
+    func videoShown(streamId: String) { pictureListeners[streamId]?.videoShown() }
+
+    func pictureTargetChanged(streamId: String) { pictureListeners[streamId]?.targetChanged() }
+
+    /// The view that shows a stream's lossless picture, while it is in a window.
+    func pictureTarget(streamId: String) -> OpenuuVideoView? {
+        guard let view = views[streamId]?.view, view.window != nil, view.showsPictures else { return nil }
+        return view
     }
 }
 
@@ -119,6 +157,13 @@ public final class OpenuuVideoView: UIView, NshComponent, RTCVideoRenderer {
         layer as! AVSampleBufferDisplayLayer
     }
 
+    /// Lossless pictures are of the whole screen. A view of one window has the video alone.
+    var showsPictures = true
+    /// The Mac's lossless picture, over the video.
+    private let pictureLayer = CALayer()
+    /// The picture the layer shows. Held here, so that its pixel buffer is not reused while it is on screen.
+    private var picture: CVPixelBuffer?
+
     public convenience init(context _: NshComponentContext) {
         self.init(frame: .zero)
     }
@@ -127,6 +172,13 @@ public final class OpenuuVideoView: UIView, NshComponent, RTCVideoRenderer {
         super.init(frame: frame)
         backgroundColor = UIColor(red: 0.071, green: 0.082, blue: 0.122, alpha: 1.0)
         displayLayer.videoGravity = .resizeAspect
+        pictureLayer.contentsGravity = .resizeAspect
+        // A video frame of another shape would show beside the picture.
+        pictureLayer.backgroundColor = backgroundColor?.cgColor
+        pictureLayer.isHidden = true
+        layer.addSublayer(pictureLayer)
+        // The display layer has a sublayer of its own for the video, and may put it on top later.
+        pictureLayer.zPosition = 1
     }
 
     @available(*, unavailable)
@@ -147,12 +199,61 @@ public final class OpenuuVideoView: UIView, NshComponent, RTCVideoRenderer {
         } else {
             displayLayer.flushAndRemoveImage()
         }
+        hidePicture()
         OpenuuVideoRegistry.shared.register(view: self, streamId: id)
+    }
+
+    public override func layoutSubviews() {
+        super.layoutSubviews()
+        withoutAnimation {
+            pictureLayer.frame = bounds
+            // One picture pixel for one screen pixel: the layer's points are the screen's pixels at this scale.
+            pictureLayer.contentsScale = contentScaleFactor
+        }
+    }
+
+    /// Shows a lossless picture over the video. False when it has no surface to show.
+    @discardableResult
+    func showPicture(_ buffer: CVPixelBuffer) -> Bool {
+        guard let surface = CVPixelBufferGetIOSurface(buffer)?.takeUnretainedValue() else { return false }
+        withoutAnimation {
+            pictureLayer.contents = surface
+            pictureLayer.contentsScale = contentScaleFactor
+            pictureLayer.isHidden = false
+        }
+        picture = buffer
+        let size = CGSize(width: CVPixelBufferGetWidth(buffer), height: CVPixelBufferGetHeight(buffer))
+        // A Mac from before goes by the video's width when a finger scrolls, so only another shape is news.
+        if !sameShape(videoSize, size) { noteSize(size) }
+        return true
+    }
+
+    func hidePicture() {
+        picture = nil
+        withoutAnimation {
+            pictureLayer.contents = nil
+            pictureLayer.isHidden = true
+        }
+    }
+
+    private func withoutAnimation(_ change: () -> Void) {
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        change()
+        CATransaction.commit()
+    }
+
+    /// Fingers are mapped to the Mac by the size of what is shown.
+    private func noteSize(_ size: CGSize) {
+        guard videoSize != size else { return }
+        videoSize = size
+        if !streamId.isEmpty { onPicture?(streamId, size) }
     }
 
     /// Fingers land on a view that lies over this one. UIKit sends a mouse there too, so listen on what holds both.
     public override func didMoveToWindow() {
         super.didMoveToWindow()
+        if !streamId.isEmpty { OpenuuVideoRegistry.shared.pictureTargetChanged(streamId: streamId) }
         guard onMouse != nil else { return }
         for recognizer in pointing {
             if window == nil { recognizer.view?.removeGestureRecognizer(recognizer) }
@@ -217,10 +318,7 @@ public final class OpenuuVideoView: UIView, NshComponent, RTCVideoRenderer {
 
         DispatchQueue.main.async { [weak self] in
             guard let self, self.currentFrameGeneration() == generation, OpenuuVideoRegistry.shared.shows(self) else { return }
-            if self.videoSize != size {
-                self.videoSize = size
-                if !self.streamId.isEmpty { self.onPicture?(self.streamId, size) }
-            }
+            self.noteSize(size)
             if self.displayLayer.status == .failed {
                 self.displayLayer.flush()
             }
@@ -229,6 +327,9 @@ public final class OpenuuVideoView: UIView, NshComponent, RTCVideoRenderer {
             } else {
                 self.displayLayer.enqueue(box.buffer)
             }
+            // Video is newer than the picture that covers it, and the picture stream counts every frame shown.
+            if !self.pictureLayer.isHidden { self.hidePicture() }
+            OpenuuVideoRegistry.shared.videoShown(streamId: self.streamId)
         }
     }
 }

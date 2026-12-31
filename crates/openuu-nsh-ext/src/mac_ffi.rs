@@ -29,6 +29,7 @@ pub type ViewTextFn = extern "C" fn(text: *const c_char, len: usize, user_data: 
 
 unsafe extern "C" {
     pub fn openuu_mac_clipboard_count() -> i64;
+    pub fn openuu_mac_clipboard_asks() -> bool;
     pub fn openuu_mac_clipboard_read(directory: *const c_char) -> *mut c_char;
     pub fn openuu_mac_clipboard_write(json: *const c_char, expected: i64) -> i64;
     pub fn openuu_mac_string_free(string: *mut c_char);
@@ -40,6 +41,14 @@ unsafe extern "C" {
         len: usize,
         pts_us: i64,
     );
+    /// Shows a picture of the lossless screen stream, copied before the call returns. False when
+    /// it could not be taken.
+    pub fn openuu_mac_video_view_show_bgra(
+        ptr: *mut c_void,
+        pixels: *const u32,
+        width: usize,
+        height: usize,
+    ) -> bool;
     pub fn openuu_mac_video_view_reset(ptr: *mut c_void);
     pub fn openuu_mac_video_view_take_keyboard(ptr: *mut c_void);
     pub fn openuu_mac_video_view_state(ptr: *mut c_void) -> u32;
@@ -107,6 +116,11 @@ unsafe extern "C" {
         err_cap: usize,
     ) -> bool;
     pub fn openuu_mac_keychain_wipe_account();
+
+    pub fn openuu_mac_keychain_set(account: *const c_char, secret: *const c_char) -> i32;
+    pub fn openuu_mac_keychain_has(account: *const c_char) -> bool;
+    pub fn openuu_mac_keychain_get(account: *const c_char) -> *mut c_char;
+    pub fn openuu_mac_keychain_delete(account: *const c_char) -> i32;
 }
 
 pub fn authorize_owner(reason: &str) -> bool {
@@ -336,4 +350,53 @@ pub fn keychain_load_master(reason: &str) -> Result<[u8; 32], String> {
 
 pub fn keychain_wipe_account() {
     unsafe { openuu_mac_keychain_wipe_account() }
+}
+
+/// Never says more than this: what went wrong with a password must not show any of it.
+const KEYCHAIN_FAILED: &str = "钥匙串没有存取这个密码";
+
+/// Keeps `secret` for `account`, in place of the one before. An empty one only forgets that.
+pub fn keychain_set(account: &str, secret: &str) -> Result<(), String> {
+    let account = CString::new(account).map_err(|_| KEYCHAIN_FAILED)?;
+    let secret = CString::new(secret).map_err(|_| KEYCHAIN_FAILED)?;
+    // SAFETY: both are live NUL-terminated strings for the duration of the call.
+    match unsafe { openuu_mac_keychain_set(account.as_ptr(), secret.as_ptr()) } {
+        0 => Ok(()),
+        _ => Err(KEYCHAIN_FAILED.into()),
+    }
+}
+
+/// Whether a password is kept for `account`. Nothing is read.
+pub fn keychain_has(account: &str) -> bool {
+    let Ok(account) = CString::new(account) else {
+        return false;
+    };
+    // SAFETY: `account` is a live NUL-terminated string for the duration of the call.
+    unsafe { openuu_mac_keychain_has(account.as_ptr()) }
+}
+
+/// What is kept for `account`, if anything is and may be read. It is only ever given to the
+/// session that types it, never to the screen.
+pub fn keychain_get(account: &str) -> Option<String> {
+    let account = CString::new(account).ok()?;
+    // SAFETY: a live C string in; out, a string the Swift side allocates, freed below, or null.
+    let secret = unsafe { openuu_mac_keychain_get(account.as_ptr()) };
+    if secret.is_null() {
+        return None;
+    }
+    // SAFETY: just checked to be there.
+    let copy = unsafe { CStr::from_ptr(secret) }
+        .to_string_lossy()
+        .into_owned();
+    unsafe { openuu_mac_string_free(secret) };
+    Some(copy)
+}
+
+pub fn keychain_delete(account: &str) -> Result<(), String> {
+    let account = CString::new(account).map_err(|_| KEYCHAIN_FAILED)?;
+    // SAFETY: `account` is a live NUL-terminated string for the duration of the call.
+    match unsafe { openuu_mac_keychain_delete(account.as_ptr()) } {
+        0 => Ok(()),
+        _ => Err(KEYCHAIN_FAILED.into()),
+    }
 }

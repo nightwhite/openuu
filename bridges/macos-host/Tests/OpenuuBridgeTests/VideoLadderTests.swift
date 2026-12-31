@@ -157,7 +157,7 @@ private final class Cut {
     #expect(untilItMoves() == 10)
 }
 
-@Test @MainActor func aScaledPictureStaysEncodableAndScrollsAsFar() {
+@Test @MainActor func aScaledPictureStaysEncodable() {
     func scaled(_ width: Int, _ height: Int, by scale: Double) -> [Int] {
         let size = MediaSession.scaled(width: width, height: height, by: scale)
         return [size.width, size.height]
@@ -166,6 +166,4 @@ private final class Cut {
     #expect(scaled(3024, 1964, by: 0.5) == [1512, 982])
     // Past what hardware encodes, the scale counts from the largest size it does.
     #expect(scaled(5120, 2880, by: 0.75) == [3072, 1728])
-    // A finger's distances are in picture pixels, and a smaller picture has fewer of them.
-    #expect(MediaSession.scrollScale(width: 3024, height: 1964, showsPointer: true, scale: 0.5) == 2)
 }

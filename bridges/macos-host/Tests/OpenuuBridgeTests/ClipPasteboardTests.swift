@@ -1,6 +1,18 @@
 import AppKit
-import OpenuuPasteboard
+@testable import OpenuuPasteboard
 import Testing
+
+/// Not allowed to paste is not the same as nothing there, and macOS says neither.
+@Test func nothingAfterAWhileIsTheAnswerNoWhereThePersonIsAsked() throws {
+    let slowly: () -> Data? = {
+        Thread.sleep(forTimeInterval: ClipPasteboard.answeredAfter + 0.05)
+        return nil
+    }
+    #expect(throws: ClipPasteboardError.refused) { try ClipPasteboard.ask(true, slowly) }
+    #expect(try ClipPasteboard.ask(false, slowly) == nil)
+    #expect(try ClipPasteboard.ask(true) { nil as Data? } == nil)
+    #expect(try ClipPasteboard.ask(true) { Data([1]) } == Data([1]))
+}
 
 /// Each test has a pasteboard of its own: the one the person uses is never read or written.
 @MainActor
@@ -19,7 +31,7 @@ final class ClipPasteboardTests {
     }
 
     private func copy() throws -> Clip? {
-        guard let snapshot = ClipPasteboard.snapshot(of: board) else { return nil }
+        guard let snapshot = try ClipPasteboard.snapshot(of: board) else { return nil }
         return try ClipPasteboard.store(snapshot, into: directory.appendingPathComponent(UUID().uuidString))
     }
 
@@ -45,6 +57,13 @@ final class ClipPasteboardTests {
         #expect(board.string(forType: .string) == "标题")
         #expect(board.string(forType: .html) == "<b>标题</b>")
         #expect(board.changeCount > count)
+    }
+
+    /// An app may name what it copies a moment before it writes it down.
+    @Test func whatIsNamedAndNotWrittenYetIsNoRefusal() throws {
+        defer { finish() }
+        board.declareTypes([.string], owner: nil)
+        #expect(try ClipPasteboard.snapshot(of: board, asking: true) == nil)
     }
 
     @Test func nothingIsLeftForACallerThatStoppedWaiting() throws {
@@ -189,6 +208,23 @@ final class ClipPasteboardTests {
             #expect(copyOne())
             #expect(try copy() != nil)
         }
+    }
+
+    @Test func aTextOnAPasteboardOfItsOwnIsStillReadWhenThePersonIsAsked() throws {
+        defer { finish() }
+        board.clearContents()
+        #expect(board.setString("hello", forType: .string))
+        let snapshot = try ClipPasteboard.snapshot(of: board, asking: true)
+        #expect(snapshot?.forms.map { $0.uti } == [NSPasteboard.PasteboardType.string.rawValue])
+    }
+
+    @Test func aFileOnAPasteboardOfItsOwnIsStillReadWhenThePersonIsAsked() throws {
+        defer { finish() }
+        board.clearContents()
+        let file = directory.appendingPathComponent("copied.txt").path
+        #expect(board.writeObjects([URL(fileURLWithPath: file) as NSURL]))
+        let snapshot = try ClipPasteboard.snapshot(of: board, asking: true)
+        #expect(snapshot?.files == [file])
     }
 
     @Test func onlyTheFormsThatAreCarriedAreEverPutOn() throws {

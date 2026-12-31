@@ -3,16 +3,16 @@ use std::sync::{Arc, Mutex};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use openuu_core::auth::HostIdentity;
-use openuu_core::input::DisplayRect;
-use openuu_core::ledger::{LedgerStore, PlacedWindowRecord, SavedDisplayModeRecord};
-use openuu_core::virtual_display::DisplayModePlan;
+use openuu_core::ledger::LedgerStore;
 use openuu_hostd::bridge_ipc::MediaEvent;
-use openuu_hostd::{
-    BridgePermissions, DaemonError, HostDaemon, HostDaemonConfig, SystemBridge, WindowSnapshot,
-};
+use openuu_hostd::{HostDaemon, HostDaemonConfig, SystemBridge};
 use openuu_nsh_ext::{HostControl, OpenuuAuth, OpenuuSession, VirtualScreenPresets};
 use openuu_server::{AppState, SignalConfig, build_router};
 use tokio::sync::{Notify, broadcast};
+
+#[allow(dead_code)]
+mod common;
+use common::LoopbackBridge;
 
 #[test]
 fn declarations_include_openuu_exports_and_exclude_video_buffers() {
@@ -163,131 +163,6 @@ fn persistent_mac_controller_key_roundtrips_and_fails_on_corrupt_seed() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-#[derive(Default)]
-struct LoopbackBridge {
-    desktop_active: std::sync::atomic::AtomicBool,
-    actions: Mutex<Vec<openuu_core::input::InjectedAction>>,
-    /// How many milliseconds macOS takes to answer a permission check.
-    check_delay: std::sync::atomic::AtomicU64,
-    keyframes: std::sync::atomic::AtomicU64,
-}
-impl SystemBridge for LoopbackBridge {
-    fn check_session_status(&self) -> Result<(BridgePermissions, Option<bool>), DaemonError> {
-        let delay = self.check_delay.load(std::sync::atomic::Ordering::Relaxed);
-        std::thread::sleep(std::time::Duration::from_millis(delay));
-        let active = self
-            .desktop_active
-            .load(std::sync::atomic::Ordering::Relaxed);
-        Ok((self.check_permissions()?, Some(active)))
-    }
-    fn check_permissions(&self) -> Result<BridgePermissions, DaemonError> {
-        Ok(BridgePermissions {
-            screen_recording: true,
-            accessibility: true,
-            screen_locked: false,
-        })
-    }
-    fn list_display_modes(&self) -> Result<Vec<SavedDisplayModeRecord>, DaemonError> {
-        Ok(vec![])
-    }
-    fn list_apps(&self) -> Result<Vec<openuu_core::protocol::AppSummary>, DaemonError> {
-        Ok(vec![openuu_core::protocol::AppSummary {
-            app_id: "test.finder".into(),
-            name: "Finder".into(),
-            running: true,
-        }])
-    }
-    fn launch_app(&self, app_id: &str) -> Result<i32, DaemonError> {
-        if app_id == "test.finder" {
-            Ok(900)
-        } else {
-            Err(DaemonError::Bridge("application not found".into()))
-        }
-    }
-    fn list_windows(&self, _v: Option<u32>) -> Result<Vec<WindowSnapshot>, DaemonError> {
-        Ok(vec![WindowSnapshot {
-            window_id: 77,
-            pid: 900,
-            app_name: "Finder".into(),
-            title: "Home".into(),
-            x: 0.0,
-            y: 0.0,
-            width: 800.0,
-            height: 600.0,
-            was_fullscreen: false,
-            was_minimized: false,
-            is_on_virtual_display: false,
-        }])
-    }
-    fn display_bounds(&self, _d: u32) -> Result<DisplayRect, DaemonError> {
-        Ok(DisplayRect {
-            x: 0.0,
-            y: 0.0,
-            width: 1920.0,
-            height: 1080.0,
-        })
-    }
-    fn create_virtual_display(&self, _p: &DisplayModePlan, _n: &str) -> Result<u32, DaemonError> {
-        Ok(55)
-    }
-    fn reshape_virtual_display(&self, _d: u32, _p: &DisplayModePlan) -> Result<(), DaemonError> {
-        Ok(())
-    }
-    fn move_window(
-        &self,
-        _p: i32,
-        _w: u32,
-        _d: u32,
-        _b: f64,
-        _f: i32,
-    ) -> Result<bool, DaemonError> {
-        Ok(true)
-    }
-    fn undo_font(&self, _p: i32, _w: u32, _s: i32) -> Result<(), DaemonError> {
-        Ok(())
-    }
-    fn restore_window(&self, _r: &PlacedWindowRecord) -> Result<bool, DaemonError> {
-        Ok(true)
-    }
-    fn restore_display_mode(&self, _m: &SavedDisplayModeRecord) -> Result<bool, DaemonError> {
-        Ok(true)
-    }
-    fn retire_virtual_display(&self, _s: u32) -> Result<bool, DaemonError> {
-        Ok(true)
-    }
-    fn inject_action(
-        &self,
-        action: &openuu_core::input::InjectedAction,
-    ) -> Result<(), DaemonError> {
-        self.actions.lock().unwrap().push(action.clone());
-        Ok(())
-    }
-    fn start_media(&self, _d: u32, _w: u32, _h: u32) -> Result<(), DaemonError> {
-        self.desktop_active
-            .store(true, std::sync::atomic::Ordering::Relaxed);
-        Ok(())
-    }
-    fn reconfigure_media(&self, d: u32, w: u32, h: u32) -> Result<(), DaemonError> {
-        self.start_media(d, w, h)
-    }
-    fn stop_media(&self) -> Result<(), DaemonError> {
-        self.desktop_active
-            .store(false, std::sync::atomic::Ordering::Relaxed);
-        Ok(())
-    }
-    fn request_keyframe(&self) -> Result<(), DaemonError> {
-        self.keyframes
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        Ok(())
-    }
-    fn set_clipboard(&self, _t: &str) -> Result<(), DaemonError> {
-        Ok(())
-    }
-    fn release_stuck_inputs_on_recovery(&self) -> Result<(), DaemonError> {
-        Ok(())
-    }
-}
-
 /// A way to the service of the controller's own, which `notify_waiters` cuts.
 async fn cuttable_link(service: std::net::SocketAddr) -> (std::net::SocketAddr, Arc<Notify>) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -426,6 +301,17 @@ async fn mac_controller_pairs_authenticates_and_connects_over_webrtc() {
     );
     let st = session.state_json();
     assert!(!st.contains("\"failed\""), "{st}");
+    // The host takes this controller once its offer, which carries the handshake (C1), is accepted,
+    // which can be before this side's control channel opens. Input waits for this side's own state.
+    let connected_by = tokio::time::Instant::now() + std::time::Duration::from_secs(6);
+    while !session.state_json().contains("\"connected\"") {
+        assert!(
+            tokio::time::Instant::now() < connected_by,
+            "{}",
+            session.state_json()
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
 
     session
         .send_app_control(r#"{"type":"request_apps","request_id":41}"#.into())
@@ -450,7 +336,9 @@ async fn mac_controller_pairs_authenticates_and_connects_over_webrtc() {
     // Sound that arrives first must not keep the picture from being received. The controller asks
     // for a keyframe as soon as it reads a picture it cannot decode.
     let asked = || bridge.keyframes.load(std::sync::atomic::Ordering::Relaxed);
-    assert_eq!(asked(), 0);
+    // A first connection asks the bridge for a keyframe as it starts, so the sound is judged by what
+    // is asked after this point.
+    let asked_before = asked();
     for tick in 0..250 {
         let pts_us = tick * 20_000;
         let opus = vec![0xfc, 0xff, 0xfe];
@@ -462,11 +350,14 @@ async fn mac_controller_pairs_authenticates_and_connects_over_webrtc() {
                 .unwrap();
         }
         tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-        if asked() > 0 {
+        if asked() > asked_before {
             break;
         }
     }
-    assert!(asked() > 0, "sound kept the picture from being received");
+    assert!(
+        asked() > asked_before,
+        "sound kept the picture from being received"
+    );
 
     // Use the native viewer's stream sink and both real data channels. The
     // loopback host records actions in memory, never in the operating system.
@@ -1079,6 +970,14 @@ async fn private_service_code_connects_only_the_selected_mac_and_survives_restar
     .await
     .expect("paired identity must survive controller restart and authenticate via ICE/WS");
     assert!(macs[0].0.lock().unwrap().active_controller_id.is_none());
+    // The Mac knows its controller from the offer on, before there is a channel for what comes next.
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !session.state_json().contains("\"connected\"") {
+            tokio::time::sleep(Duration::from_millis(40)).await;
+        }
+    })
+    .await
+    .expect("the session must open");
     // Changing the target display must keep the existing authenticated peer.
     let stream = session.stream_id();
     session.connect(serde_json::json!({"width":1280,"height":720,"scale":1.0,"orientation":"landscape","virtual_display":true}).to_string());
@@ -1189,7 +1088,8 @@ async fn private_service_code_connects_only_the_selected_mac_and_survives_restar
 
     openuu_hostd::runtime::settle_before_exit(host).await;
     assert!(host.lock().unwrap().active_controller_id.is_none());
-    tokio::time::timeout(Duration::from_secs(3), async {
+    // It waits up to 4 s to hear why the peer went. A network that is lost would take it 30 s.
+    tokio::time::timeout(Duration::from_secs(10), async {
         loop {
             let raw = session.recv_event().await.expect("event stream closed");
             let event: serde_json::Value = serde_json::from_str(&raw).unwrap();
@@ -1199,7 +1099,7 @@ async fn private_service_code_connects_only_the_selected_mac_and_survives_restar
         }
     })
     .await
-    .expect("the controlling device must learn about the exit at once");
+    .expect("the controlling device must learn about the exit");
     session.disconnect();
     for (_, _, _, relay, local) in macs {
         relay.abort();

@@ -111,6 +111,20 @@ RC_ANDROID_FLAG=$?
 set -e
 [[ "$RC_ANDROID_FLAG" -ne 0 ]] || fail "build-android-deps.sh accepted unknown flag"
 
+# The page alignment of a built library is read from what the NDK's llvm-objdump prints.
+mkdir -p "$TMP_DIR/objdump"
+printf '#!/usr/bin/env bash\ncat "$2"\n' > "$TMP_DIR/objdump/llvm-objdump"
+chmod +x "$TMP_DIR/objdump/llvm-objdump"
+sed -n '/^check_page_alignment() {/,/^}/p' "$ROOT_DIR/apps/android/scripts/build-android-deps.sh" > "$TMP_DIR/check_page_alignment.sh"
+page_alignment() {
+  printf '    LOAD off    0x0 vaddr 0x0 paddr 0x0 align 2**%s\n         filesz 0x10 memsz 0x10 flags r-x\n' "$@" > "$TMP_DIR/headers"
+  bash -c 'set -euo pipefail; source "$1"; check_page_alignment "$2" "$3"' _ \
+    "$TMP_DIR/check_page_alignment.sh" "$TMP_DIR/objdump" "$TMP_DIR/headers" 2>&1
+}
+OUT_ALIGNED="$(page_alignment 14 16)" || fail "a library aligned to 16 KB is refused: $OUT_ALIGNED"
+if OUT_ALIGNED="$(page_alignment 14 12)"; then fail "a library with a segment aligned to 4 KB is taken"; fi
+assert_contains "$OUT_ALIGNED" "alignment is 2**12" "page alignment of a refused library"
+
 echo "[4/5] Verify verify-ios-build.sh flag & codesigning contracts..."
 if ! grep -q -- "--xcode" "$ROOT_DIR/apps/ios/scripts/verify-ios-build.sh"; then
   fail "verify-ios-build.sh missing --xcode support"

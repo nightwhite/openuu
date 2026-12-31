@@ -267,6 +267,8 @@ impl AssociationInternal {
             log::debug!("[{}] closing association..", self.name);
 
             self.close_all_timers().await;
+            // Whatever waits for room in the queue would wait for good on a path that is gone.
+            self.pending_queue.close();
 
             // awake read/write_loop to exit
             self.close_loop_ch_tx.take();
@@ -1208,10 +1210,7 @@ impl AssociationInternal {
                     //        chunk or for a later instance)
                     if c.nsent == 1 && sna32gte(c.tsn, self.min_tsn2measure_rtt) {
                         self.min_tsn2measure_rtt = self.my_next_tsn;
-                        let rtt = match SystemTime::now().duration_since(c.since) {
-                            Ok(rtt) => rtt,
-                            Err(_) => return Err(Error::ErrInvalidSystemTime),
-                        };
+                        let rtt = Instant::now().saturating_duration_since(c.since);
                         let srtt = self.rto_mgr.set_new_rtt(rtt.as_millis() as u64);
                         log::trace!(
                             "[{}] SACK: measured-rtt={} srtt={} new-rto={}",
@@ -1265,10 +1264,7 @@ impl AssociationInternal {
 
                         if c.nsent == 1 {
                             self.min_tsn2measure_rtt = self.my_next_tsn;
-                            let rtt = match SystemTime::now().duration_since(c.since) {
-                                Ok(rtt) => rtt,
-                                Err(_) => return Err(Error::ErrInvalidSystemTime),
-                            };
+                            let rtt = Instant::now().saturating_duration_since(c.since);
                             let srtt = self.rto_mgr.set_new_rtt(rtt.as_millis() as u64);
                             log::trace!(
                                 "[{}] SACK: measured-rtt={} srtt={} new-rto={}",
@@ -1841,7 +1837,7 @@ impl AssociationInternal {
             ..Default::default()
         };
 
-        self.pending_queue.push(c).await;
+        self.pending_queue.push(c).await?;
         self.awake_write_loop();
 
         Ok(())
@@ -1961,7 +1957,7 @@ impl AssociationInternal {
             // Assign TSN
             c.tsn = self.generate_next_tsn();
 
-            c.since = SystemTime::now(); // use to calculate RTT and also for maxPacketLifeTime
+            c.since = Instant::now(); // use to calculate RTT and also for maxPacketLifeTime
             c.nsent = 1; // being sent for the first time
 
             self.check_partial_reliability_status(&c);
@@ -2141,17 +2137,16 @@ impl AssociationInternal {
                     );
                 }
             } else if reliability_type == ReliabilityType::Timed {
-                if let Ok(elapsed) = SystemTime::now().duration_since(c.since) {
-                    if elapsed.as_millis() as u32 >= reliability_value {
-                        c.set_abandoned(true);
-                        log::trace!(
-                            "[{}] marked as abandoned: tsn={} ppi={} (timed: {:?})",
-                            self.name,
-                            c.tsn,
-                            c.payload_type,
-                            elapsed
-                        );
-                    }
+                let elapsed = Instant::now().saturating_duration_since(c.since);
+                if elapsed.as_millis() as u32 >= reliability_value {
+                    c.set_abandoned(true);
+                    log::trace!(
+                        "[{}] marked as abandoned: tsn={} ppi={} (timed: {:?})",
+                        self.name,
+                        c.tsn,
+                        c.payload_type,
+                        elapsed
+                    );
                 }
             }
         } else {

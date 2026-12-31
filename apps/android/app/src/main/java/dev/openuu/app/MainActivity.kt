@@ -400,7 +400,7 @@ class MainActivity : FragmentActivity() {
             val isAccountMode = !deviceCertJson.isNullOrBlank()
             val devId: String
             val sessionToken: String?
-            val refreshSessionToken: (() -> String)?
+            val refreshSessionToken: ((wanted: () -> Boolean) -> String)?
             if (isAccountMode) {
                 val snapStr = auth.loadAccountSnapshotJson()
                 val snapObj = snapStr?.let { runCatching { JSONObject(it) }.getOrNull() }
@@ -412,7 +412,7 @@ class MainActivity : FragmentActivity() {
                 }
                 devId = snapDevId
                 sessionToken = auth.loadSessionToken()
-                refreshSessionToken = { androidRefreshDeviceSessionToken(snapSignalUrl, snapDevId) }
+                refreshSessionToken = { wanted -> androidRefreshDeviceSessionToken(snapSignalUrl, snapDevId, wanted) }
             } else {
                 devId = auth.persistentDeviceId()
                 sessionToken = null
@@ -1362,8 +1362,7 @@ class MainActivity : FragmentActivity() {
             JSONObject(resp.body?.string() ?: "{}")
         }
         val challengeId = chJson.getString("challenge_id")
-        val challengeBytes = Base64.getDecoder().decode(chJson.getString("challenge_b64"))
-        val sigB64 = Base64.getEncoder().encodeToString(master.sign(challengeBytes))
+        val sigB64 = master.signSignInNonce(chJson.getString("challenge_b64"))
         val verifyUrl = AndroidAuthCore.signalHttpUrl(signalUrl, "/v2/auth/recovery/verify")
         val verifyBody = JSONObject()
             .put("challenge_id", challengeId)
@@ -1442,6 +1441,7 @@ class MainActivity : FragmentActivity() {
         signalUrl: String,
         deviceId: String,
         persistForExistingSnapshot: Boolean = true,
+        wanted: () -> Boolean = { true },
     ): String {
         val chUrl = AndroidAuthCore.signalHttpUrl(signalUrl, "/v2/auth/device/challenge")
         val chReq = Request.Builder()
@@ -1459,6 +1459,8 @@ class MainActivity : FragmentActivity() {
         }
         val challengeId = chJson.getString("challenge_id")
         val nonceBytes = Base64.getDecoder().decode(chJson.getString("nonce_b64"))
+        // The service took its time, and the person may have given up meanwhile: then they are asked for nothing.
+        if (!wanted()) throw IllegalStateException("连接已取消")
         val sigB64 = awaitUiBiometricWithCode<String> { ok, err, authErr ->
             auth.signRawNonce(nonceBytes, "验证本机设备身份以同步设备列表", ok, err, authErr)
         }
@@ -1498,9 +1500,13 @@ class MainActivity : FragmentActivity() {
         return token
     }
 
-    private fun androidRefreshDeviceSessionToken(signalUrl: String, deviceId: String): String {
+    private fun androidRefreshDeviceSessionToken(
+        signalUrl: String,
+        deviceId: String,
+        wanted: () -> Boolean = { true },
+    ): String {
         clearSessionTokenIfMatching(deviceId)
-        return androidFetchDeviceSessionToken(signalUrl, deviceId)
+        return androidFetchDeviceSessionToken(signalUrl, deviceId, wanted = wanted)
     }
 
     private fun androidEnsureDeviceSessionToken(snap: JSONObject): String {

@@ -25,6 +25,14 @@ public enum DisplayModeNative {
         )
     }
 
+    /// A screen's own pixels. The bounds turn with the screen, and of the mode only the pixels to a point are taken.
+    public static func pixels(of displayID: CGDirectDisplayID) -> (width: Int, height: Int)? {
+        guard let mode = CGDisplayCopyDisplayMode(displayID), mode.width > 0 else { return nil }
+        let points = CGDisplayBounds(displayID).size
+        let density = Double(mode.pixelWidth) / Double(mode.width)
+        return (Int((points.width * density).rounded()), Int((points.height * density).rounded()))
+    }
+
     public static func onlineDisplayIDs() -> [CGDirectDisplayID] {
         var count: UInt32 = 0
         guard CGGetOnlineDisplayList(0, nil, &count) == .success, count > 0 else { return [] }
@@ -34,14 +42,31 @@ public enum DisplayModeNative {
         return Array(ids.prefix(Int(actual)))
     }
 
+    /// The modes CoreGraphics lists for a display, the low-resolution duplicates among them.
+    static func listedModes(of displayID: CGDirectDisplayID) -> [CGDisplayMode] {
+        let options = [kCGDisplayShowDuplicateLowResolutionModes: true] as CFDictionary
+        return (CGDisplayCopyAllDisplayModes(displayID, options) as? [CGDisplayMode]) ?? []
+    }
+
+    /// The mode the helper sets at a size. HiDPI takes twice the width in pixels.
+    static func isRequestedMode(_ mode: CGDisplayMode, width: Int, height: Int, hiDPI: Bool) -> Bool {
+        mode.width == width && mode.height == height && (!hiDPI || mode.pixelWidth == 2 * width)
+    }
+
+    /// Whether the helper would find the mode it is asked for now.
+    static func listsMode(_ displayID: CGDirectDisplayID, width: Int, height: Int, hiDPI: Bool) -> Bool {
+        listedModes(of: displayID).contains { isRequestedMode($0, width: width, height: height, hiDPI: hiDPI) }
+    }
+
+    static func isActive(_ displayID: CGDirectDisplayID) -> Bool {
+        CGDisplayIsActive(displayID) != 0
+    }
+
     public static func apply(_ command: HelperCommand) -> Int32 {
         switch command {
         case let .setMode(displayID, width, height, hiDPI):
-            let options = [kCGDisplayShowDuplicateLowResolutionModes: true] as CFDictionary
-            let modes = (CGDisplayCopyAllDisplayModes(displayID, options) as? [CGDisplayMode]) ?? []
-            guard let target = modes.first(where: { m in
-                m.width == width && m.height == height && (!hiDPI || m.pixelWidth == 2 * width)
-            }) else {
+            let modes = listedModes(of: displayID)
+            guard let target = modes.first(where: { isRequestedMode($0, width: width, height: height, hiDPI: hiDPI) }) else {
                 let sameSize = modes.filter { $0.width == width && $0.height == height }
                     .map { "\($0.width)x\($0.height)@\($0.pixelWidth)x\($0.pixelHeight)" }
                 NSLog("openuu-helper: requested \(width)x\(height) HiDPI=\(hiDPI) unavailable; modes=\(modes.count), sameSize=\(sameSize)")
@@ -49,8 +74,7 @@ public enum DisplayModeNative {
             }
             return completeConfiguration(displayID: displayID, mode: target, scope: .forSession)
         case let .restoreMode(saved):
-            let options = [kCGDisplayShowDuplicateLowResolutionModes: true] as CFDictionary
-            let modes = (CGDisplayCopyAllDisplayModes(saved.displayID, options) as? [CGDisplayMode]) ?? []
+            let modes = listedModes(of: saved.displayID)
             let matching = modes.filter {
                 $0.width == saved.width && $0.height == saved.height && $0.pixelWidth == saved.pixelWidth
             }
@@ -92,6 +116,85 @@ public enum DisplayModeNative {
     }
 }
 
+/// The waits of starting and reshaping a virtual display. Each is given the state it waits for, so that a
+/// test drives it with fake states and a fake clock.
+@MainActor
+enum VirtualDisplayWait {
+    nonisolated static let poll: Duration = .milliseconds(10)
+    /// The fixed sleep that the mode used to wait after the display came online.
+    nonisolated static let settle: Duration = .milliseconds(800)
+    /// The fixed sleep that the mode used to wait after a new set of modes.
+    nonisolated static let reshape: Duration = .milliseconds(400)
+
+    /// True as soon as `holds` is true; false once `deadline` has passed. `holds` is looked at again at the deadline.
+    static func until(
+        _ deadline: ContinuousClock.Instant,
+        holds: () -> Bool,
+        now: () -> ContinuousClock.Instant = { .now },
+        pause: (Duration) async throws -> Void = { try await Task.sleep(for: $0) }
+    ) async -> Bool {
+        while true {
+            if holds() { return true }
+            let left = now().duration(to: deadline)
+            guard left > .zero else { return false }
+            do {
+                try await pause(min(poll, left))
+            } catch {
+                return holds()
+            }
+        }
+    }
+
+    static func online(
+        _ displayID: CGDirectDisplayID,
+        expected: Bool,
+        timeout: Duration,
+        isOnline: (CGDirectDisplayID) -> Bool = { DisplayModeNative.onlineDisplayIDs().contains($0) },
+        now: () -> ContinuousClock.Instant = { .now },
+        pause: (Duration) async throws -> Void = { try await Task.sleep(for: $0) }
+    ) async -> Bool {
+        await until(now() + timeout, holds: { isOnline(displayID) == expected }, now: now, pause: pause)
+    }
+
+    /// Waits until the display lists the mode and is active, or until `deadline`, then sets the mode.
+    static func setMode(
+        _ displayID: CGDirectDisplayID,
+        width: Int,
+        height: Int,
+        until deadline: ContinuousClock.Instant,
+        attempt: () async throws -> Int32,
+        isActive: (CGDirectDisplayID) -> Bool = DisplayModeNative.isActive,
+        listsMode: (CGDirectDisplayID, Int, Int) -> Bool = { DisplayModeNative.listsMode($0, width: $1, height: $2, hiDPI: true) },
+        now: () -> ContinuousClock.Instant = { .now },
+        pause: (Duration) async throws -> Void = { try await Task.sleep(for: $0) }
+    ) async throws -> Int32 {
+        _ = await until(deadline, holds: { isActive(displayID) && listsMode(displayID, width, height) },
+                        now: now, pause: pause)
+        return try await retrySetting(until: deadline, attempt: attempt, now: now, pause: pause)
+    }
+
+    /// Tries the setting again every 10 ms while it fails. The last try is at `deadline`.
+    static func retrySetting(
+        until deadline: ContinuousClock.Instant,
+        attempt: () async throws -> Int32,
+        now: () -> ContinuousClock.Instant = { .now },
+        pause: (Duration) async throws -> Void = { try await Task.sleep(for: $0) }
+    ) async throws -> Int32 {
+        var status = try await attempt()
+        while status != 0 {
+            let left = now().duration(to: deadline)
+            guard left > .zero else { break }
+            do {
+                try await pause(min(poll, left))
+            } catch {
+                break
+            }
+            status = try await attempt()
+        }
+        return status
+    }
+}
+
 @MainActor
 public final class VirtualDisplayManager {
     private var displays: [CGDirectDisplayID: CGVirtualDisplay] = [:]
@@ -127,14 +230,14 @@ public final class VirtualDisplayManager {
                 continue
             }
             createdAny = true
-            guard await waitOnline(displayID, online: true, timeoutSeconds: 6.0) else {
+            guard await VirtualDisplayWait.online(displayID, expected: true, timeout: .seconds(6)) else {
                 _ = await retireDisplay(displayID)
                 continue
             }
-            try? await Task.sleep(for: .milliseconds(800))
+            let deadline = ContinuousClock.now + VirtualDisplayWait.settle
             let modeStatus: Int32
             do {
-                modeStatus = try await runHelper(.setMode(displayID: displayID, width: targetWidth, height: targetHeight, hiDPI: true))
+                modeStatus = try await setMode(displayID, width: targetWidth, height: targetHeight, until: deadline)
             } catch {
                 _ = await retireDisplay(displayID)
                 throw error
@@ -178,8 +281,8 @@ public final class VirtualDisplayManager {
         let settings = buildSettings(modesDescending: modesDescending)
         let ok = autoreleasepool { display.apply(settings) }
         guard ok else { return false }
-        try? await Task.sleep(for: .milliseconds(400))
-        return (try? await runHelper(.setMode(displayID: displayID, width: targetWidth, height: targetHeight, hiDPI: true))) == 0
+        let deadline = ContinuousClock.now + VirtualDisplayWait.reshape
+        return (try? await setMode(displayID, width: targetWidth, height: targetHeight, until: deadline)) == 0
     }
 
     public func restorePhysicalDisplayMode(_ saved: SavedModePayload) async -> Bool {
@@ -214,7 +317,7 @@ public final class VirtualDisplayManager {
                 displays[displayID] = nil
             }
         }
-        let retired = await waitOnline(displayID, online: false, timeoutSeconds: 10.0)
+        let retired = await VirtualDisplayWait.online(displayID, expected: false, timeout: .seconds(10))
         if retired {
             pendingRetirement.remove(displayID)
         }
@@ -277,16 +380,11 @@ public final class VirtualDisplayManager {
         return settings
     }
 
-    private func waitOnline(_ displayID: CGDirectDisplayID, online: Bool, timeoutSeconds: TimeInterval) async -> Bool {
-        let deadline = Date().addingTimeInterval(timeoutSeconds)
-        while Date() < deadline {
-            let isCurrentlyOnline = DisplayModeNative.onlineDisplayIDs().contains(displayID)
-            if isCurrentlyOnline == online {
-                return true
-            }
-            try? await Task.sleep(for: .milliseconds(80))
+    private func setMode(_ displayID: CGDirectDisplayID, width: Int, height: Int,
+                         until deadline: ContinuousClock.Instant) async throws -> Int32 {
+        try await VirtualDisplayWait.setMode(displayID, width: width, height: height, until: deadline) {
+            try await runHelper(.setMode(displayID: displayID, width: width, height: height, hiDPI: true))
         }
-        return DisplayModeNative.onlineDisplayIDs().contains(displayID) == online
     }
 
     private func runHelper(_ command: HelperCommand) async throws -> Int32 {

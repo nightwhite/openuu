@@ -1268,3 +1268,37 @@ test("a shared Mac lets paired Macs in over SSH and says what else that needs", 
   await app.waitFor("text:/登录名是 wang/");
   expect(app.shows("打开共享设置")).toBe(false);
 });
+
+test("SSH is at hand during a session, for the Mac on screen", async () => {
+  const asked: string[] = [];
+  const local = { ...configured, sharing: true, online: true, screenRecording: true, accessibility: true, hosts: [mac] };
+  const app = await open("../App.tsx", {
+    platform: "macos", width: 760, height: 520,
+    modules: { "openuu/native": {
+      "RemoteApplication.currentTarget": null,
+      "OpenuuAuth.serviceSettings": JSON.stringify(local),
+      "OpenuuAuth.pairedHostStatus": "online",
+      "HostControl.sshTo": (id: string) => {
+        asked.push(id);
+        return JSON.stringify({ command: "ssh -p 42001 -o HostKeyAlias=openuu-abc 用户名@127.0.0.1" });
+      },
+    } },
+    host: { params: { platform: "mac_os" }, handlers: {
+      "openuu.account.loadLocalState": signedOut,
+      "openuu.attachSession": { ok: true }, "openuu.disconnectSession": { ok: true },
+      "openuu.sendControl": { ok: true }, "openuu.focusIme": { ok: true },
+    } },
+  });
+  await app.waitFor("在线");
+  await app.press(mac.hostName);
+  await app.host.send("sessionStatus", { phase: "connected", path: "direct" });
+  await app.waitFor("可以操作");
+  // The session goes on while the terminal reaches the same Mac.
+  await app.press("role:button[SSH]");
+  await app.waitFor("text:/ssh -p 42001/");
+  expect(asked).toEqual([mac.hostId]);
+  await app.press("复制命令");
+  expect(app.clipboard()).toContain("ssh -p 42001");
+  await app.press("收起");
+  expect(app.shows("可以操作")).toBe(true);
+});

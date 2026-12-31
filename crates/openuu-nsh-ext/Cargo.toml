@@ -20,6 +20,7 @@ nsh-core = { version = "0.8.0", path = "../../reference/nsh/crates/nsh-core" }
 rand = "0.8"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls-native-roots"] }
 openuu-core = { path = "../openuu-core" }
+openuu-screen = { path = "../openuu-screen" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tokio = { version = "1", features = ["full"] }
@@ -39,6 +40,7 @@ windows-sys = { version = "0.61", features = [
     "Win32_Foundation",
     "Win32_Security",
     "Win32_System_Pipes",
+    "Win32_System_SystemInformation",
     "Win32_System_Threading",
 ] }
 # WinRT UserConsentVerifier (Windows Hello) for the owner-presence prompt.
@@ -63,3 +65,9 @@ openuu-server = { path = "../openuu-server" }
 # from a workspace of its own in ui/.nsh/rust, which takes the same patch from ui/.cargo/config.toml.
 [patch.crates-io]
 webrtc-sctp = { path = "../../third_party/webrtc-sctp" }
+# webrtc-ice with path switching and the opening TTL (third_party/webrtc-ice/OPENUU.md).
+webrtc-ice = { path = "../../third_party/webrtc-ice" }
+# dtls with a faster handshake (third_party/dtls/OPENUU.md), and turn with per-peer permission
+# refresh (third_party/turn/OPENUU.md).
+dtls = { path = "../../third_party/dtls" }
+turn = { path = "../../third_party/turn" }

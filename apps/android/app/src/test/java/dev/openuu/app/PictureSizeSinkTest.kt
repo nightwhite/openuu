@@ -25,12 +25,12 @@ class PictureSizeSinkTest {
     private fun sink() = PictureSizeSink(renderer) { width, height -> sizes.add(width to height) }
 
     @Test
-    fun saysASizeOnceAndAgainOnlyWhenItChanges() {
+    fun saysTheSizeOfEveryFrame() {
         val sink = sink()
         sink.onFrame(frameOf(2560, 1440))
         sink.onFrame(frameOf(2560, 1440))
         sink.onFrame(frameOf(1170, 2532))
-        assertEquals(listOf(2560 to 1440, 1170 to 2532), sizes)
+        assertEquals(listOf(2560 to 1440, 2560 to 1440, 1170 to 2532), sizes)
         assertEquals(3, drawn.size)
     }
 
@@ -38,5 +38,14 @@ class PictureSizeSinkTest {
     fun saysTheSizeAsItIsDrawn() {
         sink().onFrame(frameOf(1920, 1080, rotation = 90))
         assertEquals(listOf(1080 to 1920), sizes)
+    }
+
+    @Test
+    fun saysThatEveryFrameWasShown() {
+        var shown = 0
+        val counting = PictureSizeSink(renderer, onShown = { shown++ }) { _, _ -> }
+        counting.onFrame(frameOf(2, 2))
+        counting.onFrame(frameOf(2, 2))
+        assertEquals(2, shown)
     }
 }

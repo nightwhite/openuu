@@ -24,9 +24,23 @@ const CLIPBOARD_TIMEOUT: Duration = Duration::from_secs(30);
 
 #[derive(Debug, Clone)]
 pub enum MediaEvent {
-    VideoH264 { pts_us: i64, annex_b: Vec<u8> },
-    SecondaryH264 { pts_us: i64, annex_b: Vec<u8> },
-    AudioOpus { pts_us: i64, opus: Vec<u8> },
+    VideoH264 {
+        pts_us: i64,
+        annex_b: Vec<u8>,
+    },
+    SecondaryH264 {
+        pts_us: i64,
+        annex_b: Vec<u8>,
+    },
+    /// A frame of the lossless screen stream.
+    Screen {
+        pts_us: i64,
+        frame: Vec<u8>,
+    },
+    AudioOpus {
+        pts_us: i64,
+        opus: Vec<u8>,
+    },
     Error(String),
 }
 
@@ -44,6 +58,7 @@ struct RawBridgeEvent {
     pts_us: Option<String>,
     h264_b64: Option<String>,
     opus_b64: Option<String>,
+    data_b64: Option<String>,
     error: Option<String>,
 }
 
@@ -86,6 +101,8 @@ pub struct SubprocessSystemBridge {
     next_id: AtomicU64,
     /// What the bridge was last told, to say again to one that replaces it.
     keep_awake: AtomicBool,
+    video_mode: Mutex<VideoMode>,
+    screen_codec: AtomicBool,
     /// The desktop capture ended without anyone stopping it: the bridge was replaced, or the
     /// system ended the capture. Cleared once it captures again.
     capture_lost: AtomicBool,
@@ -110,6 +127,8 @@ impl SubprocessSystemBridge {
             checking: Mutex::new(()),
             next_id: AtomicU64::new(1),
             keep_awake: AtomicBool::new(false),
+            video_mode: Mutex::default(),
+            screen_codec: AtomicBool::new(false),
             capture_lost: AtomicBool::new(false),
             pair_stopped: AtomicBool::new(false),
             privacy_dropped: AtomicBool::new(false),
@@ -167,6 +186,14 @@ impl SubprocessSystemBridge {
                                 });
                             }
                         }
+                        "screen_frame" => {
+                            if let (Some(pts), Some(b64)) = (ev.pts_us, ev.data_b64)
+                                && let (Ok(pts_us), Ok(frame)) =
+                                    (pts.parse::<i64>(), STANDARD.decode(b64))
+                            {
+                                let _ = media_reader.send(MediaEvent::Screen { pts_us, frame });
+                            }
+                        }
                         "audio_opus" => {
                             if let (Some(pts), Some(b64)) = (ev.pts_us, ev.opus_b64)
                                 && let (Ok(pts_us), Ok(opus)) =
@@ -202,11 +229,26 @@ impl SubprocessSystemBridge {
             &self.media_tx,
         )?;
         self.capture_lost.store(true, Ordering::Relaxed);
-        if self.keep_awake.load(Ordering::Relaxed) {
-            // A bridge that does not take this has ended, and the next write finds that out.
-            let id = self.next_id.fetch_add(1, Ordering::Relaxed);
-            let line = json!({"op": "keep_awake", "enabled": true, "id": id});
-            let _ = writeln!(process.stdin, "{line}").and_then(|()| process.stdin.flush());
+        let mode = *self.video_mode.lock().unwrap();
+        for (holds, mut said) in [
+            (
+                self.keep_awake.load(Ordering::Relaxed),
+                json!({"op": "keep_awake", "enabled": true}),
+            ),
+            (
+                mode != VideoMode::default(),
+                json!({"op": "set_video_mode", "mode": mode}),
+            ),
+            (
+                self.screen_codec.load(Ordering::Relaxed),
+                json!({"op": "set_screen_codec", "enabled": true}),
+            ),
+        ] {
+            if holds {
+                // A bridge that does not take this has ended, and the next write finds that out.
+                said["id"] = json!(self.next_id.fetch_add(1, Ordering::Relaxed));
+                let _ = writeln!(process.stdin, "{said}").and_then(|()| process.stdin.flush());
+            }
         }
         let stopped = MediaEvent::Error("the capture program restarted".into());
         let _ = self.media_tx.send(stopped);
@@ -299,7 +341,9 @@ fn window_action_request(pid: i32, window_id: u32, action: &InjectedAction) -> V
             },
             "down": pressed,
         }),
-        InjectedAction::Wheel { dx, dy, precise } => json!({
+        InjectedAction::Wheel {
+            dx, dy, precise, ..
+        } => json!({
             "type": "wheel", "dx": dx, "dy": dy, "precise": precise,
         }),
         // The Windows bridge takes no text with a key. Composed text arrives on its own.
@@ -314,6 +358,59 @@ fn window_action_request(pid: i32, window_id: u32, action: &InjectedAction) -> V
         InjectedAction::UnicodeText(text) => json!({"type": "text", "text": text}),
     };
     json!({"op": "inject_window_action", "pid": pid, "windowID": window_id, "action": action})
+}
+
+fn input_request(action: &InjectedAction) -> Value {
+    match action {
+        InjectedAction::Move { x, y, .. } => json!({"op": "inject_move", "x": x, "y": y}),
+        InjectedAction::Button {
+            x,
+            y,
+            button,
+            pressed,
+            clicks,
+        } => json!({
+            "op": "inject_button",
+            "x": x,
+            "y": y,
+            "button": match button {
+                MouseButtonKind::Left => "left",
+                MouseButtonKind::Right => "right",
+                MouseButtonKind::Middle => "middle",
+            },
+            "down": pressed,
+            "clicks": clicks,
+        }),
+        InjectedAction::Wheel {
+            dx,
+            dy,
+            precise,
+            scale,
+        } => {
+            let points = scale.unwrap_or(1.0);
+            json!({
+                "op": "inject_wheel",
+                "dx": dx * points,
+                "dy": dy * points,
+                "precise": precise,
+                // Otherwise the bridge scales them by the picture it sends.
+                "points": scale.is_some(),
+            })
+        }
+        InjectedAction::Key {
+            key_code,
+            modifiers,
+            down,
+            text,
+        } => json!({
+            "op": "inject_key",
+            "keyCode": key_code,
+            "modifiers": modifiers,
+            "down": down,
+            "text": text,
+        }),
+        InjectedAction::UnicodeText(text) => json!({"op": "inject_text", "text": text}),
+    }
 }
 
 fn modes_from_plan(plan: &DisplayModePlan) -> (Vec<BridgeModeSpec>, i64, u32, u32) {
@@ -545,53 +642,13 @@ impl SystemBridge for SubprocessSystemBridge {
     }
 
     fn inject_action(&self, action: &InjectedAction) -> Result<(), DaemonError> {
-        match action {
-            InjectedAction::Move { x, y, .. } => {
-                self.send_fire_and_forget(json!({"op": "inject_move", "x": x, "y": y}))
-            }
-            InjectedAction::Button {
-                x,
-                y,
-                button,
-                pressed,
-                clicks,
-            } => {
-                let b = match button {
-                    MouseButtonKind::Left => "left",
-                    MouseButtonKind::Right => "right",
-                    MouseButtonKind::Middle => "middle",
-                };
-                self.send_fire_and_forget(json!({
-                    "op": "inject_button",
-                    "x": x,
-                    "y": y,
-                    "button": b,
-                    "down": pressed,
-                    "clicks": clicks,
-                }))
-            }
-            InjectedAction::Wheel { dx, dy, precise } => self.send_fire_and_forget(json!({
-                "op": "inject_wheel",
-                "dx": dx,
-                "dy": dy,
-                "precise": precise,
-            })),
-            InjectedAction::Key {
-                key_code,
-                modifiers,
-                down,
-                text,
-            } => self.send_fire_and_forget(json!({
-                "op": "inject_key",
-                "keyCode": key_code,
-                "modifiers": modifiers,
-                "down": down,
-                "text": text,
-            })),
-            InjectedAction::UnicodeText(text) => {
-                self.send_fire_and_forget(json!({"op": "inject_text", "text": text}))
-            }
-        }
+        self.send_fire_and_forget(input_request(action))
+    }
+
+    fn inject_at_lock_screen(&self, action: &InjectedAction) -> Result<(), DaemonError> {
+        let mut request = input_request(action);
+        request["onlyLocked"] = true.into();
+        self.send_fire_and_forget(request)
     }
 
     fn captures_windows(&self) -> bool {
@@ -721,10 +778,14 @@ impl SystemBridge for SubprocessSystemBridge {
     }
 
     fn reset_video(&self) -> Result<(), DaemonError> {
+        // The next controller starts on auto, and has yet to say that it reads the screen stream.
+        *self.video_mode.lock().unwrap() = VideoMode::default();
+        self.screen_codec.store(false, Ordering::Relaxed);
         self.send_fire_and_forget(json!({"op": "reset_video"}))
     }
 
     fn set_video_mode(&self, mode: VideoMode) -> Result<(), DaemonError> {
+        *self.video_mode.lock().unwrap() = mode;
         self.send_fire_and_forget(json!({"op": "set_video_mode", "mode": mode}))
     }
 
@@ -734,6 +795,23 @@ impl SystemBridge for SubprocessSystemBridge {
 
     fn show_pointer(&self, visible: bool) -> Result<(), DaemonError> {
         self.send_fire_and_forget(json!({"op": "show_pointer", "visible": visible}))
+    }
+
+    fn set_screen_codec(&self, enabled: bool) -> Result<(), DaemonError> {
+        self.screen_codec.store(enabled, Ordering::Relaxed);
+        self.send_fire_and_forget(json!({"op": "set_screen_codec", "enabled": enabled}))
+    }
+
+    fn screen_ack(&self, seq: u32) -> Result<(), DaemonError> {
+        self.send_fire_and_forget(json!({"op": "screen_ack", "seq": seq}))
+    }
+
+    fn screen_resend(&self, first: u32, last: u32) -> Result<(), DaemonError> {
+        self.send_fire_and_forget(json!({"op": "screen_resend", "first": first, "last": last}))
+    }
+
+    fn screen_restart(&self) -> Result<(), DaemonError> {
+        self.send_fire_and_forget(json!({"op": "screen_restart"}))
     }
 
     fn set_keep_awake(&self, enabled: bool) -> Result<(), DaemonError> {
@@ -758,6 +836,11 @@ impl SystemBridge for SubprocessSystemBridge {
         count
             .and_then(|count| count.as_i64())
             .ok_or_else(|| DaemonError::Bridge("no clipboard count".into()))
+    }
+
+    fn clipboard_asks(&self) -> bool {
+        let asks = self.call(json!({"op": "clipboard_asks"}));
+        matches!(asks, Ok(Some(asks)) if asks == true)
     }
 
     fn clipboard_read(&self, directory: &Path) -> Result<Option<Clip>, DaemonError> {
@@ -862,10 +945,12 @@ mod tests {
                 pressed: true,
                 clicks: Some(2),
             },
+            // A window on Windows has no points to measure in.
             InjectedAction::Wheel {
                 dx: 0.0,
                 dy: 3.0,
                 precise: true,
+                scale: Some(4.0),
             },
             InjectedAction::Key {
                 key_code: 55,
@@ -945,6 +1030,85 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn a_turn_measured_in_points_is_not_scaled_again_by_the_bridge() {
+        let fixture = FakeBridgeFixture::start(|dir| {
+            format!("#!/bin/sh\ncat >> '{}'\n", dir.join("stdin.log").display())
+        });
+        let bridge = fixture.bridge.as_ref().unwrap();
+        let turn = |scale| InjectedAction::Wheel {
+            dx: 1.5,
+            dy: -3.0,
+            precise: true,
+            scale,
+        };
+        bridge.inject_action(&turn(None)).unwrap();
+        bridge.inject_action(&turn(Some(4.0))).unwrap();
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let sent = loop {
+            let log = std::fs::read_to_string(fixture.dir.join("stdin.log")).unwrap_or_default();
+            let turns: Vec<Value> = log
+                .lines()
+                .filter_map(|line| serde_json::from_str(line).ok())
+                .filter(|sent: &Value| sent["op"] == "inject_wheel")
+                .collect();
+            if turns.len() == 2 {
+                break turns;
+            }
+            assert!(std::time::Instant::now() < deadline, "{log}");
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        let expected = [(1.5, -3.0, false), (6.0, -12.0, true)];
+        for (sent, (dx, dy, points)) in sent.iter().zip(expected) {
+            assert_eq!(sent["dx"], json!(dx));
+            assert_eq!(sent["dy"], json!(dy));
+            assert_eq!(sent["precise"], json!(true));
+            assert_eq!(sent["points"], json!(points));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn what_is_for_the_lock_screen_alone_is_marked_for_the_bridge() {
+        let fixture = FakeBridgeFixture::start(|dir| {
+            format!("#!/bin/sh\ncat >> '{}'\n", dir.join("stdin.log").display())
+        });
+        let bridge = fixture.bridge.as_ref().unwrap();
+        let password = InjectedAction::UnicodeText("hunter2".into());
+        let key = InjectedAction::Key {
+            key_code: 0x24,
+            modifiers: 0,
+            down: true,
+            text: None,
+        };
+        bridge.inject_action(&password).unwrap();
+        bridge.inject_at_lock_screen(&password).unwrap();
+        bridge.inject_at_lock_screen(&key).unwrap();
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let sent = loop {
+            let log = std::fs::read_to_string(fixture.dir.join("stdin.log")).unwrap_or_default();
+            let sent: Vec<Value> = log
+                .lines()
+                .filter_map(|line| serde_json::from_str(line).ok())
+                .filter(|sent: &Value| sent["op"].as_str().unwrap().starts_with("inject_"))
+                .collect();
+            if sent.len() == 3 {
+                break sent;
+            }
+            assert!(std::time::Instant::now() < deadline, "{log}");
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        let marked = |at: usize, op: &str| (sent[at]["op"] == op, &sent[at]["onlyLocked"]);
+        assert_eq!(marked(0, "inject_text"), (true, &Value::Null));
+        assert_eq!(marked(1, "inject_text"), (true, &json!(true)));
+        assert_eq!(marked(2, "inject_key"), (true, &json!(true)));
+        assert_eq!(sent[1]["text"], "hunter2");
+        assert_eq!(sent[2]["keyCode"], 0x24);
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn a_new_bitrate_reaches_the_bridge() {
         let fixture = FakeBridgeFixture::start(|dir| {
             format!("#!/bin/sh\ncat >> '{}'\n", dir.join("stdin.log").display())
@@ -977,6 +1141,35 @@ mod tests {
         let sent: Value = serde_json::from_str(&line).unwrap();
         assert_eq!(sent["op"], "set_video_mode");
         assert_eq!(sent["mode"], "smooth");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn what_the_controller_lacks_of_the_screen_stream_is_asked_of_the_bridge() {
+        let fixture = FakeBridgeFixture::start(|dir| {
+            format!("#!/bin/sh\ncat >> '{}'\n", dir.join("stdin.log").display())
+        });
+        let bridge = fixture.bridge.as_ref().unwrap();
+        bridge.screen_resend(7, u32::MAX).unwrap();
+        bridge.screen_restart().unwrap();
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let log = loop {
+            let log = std::fs::read_to_string(fixture.dir.join("stdin.log")).unwrap_or_default();
+            if log.lines().count() == 2 && log.ends_with('\n') {
+                break log;
+            }
+            assert!(std::time::Instant::now() < deadline, "only sent: {log:?}");
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        let sent: Vec<Value> = log
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(sent[0]["op"], "screen_resend");
+        assert_eq!(sent[0]["first"], 7);
+        assert_eq!(sent[0]["last"], u32::MAX);
+        assert_eq!(sent[1]["op"], "screen_restart");
     }
 
     #[cfg(unix)]
@@ -1024,6 +1217,64 @@ mod tests {
         bridge.renew_keep_awake().unwrap();
         bridge.set_bitrate(750_000).unwrap();
         assert_eq!(sent(5)[3..], ["keep_awake false", "set_bitrate null"]);
+    }
+
+    /// It can be replaced within a session, on a locked Mac, and the controller says only once what
+    /// it reads and which pictures the person there chose.
+    #[cfg(unix)]
+    #[test]
+    fn a_bridge_that_replaces_another_is_told_again_of_the_pictures_until_the_next_peer() {
+        let fixture = FakeBridgeFixture::start(|dir| {
+            format!(
+                "#!/bin/sh\nwhile IFS= read -r line; do\n  printf '%s\\n' \"$line\" >> '{}'\ndone\n",
+                dir.join("stdin.log").display()
+            )
+        });
+        let bridge = fixture.bridge.as_ref().unwrap();
+        let sent = |count: usize| {
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            loop {
+                let log =
+                    std::fs::read_to_string(fixture.dir.join("stdin.log")).unwrap_or_default();
+                if log.lines().count() >= count && log.ends_with('\n') {
+                    let told = |line| {
+                        let line: Value = serde_json::from_str(line).unwrap();
+                        let what = line.get("mode").unwrap_or(&line["enabled"]);
+                        format!("{} {what}", line["op"].as_str().unwrap())
+                    };
+                    break log.lines().map(told).collect::<Vec<_>>();
+                }
+                assert!(std::time::Instant::now() < deadline, "{log}");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        };
+        // Whatever is written next starts the new one.
+        let replace_bridge = || {
+            let mut process = bridge.process.lock().unwrap();
+            process.child.kill().unwrap();
+            process.child.wait().unwrap();
+            drop(process);
+            bridge.set_bitrate(750_000).unwrap();
+        };
+
+        bridge.set_screen_codec(true).unwrap();
+        bridge.set_video_mode(VideoMode::Smooth).unwrap();
+        sent(2);
+        replace_bridge();
+        assert_eq!(
+            sent(5)[2..],
+            [
+                "set_video_mode \"smooth\"",
+                "set_screen_codec true",
+                "set_bitrate null"
+            ]
+        );
+
+        // The next controller has chosen nothing, and has not said yet what it reads.
+        bridge.reset_video().unwrap();
+        sent(6);
+        replace_bridge();
+        assert_eq!(sent(7)[5..], ["reset_video null", "set_bitrate null"]);
     }
 
     #[cfg(unix)]

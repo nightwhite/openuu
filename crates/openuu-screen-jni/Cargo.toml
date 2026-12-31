@@ -1,0 +1,15 @@
+[package]
+name = "openuu-screen-jni"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+# Loaded by the Android app as libopenuu_screen_jni.so.
+crate-type = ["cdylib"]
+
+[dependencies]
+jni = "0.21"
+openuu-screen = { path = "../openuu-screen" }

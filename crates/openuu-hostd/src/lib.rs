@@ -166,6 +166,10 @@ pub trait SystemBridge: Send + Sync {
     fn restore_display_mode(&self, mode: &SavedDisplayModeRecord) -> Result<bool, DaemonError>;
     fn retire_virtual_display(&self, screen_id: u32) -> Result<bool, DaemonError>;
     fn inject_action(&self, action: &InjectedAction) -> Result<(), DaemonError>;
+    /// As `inject_action`, but does nothing when the lock screen has gone by the time it is there.
+    fn inject_at_lock_screen(&self, action: &InjectedAction) -> Result<(), DaemonError> {
+        self.inject_action(action)
+    }
     /// Whether capture and input reach the lock screen, so that a locked host can still be used.
     fn shows_lock_screen(&self) -> bool {
         false
@@ -240,6 +244,22 @@ pub trait SystemBridge: Send + Sync {
     fn show_pointer(&self, _visible: bool) -> Result<(), DaemonError> {
         Ok(())
     }
+    /// Sends the lossless screen stream beside the video.
+    fn set_screen_codec(&self, _enabled: bool) -> Result<(), DaemonError> {
+        Ok(())
+    }
+    /// What the controller received of the screen stream.
+    fn screen_ack(&self, _seq: u32) -> Result<(), DaemonError> {
+        Ok(())
+    }
+    /// Sends the frames `first` to `last` of the screen stream again: the controller lacks them.
+    fn screen_resend(&self, _first: u32, _last: u32) -> Result<(), DaemonError> {
+        Ok(())
+    }
+    /// Starts the screen stream over: the controller can make nothing of it as it is.
+    fn screen_restart(&self) -> Result<(), DaemonError> {
+        Ok(())
+    }
     /// Holds off idle sleep while this Mac is shared: asleep, it cannot be reached.
     fn set_keep_awake(&self, _enabled: bool) -> Result<(), DaemonError> {
         Ok(())
@@ -257,6 +277,10 @@ pub trait SystemBridge: Send + Sync {
     /// Changes whenever something is copied here.
     fn clipboard_count(&self) -> Result<i64, DaemonError> {
         Err(DaemonError::Bridge("clipboard sync unavailable".into()))
+    }
+    /// Whether the person here may be asked before the clipboard is read.
+    fn clipboard_asks(&self) -> bool {
+        false
     }
     /// What is on the clipboard now, the data of its forms written below `directory`.
     fn clipboard_read(&self, _directory: &Path) -> Result<Option<Clip>, DaemonError> {
@@ -369,6 +393,9 @@ pub struct HostDaemon {
     /// Raises the local network question while someone is here to answer it. Does nothing unless
     /// the running service sets it, so that tests leave the network alone.
     pub ask_local_network: fn(),
+    /// The settings of the WebRTC peers the host answers with. A test gives loopback ones, so that the host
+    /// gathers no address of the machine it runs on.
+    pub peer_settings: fn() -> webrtc::api::setting_engine::SettingEngine,
 }
 
 impl HostDaemon {
@@ -408,6 +435,7 @@ impl HostDaemon {
             audio_enabled: Arc::new(AtomicBool::new(true)),
             network: None,
             ask_local_network: || {},
+            peer_settings: webrtc::api::setting_engine::SettingEngine::default,
         }
     }
 
@@ -568,6 +596,10 @@ impl HostDaemon {
             });
         } else {
             messages.extend(changed);
+        }
+        // Said once a session is up, so that a controller sends its password only to a host that types it.
+        if self.bridge.shows_lock_screen() {
+            messages.push(ControlMessage::TakesUnlock);
         }
         if self.privacy_screen {
             // A bridge started since it was set knows nothing of it.
@@ -887,6 +919,49 @@ impl HostDaemon {
             // The next status check finds no capture and tries again.
             Err(e) => eprintln!("openuu-hostd could not show the lock screen: {e}"),
         }
+    }
+
+    /// Applies a lock status read for an unlock from `device`, while that peer is still the one with the session.
+    /// Returns what the controller hears at once, and whether the Mac is locked with its lock screen in the picture.
+    pub(crate) fn look_at_lock(
+        &mut self,
+        generation: u64,
+        device: &str,
+        status: SessionStatus,
+    ) -> Result<(Option<ControlMessage>, bool), DaemonError> {
+        if !self.is_current_peer(generation) || self.active_controller_id.as_deref() != Some(device)
+        {
+            return Ok((None, false));
+        }
+        let locked = status
+            .as_ref()
+            .is_ok_and(|(permissions, _)| permissions.screen_locked);
+        let heard = self.apply_status(status)?;
+        let at_lock =
+            locked && self.lock_view && matches!(self.session.state(), SessionState::Locked { .. });
+        Ok((heard, at_lock))
+    }
+
+    /// Types the password on the lock screen. Someone may unlock the Mac until it gets there: then nothing is typed.
+    pub(crate) fn type_at_lock_screen(&mut self, password: &str) -> Result<(), DaemonError> {
+        self.typed_since_unlocked = true;
+        let password = InjectedAction::UnicodeText(password.to_owned());
+        self.bridge.inject_at_lock_screen(&password)
+    }
+
+    /// Presses Return on the lock screen, down and up.
+    pub(crate) fn press_return_at_lock_screen(&mut self) -> Result<(), DaemonError> {
+        const RETURN_KEY: u16 = 0x24;
+        self.typed_since_unlocked = true;
+        let press = |down| InjectedAction::Key {
+            key_code: RETURN_KEY,
+            modifiers: 0,
+            down,
+            text: None,
+        };
+        let pressed = self.bridge.inject_at_lock_screen(&press(true));
+        let released = self.bridge.inject_at_lock_screen(&press(false));
+        pressed.and(released)
     }
 
     /// The session goes to `device_id`. Another device that had it before has been replaced.

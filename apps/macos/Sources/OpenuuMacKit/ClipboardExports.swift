@@ -43,7 +43,7 @@ func clipboardRead(
     within seconds: Double = 30
 ) throws -> Clip? {
     let snapshot = try onPasteboard(queue, within: seconds) {
-        ClipPasteboard.snapshot(of: NSPasteboard(name: name))
+        try ClipPasteboard.snapshot(of: NSPasteboard(name: name))
     }
     guard let snapshot else { return nil }
     return try ClipPasteboard.store(snapshot, into: directory)
@@ -64,6 +64,12 @@ func clipboardWrite(
 @_cdecl("openuu_mac_clipboard_count")
 public func openuu_mac_clipboard_count() -> Int64 {
     clipboardCount(of: .general)
+}
+
+/// Whether macOS may ask the person before this app gets to read the pasteboard.
+@_cdecl("openuu_mac_clipboard_asks")
+public func openuu_mac_clipboard_asks() -> Bool {
+    (try? onPasteboard(pasteboardQueue, within: 0.5) { ClipPasteboard.asks(.general) }) ?? false
 }
 
 /// What is on the pasteboard as JSON, `null` when there is nothing to sync, or nil on failure.

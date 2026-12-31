@@ -760,11 +760,21 @@ class AndroidMasterIdentity private constructor(val seed: ByteArray) {
         if (up.length >= 8) "${up.substring(0, 4)}·${up.substring(4, 8)}" else up
     }
 
-    fun sign(message: ByteArray): ByteArray {
+    private fun sign(message: ByteArray): ByteArray {
         val signer = Ed25519Signer()
         signer.init(true, privParams)
         signer.update(message, 0, message.size)
         return signer.generateSignature()
+    }
+
+    /**
+     * Signs the nonce that a service gives at sign-in. It is signed as it comes, by the key that device
+     * certificates are signed with, so anything that has not the length of a nonce is refused.
+     */
+    fun signSignInNonce(nonceB64: String): String {
+        val nonce = Base64.getDecoder().decode(nonceB64)
+        require(nonce.size == 32) { "invalidSignInNonce" }
+        return Base64.getEncoder().encodeToString(sign(nonce))
     }
 
     fun signPasskeyBind(challengeId: String, credIdB64Url: String): String {

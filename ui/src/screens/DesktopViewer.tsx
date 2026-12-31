@@ -1,8 +1,11 @@
 import { effect, nativeComponent, signal, View, windowSize } from "nsh";
-import { AppWindow, ClipboardCheck, ClipboardX, Command, EyeOff, Volume2, VolumeX, X } from "lucide";
+import { AppWindow, ClipboardCheck, ClipboardX, Command, EyeOff, Terminal, Volume2, VolumeX, X } from "lucide";
 import { CLIPBOARD_DETAIL, VideoModeMenu } from "../components/session/MoreMenu";
 import { BarButton, SessionBar } from "../components/session/SessionBar";
+import { CopyCardLayer } from "../components/session/CopyCard";
 import { SessionOverlay } from "../components/session/SessionOverlay";
+import { SshSheet } from "../components/session/SshSheet";
+import { UnlockSheet } from "../components/session/UnlockSheet";
 import { WindowPicker } from "../components/session/WindowPicker";
 import {
   activeHostPlatform,
@@ -19,6 +22,7 @@ import {
   toggleClipboardSync,
   togglePrivacyScreen,
   toggleRemoteAudio,
+  unlockSheetOpen,
   windowsLocked,
 } from "../state/sessionStore";
 import { sessionView } from "../state/sessionView";
@@ -35,6 +39,7 @@ export function DesktopViewer() {
   /** A window for one remote app can be smaller than the buttons: some then move into one menu. */
   const folded = () => windowSize().width < 440 && activeHostPlatform() !== "windows";
   const choosingPicture = signal(false);
+  const sshOpen = signal(false);
   effect(() => {
     const session = activeSession();
     if (!session || !ready() || !shortcutPassthrough()) return;
@@ -45,6 +50,7 @@ export function DesktopViewer() {
     <View class="flex-1 bg-background">
       <SessionBar height={SESSION_BAR} detailed leading={<BarButton icon={X} label="断开" named={named()} onPress={endControlSession} />}>
         <BarButton icon={AppWindow} label="窗口" named={named()} on={drawerOpen()} disabled={!ready() || windowsLocked()} onPress={() => drawerOpen.set(true)} />
+        <BarButton icon={Terminal} label="SSH" detail="用终端登录这台 Mac" named={named()} on={sshOpen()} onPress={() => sshOpen.set(!sshOpen())} />
         <If when={!folded()}>
           <BarButton icon={audioEnabled() ? Volume2 : VolumeX} label={audioEnabled() ? "关掉对方声音" : "播放对方声音"}
             disabled={!ready()} onPress={toggleRemoteAudio} />
@@ -65,10 +71,13 @@ export function DesktopViewer() {
           on={ready() && shortcutPassthrough()} disabled={!ready()} onPress={() => shortcutPassthrough.set(!shortcutPassthrough())} />
       </SessionBar>
       <View style={{ flex: 1 }} class="bg-media">
-        {() => <OpenuuVideo streamId={activeSession()?.streamId ?? "stream-local"} keyboard={!drawerOpen() && !choosingPicture()} style={{ flex: 1 }} />}
+        {() => <OpenuuVideo streamId={activeSession()?.streamId ?? "stream-local"} keyboard={!drawerOpen() && !choosingPicture() && !sshOpen() && !unlockSheetOpen()} style={{ flex: 1 }} />}
         <SessionOverlay />
+        <CopyCardLayer />
       </View>
       <WindowPicker />
+      <SshSheet open={sshOpen()} onOpenChange={(open) => sshOpen.set(open)} />
+      <UnlockSheet />
     </View>
   );
 }

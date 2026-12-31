@@ -107,6 +107,7 @@ impl Harness {
                 VideoEvent::Frame { timestamp, annex_b } => self.decoded.push((timestamp, annex_b)),
                 VideoEvent::RequestKeyframe => self.plis += 1,
                 VideoEvent::Nack(asked) => self.nacks.extend(asked),
+                VideoEvent::Screen(_) => panic!("an H.264 stream gave a screen frame"),
             }
         }
     }

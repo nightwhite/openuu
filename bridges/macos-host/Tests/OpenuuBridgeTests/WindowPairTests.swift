@@ -39,9 +39,8 @@ import Testing
         // The display registry is empty. Both requests must fail before any screen or AX lookup.
         let session = MediaSession(
             displays: VirtualDisplayManager(helperURL: URL(fileURLWithPath: "/unused")),
-            windows: AXWindowManager(), injector: InputInjector(),
+            windows: AXWindowManager(), injector: InputInjector(), sound: noSound(),
             onVideoFrame: { _, _, _ in Issue.record("unexpected frame") },
-            onAudioPcm: { _, _ in Issue.record("unexpected audio") },
             onError: { _ in Issue.record("unexpected media callback") }
         )
         await #expect(throws: WindowPairError.unavailableVirtualDisplay) {

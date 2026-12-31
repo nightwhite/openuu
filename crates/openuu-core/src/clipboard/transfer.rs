@@ -2,7 +2,7 @@
 //! allows; the receiver writes them into a directory of their own and answers what it has.
 
 use super::pacer::{Pacer, SHARED_QUEUE_WINDOW};
-use super::tree::{self, Entry, Error, Kind};
+use super::tree::{self, Entry, Error, Kind, Source, Stamp};
 use super::{Clip, Frame, MANIFEST, MAX_FILE_BYTES, Reason, Rep};
 use std::fs::File;
 use std::io::{Read, Write};
@@ -15,11 +15,12 @@ const MAX_MANIFEST: u64 = 8 << 20;
 struct Outgoing {
     id: u32,
     manifest: Vec<u8>,
-    entries: Vec<(Entry, Option<PathBuf>)>,
+    entries: Vec<(Entry, Option<Source>)>,
     /// What is being read: the manifest, then each entry that has contents.
     entry: u32,
     offset: u64,
-    file: Option<File>,
+    /// The file being read, and its stamp as it was listed.
+    file: Option<(File, Stamp)>,
     /// Bytes of the manifest and of the contents.
     sent: u64,
     answered: u64,
@@ -34,18 +35,27 @@ impl Outgoing {
         }
     }
 
-    /// Moves on to the next entry that has contents.
-    fn advance(&mut self) {
-        let from = if self.entry == MANIFEST {
+    /// Moves on to the next entry that has contents. An empty file is passed over, but one that was
+    /// written to since it was listed is not what was promised.
+    fn advance(&mut self) -> Result<(), Error> {
+        let mut index = if self.entry == MANIFEST {
             0
         } else {
             self.entry + 1
         };
-        self.entry = (from..self.entries.len() as u32)
-            .find(|&index| self.entries[index as usize].0.size > 0)
-            .unwrap_or(self.entries.len() as u32);
+        while let Some((entry, source)) = self.entries.get(index as usize) {
+            if entry.size > 0 {
+                break;
+            }
+            if let Some(source) = source {
+                not_replaced(source)?;
+            }
+            index += 1;
+        }
+        self.entry = index.min(self.entries.len() as u32);
         self.offset = 0;
         self.file = None;
+        Ok(())
     }
 }
 
@@ -129,13 +139,18 @@ impl Sender {
             data.copy_from_slice(&out.manifest[from..to]);
         } else {
             if out.file.is_none() {
-                let path = out.entries[out.entry as usize].1.as_ref();
-                let path = path.ok_or_else(|| Error::Invalid("an entry with no file".into()))?;
-                out.file = Some(File::open(path)?);
+                let source = out.entries[out.entry as usize].1.as_ref();
+                let source =
+                    source.ok_or_else(|| Error::Invalid("an entry with no file".into()))?;
+                named_as_listed(&source.path, &source.stamp)?;
+                let file = open_plain(&source.path)?;
+                unchanged(&file, &source.stamp)?;
+                out.file = Some((file, source.stamp));
             }
             out.file
                 .as_mut()
                 .expect("opened above")
+                .0
                 .read_exact(&mut data)?;
         }
         let frame = Frame::Chunk {
@@ -149,7 +164,14 @@ impl Sender {
         out.sent += data.len() as u64;
         out.offset += data.len() as u64;
         if out.offset >= length {
-            out.advance();
+            if let Some((file, listed)) = &out.file {
+                unchanged(file, listed)?;
+            }
+            // Most apps save by putting a new file in place of the old, which stays as it was for the one who reads it.
+            if let Some((_, Some(source))) = out.entries.get(out.entry as usize) {
+                not_replaced(source)?;
+            }
+            out.advance()?;
         }
         Ok(Some(frame))
     }
@@ -247,7 +269,7 @@ impl Incoming {
         if entries.iter().map(|e| e.size).sum::<u64>() != self.total {
             return Err(Error::Invalid("sizes do not add up".into()));
         }
-        std::fs::create_dir_all(&self.dir)?;
+        tree::make_private(&self.dir)?;
         for entry in entries.iter().filter(|e| e.kind == Kind::Dir) {
             let dir = tree::below(&self.dir, &entry.path);
             std::fs::create_dir_all(&dir)?;
@@ -368,6 +390,75 @@ fn finish_file(file: &File, kind: &Kind) -> std::io::Result<()> {
 #[cfg(not(unix))]
 fn finish_file(_: &File, _: &Kind) -> std::io::Result<()> {
     Ok(())
+}
+
+/// `O_NOFOLLOW` where its number is known: macOS, and Linux on x86-64 and arm64.
+#[cfg(any(
+    target_os = "macos",
+    all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    )
+))]
+const NOFOLLOW: Option<i32> = Some(if cfg!(target_os = "macos") {
+    0x0100
+} else {
+    0o400000
+});
+#[cfg(not(any(
+    target_os = "macos",
+    all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    )
+)))]
+const NOFOLLOW: Option<i32> = None;
+
+/// Opens a listed file. Where the flag is known, a link that has taken the file's place is not
+/// followed. Elsewhere it is, and [`unchanged`] refuses what it leads to before a byte is read.
+#[cfg(unix)]
+fn open_plain(path: &Path) -> std::io::Result<File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    match NOFOLLOW {
+        Some(flag) => std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(flag)
+            .open(path),
+        None => File::open(path),
+    }
+}
+
+#[cfg(not(unix))]
+fn open_plain(path: &Path) -> std::io::Result<File> {
+    File::open(path)
+}
+
+/// Whether the path still names the file that was listed, as `listed` says. It is looked at before
+/// the file is opened: opening a named pipe that has taken the file's place waits for a writer.
+fn named_as_listed(path: &Path, listed: &Stamp) -> Result<(), Error> {
+    if Stamp::of(&std::fs::symlink_metadata(path)?) == *listed {
+        Ok(())
+    } else {
+        Err(Error::Changed)
+    }
+}
+
+/// Whether nothing else has taken the place of a listed file whose contents are known. Its deletion changes nothing
+/// of what was listed.
+fn not_replaced(source: &Source) -> Result<(), Error> {
+    match named_as_listed(&source.path, &source.stamp) {
+        Err(Error::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        looked => looked,
+    }
+}
+
+/// Whether `file` is still the file that was listed, as `listed` says.
+fn unchanged(file: &File, listed: &Stamp) -> Result<(), Error> {
+    if Stamp::of(&file.metadata()?) == *listed {
+        Ok(())
+    } else {
+        Err(Error::Changed)
+    }
 }
 
 #[cfg(unix)]
@@ -721,5 +812,272 @@ mod tests {
             })
         );
         assert!(!to.0.join("escape").exists() && !to.0.parent().unwrap().join("escape").exists());
+    }
+
+    /// Takes every chunk of `sender` as the pacer lets it go, answering each as the receiver does,
+    /// and runs `after` after each. Returns how many there were, or why the sender stopped.
+    fn drain(sender: &mut Sender, mut after: impl FnMut(usize)) -> Result<usize, Error> {
+        let (mut chunks, mut received) = (0, 0u64);
+        let mut now = Duration::ZERO;
+        while let Some(bytes) = sender.next(now)? {
+            if let Some(Frame::Chunk { id, data, .. }) = Frame::decode(&bytes) {
+                received += data.len() as u64;
+                let sent_us = now.saturating_sub(Duration::from_millis(1)).as_micros() as u64;
+                sender.ack(id, received, sent_us, now);
+            }
+            after(chunks);
+            chunks += 1;
+            now += Duration::from_millis(1);
+        }
+        Ok(chunks)
+    }
+
+    /// Rewrites `file` in place at the same size, as if it had been written later.
+    fn rewrite(file: &Path, byte: u8) {
+        let size = std::fs::metadata(file).unwrap().len() as usize;
+        std::fs::write(file, vec![byte; size]).unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(file)
+            .unwrap()
+            .set_modified(std::time::SystemTime::now() + Duration::from_secs(3600))
+            .unwrap();
+    }
+
+    #[test]
+    fn a_file_rewritten_while_it_is_sent_fails_the_copy() {
+        let from = Scratch::new();
+        let file = from.0.join("big");
+        std::fs::write(&file, vec![1u8; 300_000]).unwrap();
+        // No answers come back here, so the window is never the limit.
+        let mut sender = Sender::new(16 << 20);
+        sender
+            .start(
+                &Clip {
+                    files: vec![file.clone()],
+                    ..Clip::default()
+                },
+                0,
+            )
+            .unwrap();
+        let result = drain(&mut sender, |chunk| {
+            if chunk == 3 {
+                rewrite(&file, 2);
+            }
+        });
+        assert!(result.is_err(), "{result:?}");
+    }
+
+    #[test]
+    fn a_file_rewritten_before_its_turn_fails_the_copy() {
+        let from = Scratch::new();
+        let (small, big) = (from.0.join("a"), from.0.join("b"));
+        std::fs::write(&small, "hello").unwrap();
+        std::fs::write(&big, vec![1u8; 300_000]).unwrap();
+        let mut sender = Sender::new(16 << 20);
+        sender
+            .start(
+                &Clip {
+                    files: vec![small, big.clone()],
+                    ..Clip::default()
+                },
+                0,
+            )
+            .unwrap();
+        rewrite(&big, 2);
+        assert!(drain(&mut sender, |_| {}).is_err());
+    }
+
+    #[test]
+    fn a_file_replaced_after_it_was_listed_fails_the_copy() {
+        let from = Scratch::new();
+        let file = from.0.join("note");
+        std::fs::write(&file, "hello").unwrap();
+        let mut sender = Sender::new(16 << 20);
+        sender
+            .start(
+                &Clip {
+                    files: vec![file.clone()],
+                    ..Clip::default()
+                },
+                0,
+            )
+            .unwrap();
+        let other = from.0.join("other");
+        std::fs::write(&other, "HELLO").unwrap();
+        std::fs::rename(&other, &file).unwrap();
+        assert!(drain(&mut sender, |_| {}).is_err());
+    }
+
+    /// Most apps save a file by putting a new one in its place.
+    #[test]
+    fn a_file_replaced_while_it_is_sent_fails_the_copy_and_one_deleted_does_not() {
+        for replaced in [true, false] {
+            let from = Scratch::new();
+            let (file, other) = (from.0.join("note"), from.0.join("other"));
+            std::fs::write(&file, vec![1u8; 300_000]).unwrap();
+            std::fs::write(&other, vec![2u8; 300_000]).unwrap();
+            let mut sender = Sender::new(16 << 20);
+            sender
+                .start(
+                    &Clip {
+                        files: vec![file.clone()],
+                        ..Clip::default()
+                    },
+                    0,
+                )
+                .unwrap();
+            // The first chunk is the list, and the next ones are of the file.
+            let result = drain(&mut sender, |chunk| {
+                if chunk == 1 {
+                    match replaced {
+                        true => std::fs::rename(&other, &file).unwrap(),
+                        false => std::fs::remove_file(&file).unwrap(),
+                    }
+                }
+            });
+            match replaced {
+                true => assert!(matches!(result, Err(Error::Changed)), "{result:?}"),
+                false => assert!(result.is_ok(), "{result:?}"),
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_file_swapped_for_a_link_after_it_was_listed_is_not_followed() {
+        let from = Scratch::new();
+        let file = from.0.join("note");
+        let secret = from.0.join("secret");
+        std::fs::write(&file, "hello").unwrap();
+        // The same size, so that following the link would send all of it.
+        std::fs::write(&secret, "HELLO").unwrap();
+        let mut sender = Sender::new(16 << 20);
+        sender
+            .start(
+                &Clip {
+                    files: vec![file.clone()],
+                    ..Clip::default()
+                },
+                0,
+            )
+            .unwrap();
+        std::fs::remove_file(&file).unwrap();
+        std::os::unix::fs::symlink(&secret, &file).unwrap();
+        let result = drain(&mut sender, |_| {});
+        assert!(matches!(result, Err(Error::Changed)), "{result:?}");
+    }
+
+    /// Where `O_NOFOLLOW` is known, the open itself refuses a link, with ELOOP.
+    #[cfg(any(
+        target_os = "macos",
+        all(
+            target_os = "linux",
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        )
+    ))]
+    #[test]
+    fn open_plain_refuses_a_link_where_the_flag_is_known() {
+        let from = Scratch::new();
+        let (file, secret) = (from.0.join("note"), from.0.join("secret"));
+        std::fs::write(&secret, "HELLO").unwrap();
+        std::os::unix::fs::symlink(&secret, &file).unwrap();
+        let error = open_plain(&file).unwrap_err();
+        // ELOOP is 62 on macOS and 40 on Linux.
+        let eloop = if cfg!(target_os = "macos") { 62 } else { 40 };
+        assert_eq!(error.raw_os_error(), Some(eloop), "{error:?}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_file_swapped_for_a_named_pipe_after_it_was_listed_fails_the_copy_without_waiting() {
+        let from = Scratch::new();
+        let file = from.0.join("note");
+        std::fs::write(&file, "hello").unwrap();
+        let mut sender = Sender::new(16 << 20);
+        sender
+            .start(
+                &Clip {
+                    files: vec![file.clone()],
+                    ..Clip::default()
+                },
+                0,
+            )
+            .unwrap();
+        std::fs::remove_file(&file).unwrap();
+        let made = std::process::Command::new("mkfifo").arg(&file).status();
+        assert!(made.unwrap().success());
+        // Opening a named pipe waits for a writer that does not come, so the copy must refuse it first.
+        let (done, outcome) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = done.send(drain(&mut sender, |_| {}));
+        });
+        match outcome.recv_timeout(Duration::from_secs(10)) {
+            Ok(result) => assert!(matches!(result, Err(Error::Changed)), "{result:?}"),
+            Err(_) => panic!("the copy waits for a named pipe that took the place of the file"),
+        }
+    }
+
+    #[test]
+    fn an_empty_file_that_is_not_written_to_is_sent_as_it_was_listed() {
+        let from = Scratch::new();
+        let (empty, text) = (from.0.join("empty"), from.0.join("text"));
+        std::fs::write(&empty, "").unwrap();
+        std::fs::write(&text, "hello").unwrap();
+        let mut sender = Sender::new(16 << 20);
+        sender
+            .start(
+                &Clip {
+                    files: vec![empty, text],
+                    ..Clip::default()
+                },
+                0,
+            )
+            .unwrap();
+        let result = drain(&mut sender, |_| {});
+        assert!(result.is_ok(), "{result:?}");
+    }
+
+    /// Programs keep empty files as locks, which come and go.
+    #[test]
+    fn an_empty_file_deleted_after_it_was_listed_is_sent_as_it_was_listed() {
+        let from = Scratch::new();
+        let (lock, text) = (from.0.join("lock"), from.0.join("text"));
+        std::fs::write(&lock, "").unwrap();
+        std::fs::write(&text, "hello").unwrap();
+        let mut sender = Sender::new(16 << 20);
+        sender
+            .start(
+                &Clip {
+                    files: vec![lock.clone(), text],
+                    ..Clip::default()
+                },
+                0,
+            )
+            .unwrap();
+        std::fs::remove_file(&lock).unwrap();
+        let result = drain(&mut sender, |_| {});
+        assert!(result.is_ok(), "{result:?}");
+    }
+
+    #[test]
+    fn an_empty_file_written_to_after_it_was_listed_fails_the_copy() {
+        let from = Scratch::new();
+        let (empty, text) = (from.0.join("empty"), from.0.join("text"));
+        std::fs::write(&empty, "").unwrap();
+        std::fs::write(&text, "hello").unwrap();
+        let mut sender = Sender::new(16 << 20);
+        sender
+            .start(
+                &Clip {
+                    files: vec![empty.clone(), text],
+                    ..Clip::default()
+                },
+                0,
+            )
+            .unwrap();
+        std::fs::write(&empty, "written meanwhile").unwrap();
+        let result = drain(&mut sender, |_| {});
+        assert!(matches!(result, Err(Error::Changed)), "{result:?}");
     }
 }

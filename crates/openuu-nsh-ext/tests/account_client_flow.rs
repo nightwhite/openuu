@@ -401,6 +401,43 @@ async fn account_client_enforces_biometric_gate_and_signs_passkey_admin_headers(
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// The keys that sign in to a service also sign what others go by: the account's certificates, and the answers of a
+/// Mac. A service in the wrong hands asks for a signature on a text of its own in place of a nonce.
+#[tokio::test]
+async fn a_service_gets_no_signature_on_a_text_of_its_own() {
+    use axum::Router;
+    use axum::routing::post;
+
+    async fn text_of_its_own() -> axum::Json<Value> {
+        let text = STANDARD.encode(b"rsdesk-v2-device-cert: for a device of the service");
+        axum::Json(json!({"challenge_id": "ch", "challenge_b64": text, "nonce_b64": text}))
+    }
+    let signed = std::sync::Arc::new(std::sync::Mutex::new(Vec::<Value>::new()));
+    let keep = std::sync::Arc::clone(&signed);
+    let verify = post(move |body: axum::Json<Value>| async move {
+        keep.lock().unwrap().push(body.0);
+        axum::Json(json!({"session_token": "token"}))
+    });
+    let app = Router::new()
+        .route("/v2/auth/recovery/challenge", post(text_of_its_own))
+        .route("/v2/auth/recovery/verify", verify.clone())
+        .route("/v2/auth/device/challenge", post(text_of_its_own))
+        .route("/v2/auth/device/verify", verify);
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let service = format!("ws://{}/ws", listener.local_addr().unwrap());
+    let serving = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+    let client = AccountClient::new_for_test(fresh_test_dir("own-text"));
+    let account = client.register_with_recovery_key(&service, "Mac", "").await;
+    let device = client.device_session_token(&service, "dev").await;
+    let identity = openuu_core::auth::HostIdentity::generate();
+    let host =
+        openuu_hostd::webrtc_peer::authenticate_host_session(&service, "dev", &identity).await;
+    assert_eq!(*signed.lock().unwrap(), Vec::<Value>::new());
+    assert!(account.is_err() && device.is_err() && host.is_err());
+    serving.abort();
+}
+
 #[tokio::test]
 async fn account_client_rejects_malformed_missing_events_on_revoke_409_conflict() {
     use axum::Router;
@@ -583,6 +620,116 @@ async fn enable_sharing_uses_its_account_directory_and_signs_the_local_platform(
     assert!(state.can_be_controlled);
     sig_task.abort();
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Stands in for the sharing service of `dir` and notes what it is asked to do.
+#[cfg(unix)]
+fn stand_in_service(dir: &std::path::Path) -> std::sync::Arc<std::sync::Mutex<Vec<String>>> {
+    use std::io::{BufRead as _, BufReader, Write as _};
+
+    let asked = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let noted = asked.clone();
+    let listener = std::os::unix::net::UnixListener::bind(dir.join("hostd.sock")).unwrap();
+    std::thread::spawn(move || {
+        for conn in listener.incoming() {
+            let mut conn = conn.unwrap();
+            let mut line = String::new();
+            BufReader::new(conn.try_clone().unwrap())
+                .read_line(&mut line)
+                .unwrap();
+            // A caller that only looks whether the service is up sends nothing.
+            let Ok(request) = serde_json::from_str::<Value>(&line) else {
+                continue;
+            };
+            noted
+                .lock()
+                .unwrap()
+                .push(request["op"].as_str().unwrap().to_string());
+            writeln!(conn, "{}", json!({ "ok": true })).unwrap();
+        }
+    });
+    asked
+}
+
+/// The commands must never reach the service of another directory: on a developer's machine that is
+/// the one in use, and it ends its session on them.
+#[cfg(unix)]
+#[tokio::test]
+async fn account_changes_reach_the_service_of_the_same_directory() {
+    let (addr, server_task, _test_db) = spawn_account_signal().await;
+    let ws_url = format!("ws://{addr}/ws");
+    // Short paths: the name of a UNIX socket holds about 100 bytes.
+    let [dir_a, dir_b] = ["a", "b"].map(|side| {
+        let dir = PathBuf::from(format!("/tmp/ou-own-{side}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    });
+    let asked_a = stand_in_service(&dir_a);
+    let asked_b = stand_in_service(&dir_b);
+    let asked = |of: &std::sync::Arc<std::sync::Mutex<Vec<String>>>| {
+        std::mem::take(&mut *of.lock().unwrap())
+    };
+
+    let client_a = AccountClient::new_for_test(dir_a.clone());
+    let account: Value = serde_json::from_str(
+        &client_a
+            .register_with_recovery_key(&ws_url, "Mac A", "")
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    let client_b = AccountClient::new_for_test(dir_b.clone());
+    let login_b: Value = serde_json::from_str(
+        &client_b
+            .login_with_recovery_key(
+                &ws_url,
+                "Mac B",
+                account["recoverySecret"].as_str().unwrap(),
+            )
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    let id_a = openuu_nsh_ext::account_client::load_account_state(&dir_a)
+        .unwrap()
+        .unwrap()
+        .device_id;
+    let id_b = login_b["state"]["deviceId"].as_str().unwrap();
+    asked(&asked_a);
+    asked(&asked_b);
+
+    client_a.rename_device(&id_a, "Renamed").await.unwrap();
+    assert_eq!(asked(&asked_a), ["update_host_name"]);
+
+    let stream_b = AccountDirectoryStream::connect(dir_b.clone())
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(3), stream_b.next_event())
+        .await
+        .unwrap()
+        .unwrap();
+    client_a.revoke_device(id_b).await.unwrap();
+    assert_eq!(asked(&asked_a), ["sync_revocations"]);
+    loop {
+        let event = tokio::time::timeout(Duration::from_secs(3), stream_b.next_event())
+            .await
+            .unwrap()
+            .unwrap();
+        if event.contains("revoked_self") {
+            break;
+        }
+    }
+    assert_eq!(asked(&asked_b), ["unbind_account"]);
+
+    client_a.revoke_device(&id_a).await.unwrap();
+    assert_eq!(asked(&asked_a), ["sync_revocations", "unbind_account"]);
+    assert_eq!(asked(&asked_b), [] as [&str; 0]);
+
+    stream_b.disconnect();
+    server_task.abort();
+    let _ = std::fs::remove_dir_all(&dir_a);
+    let _ = std::fs::remove_dir_all(&dir_b);
 }
 
 #[tokio::test]

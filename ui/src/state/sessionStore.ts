@@ -72,6 +72,10 @@ export interface SessionStats {
   network?: boolean;
   /** The Mac's lock screen is in the picture and takes input, so the session is still usable. */
   lockScreen?: boolean;
+  /** The Mac knows the password message. One from before does not, and nothing is typed on its lock screen. */
+  takesUnlock?: boolean;
+  /** The person sent off a password of their own on the lock screen since the saved one went there. */
+  unlockByHand?: boolean;
 }
 
 export interface HostStatus {
@@ -291,8 +295,9 @@ function letGo(): void {
   if (holding) clickMouseButton(holding, false);
 }
 
-export function sendWheelDelta(dx: number, dy: number): void {
-  activeSession()?.sendWheel(dx, dy, true);
+/** `across` is how wide the whole picture is in the unit of the distances, when they were measured on it. */
+export function sendWheelDelta(dx: number, dy: number, across?: number): void {
+  activeSession()?.sendWheel(dx, dy, true, across);
 }
 
 export function sendShortcutKey(keyCode: number, modifiers = 0): void {
@@ -435,8 +440,35 @@ const onMac = ["macos", "mac_os"].includes(String(params.platform ?? platform.os
 export const clipboardSync = computed<boolean>(() => prefs().clipboardSync !== false);
 /** The Mac of this session has said that it syncs. */
 export const clipboardOffered = signal<boolean>(false);
-/** How far a copy large enough to take a while has got, in words. */
-export const clipboardMoving = signal<string>("");
+/** A copy the card shows: under way, waiting for the other Mac's paste to be allowed, or over. */
+export interface CopyCard {
+  state: "moving" | "waiting" | "done" | "failed";
+  /** Moving or done: whether this computer is the one that sent it. */
+  sending: boolean;
+  done: number;
+  total: number;
+  /** Moving: bytes a second over the last few seconds, 0 until that can be told. */
+  perSecond: number;
+  /** Failed: why, in words. */
+  reason: string;
+  fading: boolean;
+}
+/** The card at the edge of the picture. A short copy that finishes quickly shows none. */
+export const copyCard = signal<CopyCard | null>(null);
+/** A copy still under way after this long, or any copy larger than the second number, gets a card. */
+const COPY_CARD_AFTER_MS = 500;
+const COPY_CARD_AT_ONCE = 1_000_000;
+/** How far back the speed is measured. */
+const COPY_SPEED_WINDOW_MS = 3_000;
+const COPY_DONE_MS = 2_500;
+const COPY_FAILED_MS = 6_000;
+const COPY_FADE_MS = 300;
+
+/** The transfer under way, from its first report to its end. */
+let copyRun: { sending: boolean; total: number; shown: boolean; samples: { at: number; done: number }[]; timer?: ReturnType<typeof setTimeout> } | null = null;
+let copyTimer: ReturnType<typeof setTimeout> | undefined;
+/** The Mac being copied from is waiting for its pasteboard to be allowed, as on its paste prompt. */
+let clipboardWaiting = false;
 
 export function toggleClipboardSync(): void {
   const next = !clipboardSync();
@@ -444,16 +476,101 @@ export function toggleClipboardSync(): void {
   activeSession()?.setClipboardSync(next);
 }
 
+/** Starts from nothing: what was under way for another session is not shown here. */
+function resetCopyCard(): void {
+  clearTimeout(copyRun?.timer);
+  copyRun = null;
+  clearTimeout(copyTimer);
+  copyCard.set(null);
+  clipboardWaiting = false;
+}
+
+function movingCard(run: NonNullable<typeof copyRun>): CopyCard {
+  const last = run.samples[run.samples.length - 1];
+  const span = last.at - run.samples[0].at;
+  const perSecond = span >= 500 ? ((last.done - run.samples[0].done) * 1000) / span : 0;
+  return { state: "moving", sending: run.sending, done: last.done, total: run.total, perSecond, reason: "", fading: false };
+}
+
+function moveCopy(sending: boolean, done: number, total: number): void {
+  const now = Date.now();
+  if (!copyRun || copyRun.sending !== sending) {
+    clearTimeout(copyRun?.timer);
+    copyRun = { sending, total, shown: false, samples: [] };
+  }
+  const run = copyRun;
+  run.total = total;
+  run.samples = [...run.samples.filter((s) => now - s.at <= COPY_SPEED_WINDOW_MS), { at: now, done }];
+  const show = () => {
+    clearTimeout(run.timer);
+    // The card of a copy that is over makes room, and must not take this one along as it goes.
+    clearTimeout(copyTimer);
+    run.shown = true;
+    copyCard.set(movingCard(run));
+  };
+  // A wait the card already shows gives way to the copy itself, which has begun.
+  if (run.shown || total > COPY_CARD_AT_ONCE || copyCard()?.state === "waiting") show();
+  else run.timer ??= setTimeout(() => {
+    if (copyRun === run) show();
+  }, COPY_CARD_AFTER_MS);
+}
+
+/** Shows a card that is over, which then fades; `stayMs` is how long it stays in full. */
+function showCopyEnd(card: CopyCard, stayMs: number): void {
+  clearTimeout(copyTimer);
+  copyCard.set(card);
+  copyTimer = setTimeout(() => {
+    copyCard.set({ ...card, fading: true });
+    copyTimer = setTimeout(() => copyCard.set(null), COPY_FADE_MS);
+  }, stayMs);
+}
+
+/** Nothing is under way any more. A card that says otherwise goes at once: it has nothing to promise. */
+function endCopy(): void {
+  clearTimeout(copyRun?.timer);
+  copyRun = null;
+  const state = copyCard()?.state;
+  if (state === "moving" || state === "waiting") resetCopyCard();
+}
+
+/** What was copied is on the other pasteboard by now. */
+function landCopy(sending: boolean): void {
+  const run = copyRun;
+  if (run?.sending !== sending) return;
+  clearTimeout(run.timer);
+  copyRun = null;
+  if (!run.shown) return;
+  showCopyEnd({ state: "done", sending, done: run.total, total: run.total, perSecond: 0, reason: "", fading: false }, COPY_DONE_MS);
+}
+
+function failCopy(reason: string): void {
+  clearTimeout(copyRun?.timer);
+  copyRun = null;
+  showCopyEnd({ state: "failed", sending: false, done: 0, total: 0, perSecond: 0, reason, fading: false }, COPY_FAILED_MS);
+}
+
 function receiveClipboardSync(data: unknown): void {
-  const sync = data as { state?: unknown; done?: unknown; total?: unknown } | null;
+  const sync = data as { state?: unknown; done?: unknown; total?: unknown; sending?: unknown } | null;
   if (!activeSession() || typeof sync?.state !== "string") return;
-  const total = Number(sync.total);
-  // A copy of ordinary size is over before a percentage could be read.
-  const moving = (sync.state === "sending" || sync.state === "receiving") && total >= 1_000_000;
-  clipboardMoving.set(moving ? `${sync.state === "sending" ? "发送" : "接收"}剪贴板 ${Math.floor((Number(sync.done) * 100) / total)}%` : "");
-  if (sync.state === "available") clipboardOffered.set(onMac && activeHostPlatform() === "mac_os");
-  else if (sync.state === "too_big") say("复制的内容太大，没有同步：文件最多 500 MB，文字和图片最多 64 MB");
-  else if (sync.state === "failed") say("复制的内容没有同步过去");
+  const state = sync.state;
+  if (state === "sending" || state === "receiving") {
+    moveCopy(state === "sending", Number(sync.done), Number(sync.total));
+  } else if (state === "done") {
+    landCopy(sync.sending === true);
+  } else if (state === "idle") {
+    endCopy();
+  } else if (state === "waiting") {
+    clearTimeout(copyTimer);
+    copyRun = null;
+    copyCard.set({ state: "waiting", sending: false, done: 0, total: 0, perSecond: 0, reason: "", fading: false });
+  } else if (state === "available") {
+    clipboardOffered.set(onMac && activeHostPlatform() === "mac_os");
+  } else if (state === "too_big") {
+    failCopy("复制的内容太大，没有同步：文件最多 500 MB，文字和图片最多 64 MB");
+  } else if (state === "failed") {
+    failCopy(clipboardWaiting ? "对方没有允许粘贴，复制的内容没有同步过去" : "复制的内容没有同步过去");
+  }
+  clipboardWaiting = state === "waiting";
 }
 
 export function usesNativeKeyboard(): boolean {
@@ -481,6 +598,141 @@ export function changeTextSize(windowId: number, steps: 1 | -1): void {
   cancelAppLaunchFlow(appLaunchFlow);
   cancelManualSwitchFlow();
   sendWindowSwitch(windowId, steps);
+}
+
+/** From one try to the next. An unlock before that comes of the last one: the slowest of a hundred on two Macs took 4 s. */
+const UNLOCK_AGAIN_MS = 10_000;
+/** The first try may only have woken the display there. A wrong password typed on and on locks the account. */
+const UNLOCK_TRIES = 2;
+const UNLOCK_FAILED = "自动解锁失败，请检查保存的密码";
+
+/** Only between two Macs: the login password of the other one is kept in the Keychain of this one. */
+export const unlockOffered = computed<boolean>(() => onMac && activeHostPlatform() === "mac_os");
+/** The Keychain has the login password of this session's Mac. */
+export const unlockPasswordSaved = signal<boolean>(false);
+/** The saved password is being typed, so nobody should type it too. */
+export const unlocking = signal<boolean>(false);
+/** Kept across sessions and launches, so that neither buys a wrong password more tries. */
+const unlockTries = () => prefs().macs[activeHostId()]?.unlockTries ?? 0;
+/** Every try was made and that Mac stayed locked. Nothing is typed again until the password is saved once more. */
+export const unlockRefused = computed<boolean>(() => unlockTries() >= UNLOCK_TRIES && !unlocking());
+/** The Mac of this session is from before the password message: nothing can be typed on its lock screen. */
+export const unlockUnknown = computed<boolean>(() =>
+  ["connected", "locked"].includes(sessionStats().phase) && sessionStats().takesUnlock !== true);
+export const autoUnlockEnabled = computed<boolean>(() =>
+  unlockPasswordSaved() && !unlockRefused() && prefs().macs[activeHostId()]?.autoUnlock !== false);
+export const unlockSheetOpen = signal<boolean>(false);
+/** What was done on the lock screen that is up. `waiting` until the next try, `typed` when that Mac typed the password
+ * of the last one. The next lock screen starts anew. */
+let unlockRun: { waiting: boolean; typed?: boolean } = { waiting: false };
+/** Counts what was learned about the Keychain: an answer that came late does not undo a newer one. */
+let unlockLookup = 0;
+
+function restartUnlocking(): void {
+  unlockRun = { waiting: false };
+  unlocking.set(false);
+}
+
+/** That Mac is unlocked. If the password typed just before did it, it is right, and its tries are counted anew.
+ * It did not when the person sent off their own after it. */
+function noteUnlocked(): void {
+  if (unlockRun.waiting && unlockRun.typed) {
+    if (!sessionStats().unlockByHand) rememberMac(activeHostId(), { unlockTries: undefined });
+    else if (unlockTries() >= UNLOCK_TRIES) say(UNLOCK_FAILED);
+  }
+  restartUnlocking();
+}
+
+/** Looks whether the Keychain still has the password that it did not give out. */
+async function recheckUnlockPassword(hostId: string): Promise<void> {
+  const lookup = ++unlockLookup;
+  const saved = await openuuBridge.unlockSaved(hostId).catch(() => true);
+  if (lookup === unlockLookup) unlockPasswordSaved.set(saved);
+}
+
+/** Does the next thing on the lock screen: types the saved password, or gives up. */
+async function unlockByItself(): Promise<void> {
+  const run = unlockRun;
+  const session = activeSession();
+  const hostId = activeHostId();
+  const tries = unlockTries();
+  // Looked at again right before anything is sent: a password must not end up on an unlocked desktop,
+  // and what is sent while the picture is away gets lost.
+  const able = () => run === unlockRun && session === activeSession() && lockScreen()
+    && sessionStats().phase === "connected" && sessionStats().takesUnlock === true && autoUnlockEnabled();
+  if (!session || run.waiting || !able()) return;
+  if (tries >= UNLOCK_TRIES) {
+    // Every try was made and the Mac is still locked: that password is not the one of the Mac.
+    unlocking.set(false);
+    say(UNLOCK_FAILED);
+    return;
+  }
+  run.waiting = true;
+  run.typed = false;
+  unlocking.set(true);
+  // Counted before it goes, so that leaving meanwhile buys a wrong password no more tries.
+  rememberMac(hostId, { unlockTries: tries + 1 });
+  // The password goes from the Keychain to the Mac inside the session, and never through this screen. That Mac says
+  // whether it typed it.
+  const typed = await session.typeUnlockSecret().catch(() => null);
+  if (!typed && prefs().macs[hostId]?.unlockTries === tries + 1) rememberMac(hostId, { unlockTries: tries || undefined });
+  if (run !== unlockRun) return;
+  if (typed === false) {
+    // Still waiting, so that this lock screen asks no more: each time macOS might ask the person.
+    unlocking.set(false);
+    say("没能从钥匙串读出保存的密码，这次请手动解锁");
+    void recheckUnlockPassword(hostId);
+    return;
+  }
+  if (typed) run.typed = true;
+  else unlocking.set(false);
+  // Taken or not, the next try waits for this one, and not for the next state report.
+  setTimeout(() => {
+    run.waiting = false;
+    void unlockByItself();
+  }, UNLOCK_AGAIN_MS);
+}
+
+function unlockPasswordIs(saved: boolean): void {
+  unlockLookup += 1;
+  unlockPasswordSaved.set(saved);
+  restartUnlocking();
+  void unlockByItself();
+}
+
+/** Starts anew with the Mac of the session that begins, or with none. */
+async function resetUnlocking(): Promise<void> {
+  unlockSheetOpen.set(false);
+  unlockPasswordIs(false);
+  const lookup = unlockLookup;
+  if (!activeSession() || !unlockOffered()) return;
+  const saved = await openuuBridge.unlockSaved(activeHostId()).catch(() => false);
+  if (lookup === unlockLookup) unlockPasswordIs(saved);
+}
+
+/** The login name goes into the SSH command, the password into the Keychain. Without one, the saved one stays. */
+export async function saveUnlockCredentials(username: string, secret: string | null): Promise<void> {
+  const hostId = activeHostId();
+  rememberMac(hostId, { username: username || undefined });
+  if (!secret) return;
+  await openuuBridge.saveUnlockSecret(hostId, secret);
+  // Saved once more, so it may be tried again: the person has changed it or confirmed it is right.
+  rememberMac(hostId, { unlockTries: undefined });
+  if (hostId === activeHostId()) unlockPasswordIs(true);
+}
+
+/** The login name stays: the SSH command needs it without a password too. */
+export async function forgetUnlockCredentials(): Promise<void> {
+  const hostId = activeHostId();
+  await openuuBridge.clearUnlockSecret(hostId);
+  rememberMac(hostId, { unlockTries: undefined });
+  if (hostId === activeHostId()) unlockPasswordIs(false);
+}
+
+export function setAutoUnlock(enabled: boolean): void {
+  rememberMac(activeHostId(), { autoUnlock: enabled });
+  restartUnlocking();
+  void unlockByItself();
 }
 
 // ---------------------------------------------------------------------------
@@ -1004,7 +1256,7 @@ function abortActiveControlWork(): void {
   // Keep the retry prompt clear of the previous device's controls.
   forgetPrivacyScreen();
   restorePhysicalPending = false;
-  clipboardMoving.set("");
+  resetCopyCard();
   imeOpen.set(false);
   dragLocked.set(false);
   if (retryTarget) drawerOpen.set(false);
@@ -1075,7 +1327,9 @@ const reportsPicture = params.platform === "ios" || params.platform === "ipad_os
 
 /** A session that lost its way to the Mac is tried again by itself for this long. */
 const RECONNECT_FOR_MS = 120_000;
-const RECONNECT_AFTER_MS = [1_000, 2_000, 4_000, 8_000];
+/** The link was silent for a while before it counted as lost, so the first try waits no longer. A failed one
+ * costs little, and what waits after it is added to the time the network was gone. */
+const RECONNECT_AFTER_MS = [0, 1_000, 2_000];
 /** Set while such a session is being brought back. `timer` is set while the next try waits. */
 let reconnecting: { until: number; tries: number; timer: ReturnType<typeof setTimeout> | null } | null = null;
 /** Whether the session on screen got to its Mac: only then is losing it worth a try of its own. */
@@ -1232,7 +1486,9 @@ function reportConnection(report: SessionStats): void {
       }
     }
     if (windowsList().length) openFirstWindow();
+    noteUnlocked();
   }
+  void unlockByItself();
   noteConnection();
 }
 
@@ -1265,7 +1521,7 @@ export function startControlSession(hostItem: HostItem, retryable = false, resum
   drawerOpen.set(false);
   remoteClipboard.set("");
   clipboardOffered.set(false);
-  clipboardMoving.set("");
+  resetCopyCard();
   imeOpen.set(false);
   shortcutPassthrough.set(true);
   audioEnabled.set(true);
@@ -1282,6 +1538,8 @@ export function startControlSession(hostItem: HostItem, retryable = false, resum
   privacyToAsk = activeHostPlatform() !== "windows" && privacyScreenChoice() ? true : undefined;
   const s = openuuBridge.createSession(hostItem.hostId);
   activeSession.set(s);
+  // Reconnecting by itself is the same visit: a password that did not help is not tried again on each connection.
+  if (!resume) void resetUnlocking();
   // Before it connects, so that a sync that was switched off never starts.
   if (onMac && activeHostPlatform() === "mac_os") s.setClipboardSync(clipboardSync());
   s.startEventLoop?.((event) => {
@@ -1381,6 +1639,7 @@ export function endControlSession(): void {
   activeSession()?.focusIme(false);
   activeSession()?.disconnect();
   activeSession.set(null);
+  void resetUnlocking();
   cancelAppLaunchFlow(appLaunchFlow);
   cancelManualSwitchFlow();
   appLaunchStatuses.set([]);
@@ -1444,6 +1703,8 @@ function receiveHostStatus(next: SessionStats): void {
       reason: next.reason,
       network: next.network === true,
       lockScreen,
+      takesUnlock: next.takesUnlock === true,
+      unlockByHand: next.unlockByHand === true,
     });
     if (next.phase === "failed" || next.phase === "ended") {
       abortActiveControlWork();
@@ -1470,9 +1731,12 @@ host.on<Record<string, unknown>>("remoteControl", (msg) => {
     const prev = sessionStats();
     if (typeof msg.locked !== "boolean" || prev.phase === "ended" || prev.phase === "failed") return;
     const controllable = msg.controllable === true;
+    // A lock screen that takes input is not a picture: while the picture of the session is still on its way,
+    // the phase stays "waiting_video", and what is typed before it is there would be lost.
+    const waitingPicture = msg.locked && controllable && prev.phase === "waiting_video";
     reportConnection({
       ...prev,
-      phase: msg.locked && !controllable ? "locked" : "connected",
+      phase: msg.locked && !controllable ? "locked" : waitingPicture ? "waiting_video" : "connected",
       lockScreen: msg.locked && controllable,
     });
   } else if (msg.type === "privacy_screen") {

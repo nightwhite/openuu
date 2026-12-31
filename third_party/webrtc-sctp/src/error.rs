@@ -199,6 +199,8 @@ pub enum Error {
     ErrParameterType,
     #[error("sending payload data in non-Established state")]
     ErrPayloadDataStateNotExist,
+    #[error("the association closed while data waited for room in the send queue")]
+    ErrPendingQueueClosed,
     #[error("unhandled chunk type")]
     ErrChunkTypeUnhandled,
     #[error("handshake failed (INIT ACK)")]

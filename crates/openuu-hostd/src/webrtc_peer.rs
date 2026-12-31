@@ -1,4 +1,6 @@
 use std::collections::{HashMap, HashSet};
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -6,10 +8,11 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use anyhow::bail;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
+use bytes::Bytes;
 use futures_util::{SinkExt as _, StreamExt as _};
 use openuu_core::account::{DeviceCertificate, RevocationEvent};
 use openuu_core::auth::{
-    DeviceSubkeyVerifyingKey, HostIdentity, SignedChallenge, verify_device_challenge,
+    DeviceSubkeyVerifyingKey, HostIdentity, SignedChallenge, sign_in_nonce, verify_device_challenge,
 };
 use openuu_core::ledger::TrustedDeviceRecord;
 use openuu_core::protocol::{
@@ -28,6 +31,8 @@ use tokio_tungstenite::tungstenite::client::IntoClientRequest as _;
 use webrtc::api::APIBuilder;
 use webrtc::api::interceptor_registry::register_default_interceptors;
 use webrtc::api::media_engine::MediaEngine;
+use webrtc::data_channel::RTCDataChannel;
+use webrtc::data_channel::data_channel_state::RTCDataChannelState;
 use webrtc::ice_transport::ice_candidate::RTCIceCandidateInit;
 use webrtc::ice_transport::ice_server::RTCIceServer;
 use webrtc::interceptor::registry::Registry;
@@ -50,13 +55,23 @@ use webrtc::rtp_transceiver::rtp_codec::{
     RTCRtpCodecCapability, RTCRtpCodecParameters, RTCRtpHeaderExtensionCapability, RTPCodecType,
 };
 use webrtc::rtp_transceiver::rtp_sender::RTCRtpSender;
-use webrtc::stats::StatsReportType;
+use webrtc::stats::{StatsReport, StatsReportType};
 use webrtc::track::track_local::TrackLocalWriter as _;
 use webrtc::track::track_local::track_local_static_rtp::TrackLocalStaticRTP;
 
 use crate::bridge_ipc::MediaEvent;
 use crate::rate_control::RateControl;
 use crate::{DaemonError, HostDaemon, HostDaemonConfig};
+
+mod early;
+mod ice_cache;
+mod offer;
+mod screen_link;
+
+use early::{Early, Taken};
+use ice_cache::IceCache;
+use offer::IceForOffer;
+use screen_link::{ScreenLink, Way};
 
 #[derive(Debug, Deserialize)]
 struct IceConfigPayload {
@@ -84,12 +99,14 @@ const KEYFRAME_REQUEST_MIN_INTERVAL: Duration = Duration::from_millis(400);
 
 /// A live service answers every ping, so `SIGNAL_SILENCE` without a frame means a dead socket.
 const SIGNAL_PING: Duration = Duration::from_millis(if cfg!(test) { 200 } else { 20_000 });
-const SIGNAL_SILENCE: Duration = Duration::from_millis(if cfg!(test) { 1_000 } else { 50_000 });
+const SIGNAL_SILENCE: Duration = Duration::from_millis(if cfg!(test) { 3_000 } else { 50_000 });
 const SIGNAL_REDIAL_DELAY: Duration = Duration::from_secs(3);
-/// Controllers allow 9 s to connect, so the answer cannot wait for a slow STUN or TURN server.
-const ANSWER_GATHER_WAIT: Duration = Duration::from_secs(3);
 /// How long a controller has to take in why its peer is being closed.
 const END_REASON_WAIT: Duration = Duration::from_millis(500);
+/// How long closing a peer may take before its transport is taken away.
+const CLOSE_WAIT: Duration = Duration::from_secs(1);
+/// A lock state read at a tick, with the time the tick began.
+type LockPoll = (u64, Result<Option<ControlMessage>, DaemonError>);
 
 /// Reusable RTCP read buffer sized above typical compound RTCP packets so
 /// legal oversized compounds (>1460 B) do not fail with `ErrBufferShort`.
@@ -189,6 +206,9 @@ fn send_bitrate(bridge: &Arc<dyn crate::SystemBridge>, bps: u32) -> tokio::task:
     })
 }
 
+/// Most bytes of one video packet's payload.
+const PAYLOAD: usize = 1180;
+
 struct VideoRtp {
     track: Arc<TrackLocalStaticRTP>,
     payloader: H264Payloader,
@@ -228,21 +248,41 @@ impl VideoRtp {
     }
 
     async fn write_frame(&mut self, pts_us: i64, annex_b: Vec<u8>, telemetry: &MediaTelemetry) {
-        self.timestamp = next_video_rtp_timestamp(&mut self.last_pts_us, self.timestamp, pts_us);
-        let byte_len = annex_b.len() as u64;
+        let byte_len = annex_b.len();
         // The Mac bridge starts every keyframe with its parameter sets.
         let keyframe = annex_b.get(4).is_some_and(|nal| nal & 0x1f == 7);
-        let Ok(chunks) = self.payloader.payload(1180, &annex_b.into()) else {
+        let Ok(chunks) = self.payloader.payload(PAYLOAD, &annex_b.into()) else {
             return;
         };
         // Unlocked again before the first packet is awaited.
-        self.rate.lock().unwrap().sent(
-            Instant::now(),
-            self.ssrc,
-            byte_len as usize,
-            chunks.len(),
-            keyframe,
-        );
+        self.rate
+            .lock()
+            .unwrap()
+            .sent(Instant::now(), self.ssrc, byte_len, chunks.len(), keyframe);
+        self.send(pts_us, chunks, byte_len, telemetry).await;
+    }
+
+    /// A frame of the lossless screen stream, on the same track and sequence as the video. One that
+    /// starts the stream over is no answer to a request for a keyframe.
+    async fn write_screen(&mut self, pts_us: i64, frame: Vec<u8>, telemetry: &MediaTelemetry) {
+        let chunks: Vec<_> = openuu_screen::rtp::payloads(&frame, PAYLOAD)
+            .map(Bytes::from)
+            .collect();
+        self.rate
+            .lock()
+            .unwrap()
+            .sent_screen(Instant::now(), self.ssrc, frame.len(), chunks.len());
+        self.send(pts_us, chunks, frame.len(), telemetry).await;
+    }
+
+    async fn send(
+        &mut self,
+        pts_us: i64,
+        chunks: Vec<Bytes>,
+        byte_len: usize,
+        telemetry: &MediaTelemetry,
+    ) {
+        self.timestamp = next_video_rtp_timestamp(&mut self.last_pts_us, self.timestamp, pts_us);
         let extensions = [play_at_once()];
         let count = chunks.len();
         for (idx, payload) in chunks.into_iter().enumerate() {
@@ -264,9 +304,14 @@ impl VideoRtp {
                 .await;
         }
         telemetry.video_frames.fetch_add(1, Ordering::Relaxed);
-        telemetry.video_bytes.fetch_add(byte_len, Ordering::Relaxed);
+        telemetry
+            .video_bytes
+            .fetch_add(byte_len as u64, Ordering::Relaxed);
     }
 }
+
+/// A keyframe asked of the bridge, and the sequence number of the FIR that asked for it.
+type KeyframeRequest = (tokio::task::JoinHandle<Result<(), DaemonError>>, Option<u8>);
 
 fn spawn_video_rtcp_loop(
     video_sender: Arc<RTCRtpSender>,
@@ -286,6 +331,8 @@ fn spawn_video_rtcp_loop(
             .filter(|&ssrc| ssrc != 0);
         let mut last_request: Option<Instant> = None;
         let mut last_fir_seq: Option<u8> = None;
+        // The bridge can take long to answer, and the reports read meanwhile are what the rate goes by.
+        let mut asking: Option<KeyframeRequest> = None;
         let mut rtcp_buf = vec![0u8; RTCP_READ_BUFFER_BYTES];
         loop {
             if *shutdown_rx.borrow() || !peer_alive.load(Ordering::Relaxed) {
@@ -324,12 +371,20 @@ fn spawn_video_rtcp_loop(
             if let Some(bps) = changed {
                 send_bitrate(&bridge, bps);
             }
+            if let Some((request, fir_seq)) = asking.take_if(|(request, _)| request.is_finished()) {
+                match request.await {
+                    Ok(Ok(())) => last_fir_seq = fir_seq.or(last_fir_seq),
+                    Ok(Err(err)) => eprintln!("[openuu-hostd] request_keyframe failed: {err}"),
+                    Err(err) => eprintln!("[openuu-hostd] request_keyframe task failed: {err}"),
+                }
+            }
             let (requested, fir_seq) = rtcp_requests_keyframe(&packets, video_ssrc, &last_fir_seq);
             if !requested {
                 continue;
             }
             let now = Instant::now();
-            if last_request.is_some_and(|prev| now.duration_since(prev) < min_interval)
+            if asking.is_some()
+                || last_request.is_some_and(|prev| now.duration_since(prev) < min_interval)
                 // The controller asks again while one arrives. A second would only queue behind it.
                 || rate.lock().unwrap().keyframe_on_the_way(now)
             {
@@ -337,28 +392,11 @@ fn spawn_video_rtcp_loop(
             }
             // Throttle attempts, not only successes: a broken bridge must not
             // turn a PLI flood into an IPC/log flood. FIR dedup is committed
-            // below only after the bridge acknowledges the request.
+            // above only after the bridge acknowledges the request.
             last_request = Some(now);
-            let bridge_call = Arc::clone(&bridge);
-            let request = tokio::task::spawn_blocking(move || bridge_call.request_keyframe());
-            let result = tokio::select! {
-                biased;
-                _ = shutdown_rx.changed() => break,
-                result = request => result,
-            };
-            match result {
-                Ok(Ok(())) => {
-                    if let Some(seq) = fir_seq {
-                        last_fir_seq = Some(seq);
-                    }
-                }
-                Ok(Err(err)) => {
-                    eprintln!("[openuu-hostd] request_keyframe failed: {err}");
-                }
-                Err(err) => {
-                    eprintln!("[openuu-hostd] request_keyframe task failed: {err}");
-                }
-            }
+            let bridge = Arc::clone(&bridge);
+            let request = tokio::task::spawn_blocking(move || bridge.request_keyframe());
+            asking = Some((request, fir_seq));
         }
     })
 }
@@ -419,10 +457,8 @@ async fn authenticate_host_session_checked(
     let nonce_b64 = ch["nonce_b64"]
         .as_str()
         .ok_or_else(|| HostAuthError::Other(anyhow::anyhow!("missing nonce_b64 from signal")))?;
-    let nonce_bytes = STANDARD
-        .decode(nonce_b64)
-        .map_err(|e| HostAuthError::Other(e.into()))?;
-    let sig = identity.sign_raw(&nonce_bytes);
+    let nonce = sign_in_nonce(nonce_b64).map_err(|e| HostAuthError::Other(e.into()))?;
+    let sig = identity.sign_raw(&nonce);
 
     let verify_url =
         signal_url_to_http(signal_url, "/v2/auth/device/verify").map_err(HostAuthError::Other)?;
@@ -479,6 +515,7 @@ pub async fn fetch_ice_servers(
     fetch_ice_servers_with_bearer(signal_url, host_id, None).await
 }
 
+#[derive(Debug)]
 enum IceFetchError {
     Unauthorized,
     Other(anyhow::Error),
@@ -626,6 +663,14 @@ fn shared_http_client() -> &'static reqwest::Client {
     })
 }
 
+/// The client that asks the service for ICE servers: this host's own, when it has one.
+fn ice_client(private_http: &Option<reqwest::Client>) -> &reqwest::Client {
+    match private_http {
+        Some(client) => client,
+        None => shared_http_client(),
+    }
+}
+
 type SignalSocket =
     tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
 
@@ -714,6 +759,187 @@ fn unbind_local_host_account(daemon: &Arc<Mutex<HostDaemon>>) {
     let _ = ledger.unbind_host_account();
 }
 
+/// Closes a peer in a task of its own, and returns that task. A close that has not finished after `CLOSE_WAIT`
+/// takes the transport away: the association ends, and with it any send that waits for room on a path that is gone.
+fn close_peer(pc: Arc<RTCPeerConnection>) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let closing = Arc::clone(&pc);
+        let mut close = tokio::spawn(async move {
+            let _ = closing.close().await;
+        });
+        if timeout(CLOSE_WAIT, &mut close).await.is_err() {
+            let _ = pc.dtls_transport().stop().await;
+        }
+    })
+}
+
+/// Sends what changes on the control channel, one message after another in the order it changed. A message waits
+/// until the channel takes it, and is dropped only once the peer is over.
+async fn send_changes(
+    mut changes: mpsc::UnboundedReceiver<ControlMessage>,
+    control: Arc<Mutex<Option<Arc<RTCDataChannel>>>>,
+    alive: Arc<AtomicBool>,
+) {
+    while let Some(message) = changes.recv().await {
+        let Ok(json) = serde_json::to_vec(&message) else {
+            continue;
+        };
+        loop {
+            if !alive.load(Ordering::Acquire) {
+                return;
+            }
+            let channel = control.lock().unwrap().clone();
+            if let Some(channel) = channel
+                && channel.ready_state() == RTCDataChannelState::Open
+                && channel.send(&json.clone().into()).await.is_ok()
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+}
+
+/// Whether the path the peer is on is relayed, and its round trip in milliseconds, once a pair is nominated.
+fn nominated_path(stats: &StatsReport) -> Option<(bool, u32)> {
+    let relay = |candidate: &str| candidate.to_lowercase().contains("relay");
+    stats.reports.values().find_map(|report| {
+        let StatsReportType::CandidatePair(pair) = report else {
+            return None;
+        };
+        if !pair.nominated {
+            return None;
+        }
+        let local = match stats.reports.get(&pair.local_candidate_id) {
+            Some(StatsReportType::LocalCandidate(c)) => relay(&format!("{:?}", c.candidate_type)),
+            _ => false,
+        };
+        let remote = match stats.reports.get(&pair.remote_candidate_id) {
+            Some(StatsReportType::RemoteCandidate(c)) => relay(&format!("{:?}", c.candidate_type)),
+            _ => false,
+        };
+        let rtt_ms = (pair.current_round_trip_time * 1000.0).round() as u32;
+        Some((local || remote, rtt_ms))
+    })
+}
+
+/// Reports the path and the picture to the controller, in a task of the peer: reading the stats and sending may wait
+/// for a path that is gone, and the loop must not.
+fn report_path(
+    daemon: Arc<Mutex<HostDaemon>>,
+    pc: Arc<RTCPeerConnection>,
+    control: Arc<Mutex<Option<Arc<RTCDataChannel>>>>,
+    alive: Arc<AtomicBool>,
+    waiting: Arc<AtomicBool>,
+    fps: f32,
+    bitrate_kbps: u32,
+) {
+    tokio::spawn(async move {
+        let stats = pc.get_stats().await;
+        if let Some((relayed, rtt_ms)) = nominated_path(&stats)
+            && alive.load(Ordering::SeqCst)
+        {
+            let current = Arc::clone(&alive);
+            // A peer that is over is marked before its session is given up, so the check under the lock holds.
+            let _ = tokio::task::spawn_blocking(move || {
+                let mut d = daemon.lock().unwrap();
+                if current.load(Ordering::SeqCst) {
+                    d.session
+                        .on_ice_state(false, now_millis(), true, relayed, true);
+                }
+            })
+            .await;
+            let channel = control.lock().unwrap().clone();
+            if let Some(channel) = channel
+                && alive.load(Ordering::SeqCst)
+            {
+                let report = ControlMessage::PathReport {
+                    relayed,
+                    rtt_ms,
+                    fps,
+                    bitrate_kbps,
+                };
+                if let Ok(json) = serde_json::to_vec(&report) {
+                    let _ = channel.send(&json.into()).await;
+                }
+            }
+        }
+        waiting.store(false, Ordering::SeqCst);
+    });
+}
+
+/// How long the password is given to take on the lock screen before Return is pressed.
+const UNLOCK_WAIT: Duration = Duration::from_millis(300);
+
+/// The lock state read for an unlock, off the daemon's lock.
+async fn read_lock_status(daemon: &Mutex<HostDaemon>) -> crate::SessionStatus {
+    let bridge = Arc::clone(&daemon.lock().unwrap().bridge);
+    tokio::task::spawn_blocking(move || bridge.check_session_status())
+        .await
+        .unwrap_or_else(|e| Err(DaemonError::Bridge(e.to_string())))
+}
+
+async fn send_heard(reply: &RTCDataChannel, heard: Option<ControlMessage>) {
+    if let Some(message) = heard
+        && let Ok(json) = serde_json::to_vec(&message)
+    {
+        let _ = reply.send(&json.into()).await;
+    }
+}
+
+/// What an unlock from the controller does: a look at the lock screen, the password typed there, and after a wait
+/// Return pressed if the Mac still shows the lock screen. A desktop gets nothing typed. What a look changes is sent
+/// to the controller at once. The password is never logged. Returns whether both went in.
+async fn unlock_lock_screen(
+    daemon: &Arc<Mutex<HostDaemon>>,
+    alive: &AtomicBool,
+    generation: u64,
+    device: &str,
+    password: &str,
+    reply: &RTCDataChannel,
+) -> bool {
+    if !alive.load(Ordering::Acquire) {
+        return false;
+    }
+    let status = read_lock_status(daemon).await;
+    let (heard, typed) = {
+        let mut d = daemon.lock().unwrap();
+        match d.look_at_lock(generation, device, status) {
+            Ok((heard, true)) => (heard, d.type_at_lock_screen(password).is_ok()),
+            Ok((heard, false)) => (heard, false),
+            Err(err) => {
+                eprintln!("[openuu-hostd] unlock: {err}");
+                (None, false)
+            }
+        }
+    };
+    send_heard(reply, heard).await;
+    if !typed || !alive.load(Ordering::Acquire) {
+        return false;
+    }
+    tokio::time::sleep(UNLOCK_WAIT).await;
+    let status = read_lock_status(daemon).await;
+    let (heard, pressed) = {
+        let mut d = daemon.lock().unwrap();
+        match d.look_at_lock(generation, device, status) {
+            Ok((heard, true)) => {
+                let pressed = d.press_return_at_lock_screen();
+                if let Err(err) = &pressed {
+                    eprintln!("[openuu-hostd] unlock: {err}");
+                }
+                (heard, pressed.is_ok())
+            }
+            Ok((heard, false)) => (heard, false),
+            Err(err) => {
+                eprintln!("[openuu-hostd] unlock: {err}");
+                (None, false)
+            }
+        }
+    };
+    send_heard(reply, heard).await;
+    pressed
+}
+
 async fn teardown_active_session(
     daemon: &Arc<Mutex<HostDaemon>>,
     active_peer_alive: &mut Option<Arc<AtomicBool>>,
@@ -729,7 +955,7 @@ async fn teardown_active_session(
     *active_ctrl_dc = None;
     *active_telemetry = None;
     if let Some(pc) = active_pc.take() {
-        let _ = pc.close().await;
+        close_peer(pc);
     }
     let mut d = daemon.lock().unwrap();
     let _ = d.end_session_and_restore();
@@ -755,7 +981,8 @@ async fn close_with_reason(
         })
         .await;
     }
-    let _ = pc.close().await;
+    // Awaited for a second: a process that is being ended exits as soon as the session is gone.
+    let _ = timeout(CLOSE_WAIT, close_peer(pc)).await;
 }
 
 /// Tells the controller that sharing was switched off, so that it does not bring the session back.
@@ -952,9 +1179,16 @@ pub async fn run_signaling_loop(
     let mut active_telemetry: Option<Arc<MediaTelemetry>> = None;
     let mut active_ctrl_dc: Option<Arc<Mutex<Option<Arc<webrtc::data_channel::RTCDataChannel>>>>> =
         None;
+    let mut active_changes: Option<mpsc::UnboundedSender<ControlMessage>> = None;
+    // Set while a report of the path waits for the peer; a new peer starts with none waiting.
+    let mut report_waiting = Arc::new(AtomicBool::new(false));
+    let mut lock_poll: Option<Pin<Box<dyn Future<Output = LockPoll> + Send>>> = None;
     let mut active_device: Option<String> = None;
     let mut pending_nonces: HashMap<String, ([u8; 32], i64)> = HashMap::new();
     let mut pending_account_keys: HashMap<String, DeviceSubkeyVerifyingKey> = HashMap::new();
+    // Readiness checks begun at a verified signature, for the offer that may follow it.
+    let mut readiness: HashMap<String, offer::Readiness> = HashMap::new();
+    let mut ice_cache = IceCache::default();
     let mut authenticated_devices: HashMap<String, i64> = HashMap::new();
     // Devices whose latest hello said they are reconnecting by themselves.
     let mut resuming: HashSet<String> = HashSet::new();
@@ -966,6 +1200,10 @@ pub async fn run_signaling_loop(
     let mut tick = interval(Duration::from_millis(500));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
+    // The handshake of the last offer while it is taken. The daemon's lock is held until the capture runs then, and the
+    // candidates that connect the peer come and go through this loop meanwhile: it does nothing by itself that waits
+    // for that lock.
+    let mut taking: Option<Arc<Early>> = None;
     // The peer outlives this socket, so the arms below keep enforcing revocation, sharing and lock.
     loop {
         if socket.is_none() && !redialing {
@@ -973,6 +1211,7 @@ pub async fn run_signaling_loop(
             pending_nonces.clear();
             pending_account_keys.clear();
             authenticated_devices.clear();
+            readiness.clear();
             if let Some(ctx) = &mut account_ctx {
                 ctx.snapshot_synced = false;
             }
@@ -1208,11 +1447,21 @@ pub async fn run_signaling_loop(
                     .await;
                 }
             }
-            _ = tick.tick() => {
+            _ = async { taking.as_ref().unwrap().over().await }, if taking.is_some() => taking = None,
+            _ = tick.tick(), if taking.is_none() && lock_poll.is_none() => {
                 // Taken before the status query: a grace that runs out while the query is out is
                 // ended by the next tick, after a fresh look at what the person did meanwhile.
                 let ticked = now_millis();
-                let lock_state = crate::poll_lock_state(&daemon).await;
+                let polling = Arc::clone(&daemon);
+                lock_poll = Some(Box::pin(async move {
+                    (ticked, crate::poll_lock_state(&polling).await)
+                }));
+            }
+            // While the status is queried the loop goes on with its pings, the server's messages and offers. The
+            // result is applied once no offer is being taken, as the rest of the tick.
+            (ticked, lock_state) = async { lock_poll.as_mut().unwrap().await },
+                if taking.is_none() && lock_poll.is_some() => {
+                lock_poll = None;
                 // A grace period starts with its peer already ended, so a live one was begun since.
                 // Its handshake takes the session back: hold the session for it, though not for ever.
                 let reconnecting = active_peer_alive
@@ -1270,25 +1519,30 @@ pub async fn run_signaling_loop(
                         alive.store(false, Ordering::SeqCst);
                     }
                     if let Some(pc) = active_pc.take() {
-                        let _ = pc.close().await;
+                        close_peer(pc);
                     }
                     active_ctrl_dc = None;
                     active_device = None;
                     active_telemetry = None;
                 }
-                if let Some(dc_slot) = &active_ctrl_dc {
+                if let Some(changes) = &active_changes {
                     for msg in lock_msg.into_iter().chain(privacy_msg) {
-                        let dc = dc_slot.lock().unwrap().clone();
-                        if let Some(dc) = dc
-                            && let Ok(json) = serde_json::to_vec(&msg)
-                        {
-                            let _ = dc.send(&json.into()).await;
-                        }
+                        let _ = changes.send(msg);
                     }
+                }
+                if socket.is_some() && ice_cache.is_due(offer::now_unix()) {
+                    offer::prefetch_ice(
+                        &mut ice_cache,
+                        account_ctx.as_ref(),
+                        ice_client(&private_http),
+                        (&effective_signal_url, &effective_host_id),
+                    );
                 }
                 let elapsed_secs = last_tick_at.elapsed().as_secs_f64().max(0.1);
                 last_tick_at = Instant::now();
-                if let (Some(pc), Some(dc_slot), Some(tel)) = (&active_pc, &active_ctrl_dc, &active_telemetry) {
+                if let (Some(pc), Some(dc_slot), Some(tel), Some(alive)) =
+                    (&active_pc, &active_ctrl_dc, &active_telemetry, &active_peer_alive)
+                {
                     let cur_frames = tel.video_frames.load(Ordering::Relaxed);
                     let cur_bytes = tel.video_bytes.load(Ordering::Relaxed);
                     let df = cur_frames.saturating_sub(prev_frames);
@@ -1298,52 +1552,16 @@ pub async fn run_signaling_loop(
                     let fps = (df as f64 / elapsed_secs) as f32;
                     let bitrate_kbps = (((db as f64) * 8.0) / elapsed_secs / 1000.0).round() as u32;
 
-                    let stats = pc.get_stats().await;
-                    let mut relayed = false;
-                    let mut rtt_ms = 0u32;
-                    let mut found_pair = false;
-                    for report in stats.reports.values() {
-                        if let StatsReportType::CandidatePair(cp) = report
-                            && cp.nominated
-                        {
-                            found_pair = true;
-                            rtt_ms = (cp.current_round_trip_time * 1000.0).round() as u32;
-                            if let Some(StatsReportType::LocalCandidate(lc)) =
-                                stats.reports.get(&cp.local_candidate_id)
-                                && format!("{:?}", lc.candidate_type)
-                                    .to_lowercase()
-                                    .contains("relay")
-                            {
-                                relayed = true;
-                            }
-                            if let Some(StatsReportType::RemoteCandidate(rc)) =
-                                stats.reports.get(&cp.remote_candidate_id)
-                                && format!("{:?}", rc.candidate_type)
-                                    .to_lowercase()
-                                    .contains("relay")
-                            {
-                                relayed = true;
-                            }
-                            break;
-                        }
-                    }
-                    if found_pair {
-                        {
-                            let mut d = daemon.lock().unwrap();
-                            d.session.on_ice_state(false, now_millis(), true, relayed, true);
-                        }
-                        let dc = dc_slot.lock().unwrap().clone();
-                        if let Some(dc) = dc {
-                            let report = ControlMessage::PathReport {
-                                relayed,
-                                rtt_ms,
-                                fps,
-                                bitrate_kbps,
-                            };
-                            if let Ok(json) = serde_json::to_vec(&report) {
-                                let _ = dc.send(&json.into()).await;
-                            }
-                        }
+                    if !report_waiting.swap(true, Ordering::SeqCst) {
+                        report_path(
+                            Arc::clone(&daemon),
+                            Arc::clone(pc),
+                            Arc::clone(dc_slot),
+                            Arc::clone(alive),
+                            Arc::clone(&report_waiting),
+                            fps,
+                            bitrate_kbps,
+                        );
                     }
                 }
             }
@@ -1605,6 +1823,16 @@ pub async fn run_signaling_loop(
                             // A new control socket must prove its own challenge before sending an offer.
                             authenticated_devices.remove(&device_id);
                             pending_nonces.remove(&device_id);
+                        }
+                        // The service's answer is fetched while the controller is at its challenge, for
+                        // an offer that comes after it. A kept answer is still good.
+                        if !ice_cache.has_fresh(offer::now_unix()) {
+                            offer::prefetch_ice(
+                                &mut ice_cache,
+                                account_ctx.as_ref(),
+                                ice_client(&private_http),
+                                (&effective_signal_url, &effective_host_id),
+                            );
                         }
                         let mut msg = if let Some(ref mut ctx) = account_ctx {
                             if !ctx.snapshot_synced {
@@ -1978,6 +2206,13 @@ pub async fn run_signaling_loop(
                                 }
                             }
                         };
+                        if auth_err.is_none() && service.is_some() {
+                            // A verified controller may be offered next: its readiness is checked now.
+                            readiness.insert(
+                                device_id.clone(),
+                                offer::Readiness::start(Arc::clone(&daemon)),
+                            );
+                        }
                         if let Some(reason) = auth_err {
                             let err = SignalMessage::Error {
                                 code: "auth_failed".into(),
@@ -2007,120 +2242,51 @@ pub async fn run_signaling_loop(
                             let _ = out_tx.send(serde_json::to_string(&err)?).await;
                             continue;
                         }
-                        // Only a verified, trusted controller may learn the host's readiness.
-                        // Reject before replacing the active peer or negotiating a blank stream.
-                        if service.is_some() {
-                            let ready = check_offer_readiness(Arc::clone(&daemon)).await;
-                            if let Err(reason) = ready {
-                                let (code, message) = if matches!(reason, DaemonError::SessionLocked) {
-                                    ("host_locked", "请先在远端 Mac 上解锁，再重新连接")
-                                } else {
-                                    ("host_permissions", "请在远端 Mac 开启屏幕录制和辅助功能")
-                                };
-                                authenticated_devices.remove(&device_id);
-                                let err = SignalMessage::Error {
-                                    code: code.into(), message: message.into(),
-                                    host_id: Some(host_id), device_id: Some(device_id),
-                                };
-                                let _ = out_tx.send(serde_json::to_string(&err)?).await;
-                                continue;
-                            }
-                        }
-                        let http_client = shared_http_client();
-                        let ice_res: anyhow::Result<Vec<RTCIceServer>> =
-                            if let Some(ref mut ctx) = account_ctx {
-                                if let Err(HostAuthError::DeviceRevoked) =
-                                    refresh_host_token_if_needed(
-                                        http_client,
-                                        ctx,
-                                        &host_identity,
-                                        false,
-                                    )
-                                    .await
-                                {
-                                    teardown_active_session(
-                                        &daemon,
-                                        &mut active_peer_alive,
-                                        &mut active_pc,
-                                        &mut active_ctrl_dc,
-                                        &mut active_device,
-                                        &mut active_telemetry,
-                                    )
-                                    .await;
-                                    unbind_local_host_account(&daemon);
-                                    return Ok(());
-                                }
-                                match fetch_ice_servers_with_client(
-                                    http_client,
-                                    &effective_signal_url,
-                                    &effective_host_id,
-                                    Some(&ctx.session_token),
-                                )
-                                .await
-                                {
-                                    Ok(servers) => Ok(servers),
-                                    Err(IceFetchError::Unauthorized) => {
-                                        match refresh_host_token_if_needed(
-                                            http_client,
-                                            ctx,
-                                            &host_identity,
-                                            true,
-                                        )
-                                        .await
-                                        {
-                                            Ok(()) => match fetch_ice_servers_with_client(
-                                                http_client,
-                                                &effective_signal_url,
-                                                &effective_host_id,
-                                                Some(&ctx.session_token),
-                                            )
-                                            .await
-                                            {
-                                                Ok(servers) => Ok(servers),
-                                                Err(IceFetchError::Unauthorized) => {
-                                                    Err(anyhow::anyhow!(
-                                                        "ice-config returned 401 after token refresh"
-                                                    ))
-                                                }
-                                                Err(IceFetchError::Other(e)) => Err(e),
-                                            },
-                                            Err(HostAuthError::DeviceRevoked) => {
-                                                teardown_active_session(
-                                                    &daemon,
-                                                    &mut active_peer_alive,
-                                                    &mut active_pc,
-                                                    &mut active_ctrl_dc,
-                                                    &mut active_device,
-                                                    &mut active_telemetry,
-                                                )
-                                                .await;
-                                                unbind_local_host_account(&daemon);
-                                                return Ok(());
-                                            }
-                                            Err(HostAuthError::Other(e)) => Err(e),
-                                        }
-                                    }
-                                    Err(IceFetchError::Other(e)) => Err(e),
-                                }
+                        // The readiness and the ICE servers are asked for together. A readiness refused
+                        // here is refused before the active peer is replaced.
+                        let (ready, ice) = offer::ready_and_ice(
+                            readiness.remove(&device_id),
+                            service.is_some(),
+                            &daemon,
+                            offer::ice_for_offer(
+                                &mut ice_cache,
+                                account_ctx.as_mut(),
+                                &host_identity,
+                                ice_client(&private_http),
+                                (&effective_signal_url, &effective_host_id),
+                            ),
+                        )
+                        .await;
+                        if let Err(reason) = ready {
+                            let (code, message) = if matches!(reason, DaemonError::SessionLocked) {
+                                ("host_locked", "请先在远端 Mac 上解锁，再重新连接")
                             } else {
-                                match fetch_ice_servers_with_client(
-                                    private_http.as_ref().unwrap_or(http_client),
-                                    &effective_signal_url,
-                                    &effective_host_id,
-                                    None,
-                                )
-                                .await
-                                {
-                                    Ok(servers) => Ok(servers),
-                                    Err(IceFetchError::Unauthorized) => {
-                                        Err(anyhow::anyhow!("ice-config returned 401 unauthorized"))
-                                    }
-                                    Err(IceFetchError::Other(e)) => Err(e),
-                                }
+                                ("host_permissions", "请在远端 Mac 开启屏幕录制和辅助功能")
                             };
-                        let ice_servers = match ice_res {
-                            Ok(servers) => servers,
-                            Err(err) => {
+                            authenticated_devices.remove(&device_id);
+                            let err = SignalMessage::Error {
+                                code: code.into(), message: message.into(),
+                                host_id: Some(host_id), device_id: Some(device_id),
+                            };
+                            let _ = out_tx.send(serde_json::to_string(&err)?).await;
+                            continue;
+                        }
+                        let ice_servers = match ice {
+                            IceForOffer::Servers(servers) => servers,
+                            IceForOffer::Revoked => {
+                                teardown_active_session(
+                                    &daemon,
+                                    &mut active_peer_alive,
+                                    &mut active_pc,
+                                    &mut active_ctrl_dc,
+                                    &mut active_device,
+                                    &mut active_telemetry,
+                                )
+                                .await;
+                                unbind_local_host_account(&daemon);
+                                return Ok(());
+                            }
+                            IceForOffer::Failed(err) => {
                                 let msg = SignalMessage::Error {
                                     code: "ice_config_failed".into(),
                                     message: err.to_string(),
@@ -2183,13 +2349,14 @@ pub async fn run_signaling_loop(
                                 let reason = EndReason::TakenOver;
                                 tokio::spawn(close_with_reason(prev, active_ctrl_dc.take(), reason));
                             } else {
-                                let _ = prev.close().await;
+                                // Closing waits for the old peer's ICE and SCTP, which the answer does not.
+                                close_peer(prev);
                             }
                         }
 
                         let peer_alive = Arc::new(AtomicBool::new(true));
                         let telemetry = Arc::new(MediaTelemetry::default());
-                        let (pc, ctrl_dc) = accept_webrtc_offer(
+                        let (pc, ctrl_dc, early) = accept_webrtc_offer(
                             sdp,
                             ice_servers,
                             OfferContext {
@@ -2206,6 +2373,15 @@ pub async fn run_signaling_loop(
                             },
                         )
                         .await?;
+                        let (changes_tx, changes_rx) = mpsc::unbounded_channel();
+                        tokio::spawn(send_changes(
+                            changes_rx,
+                            Arc::clone(&ctrl_dc),
+                            Arc::clone(&peer_alive),
+                        ));
+                        active_changes = Some(changes_tx);
+                        report_waiting = Arc::new(AtomicBool::new(false));
+                        taking = early;
                         active_pc = Some(pc);
                         active_peer_alive = Some(peer_alive);
                         active_telemetry = Some(telemetry);
@@ -2456,6 +2632,7 @@ struct OfferContext {
     telemetry: Arc<MediaTelemetry>,
 }
 
+/// Returns the peer, its control channel once that opens, and the handshake that the offer carried, which is being taken.
 async fn accept_webrtc_offer(
     offer_sdp: String,
     ice_servers: Vec<RTCIceServer>,
@@ -2463,6 +2640,7 @@ async fn accept_webrtc_offer(
 ) -> anyhow::Result<(
     Arc<RTCPeerConnection>,
     Arc<Mutex<Option<Arc<webrtc::data_channel::RTCDataChannel>>>>,
+    Option<Arc<Early>>,
 )> {
     let OfferContext {
         daemon,
@@ -2528,7 +2706,12 @@ async fn accept_webrtc_offer(
     )?;
 
     let registry = register_default_interceptors(Registry::new(), &mut engine)?;
+    let (settings, identity) = {
+        let daemon = daemon.lock().unwrap();
+        ((daemon.peer_settings)(), daemon.identity.clone())
+    };
     let api = APIBuilder::new()
+        .with_setting_engine(settings)
         .with_media_engine(engine)
         .with_interceptor_registry(registry)
         .build();
@@ -2541,7 +2724,8 @@ async fn accept_webrtc_offer(
         .await?,
     );
 
-    let offer = RTCSessionDescription::offer(offer_sdp)?;
+    let early = early::in_offer(&offer_sdp, &device_id).map(Early::new);
+    let offer = RTCSessionDescription::offer(offer_sdp.clone())?;
     let remote = offer.unmarshal()?;
     let bundle = remote
         .attribute("group")
@@ -2563,6 +2747,7 @@ async fn accept_webrtc_offer(
         .is_some();
     // All pictures of a session share what the link carries.
     let rate = Arc::new(Mutex::new(RateControl::new(Instant::now())));
+    let screen = Arc::new(ScreenLink::default());
     let (mut video, video_sender) = VideoRtp::add(
         &pc,
         h264_codec.clone(),
@@ -2648,15 +2833,30 @@ async fn accept_webrtc_offer(
     let authenticated_dev = device_id.clone();
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
     let shutdown_dc = shutdown_tx.clone();
+    let bridge_dc = Arc::clone(&bridge);
+    let screen_dc = Arc::clone(&screen);
+    let early_dc = early.clone();
+    // Set while an unlock from this controller is under way.
+    let unlocking = Arc::new(AtomicBool::new(false));
+    let unlocking_dc = Arc::clone(&unlocking);
 
     pc.on_data_channel(Box::new(move |dc| {
+        let bridge = Arc::clone(&bridge_dc);
+        let screen = Arc::clone(&screen_dc);
+        let early = early_dc.clone();
         let daemon = Arc::clone(&daemon_dc);
         let alive = Arc::clone(&alive_dc);
         let ctrl_dc_register = Arc::clone(&ctrl_dc_register);
         let expected_dev = authenticated_dev.clone();
         let shutdown = shutdown_dc.clone();
+        let unlocking = Arc::clone(&unlocking_dc);
         Box::pin(async move {
             let label = dc.label().to_string();
+            if label == "screen" {
+                screen
+                    .attach(Arc::clone(&dc), Arc::clone(&bridge), Arc::clone(&alive))
+                    .await;
+            }
             if label == openuu_core::clipboard::CHANNEL {
                 let gone = shutdown.subscribe();
                 crate::clipboard::serve(dc, daemon, expected_dev, peer_generation, alive, gone);
@@ -2671,19 +2871,96 @@ async fn accept_webrtc_offer(
                     Box::pin(async {})
                 }));
             }
-            let dc_reply = Arc::clone(&dc);
+            // The channel keeps this handler: a strong link to either in it would keep both alive for ever.
+            let screen = Arc::downgrade(&screen);
+            let dc_reply = Arc::downgrade(&dc);
             dc.on_message(Box::new(move |msg| {
+                let bridge = Arc::clone(&bridge);
                 let daemon = Arc::clone(&daemon);
                 let alive = Arc::clone(&alive);
-                let dc_reply = Arc::clone(&dc_reply);
+                let dc_reply = dc_reply.upgrade();
                 let expected_dev = expected_dev.clone();
                 let label = label.clone();
+                let screen = screen.clone();
+                let early = early.clone();
+                let unlocking = Arc::clone(&unlocking);
                 Box::pin(async move {
+                    let Some(dc_reply) = dc_reply else { return };
                     if !alive.load(Ordering::Acquire) {
                         return;
                     }
-                    if label == "control" {
+                    if label == "control" || label == "screen" {
                         if let Ok(ctrl) = ControlMessage::decode_checked(&msg.data) {
+                            let received = matches!(
+                                ctrl,
+                                ControlMessage::ScreenAck { .. }
+                                    | ControlMessage::ScreenResend { .. }
+                                    | ControlMessage::ScreenRestart
+                            );
+                            // The controller opens "screen" for these alone, unordered: a lost one
+                            // then holds back no key or click.
+                            if label == "screen" && !received {
+                                return;
+                            }
+                            if received || matches!(ctrl, ControlMessage::ScreenCodec { .. }) {
+                                let current = {
+                                    let d = daemon.lock().unwrap();
+                                    alive.load(Ordering::Acquire)
+                                        && d.is_current_peer(peer_generation)
+                                        && d.active_controller_id.as_deref() == Some(expected_dev.as_str())
+                                };
+                                let result = match ctrl {
+                                    _ if !current => Ok(()),
+                                    ControlMessage::ScreenCodec { version } => {
+                                        // Answered with the way the stream is read, and not at all when it is not.
+                                        let Some(screen) = screen.upgrade() else {
+                                            return;
+                                        };
+                                        let way = screen.agree(version);
+                                        let result = bridge.set_screen_codec(way != Way::Video);
+                                        if let Some(answer) = way.answer()
+                                            && result.is_ok()
+                                            && let Ok(json) = serde_json::to_vec(&ControlMessage::ScreenCodec { version: answer })
+                                        {
+                                            let _ = dc_reply.send(&json.into()).await;
+                                        }
+                                        result
+                                    }
+                                    ControlMessage::ScreenAck { seq } => bridge.screen_ack(seq),
+                                    ControlMessage::ScreenResend { first, last } => bridge.screen_resend(first, last),
+                                    ControlMessage::ScreenRestart => bridge.screen_restart(),
+                                    _ => Ok(()),
+                                };
+                                if let Err(err) = result {
+                                    eprintln!("[openuu-hostd] screen stream: {err}");
+                                }
+                                return;
+                            }
+                            if let ControlMessage::Unlock { password } = ctrl {
+                                // A second unlock while one is under way is dropped.
+                                if !unlocking.swap(true, Ordering::SeqCst) {
+                                    let worker_daemon = Arc::clone(&daemon);
+                                    let worker_alive = Arc::clone(&alive);
+                                    let worker_device = expected_dev.clone();
+                                    let worker_reply = Arc::clone(&dc_reply);
+                                    let worker_unlocking = Arc::clone(&unlocking);
+                                    tokio::spawn(async move {
+                                        let entered = unlock_lock_screen(
+                                            &worker_daemon,
+                                            &worker_alive,
+                                            peer_generation,
+                                            &worker_device,
+                                            &password.0,
+                                            &worker_reply,
+                                        )
+                                        .await;
+                                        worker_unlocking.store(false, Ordering::SeqCst);
+                                        let answer = ControlMessage::UnlockTried { entered };
+                                        send_heard(&worker_reply, Some(answer)).await;
+                                    });
+                                }
+                                return;
+                            }
                             if let ControlMessage::PrivacyScreen { enabled, .. } = ctrl {
                                 let worker_daemon = Arc::clone(&daemon);
                                 let worker_device = expected_dev.clone();
@@ -2751,6 +3028,13 @@ async fn accept_webrtc_offer(
                                 }
                                 return;
                             }
+                            // The offer may have taken this handshake already: then the session is not started again.
+                            let taken = match (&ctrl, &early) {
+                                (ControlMessage::Handshake { .. }, Some(early)) => {
+                                    early.outcome_for(&ctrl).await
+                                }
+                                _ => None,
+                            };
                             let (reply_windows, replies) = {
                                 let mut d = daemon.lock().unwrap();
                                 if !alive.load(Ordering::Acquire) || !d.is_current_peer(peer_generation) {
@@ -2760,18 +3044,28 @@ async fn accept_webrtc_offer(
                                     ControlMessage::Handshake { device_id, platform, viewport } => {
                                         if device_id == expected_dev {
                                             let now = now_millis();
-                                            match d.handle_handshake(device_id, platform, viewport, now, true) {
-                                                Ok(_) => {
+                                            let started = match taken {
+                                                Some(Taken::Session) => Some(Ok(())),
+                                                Some(Taken::Locked) => Some(Err(DaemonError::SessionLocked)),
+                                                Some(Taken::Refused | Taken::Skipped) => None,
+                                                None => Some(
+                                                    d.handle_handshake(device_id, platform, viewport, now, true)
+                                                        .map(|_| ()),
+                                                ),
+                                            };
+                                            match started {
+                                                Some(Ok(())) => {
                                                     let replies = d.on_peer_ready(now);
                                                     (d.visible_windows(), replies)
                                                 }
-                                                Err(DaemonError::SessionLocked) => {
+                                                Some(Err(DaemonError::SessionLocked)) => {
                                                     (None, vec![ControlMessage::SessionLocked { locked: true, controllable: false }])
                                                 }
-                                                Err(e) => {
+                                                Some(Err(e)) => {
                                                     eprintln!("[openuu-hostd] handle_handshake failed: {e}");
                                                     (None, Vec::new())
                                                 }
+                                                None => (None, Vec::new()),
                                             }
                                         } else {
                                             (None, Vec::new())
@@ -2822,10 +3116,13 @@ async fn accept_webrtc_offer(
         })
     }));
 
+    let shutdown_early = shutdown_tx.clone();
+    let daemon_early = Arc::clone(&daemon);
     let daemon_state = Arc::clone(&daemon);
     let alive_state = Arc::clone(&peer_alive);
     let bridge_state = Arc::clone(&bridge);
-    let interrupted = Arc::new(AtomicBool::new(false));
+    // A first connection starts from a keyframe as an interrupted one does: nothing was shown yet.
+    let interrupted = Arc::new(AtomicBool::new(true));
     pc.on_peer_connection_state_change(Box::new(move |state| {
         let daemon = Arc::clone(&daemon_state);
         let alive = Arc::clone(&alive_state);
@@ -2859,6 +3156,22 @@ async fn accept_webrtc_offer(
     let alive_media = Arc::clone(&peer_alive);
     let media_control = Arc::clone(&ctrl_dc_slot);
     let media_bridge = Arc::clone(&bridge);
+    let media_screen = Arc::clone(&screen);
+    // The session's screen frames are sent in order by a task of their own, which ends with the session.
+    let (screen_frames, screen_taken) = mpsc::unbounded_channel();
+    tokio::spawn(screen_link::send_frames(
+        Arc::clone(&screen),
+        screen_taken,
+        Arc::clone(&bridge),
+        Arc::clone(&peer_alive),
+        shutdown_rx.clone(),
+        screen_link::Counts {
+            telemetry: Arc::clone(&telemetry),
+            rate: Arc::clone(&video.rate),
+            ssrc: video.ssrc,
+        },
+    ));
+    let mut media_ended = shutdown_rx.clone();
     tokio::spawn(async move {
         let mut opus = OpusPayloader;
         let mut a_seq = rand::random::<u16>();
@@ -2869,7 +3182,11 @@ async fn accept_webrtc_offer(
             if !alive_media.load(Ordering::Relaxed) {
                 break;
             }
-            let ev = match media_rx.recv().await {
+            let ev = tokio::select! {
+                ev = media_rx.recv() => ev,
+                _ = media_ended.wait_for(|done| *done) => break,
+            };
+            let ev = match ev {
                 Ok(ev) => ev,
                 Err(broadcast::error::RecvError::Lagged(_)) => {
                     // The controller cannot notice frames dropped here, and later ones build on them.
@@ -2891,6 +3208,12 @@ async fn accept_webrtc_offer(
                         track.write_frame(pts_us, annex_b, &telemetry).await;
                     }
                 }
+                MediaEvent::Screen { pts_us, frame } => match media_screen.way() {
+                    Way::Video => {}
+                    Way::Track => video.write_screen(pts_us, frame, &telemetry).await,
+                    // Taken by the screen task beside this loop, which must go on with the video and the audio meanwhile.
+                    Way::Channel => screen_link::enqueue(&media_screen, &screen_frames, frame),
+                },
                 MediaEvent::AudioOpus {
                     pts_us,
                     opus: opus_pkt,
@@ -2951,7 +3274,6 @@ async fn accept_webrtc_offer(
         }
     });
 
-    let mut gathered = pc.gathering_complete_promise().await;
     pc.set_local_description(answer).await?;
     // The capture may still hold what the last session ended with, and what was chosen in it.
     let fresh = Arc::clone(&bridge);
@@ -2973,15 +3295,31 @@ async fn accept_webrtc_offer(
             Arc::clone(&rate),
         );
     }
-    let _ = timeout(ANSWER_GATHER_WAIT, gathered.recv()).await;
+    // The offer's handshake starts the capture now: the answer is not waited for, and candidates
+    // follow the answer as they are found.
+    if let Some(early) = &early {
+        early::take_in_background(
+            Arc::clone(early),
+            early::Peer {
+                daemon: daemon_early,
+                generation: peer_generation,
+                alive: Arc::clone(&peer_alive),
+                shutdown: shutdown_early,
+                pc: Arc::clone(&pc),
+            },
+        );
+    }
+    let sdp = pc
+        .local_description()
+        .await
+        .map(|d| d.sdp)
+        .unwrap_or_default();
+    let sig = identity.sign_answer(&host_id, &device_id, &offer_sdp, &sdp);
     let answer = SignalMessage::Answer {
         host_id,
         device_id,
-        sdp: pc
-            .local_description()
-            .await
-            .map(|d| d.sdp)
-            .unwrap_or_default(),
+        sdp,
+        answer_sig_b64: Some(STANDARD.encode(sig)),
     };
     let _ = out_tx.send(serde_json::to_string(&answer)?).await;
     tokio::spawn(async move {
@@ -2991,7 +3329,7 @@ async fn accept_webrtc_offer(
             }
         }
     });
-    Ok((pc, ctrl_dc_slot))
+    Ok((pc, ctrl_dc_slot, early))
 }
 
 /// Ends a peer for good: its media stops and its session waits out the grace period.
@@ -3012,15 +3350,22 @@ fn end_peer(
 
 #[cfg(test)]
 mod tests {
+    use std::net::{IpAddr, Ipv4Addr};
     use std::sync::atomic::{AtomicI64, AtomicUsize};
+    use webrtc::api::setting_engine::SettingEngine;
+    use webrtc::ice::mdns::MulticastDnsMode;
+    use webrtc::ice::network_type::NetworkType;
 
     use openuu_core::input::{DisplayRect, InjectedAction};
     use openuu_core::ledger::{LedgerStore, PlacedWindowRecord, SavedDisplayModeRecord};
     use openuu_core::virtual_display::DisplayModePlan;
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    use webrtc::data_channel::data_channel_init::RTCDataChannelInit;
     use webrtc::rtcp::payload_feedbacks::full_intra_request::FirEntry;
     use webrtc::rtcp::receiver_report::ReceiverReport;
     use webrtc::rtcp::reception_report::ReceptionReport;
     use webrtc::rtcp::transport_feedbacks::transport_layer_nack::TransportLayerNack;
+    use webrtc::rtp::extension::abs_send_time_extension::unix2ntp;
     use webrtc::rtp_transceiver::RTCRtpTransceiverInit;
     use webrtc::rtp_transceiver::rtp_transceiver_direction::RTCRtpTransceiverDirection;
 
@@ -3045,7 +3390,28 @@ mod tests {
         stopped_answers: AtomicUsize,
         commits: Mutex<Vec<(u32, String)>>,
         injected: Mutex<Vec<InjectedAction>>,
+        /// When each of them came, and whether it was for the lock screen alone.
+        injected_at: Mutex<Vec<(Instant, bool)>>,
         bitrates: Mutex<Vec<u32>>,
+        screen_codec: Mutex<Vec<bool>>,
+        screen_acks: Mutex<Vec<u32>>,
+        screen_resends: Mutex<Vec<(u32, u32)>>,
+        screen_restarts: AtomicUsize,
+        /// The frames the encoder keeps for sending again, as `openuu_screen` keeps them.
+        kept_screen: Mutex<openuu_screen::Sent>,
+        /// How long starting the capture takes, and when each start completed.
+        start_delay: Mutex<Duration>,
+        starts: Mutex<Vec<Instant>>,
+        /// Holds the next start of the capture until the other end goes away, for half a minute at most: when tasks
+        /// wait for it on every thread, a test has no clock left that would end it.
+        start_gate: Mutex<Option<std::sync::mpsc::Receiver<()>>>,
+        /// The lock screen cannot be shown: a locked Mac is then refused.
+        no_lock_screen: AtomicBool,
+        /// How long a status check takes, and how many times the capture was stopped.
+        status_delay: Mutex<Duration>,
+        /// Holds the next keyframe request until the other end sends or goes away.
+        keyframe_gate: Mutex<Option<std::sync::mpsc::Receiver<()>>>,
+        stops: AtomicUsize,
         resets: AtomicUsize,
         keep_awake: Mutex<Vec<bool>>,
         renewals: AtomicUsize,
@@ -3056,9 +3422,30 @@ mod tests {
     }
 
     impl PliTestBridge {
+        /// The encoder makes `frame` and it is sent: it is kept for sending again.
+        fn emit_screen(&self, frame: Vec<u8>) {
+            self.kept_screen.lock().unwrap().keep(&frame);
+            if let Some(tx) = &self.media_tx {
+                let pts_us = self.pts_us.fetch_add(16_666, Ordering::Relaxed);
+                let _ = tx.send(MediaEvent::Screen { pts_us, frame });
+            }
+        }
+
         fn new(media_tx: Option<broadcast::Sender<MediaEvent>>, pts_us: Arc<AtomicI64>) -> Self {
             Self {
                 clipboard: TextBoard::default(),
+                screen_codec: Mutex::new(Vec::new()),
+                screen_acks: Mutex::new(Vec::new()),
+                screen_resends: Mutex::new(Vec::new()),
+                kept_screen: Mutex::new(openuu_screen::Sent::default()),
+                start_delay: Mutex::new(Duration::ZERO),
+                starts: Mutex::new(Vec::new()),
+                start_gate: Mutex::new(None),
+                no_lock_screen: AtomicBool::new(false),
+                status_delay: Mutex::new(Duration::ZERO),
+                keyframe_gate: Mutex::new(None),
+                stops: AtomicUsize::new(0),
+                screen_restarts: AtomicUsize::new(0),
                 keyframe_attempts: AtomicUsize::new(0),
                 keyframe_requests: AtomicUsize::new(0),
                 failures_remaining: AtomicUsize::new(0),
@@ -3067,6 +3454,7 @@ mod tests {
                 stopped_answers: AtomicUsize::new(0),
                 commits: Mutex::new(Vec::new()),
                 injected: Mutex::default(),
+                injected_at: Mutex::default(),
                 bitrates: Mutex::new(Vec::new()),
                 resets: AtomicUsize::new(0),
                 keep_awake: Mutex::default(),
@@ -3087,7 +3475,7 @@ mod tests {
             })
         }
         fn shows_lock_screen(&self) -> bool {
-            true
+            !self.no_lock_screen.load(Ordering::SeqCst)
         }
         fn syncs_clipboard(&self) -> bool {
             true
@@ -3108,6 +3496,7 @@ mod tests {
         }
         fn check_session_status(&self) -> Result<(BridgePermissions, Option<bool>), DaemonError> {
             let count = self.status_checks.fetch_add(1, Ordering::SeqCst) + 1;
+            std::thread::sleep(*self.status_delay.lock().unwrap());
             let gate = {
                 let mut gate = self.status_gate.lock().unwrap();
                 if gate.as_ref().is_some_and(|(at, _, _)| *at == count) {
@@ -3199,19 +3588,43 @@ mod tests {
         }
         fn inject_action(&self, action: &InjectedAction) -> Result<(), DaemonError> {
             self.injected.lock().unwrap().push(action.clone());
+            self.injected_at
+                .lock()
+                .unwrap()
+                .push((Instant::now(), false));
+            Ok(())
+        }
+        fn inject_at_lock_screen(&self, action: &InjectedAction) -> Result<(), DaemonError> {
+            self.injected.lock().unwrap().push(action.clone());
+            self.injected_at
+                .lock()
+                .unwrap()
+                .push((Instant::now(), true));
             Ok(())
         }
         fn start_media(&self, _: u32, _: u32, _: u32) -> Result<(), DaemonError> {
+            let gate = self.start_gate.lock().unwrap().take();
+            if let Some(gate) = gate {
+                let _ = gate.recv_timeout(Duration::from_secs(30));
+            }
+            let delay = *self.start_delay.lock().unwrap();
+            std::thread::sleep(delay);
+            self.starts.lock().unwrap().push(Instant::now());
             Ok(())
         }
         fn reconfigure_media(&self, _: u32, _: u32, _: u32) -> Result<(), DaemonError> {
             Ok(())
         }
         fn stop_media(&self) -> Result<(), DaemonError> {
+            self.stops.fetch_add(1, Ordering::SeqCst);
             Ok(())
         }
         fn request_keyframe(&self) -> Result<(), DaemonError> {
             self.keyframe_attempts.fetch_add(1, Ordering::SeqCst);
+            let gate = self.keyframe_gate.lock().unwrap().take();
+            if let Some(gate) = gate {
+                let _ = gate.recv();
+            }
             if self
                 .failures_remaining
                 .try_update(Ordering::SeqCst, Ordering::SeqCst, |remaining| {
@@ -3241,6 +3654,38 @@ mod tests {
         }
         fn reset_video(&self) -> Result<(), DaemonError> {
             self.resets.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+        fn set_screen_codec(&self, enabled: bool) -> Result<(), DaemonError> {
+            self.screen_codec.lock().unwrap().push(enabled);
+            Ok(())
+        }
+        fn screen_ack(&self, seq: u32) -> Result<(), DaemonError> {
+            self.screen_acks.lock().unwrap().push(seq);
+            Ok(())
+        }
+        fn screen_resend(&self, first: u32, last: u32) -> Result<(), DaemonError> {
+            self.screen_resends.lock().unwrap().push((first, last));
+            // The encoder sends again what it kept of the range, as the bridge does.
+            if let Some(tx) = &self.media_tx {
+                let frames: Vec<Vec<u8>> = self
+                    .kept_screen
+                    .lock()
+                    .unwrap()
+                    .again(first, last)
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(<[u8]>::to_vec)
+                    .collect();
+                for frame in frames {
+                    let pts_us = self.pts_us.fetch_add(16_666, Ordering::Relaxed);
+                    let _ = tx.send(MediaEvent::Screen { pts_us, frame });
+                }
+            }
+            Ok(())
+        }
+        fn screen_restart(&self) -> Result<(), DaemonError> {
+            self.screen_restarts.fetch_add(1, Ordering::SeqCst);
             Ok(())
         }
         fn set_bitrate(&self, bits_per_second: u32) -> Result<(), DaemonError> {
@@ -3377,6 +3822,7 @@ mod tests {
 
     struct MediaPeers {
         host_pc: Arc<RTCPeerConnection>,
+        host_ctrl: Arc<Mutex<Option<Arc<RTCDataChannel>>>>,
         client_pc: Arc<RTCPeerConnection>,
         peer_alive: Arc<AtomicBool>,
         bridge: Arc<PliTestBridge>,
@@ -3389,6 +3835,12 @@ mod tests {
         /// Taken already when a window pair was opened while connecting.
         opened: Option<tokio::sync::oneshot::Receiver<()>>,
         path: Option<FlakyPath>,
+        telemetry: Arc<MediaTelemetry>,
+        /// When the offer was made, and when the answer reached the controller.
+        offered: Instant,
+        answer_after: Duration,
+        /// Whether the capture had started while the controller still held the answer.
+        captured_before_answer: bool,
     }
 
     impl MediaPeers {
@@ -3404,9 +3856,15 @@ mod tests {
             self.ctrl_dc.send_text(json!({"type":"handshake", "device_id":"dev-test", "platform":"mac_os",
                 "viewport":{"width":1920, "height":1080, "scale":1, "orientation":"landscape", "virtual_display":false}
             }).to_string()).await?;
-            let reply = timeout(Duration::from_secs(30), self.replies.recv())
+            let mut reply = timeout(Duration::from_secs(30), self.replies.recv())
                 .await
                 .unwrap_or_else(|_| panic!("no reply to the handshake (alive: {})", alive()));
+            // A Mac that can be typed at on its lock screen says so before the list.
+            if matches!(reply, Some(Ok(ControlMessage::TakesUnlock))) {
+                reply = timeout(Duration::from_secs(30), self.replies.recv())
+                    .await
+                    .unwrap_or_else(|_| panic!("no reply to the handshake (alive: {})", alive()));
+            }
             assert!(matches!(reply, Some(Ok(ControlMessage::WindowList { .. }))));
             Ok(())
         }
@@ -3526,27 +3984,43 @@ mod tests {
         }
     }
 
-    async fn connect_media_peers(pair: bool) -> anyhow::Result<MediaPeers> {
-        connect_media_peers_over(pair, false).await
+    /// How a test controller connects to the host.
+    #[derive(Default)]
+    struct Connect {
+        pair: bool,
+        flaky: bool,
+        /// The handshake the offer carries (contract C1).
+        handshake: Option<ControlMessage>,
+        /// Time spent on the signaling link, each way.
+        link: Duration,
+        /// Time the controller holds the answer before it applies it.
+        hold_answer: Duration,
+        /// The controller never applies the answer: it does not connect.
+        no_answer: bool,
+        /// The controller sends its handshake once its control channel opens, as the Mac does.
+        shake: bool,
+        /// The Mac is locked and its lock screen cannot be shown.
+        locked: bool,
+        /// The ICE servers the host is given.
+        ice: Vec<RTCIceServer>,
+        /// Time the capture takes to start.
+        capture: Duration,
+        /// The peers gather on loopback only, the host too, so that they touch no network of the machine.
+        loopback: bool,
     }
 
-    async fn connect_media_peers_over(pair: bool, flaky: bool) -> anyhow::Result<MediaPeers> {
-        let (media_tx, _) = broadcast::channel::<MediaEvent>(64);
-        let pts_us = Arc::new(AtomicI64::new(10_000));
-        let bridge = Arc::new(PliTestBridge::new(
-            Some(media_tx.clone()),
-            Arc::clone(&pts_us),
-        ));
-        let daemon = Arc::new(Mutex::new(HostDaemon::new(
-            LedgerStore::open_in_memory()?,
-            HostIdentity::from_seed([7u8; 32]),
-            Arc::clone(&bridge) as Arc<dyn SystemBridge>,
-        )));
-        let (out_tx, mut out_rx) = mpsc::channel::<String>(32);
-        let peer_alive = Arc::new(AtomicBool::new(true));
-        let audio_enabled = Arc::new(AtomicBool::new(false));
-        let telemetry = Arc::new(MediaTelemetry::default());
+    /// Loopback only, over IPv4 UDP and without multicast DNS, as the clipboard tests use: the peer gathers no address
+    /// of the machine, and the host asks no router for a port.
+    fn loopback_settings() -> SettingEngine {
+        let mut settings = SettingEngine::default();
+        settings.set_ice_multicast_dns_mode(MulticastDnsMode::Disabled);
+        settings.set_include_loopback_candidate(true);
+        settings.set_ip_filter(Box::new(|ip| ip == IpAddr::V4(Ipv4Addr::LOCALHOST)));
+        settings.set_network_types(vec![NetworkType::Udp4]);
+        settings
+    }
 
+    fn client_api(loopback: bool) -> anyhow::Result<webrtc::api::API> {
         // Build a client PeerConnection matching openuu-nsh-ext's H.264/Opus offer.
         let mut engine = MediaEngine::default();
         engine.register_codec(
@@ -3596,40 +4070,114 @@ mod tests {
             None,
         )?;
         let registry = register_default_interceptors(Registry::new(), &mut engine)?;
-        let api = APIBuilder::new()
+        let settings = if loopback {
+            loopback_settings()
+        } else {
+            SettingEngine::default()
+        };
+        Ok(APIBuilder::new()
+            .with_setting_engine(settings)
             .with_media_engine(engine)
             .with_interceptor_registry(registry)
-            .build();
-        let client_pc = Arc::new(api.new_peer_connection(RTCConfiguration::default()).await?);
+            .build())
+    }
+
+    /// The offer with the handshake in it, written as the Mac controller writes it (contract C1).
+    fn with_handshake(sdp: &str, handshake: &ControlMessage) -> String {
+        let line = format!(
+            "a=openuu-handshake:{}\r\n",
+            STANDARD.encode(serde_json::to_vec(handshake).unwrap())
+        );
+        sdp.split_inclusive('\n')
+            .flat_map(|at| {
+                let after = at.starts_with("t=").then(|| line.clone());
+                std::iter::once(at.to_string()).chain(after)
+            })
+            .collect()
+    }
+
+    async fn connect_media_peers(pair: bool) -> anyhow::Result<MediaPeers> {
+        connect_media_peers_over(pair, false).await
+    }
+
+    async fn connect_media_peers_over(pair: bool, flaky: bool) -> anyhow::Result<MediaPeers> {
+        connect_with(Connect {
+            pair,
+            flaky,
+            ..Default::default()
+        })
+        .await
+    }
+
+    /// The controller's side of a test connection, up to the answer it applies.
+    struct ClientSide {
+        pc: Arc<RTCPeerConnection>,
+        ctrl_dc: Arc<webrtc::data_channel::RTCDataChannel>,
+        opened: Option<tokio::sync::oneshot::Receiver<()>>,
+        replies:
+            mpsc::UnboundedReceiver<Result<ControlMessage, openuu_core::protocol::ProtocolError>>,
+        track_rx: mpsc::UnboundedReceiver<Arc<webrtc::track::track_remote::TrackRemote>>,
+    }
+
+    /// The host's capture stub, which takes `capture` to start, and the daemon it serves.
+    fn host_state(
+        media_tx: &broadcast::Sender<MediaEvent>,
+        capture: Duration,
+        locked: bool,
+    ) -> anyhow::Result<(Arc<PliTestBridge>, Arc<Mutex<HostDaemon>>)> {
+        let pts_us = Arc::new(AtomicI64::new(10_000));
+        let bridge = Arc::new(PliTestBridge::new(Some(media_tx.clone()), pts_us));
+        *bridge.start_delay.lock().unwrap() = capture;
+        bridge.locked.store(locked, Ordering::SeqCst);
+        bridge.no_lock_screen.store(locked, Ordering::SeqCst);
+        let daemon = Arc::new(Mutex::new(HostDaemon::new(
+            LedgerStore::open_in_memory()?,
+            HostIdentity::from_seed([7u8; 32]),
+            Arc::clone(&bridge) as Arc<dyn SystemBridge>,
+        )));
+        Ok((bridge, daemon))
+    }
+
+    /// The controller's offer, with the handshake in it when one is given (contract C1). With
+    /// `shake`, the controller sends its handshake once its control channel opens.
+    async fn client_offer(
+        pair: bool,
+        shake: bool,
+        handshake: Option<&ControlMessage>,
+        loopback: bool,
+    ) -> anyhow::Result<(String, ClientSide)> {
+        let pc = Arc::new(
+            client_api(loopback)?
+                .new_peer_connection(RTCConfiguration::default())
+                .await?,
+        );
         for kind in [RTPCodecType::Video, RTPCodecType::Audio]
             .into_iter()
             .chain(pair.then_some(RTPCodecType::Video))
         {
-            client_pc
-                .add_transceiver_from_kind(
-                    kind,
-                    Some(RTCRtpTransceiverInit {
-                        direction: RTCRtpTransceiverDirection::Recvonly,
-                        send_encodings: Vec::new(),
-                    }),
-                )
-                .await?;
+            pc.add_transceiver_from_kind(
+                kind,
+                Some(RTCRtpTransceiverInit {
+                    direction: RTCRtpTransceiverDirection::Recvonly,
+                    send_encodings: Vec::new(),
+                }),
+            )
+            .await?;
         }
-        let ctrl_dc = client_pc.create_data_channel("control", None).await?;
+        let ctrl_dc = pc.create_data_channel("control", None).await?;
         let (open_tx, opened) = tokio::sync::oneshot::channel();
         ctrl_dc.on_open(Box::new(move || {
             Box::pin(async move {
                 let _ = open_tx.send(());
             })
         }));
-        let (tx, mut replies) = mpsc::unbounded_channel();
+        let (tx, replies) = mpsc::unbounded_channel();
         ctrl_dc.on_message(Box::new(move |msg| {
             let _ = tx.send(ControlMessage::decode_checked(&msg.data));
             Box::pin(async {})
         }));
-
         let (track_tx, track_rx) = mpsc::unbounded_channel();
-        client_pc.on_track(Box::new(move |remote, _, _| {
+        pc.on_track(Box::new(move |remote, _, _| {
             let tx = track_tx.clone();
             Box::pin(async move {
                 if remote.kind() == RTPCodecType::Video {
@@ -3638,44 +4186,86 @@ mod tests {
             })
         }));
 
-        let offer = client_pc.create_offer(None).await?;
-        let mut client_gather = client_pc.gathering_complete_promise().await;
-        client_pc.set_local_description(offer).await?;
+        let offer = pc.create_offer(None).await?;
+        let mut client_gather = pc.gathering_complete_promise().await;
+        pc.set_local_description(offer).await?;
         let _ = timeout(Duration::from_secs(8), client_gather.recv()).await;
-        let offer_sdp = client_pc.local_description().await.unwrap().sdp;
-
-        let client_addr = match flaky {
-            true => Some(direct_host_candidate(&offer_sdp).await?),
-            false => None,
+        let offer_sdp = pc.local_description().await.unwrap().sdp;
+        let sdp = match handshake {
+            Some(handshake) => with_handshake(&offer_sdp, handshake),
+            None => offer_sdp,
         };
-        let (host_pc, _host_dc) = accept_webrtc_offer(
-            if flaky {
-                without_candidates(&offer_sdp)
-            } else {
-                offer_sdp
+        let opened = if shake {
+            let channel = Arc::clone(&ctrl_dc);
+            tokio::spawn(async move {
+                let _ = opened.await;
+                let hello = json!({"type":"handshake", "device_id":"dev-test", "platform":"mac_os",
+                    "viewport":{"width":1920, "height":1080, "scale":1, "orientation":"landscape", "virtual_display":false}
+                });
+                let _ = channel.send_text(hello.to_string()).await;
+            });
+            None
+        } else {
+            Some(opened)
+        };
+        Ok((
+            sdp,
+            ClientSide {
+                pc,
+                ctrl_dc,
+                opened,
+                replies,
+                track_rx,
             },
-            Vec::new(),
-            OfferContext {
-                daemon: Arc::clone(&daemon),
-                peer_generation: 0,
-                bridge: Arc::clone(&bridge) as Arc<dyn SystemBridge>,
-                media_rx: media_tx.subscribe(),
-                host_id: "host-test".into(),
-                device_id: "dev-test".into(),
-                out_tx,
-                peer_alive: Arc::clone(&peer_alive),
-                audio_enabled,
-                telemetry,
-            },
-        )
-        .await?;
+        ))
+    }
+
+    /// The host's answer, as it comes back on the signaling channel: signed for the `offer` that it took.
+    async fn expect_answer(
+        out_rx: &mut mpsc::Receiver<String>,
+        host: &openuu_core::auth::PinnedHost,
+        offer: &str,
+    ) -> anyhow::Result<String> {
         let first = out_rx.recv().await.unwrap();
         let SignalMessage::Answer {
-            sdp: answer_sdp, ..
+            host_id,
+            device_id,
+            sdp,
+            answer_sig_b64: Some(sig),
         } = serde_json::from_str(&first)?
         else {
-            panic!("expected the answer, got {first}");
+            panic!("expected a signed answer, got {first}");
         };
+        host.verify_answer(&host_id, &device_id, offer, &sdp, &STANDARD.decode(sig)?)?;
+        Ok(sdp)
+    }
+
+    /// The controller holds the answer for `hold` before it applies it; whether a capture had
+    /// started by then is returned.
+    async fn hold_the_answer(bridge: &PliTestBridge, hold: Duration, link: Duration) -> bool {
+        let answered = Instant::now();
+        let captured = timeout(hold, async {
+            while bridge.starts.lock().unwrap().is_empty() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .is_ok();
+        tokio::time::sleep(hold.saturating_sub(answered.elapsed())).await;
+        tokio::time::sleep(link).await;
+        captured
+    }
+
+    /// The controller applies the answer, and the candidates of the path between the two when
+    /// there is one. Otherwise the host's candidates follow the answer as they are found.
+    async fn apply_answer(
+        host_pc: &Arc<RTCPeerConnection>,
+        client_pc: &Arc<RTCPeerConnection>,
+        answer_sdp: String,
+        client_addr: Option<std::net::SocketAddr>,
+        pair: bool,
+        mut out_rx: mpsc::Receiver<String>,
+    ) -> anyhow::Result<Option<FlakyPath>> {
         let (answer_sdp, path) = match client_addr {
             Some(client_addr) => {
                 let host_addr = direct_host_candidate(&answer_sdp).await?;
@@ -3701,6 +4291,30 @@ mod tests {
             );
         }
         client_pc.set_remote_description(answer).await?;
+        if path.is_none() {
+            // The controller adds the host's candidates as they follow the answer.
+            let client = Arc::clone(client_pc);
+            tokio::spawn(async move {
+                while let Some(message) = out_rx.recv().await {
+                    if let Ok(SignalMessage::IceCandidate {
+                        candidate,
+                        sdp_mid,
+                        sdp_mline_index,
+                        ..
+                    }) = serde_json::from_str(&message)
+                    {
+                        let _ = client
+                            .add_ice_candidate(RTCIceCandidateInit {
+                                candidate,
+                                sdp_mid,
+                                sdp_mline_index,
+                                username_fragment: None,
+                            })
+                            .await;
+                    }
+                }
+            });
+        }
         if let Some(path) = &path {
             host_pc
                 .add_ice_candidate(only_candidate(path.client_for_host))
@@ -3709,44 +4323,293 @@ mod tests {
                 .add_ice_candidate(only_candidate(path.host_for_client))
                 .await?;
         }
-        let mut opened = Some(opened);
-        if pair {
-            // Send the iPad's wire shape over the actual ordered channel. Both
-            // windows belong to the same PID, so PID-only routing would fail.
-            let opened = opened.take().unwrap();
-            timeout(Duration::from_secs(8), async {
-                opened.await?;
-                ctrl_dc.send_text(json!({"type":"handshake", "device_id":"dev-test", "platform":"ipad_os",
-                    "viewport":{"width":2388, "height":1668, "scale":2, "orientation":"landscape", "virtual_display":true}
-                }).to_string()).await?;
-                assert!(matches!(replies.recv().await, Some(Ok(ControlMessage::WindowList { .. }))));
-                let windows = [11, 12].map(|id| json!({"pid":77, "window_id":id, "width":590, "height":740}));
-                ctrl_dc.send_text(json!({"type":"open_window_pair", "request_id":9, "windows":windows}).to_string()).await?;
-                let reply = replies.recv().await.unwrap()?;
-                assert_eq!(reply, ControlMessage::WindowPairResult { request_id:9, opened:true, error:None });
-                let tap = json!({"type":"tap", "x":0.5, "y":0.5, "button":"left"});
-                let text = json!({"type":"text", "text":"你好"});
-                for (id, action) in [(11, &tap), (11, &text), (12, &tap), (11, &text)] {
-                    ctrl_dc.send_text(json!({"type":"pair_input", "request_id":9, "window_id":id, "action":action}).to_string()).await?;
-                }
-                assert_eq!(replies.recv().await.unwrap()?, ControlMessage::PairInputRejected {request_id:9, window_id:11});
-                assert_eq!(*bridge.commits.lock().unwrap(), [(11,"你好".to_owned())]);
-                Ok::<(),anyhow::Error>(())
-            }).await??;
+        Ok(path)
+    }
+
+    /// The iPad's wire shape, over the actual ordered channel: a window pair opened, and input
+    /// typed into it. Both windows belong to the same PID, so PID-only routing would fail.
+    async fn pair_windows(client: &mut ClientSide, bridge: &PliTestBridge) -> anyhow::Result<()> {
+        let opened = client.opened.take().unwrap();
+        let (ctrl_dc, replies) = (&client.ctrl_dc, &mut client.replies);
+        timeout(Duration::from_secs(8), async {
+            opened.await?;
+            ctrl_dc.send_text(json!({"type":"handshake", "device_id":"dev-test", "platform":"ipad_os",
+                "viewport":{"width":2388, "height":1668, "scale":2, "orientation":"landscape", "virtual_display":true}
+            }).to_string()).await?;
+            assert!(matches!(replies.recv().await, Some(Ok(ControlMessage::TakesUnlock))));
+            assert!(matches!(replies.recv().await, Some(Ok(ControlMessage::WindowList { .. }))));
+            let windows = [11, 12].map(|id| json!({"pid":77, "window_id":id, "width":590, "height":740}));
+            ctrl_dc.send_text(json!({"type":"open_window_pair", "request_id":9, "windows":windows}).to_string()).await?;
+            let reply = replies.recv().await.unwrap()?;
+            assert_eq!(reply, ControlMessage::WindowPairResult { request_id:9, opened:true, error:None });
+            let tap = json!({"type":"tap", "x":0.5, "y":0.5, "button":"left"});
+            let text = json!({"type":"text", "text":"你好"});
+            for (id, action) in [(11, &tap), (11, &text), (12, &tap), (11, &text)] {
+                ctrl_dc.send_text(json!({"type":"pair_input", "request_id":9, "window_id":id, "action":action}).to_string()).await?;
+            }
+            assert_eq!(replies.recv().await.unwrap()?, ControlMessage::PairInputRejected {request_id:9, window_id:11});
+            assert_eq!(*bridge.commits.lock().unwrap(), [(11,"你好".to_owned())]);
+            Ok::<(),anyhow::Error>(())
+        }).await??;
+        Ok(())
+    }
+
+    async fn connect_with(options: Connect) -> anyhow::Result<MediaPeers> {
+        let Connect {
+            pair,
+            flaky,
+            handshake,
+            link,
+            hold_answer,
+            no_answer,
+            shake,
+            locked,
+            ice,
+            capture,
+            loopback,
+        } = options;
+        let (media_tx, _) = broadcast::channel::<MediaEvent>(64);
+        let (bridge, daemon) = host_state(&media_tx, capture, locked)?;
+        if loopback {
+            daemon.lock().unwrap().peer_settings = loopback_settings;
         }
+        let (out_tx, mut out_rx) = mpsc::channel::<String>(32);
+        let peer_alive = Arc::new(AtomicBool::new(true));
+        let audio_enabled = Arc::new(AtomicBool::new(false));
+        let telemetry = Arc::new(MediaTelemetry::default());
+
+        let (offer_sdp, mut client) =
+            client_offer(pair, shake, handshake.as_ref(), loopback).await?;
+        let client_addr = match flaky {
+            true => Some(direct_host_candidate(&offer_sdp).await?),
+            false => None,
+        };
+        // Without candidates when the path is flaky: they come once it stands between the two.
+        let offer_sdp = match flaky {
+            true => without_candidates(&offer_sdp),
+            false => offer_sdp,
+        };
+        let identity = daemon.lock().unwrap().identity.pinned();
+        let offered = Instant::now();
+        tokio::time::sleep(link).await;
+        let (host_pc, host_ctrl, _) = accept_webrtc_offer(
+            offer_sdp.clone(),
+            ice,
+            OfferContext {
+                daemon: Arc::clone(&daemon),
+                peer_generation: 0,
+                bridge: Arc::clone(&bridge) as Arc<dyn SystemBridge>,
+                media_rx: media_tx.subscribe(),
+                host_id: "host-test".into(),
+                device_id: "dev-test".into(),
+                out_tx,
+                peer_alive: Arc::clone(&peer_alive),
+                audio_enabled,
+                telemetry: Arc::clone(&telemetry),
+            },
+        )
+        .await?;
+        let answer_sdp = expect_answer(&mut out_rx, &identity, &offer_sdp).await?;
+        let captured_before_answer = hold_the_answer(&bridge, hold_answer, link).await;
+        let answer_after = offered.elapsed();
+        let path = match no_answer {
+            // The controller never applies the answer, so nothing of its connection is made.
+            true => None,
+            false => {
+                let path =
+                    apply_answer(&host_pc, &client.pc, answer_sdp, client_addr, pair, out_rx)
+                        .await?;
+                if pair {
+                    pair_windows(&mut client, &bridge).await?;
+                }
+                path
+            }
+        };
         Ok(MediaPeers {
             host_pc,
-            client_pc,
+            host_ctrl,
+            client_pc: client.pc,
             peer_alive,
             bridge,
             media_tx,
-            track_rx,
+            track_rx: client.track_rx,
             daemon,
-            ctrl_dc,
-            replies,
-            opened,
+            ctrl_dc: client.ctrl_dc,
+            replies: client.replies,
+            opened: client.opened,
             path,
+            telemetry,
+            offered,
+            answer_after,
+            captured_before_answer,
         })
+    }
+
+    #[tokio::test]
+    async fn the_screen_stream_reaches_a_controller_that_reads_it_and_its_acks_return()
+    -> anyhow::Result<()> {
+        let mut peers = connect_media_peers(false).await?;
+        peers.start_session().await?;
+        let codec = ControlMessage::ScreenCodec {
+            version: openuu_screen::EXCHANGE,
+        };
+        peers.send(codec.clone()).await?;
+        let bridge = Arc::clone(&peers.bridge);
+        eventually("the bridge sends the screen stream", || {
+            bridge.screen_codec.lock().unwrap().as_slice() == [true]
+        })
+        .await;
+        // The controller may count on lost frames being sent again.
+        let answer = timeout(Duration::from_secs(15), peers.replies.recv()).await?;
+        assert_eq!(answer, Some(Ok(codec)));
+
+        let mut encoder = openuu_screen::Encoder::new(96, 64);
+        let picture: Vec<u8> = (0..96 * 64 * 4u32)
+            .map(|i| (i.wrapping_mul(2_654_435_761) >> 13) as u8)
+            .collect();
+        let frame = encoder
+            .encode(&picture, 96 * 4, usize::MAX)
+            .expect("a frame")
+            .data
+            .to_vec();
+        // The track is announced with its first packet, so frames go out until it is.
+        let remote = timeout(Duration::from_secs(15), async {
+            loop {
+                let pts_us = peers.bridge.pts_us.fetch_add(16_666, Ordering::Relaxed);
+                let _ = peers.media_tx.send(MediaEvent::Screen {
+                    pts_us,
+                    frame: frame.clone(),
+                });
+                tokio::select! {
+                    Some(track) = peers.track_rx.recv() => break track,
+                    _ = tokio::time::sleep(Duration::from_millis(50)) => {}
+                }
+            }
+        })
+        .await?;
+        let received = timeout(Duration::from_secs(10), async {
+            let mut pieces: Vec<bytes::Bytes> = Vec::new();
+            let mut timestamp = None;
+            loop {
+                let (packet, _) = remote.read_rtp().await?;
+                if !openuu_screen::rtp::is_screen(&packet.payload) {
+                    continue;
+                }
+                if timestamp != Some(packet.header.timestamp) {
+                    pieces.clear();
+                    timestamp = Some(packet.header.timestamp);
+                }
+                pieces.push(packet.payload);
+                if packet.header.marker
+                    && let Some(frame) = openuu_screen::rtp::assemble(&pieces)
+                {
+                    break Ok::<_, webrtc::Error>(frame);
+                }
+            }
+        })
+        .await??;
+        assert_eq!(received, frame);
+        let mut decoder = openuu_screen::Decoder::default();
+        let shown = decoder.decode(&received).expect("decodes");
+        assert!(shown.complete);
+        peers
+            .send(ControlMessage::ScreenAck { seq: shown.seq })
+            .await?;
+        eventually("the bridge hears the acknowledgement", || {
+            bridge.screen_acks.lock().unwrap().contains(&shown.seq)
+        })
+        .await;
+        peers.close().await
+    }
+
+    #[tokio::test]
+    async fn a_controller_that_does_not_ask_again_for_lost_frames_gets_video_only()
+    -> anyhow::Result<()> {
+        let mut peers = connect_media_peers(false).await?;
+        peers.start_session().await?;
+        peers
+            .send(ControlMessage::ScreenCodec {
+                version: openuu_screen::VERSION,
+            })
+            .await?;
+        // Messages are taken in order: were the first answered, that would come before the list.
+        peers.send(ControlMessage::RequestWindows).await?;
+        let answer = timeout(Duration::from_secs(15), peers.replies.recv()).await?;
+        assert!(
+            matches!(answer, Some(Ok(ControlMessage::WindowList { .. }))),
+            "{answer:?}"
+        );
+        assert_eq!(*peers.bridge.screen_codec.lock().unwrap(), [false]);
+        peers.close().await
+    }
+
+    #[tokio::test]
+    async fn what_a_controller_lacks_of_the_screen_stream_is_asked_of_the_bridge()
+    -> anyhow::Result<()> {
+        let mut peers = connect_media_peers(false).await?;
+        peers.start_session().await?;
+        let bridge = Arc::clone(&peers.bridge);
+        let resend = ControlMessage::ScreenResend { first: 7, last: 9 };
+        peers.send(resend.clone()).await?;
+        peers.send(ControlMessage::ScreenRestart).await?;
+        eventually("the bridge starts the stream over", || {
+            bridge.screen_restarts.load(Ordering::SeqCst) == 1
+        })
+        .await;
+        assert_eq!(*bridge.screen_resends.lock().unwrap(), [(7, 9)]);
+
+        // Another peer took over: the stream is its own now.
+        peers.daemon.lock().unwrap().begin_peer()?;
+        peers.send(resend).await?;
+        peers.send(ControlMessage::ScreenRestart).await?;
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert_eq!(*bridge.screen_resends.lock().unwrap(), [(7, 9)]);
+        assert_eq!(bridge.screen_restarts.load(Ordering::SeqCst), 1);
+        peers.close().await
+    }
+
+    #[tokio::test]
+    async fn the_screen_channel_takes_what_was_received_and_nothing_else() -> anyhow::Result<()> {
+        let mut peers = connect_media_peers(false).await?;
+        peers.start_session().await?;
+        let channel = peers
+            .client_pc
+            .create_data_channel(
+                "screen",
+                Some(RTCDataChannelInit {
+                    ordered: Some(false),
+                    ..Default::default()
+                }),
+            )
+            .await?;
+        let (open_tx, opened) = tokio::sync::oneshot::channel();
+        channel.on_open(Box::new(move || {
+            Box::pin(async move {
+                let _ = open_tx.send(());
+            })
+        }));
+        timeout(Duration::from_secs(30), opened).await??;
+        for message in [
+            ControlMessage::ScreenCodec {
+                version: openuu_screen::EXCHANGE,
+            },
+            ControlMessage::TextCommit { text: "pw".into() },
+            ControlMessage::ScreenAck { seq: 5 },
+            ControlMessage::ScreenResend { first: 7, last: 9 },
+            ControlMessage::ScreenRestart,
+        ] {
+            channel.send(&serde_json::to_vec(&message)?.into()).await?;
+        }
+        let bridge = Arc::clone(&peers.bridge);
+        eventually("the bridge hears what was received", || {
+            *bridge.screen_acks.lock().unwrap() == [5]
+                && *bridge.screen_resends.lock().unwrap() == [(7, 9)]
+                && bridge.screen_restarts.load(Ordering::SeqCst) == 1
+        })
+        .await;
+        assert!(bridge.screen_codec.lock().unwrap().is_empty());
+        assert!(bridge.injected.lock().unwrap().is_empty());
+        peers.close().await
     }
 
     #[tokio::test]
@@ -3780,6 +4643,13 @@ mod tests {
         .await?;
 
         let media_ssrc = remote_video.ssrc();
+        // The connection's own keyframe is counted, and drained: the IDR read after the PLI must be
+        // the answer to that PLI, not the keyframe the connection began with.
+        let asked = first_keyframe_requests(&bridge).await;
+        while timeout(Duration::from_millis(300), remote_video.read_rtp())
+            .await
+            .is_ok_and(|read| read.is_ok())
+        {}
         // Send PLI from the client over the live WebRTC connection.
         let first_pli_sent = Instant::now();
         client_pc
@@ -3810,7 +4680,7 @@ mod tests {
         if let Some(prev_ts) = last_p_ts {
             assert_ne!(idr_ts, prev_ts, "IDR must not reuse prior P-frame RTP ts");
         }
-        assert_eq!(bridge.keyframe_requests.load(Ordering::SeqCst), 1);
+        assert_eq!(bridge.keyframe_requests.load(Ordering::SeqCst), asked + 1);
 
         // A burst of PLIs within KEYFRAME_REQUEST_MIN_INTERVAL must be throttled.
         for _ in 0..4 {
@@ -3824,11 +4694,12 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(60)).await;
         let burst_count = bridge.keyframe_requests.load(Ordering::SeqCst);
         if first_pli_sent.elapsed() < KEYFRAME_REQUEST_MIN_INTERVAL {
-            assert_eq!(burst_count, 1);
+            assert_eq!(burst_count, asked + 1);
         } else {
             assert!(
-                burst_count < 5,
-                "4-PLI burst must be throttled, got {burst_count}"
+                burst_count < asked + 5,
+                "4-PLI burst must be throttled, got {} more",
+                burst_count - asked
             );
         }
 
@@ -3856,6 +4727,31 @@ mod tests {
         host_pc.close().await?;
         client_pc.close().await?;
         Ok(())
+    }
+
+    /// Sends pictures until the controller has its video track.
+    /// Waits until the connection has asked for its first keyframe, and returns how many keyframe
+    /// requests there were by then.
+    async fn first_keyframe_requests(bridge: &PliTestBridge) -> usize {
+        eventually("the connection asks for its first keyframe", || {
+            bridge.keyframe_requests.load(Ordering::SeqCst) >= 1
+        })
+        .await;
+        bridge.keyframe_requests.load(Ordering::SeqCst)
+    }
+
+    /// The next packet of the picture `[0x61, tag]` on a track: a keyframe of the connection may
+    /// come before it.
+    async fn next_picture(
+        track: &webrtc::track::track_remote::TrackRemote,
+        tag: u8,
+    ) -> anyhow::Result<Packet> {
+        loop {
+            let (packet, _) = track.read_rtp().await?;
+            if packet.payload.as_ref() == [0x61, tag] {
+                return Ok(packet);
+            }
+        }
     }
 
     /// Sends pictures until the controller has its video track.
@@ -3957,6 +4853,43 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn loss_cuts_the_bitrate_only_when_pictures_that_follow_it_went_out() {
+        for (lossless, expected) in [(false, Some(600_000)), (true, None)] {
+            let start = Instant::now() - Duration::from_secs(1);
+            let rate = Arc::new(Mutex::new(RateControl::new(start)));
+            let track = TrackLocalStaticRTP::new(Default::default(), "id".into(), "stream".into());
+            let mut video = VideoRtp {
+                track: Arc::new(track),
+                payloader: H264Payloader::default(),
+                seq: 0,
+                timestamp: 0,
+                last_pts_us: None,
+                ssrc: 7,
+                rate: Arc::clone(&rate),
+            };
+            let mut data = vec![0, 0, 0, 1, 0x61];
+            data.resize(250_000, 0xaa);
+            let telemetry = MediaTelemetry::default();
+            if lossless {
+                video.write_screen(0, data, &telemetry).await;
+            } else {
+                video.write_frame(0, data, &telemetry).await;
+            }
+            let half_lost: [Box<dyn webrtc::rtcp::packet::Packet + Send + Sync>; 1] =
+                [Box::new(ReceiverReport {
+                    reports: vec![ReceptionReport {
+                        ssrc: 7,
+                        fraction_lost: 128,
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                })];
+            let changed = rate.lock().unwrap().receive(&half_lost, Some(7));
+            assert_eq!(changed, expected, "lossless: {lossless}");
+        }
+    }
+
+    #[tokio::test]
     async fn a_keyframe_on_its_way_is_not_asked_for_again() -> anyhow::Result<()> {
         let mut peers = connect_media_peers(false).await?;
         let video = first_video_track(&mut peers).await?;
@@ -3985,15 +4918,16 @@ mod tests {
         let arriving = Instant::now();
         let drain = tokio::spawn(async move { while video.read_rtp().await.is_ok() {} });
 
+        let asked = first_keyframe_requests(&peers.bridge).await;
         peers.client_pc.write_rtcp(&[pli()]).await?;
         tokio::time::sleep(Duration::from_millis(300)).await;
-        assert_eq!(peers.bridge.keyframe_requests.load(Ordering::SeqCst), 0);
+        assert_eq!(peers.bridge.keyframe_requests.load(Ordering::SeqCst), asked);
 
         // Once it can have arrived, a request means it did not.
         tokio::time::sleep_until((arriving + Duration::from_secs(1)).into()).await;
         peers.client_pc.write_rtcp(&[pli()]).await?;
         timeout(Duration::from_secs(5), async {
-            while peers.bridge.keyframe_requests.load(Ordering::SeqCst) == 0 {
+            while peers.bridge.keyframe_requests.load(Ordering::SeqCst) == asked {
                 tokio::time::sleep(Duration::from_millis(20)).await;
             }
         })
@@ -4004,6 +4938,56 @@ mod tests {
         peers.host_pc.close().await?;
         peers.client_pc.close().await?;
         Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_screen_stream_that_starts_over_does_not_stand_for_a_keyframe() -> anyhow::Result<()>
+    {
+        let mut peers = connect_media_peers(false).await?;
+        let video = first_video_track(&mut peers).await?;
+        let media_ssrc = video.ssrc();
+        // The screen stream is read only once the controller has asked for it.
+        peers.start_session().await?;
+        peers
+            .send(ControlMessage::ScreenCodec {
+                version: openuu_screen::EXCHANGE,
+            })
+            .await?;
+        timeout(Duration::from_secs(15), peers.replies.recv()).await?;
+        // 200 kB take two seconds at the starting bitrate, longer than the request is on its way.
+        let mut frame = openuu_screen::Encoder::new(16, 16)
+            .encode(&[0xaa; 16 * 16 * 4], 16 * 4, usize::MAX)
+            .expect("a frame")
+            .data
+            .to_vec();
+        assert!(openuu_screen::is_refresh(&frame));
+        frame.resize(200_000, 0xaa);
+        let pts_us = peers.bridge.pts_us.fetch_add(16_666, Ordering::Relaxed);
+        peers.media_tx.send(MediaEvent::Screen { pts_us, frame })?;
+        timeout(Duration::from_secs(5), async {
+            while !openuu_screen::rtp::is_screen(&video.read_rtp().await?.0.payload) {}
+            Ok::<(), webrtc::Error>(())
+        })
+        .await??;
+        let drain = tokio::spawn(async move { while video.read_rtp().await.is_ok() {} });
+
+        // Asked for once more: held back, it would never reach the bridge.
+        let bridge = Arc::clone(&peers.bridge);
+        let asked = first_keyframe_requests(&bridge).await;
+        peers
+            .client_pc
+            .write_rtcp(&[Box::new(PictureLossIndication {
+                sender_ssrc: 42,
+                media_ssrc,
+            })])
+            .await?;
+        eventually("the bridge is asked for a keyframe", || {
+            bridge.keyframe_requests.load(Ordering::SeqCst) == asked + 1
+        })
+        .await;
+
+        drain.abort();
+        peers.close().await
     }
 
     #[tokio::test]
@@ -4035,15 +5019,18 @@ mod tests {
             assert_ne!(tracks["video"].ssrc(), tracks["video-secondary"].ssrc());
             for (id, tag, step) in [("video", 0x11, 900), ("video-secondary", 0x22, 1800)] {
                 let track = &tracks[id];
-                let (first, _) = track.read_rtp().await?;
-                let (second, _) = track.read_rtp().await?;
+                let first = next_picture(track, tag).await?;
+                let second = next_picture(track, tag).await?;
                 for pkt in [&first, &second] {
                     assert_eq!(pkt.header.ssrc, track.ssrc());
-                    assert_eq!(pkt.payload.as_ref(), &[0x61, tag]);
                 }
-                assert_eq!(
-                    second.header.sequence_number,
-                    first.header.sequence_number.wrapping_add(1)
+                // Later, not next: a keyframe of the connection may take a number in between.
+                assert!(
+                    second
+                        .header
+                        .sequence_number
+                        .wrapping_sub(first.header.sequence_number)
+                        >= 1
                 );
                 assert_eq!(
                     second.header.timestamp,
@@ -4194,6 +5181,202 @@ mod tests {
         }
     }
 
+    /// A send that waits for room on a path that is gone does not hold up the close of its peer: the close ends
+    /// the association within a few seconds, and the send with it.
+    #[tokio::test]
+    async fn a_peer_whose_send_waits_for_a_dead_path_is_closed_in_a_few_seconds()
+    -> anyhow::Result<()> {
+        let mut peers = connect_with(Connect {
+            flaky: true,
+            ..Default::default()
+        })
+        .await?;
+        timeout(Duration::from_secs(30), peers.opened.take().unwrap()).await??;
+        peers
+            .path
+            .as_ref()
+            .expect("a path that can be cut")
+            .down
+            .store(true, Ordering::SeqCst);
+        let ctrl = Arc::clone(&peers.ctrl_dc);
+        let parked = tokio::spawn(async move {
+            for _ in 0..256 {
+                ctrl.send(&vec![0u8; 16 * 1024].into()).await?;
+            }
+            anyhow::Ok(())
+        });
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(!parked.is_finished(), "the send did not wait for room");
+
+        let closing = close_peer(Arc::clone(&peers.client_pc));
+        let outcome = timeout(Duration::from_secs(4), parked)
+            .await
+            .expect("the send still waits after the peer was closed")?;
+        assert!(outcome.is_err(), "a send that waited was reported as sent");
+        timeout(Duration::from_secs(4), closing)
+            .await
+            .expect("the close did not end")?;
+        eventually("the peer is closed", || {
+            peers.client_pc.connection_state() == RTCPeerConnectionState::Closed
+        })
+        .await;
+        Ok(())
+    }
+
+    /// A locked Mac that has been connected and handshaken, with the replies to the handshake read.
+    async fn locked_mac_handshaken() -> anyhow::Result<MediaPeers> {
+        let mut peers = connect_media_peers(false).await?;
+        peers.bridge.locked.store(true, Ordering::SeqCst);
+        check_offer_readiness(Arc::clone(&peers.daemon)).await?;
+        timeout(Duration::from_secs(30), peers.opened.take().unwrap()).await??;
+        peers.ctrl_dc.send_text(json!({"type":"handshake", "device_id":"dev-test", "platform":"mac_os",
+            "viewport":{"width":1920, "height":1080, "scale":1, "orientation":"landscape", "virtual_display":false}
+        }).to_string()).await?;
+        loop {
+            match timeout(Duration::from_secs(30), peers.replies.recv()).await? {
+                Some(Ok(ControlMessage::WindowList { .. })) => return Ok(peers),
+                Some(_) => {}
+                None => anyhow::bail!("the control channel closed"),
+            }
+        }
+    }
+
+    async fn send_unlock(peers: &MediaPeers, password: &str) -> anyhow::Result<()> {
+        let unlock = ControlMessage::Unlock {
+            password: openuu_core::protocol::Password(password.into()),
+        };
+        peers
+            .ctrl_dc
+            .send(&serde_json::to_vec(&unlock)?.into())
+            .await?;
+        Ok(())
+    }
+
+    /// The Return key, down or up, as the lock screen takes it.
+    fn return_key(down: bool) -> InjectedAction {
+        InjectedAction::Key {
+            key_code: 0x24,
+            modifiers: 0,
+            down,
+            text: None,
+        }
+    }
+
+    /// What the controller hears of the lock until the answer to its password, which is the last.
+    async fn heard_of_the_unlock(peers: &mut MediaPeers) -> anyhow::Result<Vec<ControlMessage>> {
+        let mut heard = Vec::new();
+        timeout(Duration::from_secs(30), async {
+            loop {
+                match peers.replies.recv().await {
+                    Some(Ok(answer @ ControlMessage::UnlockTried { .. })) => {
+                        heard.push(answer);
+                        return Ok(heard);
+                    }
+                    Some(Ok(lock @ ControlMessage::SessionLocked { .. })) => heard.push(lock),
+                    Some(_) => {}
+                    None => anyhow::bail!("the control channel closed"),
+                }
+            }
+        })
+        .await?
+    }
+
+    #[tokio::test]
+    async fn a_password_is_typed_at_a_locked_mac_and_return_is_pressed_after_a_wait()
+    -> anyhow::Result<()> {
+        let mut peers = locked_mac_handshaken().await?;
+        send_unlock(&peers, "hunter2").await?;
+        assert_eq!(
+            heard_of_the_unlock(&mut peers).await?,
+            [ControlMessage::UnlockTried { entered: true }]
+        );
+        assert_eq!(
+            *peers.bridge.injected.lock().unwrap(),
+            [
+                InjectedAction::UnicodeText("hunter2".into()),
+                return_key(true),
+                return_key(false),
+            ]
+        );
+        let at = peers.bridge.injected_at.lock().unwrap().clone();
+        assert!(at[1].0 - at[0].0 >= UNLOCK_WAIT, "{at:?}");
+        assert!(
+            at.iter().all(|(_, at_lock_screen)| *at_lock_screen),
+            "it could be typed on a desktop"
+        );
+        peers.close().await
+    }
+
+    #[tokio::test]
+    async fn a_second_password_while_one_is_under_way_is_dropped() -> anyhow::Result<()> {
+        let mut peers = locked_mac_handshaken().await?;
+        send_unlock(&peers, "hunter2").await?;
+        send_unlock(&peers, "hunter2").await?;
+        heard_of_the_unlock(&mut peers).await?;
+        tokio::time::sleep(Duration::from_millis(600)).await;
+        assert_eq!(
+            *peers.bridge.injected.lock().unwrap(),
+            [
+                InjectedAction::UnicodeText("hunter2".into()),
+                return_key(true),
+                return_key(false),
+            ]
+        );
+        peers.close().await
+    }
+
+    #[tokio::test]
+    async fn a_mac_unlocked_since_its_last_look_types_nothing_and_the_controller_hears_it_at_once()
+    -> anyhow::Result<()> {
+        let mut peers = locked_mac_handshaken().await?;
+        peers.bridge.locked.store(false, Ordering::SeqCst);
+        send_unlock(&peers, "hunter2").await?;
+        // First that the Mac is open, then that nothing was typed.
+        assert_eq!(
+            heard_of_the_unlock(&mut peers).await?,
+            [
+                ControlMessage::SessionLocked {
+                    locked: false,
+                    controllable: false
+                },
+                ControlMessage::UnlockTried { entered: false },
+            ]
+        );
+        assert!(
+            peers.bridge.injected.lock().unwrap().is_empty(),
+            "a password was typed at an open desktop"
+        );
+        peers.close().await
+    }
+
+    #[tokio::test]
+    async fn a_password_from_a_controller_that_lost_the_session_types_nothing() -> anyhow::Result<()>
+    {
+        let peers = locked_mac_handshaken().await?;
+        // Another controller's offer begins a new peer, and the session goes to it.
+        peers
+            .daemon
+            .lock()
+            .unwrap()
+            .begin_peer()
+            .expect("a new peer");
+        send_unlock(&peers, "hunter2").await?;
+        tokio::time::sleep(Duration::from_millis(800)).await;
+        assert!(
+            peers.bridge.injected.lock().unwrap().is_empty(),
+            "a controller that lost the session typed"
+        );
+        peers.close().await
+    }
+
+    #[test]
+    fn an_unlock_does_not_show_its_password_in_debug_output() {
+        let unlock = ControlMessage::Unlock {
+            password: openuu_core::protocol::Password("hunter2".into()),
+        };
+        assert!(!format!("{unlock:?}").contains("hunter2"));
+    }
+
     #[tokio::test]
     async fn a_locked_mac_may_be_connected_to_and_typed_at() -> anyhow::Result<()> {
         let mut peers = connect_media_peers(false).await?;
@@ -4216,7 +5399,9 @@ mod tests {
                 controllable: true
             }
         );
-        // The list answers the handshake, and says nothing of the windows behind the lock.
+        // The Mac says that it can be typed at on its lock screen, and the list says nothing of the windows behind
+        // the lock.
+        assert_eq!(reply().await?, ControlMessage::TakesUnlock);
         assert_eq!(
             reply().await?,
             ControlMessage::WindowList {
@@ -4300,6 +5485,9 @@ mod tests {
     impl clipboard::Pasteboard for ControllerBoard {
         fn change_count(&self) -> clipboard::Count {
             clipboard::Count::Open(self.0.count())
+        }
+        fn asks(&self) -> bool {
+            false
         }
         fn read(&self, directory: &Path) -> Result<Option<Clip>, String> {
             self.0.read(directory)
@@ -4400,6 +5588,7 @@ mod tests {
                 .await?
                 .expect("the control channel closed")?)
         };
+        assert_eq!(reply().await?, ControlMessage::TakesUnlock);
         assert!(matches!(reply().await?, ControlMessage::WindowList { .. }));
         // It locks, and the switch is asked for before a status check saw that.
         peers.bridge.locked.store(true, Ordering::SeqCst);
@@ -4431,7 +5620,8 @@ mod tests {
     #[tokio::test]
     async fn dropped_frames_are_followed_by_a_keyframe() -> anyhow::Result<()> {
         let peers = connect_media_peers(false).await?;
-        assert_eq!(peers.bridge.keyframe_requests.load(Ordering::SeqCst), 0);
+        // The connection's own keyframe comes first: the drops below must be followed by one more.
+        let asked = first_keyframe_requests(&peers.bridge).await;
         // Nothing reads the channel until the first await, so the oldest frames are lost.
         for n in 0..100 {
             peers.media_tx.send(MediaEvent::VideoH264 {
@@ -4440,7 +5630,7 @@ mod tests {
             })?;
         }
         timeout(Duration::from_secs(5), async {
-            while peers.bridge.keyframe_requests.load(Ordering::SeqCst) == 0 {
+            while peers.bridge.keyframe_requests.load(Ordering::SeqCst) == asked {
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
         })
@@ -4451,8 +5641,10 @@ mod tests {
         Ok(())
     }
 
-    #[tokio::test]
-    async fn video_rtcp_loop_handles_fir_and_exits_on_shutdown() -> anyhow::Result<()> {
+    /// Two connected peers with one video track between them: the peers, the sender of the track, and
+    /// the SSRC the receiver knows it by.
+    async fn one_video_track()
+    -> anyhow::Result<(RTCPeerConnection, RTCPeerConnection, Arc<RTCRtpSender>, u32)> {
         let mut engine = MediaEngine::default();
         engine.register_default_codecs()?;
         let registry = register_default_interceptors(Registry::new(), &mut engine)?;
@@ -4495,18 +5687,6 @@ mod tests {
             .set_remote_description(receiver_pc.local_description().await.unwrap())
             .await?;
 
-        let bridge = Arc::new(PliTestBridge::new(None, Arc::new(AtomicI64::new(10_000))));
-        let alive = Arc::new(AtomicBool::new(true));
-        let (shutdown_tx, shutdown_rx) = watch::channel(false);
-        let handle = spawn_video_rtcp_loop(
-            sender,
-            Arc::clone(&bridge) as Arc<dyn SystemBridge>,
-            Arc::clone(&alive),
-            shutdown_rx,
-            Duration::from_millis(100),
-            Arc::new(Mutex::new(RateControl::new(Instant::now()))),
-        );
-
         let media_ssrc = timeout(Duration::from_secs(10), async {
             let mut seq = 0u16;
             loop {
@@ -4530,6 +5710,75 @@ mod tests {
             }
         })
         .await?;
+        Ok((sender_pc, receiver_pc, sender, media_ssrc))
+    }
+
+    #[tokio::test]
+    async fn reports_are_read_while_the_bridge_is_asked_for_a_keyframe() -> anyhow::Result<()> {
+        let (_sender_pc, receiver_pc, sender, media_ssrc) = one_video_track().await?;
+        let bridge = Arc::new(PliTestBridge::new(None, Arc::new(AtomicI64::new(10_000))));
+        let (release, gate) = std::sync::mpsc::channel();
+        *bridge.keyframe_gate.lock().unwrap() = Some(gate);
+        let rate = Arc::new(Mutex::new(RateControl::new(Instant::now())));
+        let (_shutdown_tx, shutdown_rx) = watch::channel(false);
+        spawn_video_rtcp_loop(
+            sender,
+            Arc::clone(&bridge) as Arc<dyn SystemBridge>,
+            Arc::new(AtomicBool::new(true)),
+            shutdown_rx,
+            Duration::from_millis(100),
+            Arc::clone(&rate),
+        );
+        receiver_pc
+            .write_rtcp(&[Box::new(PictureLossIndication {
+                sender_ssrc: 42,
+                media_ssrc,
+            })])
+            .await?;
+        eventually("the bridge is asked", || {
+            bridge.keyframe_attempts.load(Ordering::SeqCst) == 1
+        })
+        .await;
+
+        // The bridge is still at it. A report that waited for it would show a round trip as long.
+        receiver_pc
+            .write_rtcp(&[Box::new(ReceiverReport {
+                ssrc: 42,
+                reports: vec![ReceptionReport {
+                    ssrc: media_ssrc,
+                    last_sender_report: (unix2ntp(SystemTime::now()) >> 16) as u32,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            })])
+            .await?;
+        eventually("the report is read", || {
+            rate.lock().unwrap().rtt().is_some()
+        })
+        .await;
+        assert_eq!(bridge.keyframe_requests.load(Ordering::SeqCst), 0);
+        release.send(())?;
+        eventually("the keyframe is asked for", || {
+            bridge.keyframe_requests.load(Ordering::SeqCst) == 1
+        })
+        .await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn video_rtcp_loop_handles_fir_and_exits_on_shutdown() -> anyhow::Result<()> {
+        let (sender_pc, receiver_pc, sender, media_ssrc) = one_video_track().await?;
+        let bridge = Arc::new(PliTestBridge::new(None, Arc::new(AtomicI64::new(10_000))));
+        let alive = Arc::new(AtomicBool::new(true));
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let handle = spawn_video_rtcp_loop(
+            sender,
+            Arc::clone(&bridge) as Arc<dyn SystemBridge>,
+            Arc::clone(&alive),
+            shutdown_rx,
+            Duration::from_millis(100),
+            Arc::new(Mutex::new(RateControl::new(Instant::now()))),
+        );
 
         receiver_pc
             .write_rtcp(&[Box::new(FullIntraRequest {
@@ -4677,6 +5926,7 @@ mod tests {
         use openuu_core::protocol::KeyAction;
         let mut peers = connect_media_peers_over(false, true).await?;
         peers.start_session().await?;
+        let asked = first_keyframe_requests(&peers.bridge).await;
         let alive = Arc::clone(&peers.peer_alive);
         let remote = timeout(Duration::from_secs(30), async {
             let mut pts_us = 0;
@@ -4699,6 +5949,12 @@ mod tests {
                 alive.load(Ordering::SeqCst)
             )
         })?;
+        // The keyframe the connection began with is drained: the IDR read after the blip must be
+        // the one the host asks for then.
+        while timeout(Duration::from_millis(300), remote.read_rtp())
+            .await
+            .is_ok_and(|read| read.is_ok())
+        {}
         let bridge = Arc::clone(&peers.bridge);
         let injected = move || bridge.injected.lock().unwrap().clone();
         let command = |action| ControlMessage::KeyEvent {
@@ -4735,7 +5991,7 @@ mod tests {
             "a blip ended the peer"
         );
         assert!(peers.daemon.lock().unwrap().session.can_inject_input());
-        assert_eq!(peers.bridge.keyframe_requests.load(Ordering::SeqCst), 0);
+        assert_eq!(peers.bridge.keyframe_requests.load(Ordering::SeqCst), asked);
 
         down.store(false, Ordering::SeqCst);
         // The host asks for a keyframe itself, and its IDR reaches the controller.
@@ -4749,7 +6005,10 @@ mod tests {
         })
         .await
         .expect("no keyframe after the path came back")?;
-        assert_eq!(peers.bridge.keyframe_requests.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            peers.bridge.keyframe_requests.load(Ordering::SeqCst),
+            asked + 1
+        );
         peers.send(command(KeyAction::Down)).await?;
         eventually("input works again", || injected().len() == 5).await;
         peers.close().await
@@ -4782,7 +6041,10 @@ mod tests {
         let silent = tokio::net::UdpSocket::bind("127.0.0.1:0").await?;
         let mut engine = MediaEngine::default();
         engine.register_default_codecs()?;
-        let api = APIBuilder::new().with_media_engine(engine).build();
+        let api = APIBuilder::new()
+            .with_setting_engine(loopback_settings())
+            .with_media_engine(engine)
+            .build();
         let client = api.new_peer_connection(RTCConfiguration::default()).await?;
         client
             .add_transceiver_from_kind(RTPCodecType::Video, None)
@@ -4799,8 +6061,9 @@ mod tests {
             HostIdentity::from_seed([7u8; 32]),
             Arc::clone(&bridge) as Arc<dyn SystemBridge>,
         )));
+        daemon.lock().unwrap().peer_settings = loopback_settings;
         let started = Instant::now();
-        let (host, _) = accept_webrtc_offer(
+        let (host, ..) = accept_webrtc_offer(
             offer.sdp,
             vec![RTCIceServer {
                 urls: vec![format!("stun:{}", silent.local_addr()?)],
@@ -4821,14 +6084,14 @@ mod tests {
         )
         .await?;
         let took = started.elapsed();
-        assert!(took < Duration::from_secs(4), "the answer waited {took:?}");
+        assert!(took < Duration::from_secs(1), "the answer waited {took:?}");
 
         let next = |raw: Option<String>| serde_json::from_str::<SignalMessage>(&raw.unwrap());
-        let SignalMessage::Answer { sdp, .. } = next(out_rx.recv().await)? else {
-            panic!("a message overtook the answer");
-        };
-        assert!(sdp.contains("typ host"), "no candidates in the answer");
-        // Candidates found by then still follow it, for a controller that trickles.
+        assert!(matches!(
+            next(out_rx.recv().await)?,
+            SignalMessage::Answer { .. }
+        ));
+        // The candidates follow the answer as they are found (contract C2).
         let trickled = timeout(Duration::from_secs(2), out_rx.recv()).await?;
         assert!(matches!(
             next(trickled)?,
@@ -4858,6 +6121,149 @@ mod tests {
         };
         let media_tx = broadcast::channel(4).0;
         Ok(tokio::spawn(run_signaling_loop(daemon, config, media_tx)))
+    }
+
+    /// The signaling service as the host sees it: one WebSocket, and an answer without ICE servers to every request.
+    async fn bare_service(
+        listener: tokio::net::TcpListener,
+    ) -> anyhow::Result<tokio_tungstenite::WebSocketStream<tokio::net::TcpStream>> {
+        let (ws_tx, ws_rx) = tokio::sync::oneshot::channel();
+        tokio::spawn(async move {
+            let mut ws_tx = Some(ws_tx);
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let mut start = [0u8; 7];
+                while stream.peek(&mut start).await.is_ok_and(|n| n < 7) {
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+                if &start == b"GET /ws"
+                    && let Some(tx) = ws_tx.take()
+                {
+                    let _ = tx.send(stream);
+                    continue;
+                }
+                let mut request = [0u8; 4096];
+                let _ = stream.read(&mut request).await;
+                let body = r#"{"stun":[],"turn":[]}"#;
+                let answer = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(answer.as_bytes()).await;
+            }
+        });
+        Ok(tokio_tungstenite::accept_async(ws_rx.await?).await?)
+    }
+
+    /// The daemon's lock is held while the capture of an offer's session starts. The candidates that connect the peer
+    /// come and go through the signaling loop meanwhile, so the loop must not wait for that lock.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn signaling_goes_on_while_the_capture_of_an_offer_starts() -> anyhow::Result<()> {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let controller = openuu_core::auth::MasterIdentity::generate();
+        let mut ledger = LedgerStore::open_in_memory()?;
+        ledger.upsert_trusted_device(&TrustedDeviceRecord {
+            device_id: "dev-test".into(),
+            name: "Mac".into(),
+            platform: openuu_core::protocol::DevicePlatform::MacOs,
+            pubkey_pem: controller.public_key_bytes().to_vec(),
+            created_at: 1,
+            last_seen_at: 1,
+            revoked: false,
+        })?;
+        let bridge = Arc::new(PliTestBridge::new(None, Arc::new(AtomicI64::new(0))));
+        let (_open, gate) = std::sync::mpsc::channel();
+        *bridge.start_gate.lock().unwrap() = Some(gate);
+        let daemon = Arc::new(Mutex::new(HostDaemon::new(
+            ledger,
+            HostIdentity::from_seed([7u8; 32]),
+            Arc::clone(&bridge) as Arc<dyn SystemBridge>,
+        )));
+        let config = HostDaemonConfig {
+            data_dir: std::env::temp_dir().join(format!("ou-ws-{}", rand::random::<u64>())),
+            signal_url: format!("ws://{}/ws", listener.local_addr()?),
+            host_id: "host-test".into(),
+            host_name: "Test Mac".into(),
+            bridge_bin: Default::default(),
+            helper_bin: Default::default(),
+        };
+        // Made first: the host gives up a service that answers no ping for a while, and this can take long.
+        let (sdp, client) = client_offer(false, false, Some(&viewport_handshake()), false).await?;
+        let host = tokio::spawn(run_signaling_loop(daemon, config, broadcast::channel(4).0));
+        let mut ws = timeout(Duration::from_secs(10), bare_service(listener)).await??;
+        let text =
+            |signal: &SignalMessage| Message::Text(serde_json::to_string(signal).unwrap().into());
+
+        ws.send(text(&SignalMessage::ConnectHello {
+            host_id: "host-test".into(),
+            device_id: "dev-test".into(),
+            device_cert_json: None,
+            known_revocation_seq: None,
+            resume: false,
+        }))
+        .await?;
+        let nonce_b64 = loop {
+            let heard = timeout(Duration::from_secs(10), ws.next())
+                .await?
+                .unwrap()?;
+            if let Message::Text(json) = heard
+                && let Ok(SignalMessage::ConnectChallenge { nonce_b64, .. }) =
+                    serde_json::from_str(&json)
+            {
+                break nonce_b64;
+            }
+        };
+        let nonce: [u8; 32] = STANDARD.decode(&nonce_b64)?.try_into().unwrap();
+        let transcript = openuu_core::auth::device_auth_transcript("dev-test", &nonce);
+        ws.send(text(&SignalMessage::ConnectResponse {
+            host_id: "host-test".into(),
+            device_id: "dev-test".into(),
+            nonce_b64,
+            device_sig_b64: STANDARD.encode(controller.sign(&transcript)),
+        }))
+        .await?;
+        ws.send(text(&SignalMessage::Offer {
+            host_id: "host-test".into(),
+            device_id: "dev-test".into(),
+            sdp,
+        }))
+        .await?;
+
+        // The capture starts with the answer, and does not get far here. The loop goes on for longer than its periodic
+        // look at the session after that.
+        let mut until = None;
+        let gives_up = Instant::now() + Duration::from_secs(60);
+        while until.unwrap_or(gives_up) > Instant::now() {
+            let asked = Instant::now();
+            ws.send(Message::Ping(Vec::new().into())).await?;
+            loop {
+                match timeout(Duration::from_secs(60), ws.next())
+                    .await?
+                    .unwrap()?
+                {
+                    Message::Pong(_) => break,
+                    Message::Text(json) => {
+                        if let Ok(SignalMessage::Answer { .. }) = serde_json::from_str(&json) {
+                            until.get_or_insert(Instant::now() + Duration::from_millis(1_500));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            let took = asked.elapsed();
+            assert!(
+                took < Duration::from_secs(10),
+                "the loop stood still for {took:?}"
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(until.is_some(), "the offer was not answered");
+        assert!(
+            bridge.start_gate.lock().unwrap().is_none() && bridge.starts.lock().unwrap().is_empty(),
+            "the capture was not starting, so nothing held the lock"
+        );
+        client.pc.close().await?;
+        host.abort();
+        Ok(())
     }
 
     #[tokio::test]
@@ -4936,7 +6342,7 @@ mod tests {
         let (stream, _) = listener.accept().await?;
         // Open and never read, so no ping is ever answered.
         let _held = tokio_tungstenite::accept_async(stream).await?;
-        let (stream, _) = timeout(Duration::from_secs(10), listener.accept()).await??;
+        let (stream, _) = timeout(Duration::from_secs(20), listener.accept()).await??;
         let mut socket = tokio_tungstenite::accept_async(stream).await?;
         let hello = timeout(Duration::from_secs(5), socket.next())
             .await?
@@ -4949,6 +6355,742 @@ mod tests {
         Ok(())
     }
 
+    /// The handshake a Mac controller sends, as the given device.
+    fn handshake_as(device: &str) -> ControlMessage {
+        serde_json::from_value(json!({
+            "type": "handshake",
+            "device_id": device,
+            "platform": "mac_os",
+            "viewport": {"width": 1920, "height": 1080, "scale": 1, "orientation": "landscape", "virtual_display": false}
+        }))
+        .unwrap()
+    }
+
+    fn viewport_handshake() -> ControlMessage {
+        handshake_as("dev-test")
+    }
+
+    /// A frame of the lossless stream, made from a picture of noise: several messages long.
+    fn encoded_picture() -> Vec<u8> {
+        // A xorshift sequence: noise that does not compress, so the frame is several messages long.
+        let mut state = 0x9e37_79b9u32;
+        let picture: Vec<u8> = (0..256 * 160 * 4)
+            .map(|_| {
+                state ^= state << 13;
+                state ^= state >> 17;
+                state ^= state << 5;
+                state as u8
+            })
+            .collect();
+        openuu_screen::Encoder::new(256, 160)
+            .encode(&picture, 256 * 4, usize::MAX)
+            .expect("a frame")
+            .data
+            .to_vec()
+    }
+
+    /// A controller's "screen" channel, opened as the Mac controller opens it: unordered. Its
+    /// frames are put together from the messages that come over it.
+    async fn open_screen_channel(
+        pc: &RTCPeerConnection,
+    ) -> anyhow::Result<mpsc::UnboundedReceiver<Vec<u8>>> {
+        let channel = pc
+            .create_data_channel(
+                "screen",
+                Some(RTCDataChannelInit {
+                    ordered: Some(false),
+                    ..Default::default()
+                }),
+            )
+            .await?;
+        let (open_tx, opened) = tokio::sync::oneshot::channel();
+        channel.on_open(Box::new(move || {
+            Box::pin(async move {
+                let _ = open_tx.send(());
+            })
+        }));
+        let (frames_tx, frames) = mpsc::unbounded_channel();
+        let mut reassembly = openuu_screen::channel::Reassembly::default();
+        channel.on_message(Box::new(move |msg| {
+            if let Some(frame) = reassembly.push(&msg.data) {
+                let _ = frames_tx.send(frame);
+            }
+            Box::pin(async {})
+        }));
+        timeout(Duration::from_secs(30), opened).await??;
+        Ok(frames)
+    }
+
+    #[tokio::test]
+    async fn a_controller_that_names_the_channel_exchange_reads_the_screen_stream_over_its_channel()
+    -> anyhow::Result<()> {
+        let mut peers = connect_media_peers(false).await?;
+        peers.start_session().await?;
+        peers
+            .send(ControlMessage::ScreenCodec {
+                version: openuu_screen::CHANNEL_EXCHANGE,
+            })
+            .await?;
+        // Answered with the exchange the host uses (contract C3).
+        let answer = timeout(Duration::from_secs(15), peers.replies.recv()).await?;
+        assert_eq!(
+            answer,
+            Some(Ok(ControlMessage::ScreenCodec {
+                version: openuu_screen::CHANNEL_EXCHANGE
+            }))
+        );
+        assert_eq!(*peers.bridge.screen_codec.lock().unwrap(), [true]);
+
+        // The keyframe the connection began with is a picture too: it is counted before the frame.
+        let telemetry = Arc::clone(&peers.telemetry);
+        eventually("the connection's keyframe is counted", || {
+            telemetry.video_frames.load(Ordering::Relaxed) == 1
+        })
+        .await;
+        let bytes_before = telemetry.video_bytes.load(Ordering::Relaxed);
+
+        let mut frames = open_screen_channel(&peers.client_pc).await?;
+        let frame = encoded_picture();
+        let messages = openuu_screen::channel::messages(&frame, openuu_screen::channel::CHUNK);
+        assert!(messages.len() > 1);
+        peers.bridge.emit_screen(frame.clone());
+        let received = timeout(Duration::from_secs(10), frames.recv()).await?;
+        assert_eq!(received, Some(frame.clone()));
+        // Counted like the frames on the video track, once they are sent.
+        eventually("the frame is counted", || {
+            telemetry.video_frames.load(Ordering::Relaxed) == 2
+        })
+        .await;
+        assert_eq!(
+            telemetry.video_bytes.load(Ordering::Relaxed),
+            bytes_before + messages.iter().map(Vec::len).sum::<usize>() as u64
+        );
+        peers.close().await
+    }
+
+    /// The bridge sends again all at once what a controller lacks, and the controller puts only a few frames together at
+    /// a time.
+    #[tokio::test]
+    async fn screen_frames_sent_at_once_arrive_whole() -> anyhow::Result<()> {
+        let mut peers = connect_media_peers(false).await?;
+        peers.start_session().await?;
+        peers
+            .send(ControlMessage::ScreenCodec {
+                version: openuu_screen::CHANNEL_EXCHANGE,
+            })
+            .await?;
+        timeout(Duration::from_secs(15), peers.replies.recv()).await?;
+        let mut frames = open_screen_channel(&peers.client_pc).await?;
+        let mut frame = encoded_picture();
+        frame[2..6].copy_from_slice(&1u32.to_le_bytes());
+        peers.bridge.emit_screen(frame.clone());
+        timeout(Duration::from_secs(10), frames.recv()).await?;
+        // The first one may have been made before the host had the channel.
+        peers.bridge.screen_resends.lock().unwrap().clear();
+        // More frames than the controller puts together at a time, each of several messages and all
+        // of them within what may wait here.
+        const FRAMES: u32 = 20;
+        frame.truncate(3 * openuu_screen::channel::CHUNK - 1_000);
+        assert!(frame.len() * (FRAMES as usize) < screen_link::BACKLOG);
+        // None that starts the stream over, which would stand for those before it.
+        frame[1] = 0;
+        let mut missing: HashSet<u32> = (2..2 + FRAMES).collect();
+        for seq in 2..2 + FRAMES {
+            frame[2..6].copy_from_slice(&seq.to_le_bytes());
+            peers.bridge.emit_screen(frame.clone());
+        }
+        let _ = timeout(Duration::from_secs(10), async {
+            while !missing.is_empty()
+                && let Some(frame) = frames.recv().await
+            {
+                missing.remove(&openuu_screen::seq_of(&frame).unwrap());
+            }
+        })
+        .await;
+        assert_eq!(missing, HashSet::new(), "frames that never came");
+        assert_eq!(*peers.bridge.screen_resends.lock().unwrap(), []);
+        peers.close().await
+    }
+
+    /// A large frame takes seconds on a slow link. What the rate and the person are told is what went out so far.
+    #[tokio::test]
+    async fn a_screen_frame_that_waits_for_the_link_counts_as_far_as_it_went() -> anyhow::Result<()>
+    {
+        let mut peers = connect_with(Connect {
+            flaky: true,
+            ..Default::default()
+        })
+        .await?;
+        peers.start_session().await?;
+        peers
+            .send(ControlMessage::ScreenCodec {
+                version: openuu_screen::CHANNEL_EXCHANGE,
+            })
+            .await?;
+        timeout(Duration::from_secs(15), peers.replies.recv()).await?;
+        let mut frames = open_screen_channel(&peers.client_pc).await?;
+        let mut frame = encoded_picture();
+        frame[2..6].copy_from_slice(&1u32.to_le_bytes());
+        peers.bridge.emit_screen(frame.clone());
+        timeout(Duration::from_secs(10), frames.recv()).await?;
+        let telemetry = Arc::clone(&peers.telemetry);
+        let sent = || telemetry.video_bytes.load(Ordering::Relaxed);
+        let whole = frame.len() as u64;
+        eventually("the first frame is counted", || sent() >= whole).await;
+
+        let before = sent();
+        let down = Arc::clone(&peers.path.as_ref().unwrap().down);
+        down.store(true, Ordering::SeqCst);
+        // Several times what fits into the channel while nothing leaves it.
+        frame.resize(2 * screen_link::BACKLOG, 0);
+        frame[2..6].copy_from_slice(&2u32.to_le_bytes());
+        let whole = frame.len() as u64;
+        peers.bridge.emit_screen(frame);
+        eventually("the part that went counts", || sent() > before).await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(sent() < before + whole, "all of it counts");
+        down.store(false, Ordering::SeqCst);
+        peers.close().await
+    }
+
+    /// The frames that found too many waiting are asked for once those have gone, also when nothing follows them: the
+    /// screen may stand still from then on.
+    #[tokio::test]
+    async fn screen_frames_refused_in_a_burst_are_asked_for_once_it_has_gone() -> anyhow::Result<()>
+    {
+        let mut peers = connect_with(Connect {
+            flaky: true,
+            ..Default::default()
+        })
+        .await?;
+        peers.start_session().await?;
+        peers
+            .send(ControlMessage::ScreenCodec {
+                version: openuu_screen::CHANNEL_EXCHANGE,
+            })
+            .await?;
+        timeout(Duration::from_secs(15), peers.replies.recv()).await?;
+        let mut frames = open_screen_channel(&peers.client_pc).await?;
+        let mut frame = encoded_picture();
+        frame[2..6].copy_from_slice(&1u32.to_le_bytes());
+        peers.bridge.emit_screen(frame.clone());
+        timeout(Duration::from_secs(10), frames.recv()).await?;
+        let asked = &peers.bridge.screen_resends;
+        asked.lock().unwrap().clear();
+
+        let down = Arc::clone(&peers.path.as_ref().unwrap().down);
+        down.store(true, Ordering::SeqCst);
+        let last = 4 + (screen_link::BACKLOG / frame.len()) as u32;
+        for seq in 2..=last {
+            frame[2..6].copy_from_slice(&seq.to_le_bytes());
+            peers.bridge.emit_screen(frame.clone());
+        }
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(
+            *asked.lock().unwrap(),
+            [],
+            "asked for while the link is choked"
+        );
+        down.store(false, Ordering::SeqCst);
+        eventually("the refused frames are asked for", || {
+            !asked.lock().unwrap().is_empty()
+        })
+        .await;
+        let (from, to) = asked.lock().unwrap()[0];
+        assert!(from > 2 && to == last, "{from}..={to} of 2..={last}");
+        peers.close().await
+    }
+
+    /// A host runs for weeks and sees many sessions: one that has ended leaves nothing behind.
+    #[tokio::test]
+    async fn what_a_session_held_is_free_once_it_has_ended() -> anyhow::Result<()> {
+        let mut peers = connect_media_peers(false).await?;
+        peers.start_session().await?;
+        peers
+            .send(ControlMessage::ScreenCodec {
+                version: openuu_screen::CHANNEL_EXCHANGE,
+            })
+            .await?;
+        timeout(Duration::from_secs(15), peers.replies.recv()).await?;
+        let mut frames = open_screen_channel(&peers.client_pc).await?;
+        peers.bridge.emit_screen(encoded_picture());
+        timeout(Duration::from_secs(10), frames.recv()).await?;
+
+        let MediaPeers {
+            host_pc,
+            client_pc,
+            host_ctrl,
+            media_tx,
+            bridge,
+            ..
+        } = peers;
+        let control = Arc::downgrade(host_ctrl.lock().unwrap().as_ref().unwrap());
+        let peer = Arc::downgrade(&host_pc);
+        drop(host_ctrl);
+        close_peer(host_pc).await?;
+        client_pc.close().await?;
+        eventually("the peer is free", || peer.strong_count() == 0).await;
+        eventually("its control channel is free", || {
+            control.strong_count() == 0
+        })
+        .await;
+        drop((media_tx, bridge));
+        Ok(())
+    }
+
+    /// A screen link is not kept alive by the channel it hands its frames to.
+    #[tokio::test]
+    async fn a_screen_link_is_not_kept_alive_by_its_own_channel() -> anyhow::Result<()> {
+        let api = webrtc::api::APIBuilder::new().build();
+        let pc = api.new_peer_connection(RTCConfiguration::default()).await?;
+        let channel = pc.create_data_channel("screen", None).await?;
+        let bridge: Arc<dyn SystemBridge> =
+            Arc::new(PliTestBridge::new(None, Arc::new(AtomicI64::new(0))));
+        let link = Arc::new(ScreenLink::default());
+        let gone = Arc::downgrade(&link);
+        link.attach(channel, bridge, Arc::new(AtomicBool::new(true)))
+            .await;
+        drop(link);
+        let kept = gone.upgrade().is_some();
+        pc.close().await?;
+        assert!(!kept, "the link is kept alive by its own channel");
+        Ok(())
+    }
+
+    /// Frames made in one burst reach the controller in the order they were made, on a runtime with threads to spare.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn screen_frames_made_in_one_burst_arrive_in_order() -> anyhow::Result<()> {
+        let mut peers = connect_media_peers(false).await?;
+        peers.start_session().await?;
+        peers
+            .send(ControlMessage::ScreenCodec {
+                version: openuu_screen::CHANNEL_EXCHANGE,
+            })
+            .await?;
+        timeout(Duration::from_secs(15), peers.replies.recv()).await?;
+        let mut frames = open_screen_channel(&peers.client_pc).await?;
+        let mut frame = encoded_picture();
+        frame[2..6].copy_from_slice(&1u32.to_le_bytes());
+        peers.bridge.emit_screen(frame.clone());
+        timeout(Duration::from_secs(10), frames.recv()).await?;
+        // The first one may have been made before the host had the channel.
+        peers.bridge.screen_resends.lock().unwrap().clear();
+        const FRAMES: u32 = 12;
+        frame.truncate(3 * openuu_screen::channel::CHUNK - 1_000);
+        // None that starts the stream over, which would stand for those before it.
+        frame[1] = 0;
+        for seq in 2..2 + FRAMES {
+            frame[2..6].copy_from_slice(&seq.to_le_bytes());
+            peers.bridge.emit_screen(frame.clone());
+        }
+        let mut arrived = Vec::new();
+        let _ = timeout(Duration::from_secs(10), async {
+            while arrived.len() < FRAMES as usize
+                && let Some(frame) = frames.recv().await
+            {
+                arrived.push(openuu_screen::seq_of(&frame).unwrap());
+            }
+        })
+        .await;
+        assert_eq!(
+            arrived,
+            (2..2 + FRAMES).collect::<Vec<_>>(),
+            "frames out of order, or missing"
+        );
+        assert_eq!(*peers.bridge.screen_resends.lock().unwrap(), []);
+        peers.close().await
+    }
+
+    /// The video does not give way to a link that the lossless stream fills: that has its own pacer.
+    #[tokio::test]
+    async fn loss_beside_the_screen_channel_leaves_the_bitrate_alone() -> anyhow::Result<()> {
+        let mut peers = connect_media_peers(false).await?;
+        peers.start_session().await?;
+        peers
+            .send(ControlMessage::ScreenCodec {
+                version: openuu_screen::CHANNEL_EXCHANGE,
+            })
+            .await?;
+        timeout(Duration::from_secs(15), peers.replies.recv()).await?;
+        let mut frames = open_screen_channel(&peers.client_pc).await?;
+        let video = first_video_track(&mut peers).await?;
+        let media_ssrc = video.ssrc();
+        let drain = tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    read = video.read_rtp() => if read.is_err() { break },
+                    _ = frames.recv() => {}
+                }
+            }
+        });
+        let mut frame = encoded_picture();
+        for seq in 1..=60u32 {
+            let pts_us = peers.bridge.pts_us.fetch_add(16_666, Ordering::Relaxed);
+            let mut annex_b = vec![0, 0, 0, 1, 0x61];
+            annex_b.resize(3_000, 0xaa);
+            peers
+                .media_tx
+                .send(MediaEvent::VideoH264 { pts_us, annex_b })?;
+            if seq % 5 == 0 {
+                frame[2..6].copy_from_slice(&(seq / 5).to_le_bytes());
+                peers.bridge.emit_screen(frame.clone());
+            }
+            if seq % 10 == 0 {
+                peers
+                    .client_pc
+                    .write_rtcp(&[Box::new(ReceiverReport {
+                        ssrc: 42,
+                        reports: vec![ReceptionReport {
+                            ssrc: media_ssrc,
+                            fraction_lost: 128,
+                            ..Default::default()
+                        }],
+                        ..Default::default()
+                    })])
+                    .await?;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        let bitrates = peers.bridge.bitrates.lock().unwrap().clone();
+        assert!(
+            bitrates.windows(2).all(|pair| pair[1] >= pair[0]),
+            "cut: {bitrates:?}"
+        );
+        drain.abort();
+        peers.close().await
+    }
+
+    #[tokio::test]
+    async fn version_zero_ends_the_screen_stream_on_the_channel_and_on_the_track()
+    -> anyhow::Result<()> {
+        let mut peers = connect_media_peers(false).await?;
+        peers.start_session().await?;
+        peers
+            .send(ControlMessage::ScreenCodec {
+                version: openuu_screen::CHANNEL_EXCHANGE,
+            })
+            .await?;
+        timeout(Duration::from_secs(15), peers.replies.recv()).await?;
+        let mut frames = open_screen_channel(&peers.client_pc).await?;
+        peers.bridge.emit_screen(encoded_picture());
+        timeout(Duration::from_secs(10), frames.recv()).await?;
+
+        peers
+            .send(ControlMessage::ScreenCodec { version: 0 })
+            .await?;
+        let bridge = Arc::clone(&peers.bridge);
+        eventually("the bridge stops the stream", || {
+            *bridge.screen_codec.lock().unwrap() == [true, false]
+        })
+        .await;
+        let telemetry = Arc::clone(&peers.telemetry);
+        // The connection's keyframe and the frame sent above are both counted.
+        eventually("the frames sent so far are counted", || {
+            telemetry.video_frames.load(Ordering::Relaxed) == 2
+        })
+        .await;
+        let sent = telemetry.video_frames.load(Ordering::Relaxed);
+        peers.bridge.emit_screen(encoded_picture());
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(telemetry.video_frames.load(Ordering::Relaxed), sent);
+        assert!(frames.try_recv().is_err(), "a frame came after the end");
+        peers.close().await
+    }
+
+    #[tokio::test]
+    async fn a_frame_made_before_the_screen_channel_opens_is_recovered_once_it_is_open()
+    -> anyhow::Result<()> {
+        let mut peers = connect_media_peers(false).await?;
+        peers.start_session().await?;
+        peers
+            .send(ControlMessage::ScreenCodec {
+                version: openuu_screen::CHANNEL_EXCHANGE,
+            })
+            .await?;
+        timeout(Duration::from_secs(15), peers.replies.recv()).await?;
+        // The first picture is made before the controller has its channel.
+        let frame = encoded_picture();
+        let seq = openuu_screen::seq_of(&frame).expect("a frame has a number");
+        peers.bridge.emit_screen(frame.clone());
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        // Open, the host asks the bridge for what the controller lacks, and the frame comes.
+        let mut frames = open_screen_channel(&peers.client_pc).await?;
+        let received = timeout(Duration::from_secs(15), frames.recv()).await?;
+        assert_eq!(received, Some(frame));
+        assert_eq!(*peers.bridge.screen_resends.lock().unwrap(), [(seq, seq)]);
+        peers.close().await
+    }
+
+    #[tokio::test]
+    async fn the_first_connection_asks_for_a_keyframe_before_any_picture_is_asked_for()
+    -> anyhow::Result<()> {
+        let peers = connect_media_peers(false).await?;
+        let bridge = Arc::clone(&peers.bridge);
+        eventually("the first connection asks for a keyframe", || {
+            bridge.keyframe_requests.load(Ordering::SeqCst) == 1
+        })
+        .await;
+        peers.close().await
+    }
+
+    #[tokio::test]
+    async fn the_handshake_in_the_offer_starts_the_capture_before_the_answer_is_applied()
+    -> anyhow::Result<()> {
+        let peers = connect_with(Connect {
+            handshake: Some(viewport_handshake()),
+            hold_answer: Duration::from_secs(2),
+            ..Default::default()
+        })
+        .await?;
+        assert!(
+            peers.captured_before_answer,
+            "the capture waited for the control channel"
+        );
+        peers.close().await
+    }
+
+    #[tokio::test]
+    async fn the_same_handshake_over_the_channel_is_answered_without_starting_the_capture_again()
+    -> anyhow::Result<()> {
+        let mut peers = connect_with(Connect {
+            handshake: Some(viewport_handshake()),
+            ..Default::default()
+        })
+        .await?;
+        peers.start_session().await?;
+        assert_eq!(peers.bridge.starts.lock().unwrap().len(), 1);
+        peers.close().await
+    }
+
+    #[tokio::test]
+    async fn a_handshake_for_another_device_is_not_taken_from_the_offer() -> anyhow::Result<()> {
+        let peers = connect_with(Connect {
+            handshake: Some(handshake_as("dev-other")),
+            hold_answer: Duration::from_millis(500),
+            ..Default::default()
+        })
+        .await?;
+        assert!(!peers.captured_before_answer);
+        assert!(peers.bridge.starts.lock().unwrap().is_empty());
+        peers.close().await
+    }
+
+    #[tokio::test]
+    async fn a_locked_mac_refused_on_the_offer_is_refused_on_the_channel_as_it_is_today()
+    -> anyhow::Result<()> {
+        let mut peers = connect_with(Connect {
+            handshake: Some(viewport_handshake()),
+            locked: true,
+            ..Default::default()
+        })
+        .await?;
+        timeout(Duration::from_secs(30), peers.opened.take().unwrap()).await??;
+        peers.ctrl_dc.send_text(viewport_handshake_json()).await?;
+        let reply = timeout(Duration::from_secs(15), peers.replies.recv()).await?;
+        assert_eq!(
+            reply,
+            Some(Ok(ControlMessage::SessionLocked {
+                locked: true,
+                controllable: false
+            }))
+        );
+        assert!(peers.bridge.starts.lock().unwrap().is_empty());
+        peers.close().await
+    }
+
+    /// The handshake as the Mac controller sends it over the control channel.
+    fn viewport_handshake_json() -> String {
+        json!({"type":"handshake", "device_id":"dev-test", "platform":"mac_os",
+            "viewport":{"width":1920, "height":1080, "scale":1, "orientation":"landscape", "virtual_display":false}
+        })
+        .to_string()
+    }
+
+    #[tokio::test]
+    async fn a_peer_that_never_comes_up_after_an_early_handshake_is_undone_as_a_lost_peer_is()
+    -> anyhow::Result<()> {
+        let peers = connect_with(Connect {
+            handshake: Some(viewport_handshake()),
+            no_answer: true,
+            ..Default::default()
+        })
+        .await?;
+        let bridge = Arc::clone(&peers.bridge);
+        eventually("the capture starts for the offer", || {
+            !bridge.starts.lock().unwrap().is_empty()
+        })
+        .await;
+        // Not up in time: the peer is given up as a lost one is, so the session waits out the grace period.
+        let alive = Arc::clone(&peers.peer_alive);
+        eventually("the peer is given up", || !alive.load(Ordering::SeqCst)).await;
+        assert!(matches!(
+            peers.daemon.lock().unwrap().session.state(),
+            openuu_core::session::SessionState::GracePeriod { .. }
+        ));
+        // Once the grace period has run out, the capture stops and the session ends.
+        let stops = bridge.stops.load(Ordering::SeqCst);
+        let ended = peers
+            .daemon
+            .lock()
+            .unwrap()
+            .tick_grace(now_millis() + openuu_core::session::RECONNECT_GRACE_MS)?;
+        assert!(ended);
+        assert!(matches!(
+            peers.daemon.lock().unwrap().session.state(),
+            openuu_core::session::SessionState::Ended
+        ));
+        assert!(bridge.stops.load(Ordering::SeqCst) > stops);
+        peers.host_pc.close().await?;
+        peers.client_pc.close().await?;
+        Ok(())
+    }
+
+    /// Writes what the test prints in the table of `the_first_picture_timeline`.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[ignore = "a measurement: run with --ignored --nocapture"]
+    async fn the_first_picture_timeline_with_and_without_the_handshake_in_the_offer()
+    -> anyhow::Result<()> {
+        // A STUN server that never answers, as one the network cannot reach.
+        let silent = tokio::net::UdpSocket::bind("127.0.0.1:0").await?;
+        let silent_stun = vec![RTCIceServer {
+            urls: vec![format!("stun:{}", silent.local_addr()?)],
+            ..Default::default()
+        }];
+        println!(
+            "| ICE servers | handshake | answer after offer | first video packet after offer |"
+        );
+        println!("|---|---|---|---|");
+        for (ice, ice_name) in [(Vec::new(), "none"), (silent_stun, "silent STUN")] {
+            for in_offer in [false, true] {
+                let mut peers = connect_with(Connect {
+                    handshake: in_offer.then(viewport_handshake),
+                    link: Duration::from_millis(25),
+                    shake: true,
+                    ice: ice.clone(),
+                    loopback: true,
+                    capture: Duration::from_millis(300),
+                    ..Default::default()
+                })
+                .await?;
+                // The picture flows from the moment the capture has started.
+                let bridge = Arc::clone(&peers.bridge);
+                let media_tx = peers.media_tx.clone();
+                let feeder = tokio::spawn(async move {
+                    let mut pts_us = 0;
+                    loop {
+                        if !bridge.starts.lock().unwrap().is_empty() {
+                            pts_us += 16_666;
+                            let _ = media_tx.send(MediaEvent::VideoH264 {
+                                pts_us,
+                                annex_b: vec![0, 0, 0, 1, 0x61, 0x11],
+                            });
+                        }
+                        tokio::time::sleep(Duration::from_millis(16)).await;
+                    }
+                });
+                // The first picture the capture made. A keyframe the connection asks for comes first
+                // on the track, and it is not made by the capture.
+                let track = timeout(Duration::from_secs(20), peers.track_rx.recv())
+                    .await?
+                    .expect("a video track");
+                timeout(Duration::from_secs(20), async {
+                    loop {
+                        let (packet, _) = track.read_rtp().await?;
+                        if packet.payload.as_ref() == [0x61, 0x11] {
+                            break Ok::<(), webrtc::Error>(());
+                        }
+                    }
+                })
+                .await??;
+                let first_packet = peers.offered.elapsed();
+                feeder.abort();
+                println!(
+                    "| {ice_name} | {} | {} ms | {} ms |",
+                    if in_offer {
+                        "in the offer"
+                    } else {
+                        "on the channel"
+                    },
+                    peers.answer_after.as_millis(),
+                    first_packet.as_millis()
+                );
+                peers.close().await?;
+            }
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_readiness_checked_at_the_signature_serves_the_offer_while_it_is_fresh()
+    -> anyhow::Result<()> {
+        let bridge = Arc::new(PliTestBridge::new(None, Arc::new(AtomicI64::new(0))));
+        let daemon = Arc::new(Mutex::new(HostDaemon::new(
+            LedgerStore::open_in_memory()?,
+            HostIdentity::from_seed([7u8; 32]),
+            Arc::clone(&bridge) as Arc<dyn SystemBridge>,
+        )));
+        let prepared = offer::Readiness::start(Arc::clone(&daemon));
+        let checks = Arc::clone(&bridge);
+        eventually("the check at the signature is made", || {
+            checks.status_checks.load(Ordering::SeqCst) == 1
+        })
+        .await;
+        // Fresh: the offer takes the answer it already has.
+        offer::offer_readiness(Some(prepared), &daemon).await?;
+        assert_eq!(bridge.status_checks.load(Ordering::SeqCst), 1);
+        // An answer that is more than 2 s old is not what the host says now: it is not used, and the
+        // check is made again. The stale check's own result would refuse, so it shows if it is used.
+        let stale = offer::Readiness {
+            started: Instant::now() - Duration::from_secs(3),
+            check: tokio::spawn(async { Err(DaemonError::SessionLocked) }),
+        };
+        offer::offer_readiness(Some(stale), &daemon).await?;
+        assert_eq!(bridge.status_checks.load(Ordering::SeqCst), 2);
+        Ok(())
+    }
+
+    /// A check that another controller's session overtook says nothing about this Mac.
+    #[tokio::test]
+    async fn a_readiness_check_overtaken_by_a_session_is_made_again() -> anyhow::Result<()> {
+        let bridge = Arc::new(PliTestBridge::new(None, Arc::new(AtomicI64::new(0))));
+        let daemon = Arc::new(Mutex::new(HostDaemon::new(
+            LedgerStore::open_in_memory()?,
+            HostIdentity::from_seed([7u8; 32]),
+            Arc::clone(&bridge) as Arc<dyn SystemBridge>,
+        )));
+        let overtaken = offer::Readiness {
+            started: Instant::now(),
+            check: tokio::spawn(async { Err(DaemonError::Auth("session changed".into())) }),
+        };
+        offer::offer_readiness(Some(overtaken), &daemon).await?;
+        assert_eq!(bridge.status_checks.load(Ordering::SeqCst), 1);
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_readiness_check_and_the_ice_servers_are_fetched_in_parallel() {
+        let bridge = Arc::new(PliTestBridge::new(None, Arc::new(AtomicI64::new(0))));
+        *bridge.status_delay.lock().unwrap() = Duration::from_millis(300);
+        let daemon = Arc::new(Mutex::new(HostDaemon::new(
+            LedgerStore::open_in_memory().unwrap(),
+            HostIdentity::from_seed([7u8; 32]),
+            Arc::clone(&bridge) as Arc<dyn SystemBridge>,
+        )));
+        let started = Instant::now();
+        let (ready, servers) = offer::ready_and_ice(None, true, &daemon, async {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            vec![RTCIceServer::default()]
+        })
+        .await;
+        let took = started.elapsed();
+        assert!(ready.is_ok());
+        assert_eq!(servers.len(), 1);
+        assert!(
+            took < Duration::from_millis(550),
+            "took {took:?}: fetched one after the other"
+        );
+    }
+
     #[tokio::test]
     async fn an_answering_signaling_socket_is_pinged_and_kept() -> anyhow::Result<()> {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
@@ -4957,7 +7099,7 @@ mod tests {
         let mut socket = tokio_tungstenite::accept_async(stream).await?;
         let mut pings = 0;
         // Reading answers each ping. This lasts well past the silence limit.
-        let _ = timeout(Duration::from_secs(3), async {
+        let _ = timeout(SIGNAL_SILENCE + Duration::from_secs(2), async {
             while let Some(Ok(message)) = socket.next().await {
                 pings += usize::from(message.is_ping());
             }

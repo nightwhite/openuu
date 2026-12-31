@@ -7,6 +7,8 @@ pub const MAX_KEY_TEXT_BYTES: usize = 32;
 pub const MAX_CONTROL_FRAME_BYTES: usize = 65_536;
 pub const MAX_POINTER_FRAME_BYTES: usize = 256;
 pub const MAX_WHEEL_DELTA: f64 = 10_000.0;
+/// The widest a controller can say its picture is, in points or in pixels.
+pub const MAX_PICTURE_WIDTH: f64 = 100_000.0;
 pub const MAX_MAC_KEY_CODE: u16 = 0xFF;
 pub const MAX_APP_ID_BYTES: usize = 255;
 pub const WINDOWS_PLATFORM_CAPABILITY_HEADER: &str = "x-openuu-windows-platform";
@@ -189,6 +191,10 @@ pub enum SignalMessage {
         host_id: String,
         device_id: String,
         sdp: String,
+        /// The host's signature on the offer it took and on this answer (`HostIdentity::sign_answer`). A host from
+        /// before that has none.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        answer_sig_b64: Option<String>,
     },
     IceCandidate {
         host_id: String,
@@ -359,11 +365,45 @@ pub enum ControlMessage {
     VideoMode {
         mode: VideoMode,
     },
+    /// From the controller: it reads the lossless screen stream (`openuu-screen`) and speaks this
+    /// version of the exchange about it, and every one before; 0 ends the stream. A host that does
+    /// not know this, or speaks less, goes on with video only. From the host, in answer: the
+    /// exchange it reads the stream by, `openuu_screen::CHANNEL_EXCHANGE` over the "screen" data
+    /// channel or `openuu_screen::EXCHANGE` over the video track; nothing when it sends video only.
+    ScreenCodec {
+        version: u8,
+    },
+    /// The controller has every screen frame up to this one.
+    ScreenAck {
+        seq: u32,
+    },
+    /// The controller lacks the screen frames `first` to `last` and wants them again. A host that
+    /// no longer has them starts the stream over.
+    ScreenResend {
+        first: u32,
+        last: u32,
+    },
+    /// The controller can make nothing of the screen stream as it is: the host starts it over.
+    ScreenRestart,
     SessionLocked {
         locked: bool,
         /// The lock screen is in the picture and takes input, so the password can be typed from here.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         controllable: bool,
+    },
+    /// From the host, once its session is up: it knows `Unlock`. Without this no password is sent, as a
+    /// host from before would leave it unread.
+    TakesUnlock,
+    /// From the controller: the login password of the host, for its lock screen and nothing else. The
+    /// host looks at its screen first, types this and Return on a lock screen that takes input, and
+    /// types nothing on a desktop. It answers with `UnlockTried`.
+    Unlock {
+        password: Password,
+    },
+    /// From the host: what became of an `Unlock`.
+    UnlockTried {
+        /// The password and Return were passed on for the lock screen. Whether it was the right one shows in the lock.
+        entered: bool,
     },
     /// Blacks out the screens of the controlled Mac while the picture still shows its desktop. The
     /// host sends back what now holds. A host that does not know this answers nothing.
@@ -387,8 +427,29 @@ pub enum ControlMessage {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum PointerMessage {
-    MouseMove { x: f64, y: f64 },
-    Wheel { dx: f64, dy: f64, precise: bool },
+    MouseMove {
+        x: f64,
+        y: f64,
+    },
+    Wheel {
+        dx: f64,
+        dy: f64,
+        precise: bool,
+        /// How wide the whole picture is in the unit of `dx` and `dy`, from a controller that measures them on it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        across: Option<f64>,
+    },
+}
+
+/// A login password on its way. It never shows in what is logged.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct Password(pub String);
+
+impl std::fmt::Debug for Password {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Password")
+    }
 }
 
 #[derive(Debug, Error, PartialEq, Eq)]
@@ -483,6 +544,12 @@ impl ControlMessage {
                     max: MAX_TEXT_COMMIT_BYTES,
                 });
             }
+            Self::Unlock { password } if password.0.len() > MAX_TEXT_COMMIT_BYTES => {
+                return Err(ProtocolError::TextCommitTooLarge {
+                    len: password.0.len(),
+                    max: MAX_TEXT_COMMIT_BYTES,
+                });
+            }
             Self::MouseButton { x, y, .. }
             | Self::PairInput {
                 action: PairAction::Tap { x, y, .. },
@@ -528,11 +595,12 @@ impl PointerMessage {
             Self::MouseMove { x, y } if !is_valid_unit_coord(*x) || !is_valid_unit_coord(*y) => {
                 return Err(ProtocolError::InvalidCoordinate);
             }
-            Self::Wheel { dx, dy, .. }
+            Self::Wheel { dx, dy, across, .. }
                 if !dx.is_finite()
                     || !dy.is_finite()
                     || dx.abs() > MAX_WHEEL_DELTA
-                    || dy.abs() > MAX_WHEEL_DELTA =>
+                    || dy.abs() > MAX_WHEEL_DELTA
+                    || across.is_some_and(|width| !(1.0..=MAX_PICTURE_WIDTH).contains(&width)) =>
             {
                 return Err(ProtocolError::InvalidWheelDelta);
             }
@@ -545,6 +613,32 @@ impl PointerMessage {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_wheel_may_tell_how_wide_the_picture_is_in_its_own_unit() {
+        let decode = |across: &str| {
+            let text = format!(r#"{{"type":"wheel","dx":0.0,"dy":3.0,"precise":true{across}}}"#);
+            PointerMessage::decode_checked(text.as_bytes())
+        };
+        let wheel = |across| PointerMessage::Wheel {
+            dx: 0.0,
+            dy: 3.0,
+            precise: true,
+            across,
+        };
+        // A Mac, and an app from before this, tell nothing.
+        assert_eq!(decode(""), Ok(wheel(None)));
+        assert_eq!(decode(r#","across":1512.0"#), Ok(wheel(Some(1512.0))));
+        for bad in ["0.0", "-1512.0", "0.5", "1e30"] {
+            assert_eq!(
+                decode(&format!(r#","across":{bad}"#)),
+                Err(ProtocolError::InvalidWheelDelta),
+                "{bad}"
+            );
+        }
+        let sent = serde_json::to_value(wheel(None)).unwrap();
+        assert_eq!(sent.get("across"), None);
+    }
 
     #[test]
     fn pair_controls_validate_both_surfaces_and_scoped_input() {
@@ -579,6 +673,65 @@ mod tests {
                 ..w
             }))
             .is_err()
+        );
+    }
+
+    #[test]
+    fn screen_stream_messages_keep_their_names() {
+        for (wire, message) in [
+            (
+                r#"{"type":"screen_codec","version":2}"#,
+                ControlMessage::ScreenCodec { version: 2 },
+            ),
+            (
+                r#"{"type":"screen_ack","seq":4294967295}"#,
+                ControlMessage::ScreenAck { seq: u32::MAX },
+            ),
+            (
+                r#"{"type":"screen_resend","first":7,"last":9}"#,
+                ControlMessage::ScreenResend { first: 7, last: 9 },
+            ),
+            (
+                r#"{"type":"screen_restart"}"#,
+                ControlMessage::ScreenRestart,
+            ),
+        ] {
+            assert_eq!(
+                ControlMessage::decode_checked(wire.as_bytes()).unwrap(),
+                message
+            );
+            assert_eq!(serde_json::to_string(&message).unwrap(), wire);
+        }
+    }
+
+    #[test]
+    fn a_password_for_the_lock_screen_goes_over_whole_and_never_shows() {
+        let unlock = |password: &str| ControlMessage::Unlock {
+            password: Password(password.into()),
+        };
+        let wire = r#"{"type":"unlock","password":"päss \"wörd\""}"#;
+        assert_eq!(
+            serde_json::to_string(&unlock("päss \"wörd\"")).unwrap(),
+            wire
+        );
+        assert_eq!(
+            ControlMessage::decode_checked(wire.as_bytes()).unwrap(),
+            unlock("päss \"wörd\"")
+        );
+        assert!(!format!("{:?}", unlock("hunter2")).contains("hunter2"));
+        let longest = "a".repeat(MAX_TEXT_COMMIT_BYTES);
+        let decoded = |password: &str| {
+            ControlMessage::decode_checked(&serde_json::to_vec(&unlock(password)).unwrap())
+        };
+        assert_eq!(decoded(&longest), Ok(unlock(&longest)));
+        assert!(decoded(&(longest + "a")).is_err());
+        assert_eq!(
+            ControlMessage::decode_checked(br#"{"type":"takes_unlock"}"#).unwrap(),
+            ControlMessage::TakesUnlock
+        );
+        assert_eq!(
+            ControlMessage::decode_checked(br#"{"type":"unlock_tried","entered":true}"#).unwrap(),
+            ControlMessage::UnlockTried { entered: true }
         );
     }
 
@@ -850,6 +1003,7 @@ mod tests {
             dx: 0.0,
             dy: 1e30,
             precise: true,
+            across: None,
         })
         .unwrap();
         assert_eq!(
