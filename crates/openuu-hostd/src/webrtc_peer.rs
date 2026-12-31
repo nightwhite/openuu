@@ -99,7 +99,7 @@ const KEYFRAME_REQUEST_MIN_INTERVAL: Duration = Duration::from_millis(400);
 
 /// A live service answers every ping, so `SIGNAL_SILENCE` without a frame means a dead socket.
 const SIGNAL_PING: Duration = Duration::from_millis(if cfg!(test) { 200 } else { 20_000 });
-const SIGNAL_SILENCE: Duration = Duration::from_millis(if cfg!(test) { 1_000 } else { 50_000 });
+const SIGNAL_SILENCE: Duration = Duration::from_millis(if cfg!(test) { 3_000 } else { 50_000 });
 const SIGNAL_REDIAL_DELAY: Duration = Duration::from_secs(3);
 /// How long a controller has to take in why its peer is being closed.
 const END_REASON_WAIT: Duration = Duration::from_millis(500);
@@ -3402,7 +3402,8 @@ mod tests {
         /// How long starting the capture takes, and when each start completed.
         start_delay: Mutex<Duration>,
         starts: Mutex<Vec<Instant>>,
-        /// Holds the next start of the capture until the other end sends or goes away.
+        /// Holds the next start of the capture until the other end goes away, for half a minute at most: when tasks
+        /// wait for it on every thread, a test has no clock left that would end it.
         start_gate: Mutex<Option<std::sync::mpsc::Receiver<()>>>,
         /// The lock screen cannot be shown: a locked Mac is then refused.
         no_lock_screen: AtomicBool,
@@ -3604,7 +3605,7 @@ mod tests {
         fn start_media(&self, _: u32, _: u32, _: u32) -> Result<(), DaemonError> {
             let gate = self.start_gate.lock().unwrap().take();
             if let Some(gate) = gate {
-                let _ = gate.recv();
+                let _ = gate.recv_timeout(Duration::from_secs(30));
             }
             let delay = *self.start_delay.lock().unwrap();
             std::thread::sleep(delay);
@@ -6185,7 +6186,7 @@ mod tests {
             bridge_bin: Default::default(),
             helper_bin: Default::default(),
         };
-        // Made first: the host gives up a service that answers no ping for a second, and this can take that long.
+        // Made first: the host gives up a service that answers no ping for a while, and this can take long.
         let (sdp, client) = client_offer(false, false, Some(&viewport_handshake()), false).await?;
         let host = tokio::spawn(run_signaling_loop(daemon, config, broadcast::channel(4).0));
         let mut ws = timeout(Duration::from_secs(10), bare_service(listener)).await??;
@@ -6232,11 +6233,11 @@ mod tests {
         let mut until = None;
         let gives_up = Instant::now() + Duration::from_secs(60);
         while until.unwrap_or(gives_up) > Instant::now() {
+            let asked = Instant::now();
             ws.send(Message::Ping(Vec::new().into())).await?;
             loop {
-                match timeout(Duration::from_secs(10), ws.next())
-                    .await
-                    .expect("the loop stands still")
+                match timeout(Duration::from_secs(60), ws.next())
+                    .await?
                     .unwrap()?
                 {
                     Message::Pong(_) => break,
@@ -6248,12 +6249,17 @@ mod tests {
                     _ => {}
                 }
             }
+            let took = asked.elapsed();
+            assert!(
+                took < Duration::from_secs(10),
+                "the loop stood still for {took:?}"
+            );
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
         assert!(until.is_some(), "the offer was not answered");
         assert!(
-            bridge.start_gate.lock().unwrap().is_none(),
-            "the capture did not start, so nothing held the lock"
+            bridge.start_gate.lock().unwrap().is_none() && bridge.starts.lock().unwrap().is_empty(),
+            "the capture was not starting, so nothing held the lock"
         );
         client.pc.close().await?;
         host.abort();
@@ -6336,7 +6342,7 @@ mod tests {
         let (stream, _) = listener.accept().await?;
         // Open and never read, so no ping is ever answered.
         let _held = tokio_tungstenite::accept_async(stream).await?;
-        let (stream, _) = timeout(Duration::from_secs(10), listener.accept()).await??;
+        let (stream, _) = timeout(Duration::from_secs(20), listener.accept()).await??;
         let mut socket = tokio_tungstenite::accept_async(stream).await?;
         let hello = timeout(Duration::from_secs(5), socket.next())
             .await?
@@ -7093,7 +7099,7 @@ mod tests {
         let mut socket = tokio_tungstenite::accept_async(stream).await?;
         let mut pings = 0;
         // Reading answers each ping. This lasts well past the silence limit.
-        let _ = timeout(Duration::from_secs(3), async {
+        let _ = timeout(SIGNAL_SILENCE + Duration::from_secs(2), async {
             while let Some(Ok(message)) = socket.next().await {
                 pings += usize::from(message.is_ping());
             }
