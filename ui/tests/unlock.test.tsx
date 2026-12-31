@@ -178,6 +178,21 @@ test("a wrong password is typed twice in all, also when the person unlocks the M
   expect(saved(app).unlockTries).toBe(2);
 });
 
+test("a person who types their own password right after a wrong one does not make that one right", async () => {
+  const { app, sent, phase } = await connectMac({ saved: { [mac.hostId]: "wrong" } });
+  for (let times = 1; times <= 4; times++) {
+    await lock(app);
+    await app.clock!.runFor(4_000);
+    await phase("connected", { lockScreen: true, unlockByHand: true });
+    await lock(app, false);
+    // Said once, when it is not typed any more from here on.
+    expect(app.shows(failed)).toBe(times === 2);
+    await app.clock!.runFor(3 * again);
+  }
+  expect(keys(sent)).toEqual(["wrong", "wrong"]);
+  expect(saved(app).unlockTries).toBe(2);
+});
+
 test("the right password is typed on every lock screen, also for a Mac that is slow to check it", async () => {
   const { app, sent } = await connectMac({ saved: { [mac.hostId]: secret } });
   for (let times = 1; times <= 4; times++) {

@@ -74,6 +74,8 @@ export interface SessionStats {
   lockScreen?: boolean;
   /** The Mac knows the password message. One from before does not, and nothing is typed on its lock screen. */
   takesUnlock?: boolean;
+  /** The person sent off a password of their own on the lock screen since the saved one went there. */
+  unlockByHand?: boolean;
 }
 
 export interface HostStatus {
@@ -602,6 +604,7 @@ export function changeTextSize(windowId: number, steps: 1 | -1): void {
 const UNLOCK_AGAIN_MS = 10_000;
 /** The first try may only have woken the display there. A wrong password typed on and on locks the account. */
 const UNLOCK_TRIES = 2;
+const UNLOCK_FAILED = "自动解锁失败，请检查保存的密码";
 
 /** Only between two Macs: the login password of the other one is kept in the Keychain of this one. */
 export const unlockOffered = computed<boolean>(() => onMac && activeHostPlatform() === "mac_os");
@@ -630,9 +633,13 @@ function restartUnlocking(): void {
   unlocking.set(false);
 }
 
-/** That Mac is unlocked. If the password typed just before did it, it is right, and its tries are counted anew. */
+/** That Mac is unlocked. If the password typed just before did it, it is right, and its tries are counted anew.
+ * It did not when the person sent off their own after it. */
 function noteUnlocked(): void {
-  if (unlockRun.waiting && unlockRun.typed) rememberMac(activeHostId(), { unlockTries: undefined });
+  if (unlockRun.waiting && unlockRun.typed) {
+    if (!sessionStats().unlockByHand) rememberMac(activeHostId(), { unlockTries: undefined });
+    else if (unlockTries() >= UNLOCK_TRIES) say(UNLOCK_FAILED);
+  }
   restartUnlocking();
 }
 
@@ -657,7 +664,7 @@ async function unlockByItself(): Promise<void> {
   if (tries >= UNLOCK_TRIES) {
     // Every try was made and the Mac is still locked: that password is not the one of the Mac.
     unlocking.set(false);
-    say("自动解锁失败，请检查保存的密码");
+    say(UNLOCK_FAILED);
     return;
   }
   run.waiting = true;
@@ -1697,6 +1704,7 @@ function receiveHostStatus(next: SessionStats): void {
       network: next.network === true,
       lockScreen,
       takesUnlock: next.takesUnlock === true,
+      unlockByHand: next.unlockByHand === true,
     });
     if (next.phase === "failed" || next.phase === "ended") {
       abortActiveControlWork();

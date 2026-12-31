@@ -334,6 +334,18 @@ impl std::fmt::Debug for Unlock {
     }
 }
 
+/// Return and the Enter of the number pad, as a Mac numbers its keys.
+const RETURN_KEYS: [u16; 2] = [0x24, 0x4c];
+
+/// How far the person is with a password of their own on the lock screen. An unlock after they sent it off says nothing
+/// for the saved one. Return with nothing typed before it may only be meant to hurry the Mac.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ByHand {
+    Nothing,
+    Typed,
+    SentOff,
+}
+
 // What the session lets through to the other computer.
 const NOTHING: u8 = 0;
 /// No picture yet or not any more: only what lifts a key or a button, so that nothing stays held.
@@ -492,6 +504,8 @@ struct ControllerSession<'a> {
     answer_signed: bool,
     /// The Mac said on this connection that it knows the password message, and it is that Mac for certain.
     takes_unlock: bool,
+    /// What the person did on the lock screen since the saved password went there.
+    by_hand: ByHand,
     /// The password that went over. Every Mac that takes one answers.
     #[cfg(any(target_os = "macos", test))]
     unlocking: Option<Unlocking>,
@@ -538,6 +552,7 @@ impl<'a> ControllerSession<'a> {
             controllable: false,
             answer_signed: false,
             takes_unlock: false,
+            by_hand: ByHand::Nothing,
             #[cfg(any(target_os = "macos", test))]
             unlocking: None,
             waiting_video_since: None,
@@ -595,6 +610,9 @@ impl<'a> ControllerSession<'a> {
         // Its lock screen is in the picture and takes typing, so the session stays useful.
         if self.locked && self.controllable && matches!(phase, "connected" | "waiting_video") {
             payload["lockScreen"] = true.into();
+        }
+        if self.by_hand == ByHand::SentOff {
+            payload["unlockByHand"] = true.into();
         }
         if let Some(reason) = reason {
             payload["reason"] = reason.into();
@@ -664,10 +682,12 @@ impl<'a> ControllerSession<'a> {
                 self.held_keys.retain(|other| other != key_code);
                 if *action == KeyAction::Down {
                     self.held_keys.push(*key_code);
+                    self.typed_by_hand(RETURN_KEYS.contains(key_code));
                 } else {
                     return !blind;
                 }
             }
+            OutboundPacket::Control(ControlMessage::TextCommit { .. }) => self.typed_by_hand(false),
             _ => {}
         }
         true
@@ -682,9 +702,23 @@ impl<'a> ControllerSession<'a> {
         }
     }
 
+    fn typed_by_hand(&mut self, sent_off: bool) {
+        match (self.by_hand, sent_off) {
+            (ByHand::Nothing, false) if self.locked => self.by_hand = ByHand::Typed,
+            (ByHand::Typed, true) if self.locked => {
+                self.by_hand = ByHand::SentOff;
+                self.report();
+            }
+            _ => {}
+        }
+    }
+
     /// The one message that types the password on the lock screen.
     #[cfg(any(target_os = "macos", test))]
     fn unlock(&mut self, unlock: Unlock) -> ControlMessage {
+        if std::mem::replace(&mut self.by_hand, ByHand::Nothing) == ByHand::SentOff {
+            self.report();
+        }
         self.unlocking = Some(Unlocking(Some(unlock.typed)));
         ControlMessage::Unlock {
             password: Password(unlock.secret),
@@ -3485,6 +3519,47 @@ mod tests {
             assert_eq!(answer.try_recv(), Ok(entered));
             assert!(session.lets_out(&OutboundPacket::Unlock(password().0)));
         }
+    }
+
+    #[test]
+    fn the_screen_is_told_when_the_person_sends_off_a_password_of_their_own() {
+        let key = |key_code| {
+            OutboundPacket::Control(ControlMessage::KeyEvent {
+                key_code,
+                modifiers: 0,
+                action: KeyAction::Down,
+                text: None,
+            })
+        };
+        let stop = Notify::new();
+        let (events, mut events_rx) = mpsc::unbounded_channel();
+        let mut session = at_the_lock_screen(&stop);
+        session.event_tx = events;
+        let text = OutboundPacket::Control(ControlMessage::TextCommit { text: "a".into() });
+        session.unlock(password().0);
+        for (typed, return_key) in [(key(0x00), RETURN_KEYS[0]), (text, RETURN_KEYS[1])] {
+            // Return alone may only be meant to hurry the Mac.
+            for packet in [key(return_key), typed] {
+                assert!(session.lets_out(&packet));
+                session.report();
+                assert_eq!(last_state(&mut events_rx).get("unlockByHand"), None);
+            }
+            assert!(session.lets_out(&key(return_key)));
+            assert_eq!(last_state(&mut events_rx)["unlockByHand"], json!(true));
+            // The next saved password starts anew.
+            session.unlock(password().0);
+            assert_eq!(last_state(&mut events_rx).get("unlockByHand"), None);
+        }
+        // On the desktop they are keys like any others.
+        session.control(ControlMessage::SessionLocked {
+            locked: false,
+            controllable: false,
+        });
+        for key_code in [0x00, RETURN_KEYS[0]] {
+            assert!(session.lets_out(&key(key_code)));
+        }
+        session.report();
+        assert_eq!(last_state(&mut events_rx).get("unlockByHand"), None);
     }
 
     #[test]
