@@ -696,7 +696,7 @@ public final class MediaBridge: NSObject, SCStreamOutput, SCStreamDelegate, @unc
     private struct Captured {
         let image: CVPixelBuffer
         let pts: CMTime
-        let encoder: VideoToolboxH264Encoder
+        var encoder: VideoToolboxH264Encoder
         let entryUs: UInt64
     }
 
@@ -1062,6 +1062,17 @@ public final class MediaBridge: NSObject, SCStreamOutput, SCStreamDelegate, @unc
         }
     }
 
+    /// Tests: the capture has changed, as at the end of `reconfigure`, while `waiting` waits to be taken.
+    func goOnForTests(with encoder: VideoToolboxH264Encoder, newSize: (width: Int, height: Int)?,
+                      waiting: CVPixelBuffer? = nil) {
+        state.withLock { $0.encoder = encoder }
+        videoQueue.sync {
+            self.captured = waiting.map { Captured(image: $0, pts: .zero, encoder: encoder, entryUs: 0) }
+            self.goOn(with: encoder, newSize: newSize)
+            self.takeCaptured()
+        }
+    }
+
     internal func seedForKeyframeRefeedTest(
         encoder: VideoToolboxH264Encoder,
         lastFrame: CVPixelBuffer,
@@ -1200,6 +1211,8 @@ public final class MediaBridge: NSObject, SCStreamOutput, SCStreamDelegate, @unc
         let nextEncoder = try makeEncoder(size: video, fps: fps, bitrateBps: bitrateBps)
         let filter = try await content
         let previous = state.withLock { $0.filter }
+        let size = (width: config.width, height: config.height)
+        let resized = pictureSize.map { $0 != size } ?? false
         try await existing.updateContentFilter(filter)
         do {
             try await existing.updateConfiguration(config)
@@ -1221,11 +1234,25 @@ public final class MediaBridge: NSObject, SCStreamOutput, SCStreamDelegate, @unc
         // Drop the retained buffer promptly; encoder identity tagging on
         // `lastFrame` already prevents refeed from feeding it to `nextEncoder`
         // before this block executes.
-        videoQueue.async {
-            self.lastFrame = nil
-            self.captured = nil
-            self.screen?.forget()
-            self.lastEncodeUptimeNs = DispatchTime.now().uptimeNanoseconds
+        videoQueue.async { self.goOn(with: nextEncoder, newSize: resized ? size : nil) }
+    }
+
+    /// Must execute on `videoQueue`, once the running capture has changed. What is kept of it shows an earlier size or
+    /// filter and never goes out again. Only a picture of the new size is kept: it can come before the change is
+    /// through, and on a screen at rest no other comes.
+    private func goOn(with encoder: VideoToolboxH264Encoder, newSize: (width: Int, height: Int)?) {
+        func isNew(_ image: CVPixelBuffer?) -> Bool {
+            guard let image, let newSize else { return false }
+            return (CVPixelBufferGetWidth(image), CVPixelBufferGetHeight(image)) == newSize
+        }
+        lastEncodeUptimeNs = DispatchTime.now().uptimeNanoseconds
+        if isNew(captured?.image) { captured?.encoder = encoder } else { captured = nil }
+        if isNew(lastFrame?.image) {
+            lastFrame?.encoder = encoder
+            refeedLastFrameOnVideoQueue(expectedEncoder: encoder, requirePendingKeyframe: true, recordAsIdle: false)
+        } else {
+            lastFrame = nil
+            screen?.forget()
         }
     }
 

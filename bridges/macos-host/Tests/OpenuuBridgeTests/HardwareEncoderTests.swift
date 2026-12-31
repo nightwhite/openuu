@@ -478,4 +478,54 @@ private func soon(_ done: () -> Bool) -> Bool {
         #expect(frames.withLock { $0.count } == 1)
         await bridge.stop()
     }
+
+    /// The first picture of a new size can come before the change is through, and on a screen at rest no other comes. One of
+    /// an earlier size never goes out again, and none does when the size has stayed: it may show what is left out now.
+    @Test func theFirstPictureOfANewSizeIsKept() async throws {
+        let video = OSAllocatedUnfairLock(initialState: 0), lossless = OSAllocatedUnfairLock(initialState: 0)
+        let bridge = MediaBridge(
+            onVideoFrame: { _, _ in },
+            onError: { _ in },
+            onScreenFrame: { _, _ in lossless.withLock { $0 += 1 } }
+        )
+        bridge.screenTickInterval = .seconds(60)
+        let old = try VideoToolboxH264Encoder(width: 128, height: 128, onFrame: { _, _ in }, onError: { _ in })
+        func videoSent(newSize: (width: Int, height: Int)?) throws -> Int {
+            let next = try VideoToolboxH264Encoder(
+                width: 256, height: 256, onFrame: { _, _ in video.withLock { $0 += 1 } }, onError: { _ in }
+            )
+            next.requestKeyframe()
+            let picture = try blankPicture(width: 256, height: 256)
+            bridge.seedForKeyframeRefeedTest(encoder: old, lastFrame: picture, lastPtsUs: 0)
+            let before = video.withLock { $0 }
+            bridge.goOnForTests(with: next, newSize: newSize)
+            try next.flush()
+            return video.withLock { $0 } - before
+        }
+        #expect(try videoSent(newSize: (256, 256)) == 1)
+        #expect(try videoSent(newSize: (128, 128)) == 0)
+        #expect(try videoSent(newSize: nil) == 0)
+
+        /// The stream has taken the picture, or has yet to. In the end it starts over with the one it has, if any.
+        func losslessSent(newSize: (width: Int, height: Int)?, taken: Bool) throws -> Int {
+            let picture = buffer(width: 256, height: 256)
+            if taken {
+                bridge.handOverCaptureForTests(picture, encoder: old)
+            } else {
+                bridge.beginScreenStreamForTests(width: 256, height: 256)
+            }
+            bridge.goOnForTests(with: old, newSize: newSize, waiting: taken ? nil : picture)
+            let before = lossless.withLock { $0 }
+            bridge.screenRestart()
+            // Waits for what was queued before it.
+            bridge.seedForKeyframeRefeedTest(encoder: old, lastFrame: try blankPicture(width: 256, height: 256), lastPtsUs: 0)
+            return lossless.withLock { $0 } - before
+        }
+        for taken in [true, false] {
+            #expect(try losslessSent(newSize: (256, 256), taken: taken) == 1, "taken \(taken)")
+            #expect(try losslessSent(newSize: (128, 128), taken: taken) == 0, "taken \(taken)")
+            #expect(try losslessSent(newSize: nil, taken: taken) == 0, "taken \(taken)")
+        }
+        await bridge.stop()
+    }
 }
