@@ -3402,6 +3402,8 @@ mod tests {
         /// How long starting the capture takes, and when each start completed.
         start_delay: Mutex<Duration>,
         starts: Mutex<Vec<Instant>>,
+        /// Holds the next start of the capture until the other end sends or goes away.
+        start_gate: Mutex<Option<std::sync::mpsc::Receiver<()>>>,
         /// The lock screen cannot be shown: a locked Mac is then refused.
         no_lock_screen: AtomicBool,
         /// How long a status check takes, and how many times the capture was stopped.
@@ -3437,6 +3439,7 @@ mod tests {
                 kept_screen: Mutex::new(openuu_screen::Sent::default()),
                 start_delay: Mutex::new(Duration::ZERO),
                 starts: Mutex::new(Vec::new()),
+                start_gate: Mutex::new(None),
                 no_lock_screen: AtomicBool::new(false),
                 status_delay: Mutex::new(Duration::ZERO),
                 keyframe_gate: Mutex::new(None),
@@ -3599,6 +3602,10 @@ mod tests {
             Ok(())
         }
         fn start_media(&self, _: u32, _: u32, _: u32) -> Result<(), DaemonError> {
+            let gate = self.start_gate.lock().unwrap().take();
+            if let Some(gate) = gate {
+                let _ = gate.recv();
+            }
             let delay = *self.start_delay.lock().unwrap();
             std::thread::sleep(delay);
             self.starts.lock().unwrap().push(Instant::now());
@@ -6163,7 +6170,8 @@ mod tests {
             revoked: false,
         })?;
         let bridge = Arc::new(PliTestBridge::new(None, Arc::new(AtomicI64::new(0))));
-        *bridge.start_delay.lock().unwrap() = Duration::from_secs(3);
+        let (_open, gate) = std::sync::mpsc::channel();
+        *bridge.start_gate.lock().unwrap() = Some(gate);
         let daemon = Arc::new(Mutex::new(HostDaemon::new(
             ledger,
             HostIdentity::from_seed([7u8; 32]),
@@ -6219,39 +6227,33 @@ mod tests {
         }))
         .await?;
 
-        // Longer than the loop's periodic look at the session, and shorter than the capture takes to start.
-        let until = Instant::now() + Duration::from_millis(1_500);
-        let mut slowest = Duration::ZERO;
-        let mut answered = false;
-        while Instant::now() < until {
-            let asked = Instant::now();
+        // The capture starts with the answer, and does not get far here. The loop goes on for longer than its periodic
+        // look at the session after that.
+        let mut until = None;
+        let gives_up = Instant::now() + Duration::from_secs(60);
+        while until.unwrap_or(gives_up) > Instant::now() {
             ws.send(Message::Ping(Vec::new().into())).await?;
             loop {
                 match timeout(Duration::from_secs(10), ws.next())
-                    .await?
+                    .await
+                    .expect("the loop stands still")
                     .unwrap()?
                 {
                     Message::Pong(_) => break,
                     Message::Text(json) => {
-                        answered |= matches!(
-                            serde_json::from_str(&json),
-                            Ok(SignalMessage::Answer { .. })
-                        );
+                        if let Ok(SignalMessage::Answer { .. }) = serde_json::from_str(&json) {
+                            until.get_or_insert(Instant::now() + Duration::from_millis(1_500));
+                        }
                     }
                     _ => {}
                 }
             }
-            slowest = slowest.max(asked.elapsed());
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
+        assert!(until.is_some(), "the offer was not answered");
         assert!(
-            slowest < Duration::from_secs(1),
-            "the loop stood still for {slowest:?}"
-        );
-        assert!(answered, "the offer was not answered");
-        assert!(
-            bridge.starts.lock().unwrap().is_empty(),
-            "the capture had started, so nothing held the lock"
+            bridge.start_gate.lock().unwrap().is_none(),
+            "the capture did not start, so nothing held the lock"
         );
         client.pc.close().await?;
         host.abort();
