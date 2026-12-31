@@ -1,6 +1,10 @@
 /// How the pictures give way when the link is short. The person watching chooses.
 public enum VideoMode: String, Sendable, CaseIterable {
     case auto, sharp, standard, smooth
+
+    /// Whether the desktop goes through the lossless stream when the controller reads it. The other modes promise a
+    /// smaller picture, which only video gives, and with it a film at the rate it plays.
+    var isLossless: Bool { self == .auto || self == .sharp }
 }
 
 /// What one step of a mode shows: the picture's scale and its frames a second.

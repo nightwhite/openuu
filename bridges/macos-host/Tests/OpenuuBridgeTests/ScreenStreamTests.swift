@@ -11,10 +11,14 @@ private final class FakeEncoder: ScreenEncoding {
     var next: [ScreenResult] = []
     /// What every picture makes once `next` is used up.
     var otherwise = ScreenResult.frame(Data([9]), complete: true)
+    /// How many steps a picture takes then. Another one starts from nothing.
+    var steps = 1
+    private var made = 0
     /// The frames still kept to send again, or nil when they are gone.
     var kept: [Data]? = []
-    /// The pictures it was given to encode.
+    /// The pictures it was given to encode, and those that became whole.
     private(set) var pictures: [CVPixelBuffer] = []
+    private(set) var whole: [CVPixelBuffer] = []
     /// When it made each frame without a change.
     private(set) var beats: [Double] = []
     private(set) var refreshed = 0
@@ -28,8 +32,13 @@ private final class FakeEncoder: ScreenEncoding {
 
     func ready(at now: Double) -> Bool { room }
     func encode(_ picture: CVPixelBuffer, at now: Double) -> ScreenResult {
+        made = pictures.last === picture ? made + 1 : 1
         pictures.append(picture)
-        return next.isEmpty ? otherwise : next.removeFirst()
+        guard next.isEmpty else { return next.removeFirst() }
+        guard made >= steps else { return partial }
+        made = 0
+        whole.append(picture)
+        return otherwise
     }
     func heartbeat(at now: Double) -> Data? {
         beats.append(now)
@@ -143,6 +152,100 @@ private let partial = ScreenResult.frame(Data([1]), complete: false)
     #expect(harness.stream.tick(now: 2.12) == nil)
     #expect(harness.sent.count == 4)
     #expect(harness.encoder.pictures.dropFirst().allSatisfy { $0 === changed })
+}
+
+/// A film: the next picture is there before this one is whole. Begun anew with each of them, none
+/// would ever be, and the receiver's picture would stand still for as long as the film plays.
+@Test(arguments: [false, true])
+func aFilmIsShownOnePictureAfterTheOther(fromTheStart: Bool) {
+    let harness = fromTheStart ? Harness() : .lossless()
+    harness.encoder.steps = 3
+    let film = (0..<60).map { _ in buffer() }
+    let shown = harness.encoder.whole.count
+    for (at, picture) in film.enumerated() { harness.show(picture, at: 2 + Double(at) / 30) }
+    // Every third step ends a picture, and the next is of the newest by then.
+    let whole = harness.encoder.whole.dropFirst(shown).map { picture in film.firstIndex { $0 === picture } }
+    #expect(whole == (0..<20).map { $0 * 3 })
+    #expect(harness.stream.showsLossless)
+}
+
+/// The one that was begun may become whole after the last of them came, which the screen then goes on
+/// to show.
+@Test func theLastPictureOfAFilmFollowsTheOneThatWasBegun() {
+    let harness = Harness.lossless()
+    harness.encoder.steps = 3
+    let film = (0..<5).map { _ in buffer() }
+    for (at, picture) in film.enumerated() { harness.show(picture, at: 2 + Double(at) / 30) }
+    harness.ticks(from: 2.19, until: 2.6)
+    #expect(harness.encoder.whole.suffix(2).map { picture in film.firstIndex { $0 === picture } } == [3, 4])
+}
+
+/// A large picture that changes ten times a second and takes longer than that to send.
+@Test func aPictureThatChangesMoreSlowlyThanAFilmIsShownToo() {
+    let harness = Harness.lossless()
+    harness.encoder.steps = 5
+    for tenth in 0..<30 {
+        let now = 2 + Double(tenth) / 10
+        #expect(!harness.stream.picture(buffer()))
+        harness.ticks(from: now, until: now + 0.1)
+    }
+    #expect(harness.encoder.whole.count > 5)
+}
+
+/// Once the screen rests, nobody needs what it showed on the way.
+@Test func aScreenAtRestIsSentAsItIsNow() {
+    let harness = Harness.lossless()
+    harness.encoder.steps = 10
+    let (before, now) = (buffer(), buffer())
+    harness.show(before, at: 2)
+    harness.show(now, at: 2.04)
+    harness.ticks(from: 2.1, until: 2.6)
+    let steps = harness.encoder.pictures.dropFirst()
+    #expect(steps.prefix(2).allSatisfy { $0 === before })
+    #expect(steps.dropFirst(3).allSatisfy { $0 === now })
+    #expect(harness.encoder.whole.last === now && !harness.encoder.whole.contains { $0 === before })
+}
+
+/// Over a slow link a large picture takes seconds. The window that covers it meanwhile does not wait
+/// for the end of it.
+@Test func aChangeDuringALongPictureDoesNotWaitForItsEnd() {
+    let harness = Harness.lossless()
+    harness.encoder.steps = 200
+    harness.show(buffer(), at: 2)
+    harness.ticks(from: 2.06, until: 3)
+    let now = buffer()
+    harness.show(now, at: 3)
+    harness.ticks(from: 3.06, until: 3.3)
+    let before = harness.encoder.pictures.count
+    harness.ticks(from: 3.3, until: 4)
+    #expect(harness.encoder.pictures.dropFirst(before).allSatisfy { $0 === now })
+}
+
+/// What was begun is of no use once the stream starts over, nor when the capture has another size or
+/// filter.
+@Test func aPictureThatWasBegunIsNotGoneOnWithInAnotherStream() {
+    for end in [{ $0.forget() }, { $0.refresh() }] as [(ScreenStream) -> Void] {
+        let harness = Harness.lossless()
+        harness.encoder.steps = 10
+        harness.show(buffer(), at: 2)
+        end(harness.stream)
+        let now = buffer()
+        harness.show(now, at: 2.04)
+        #expect(harness.encoder.pictures.last === now)
+    }
+    var encoders: [FakeEncoder] = []
+    let stream = ScreenStream(makeEncoder: { width, height in
+        let encoder = FakeEncoder(width: width, height: height)
+        encoder.steps = 10
+        encoders.append(encoder)
+        return encoder
+    }) { _ in }
+    for (at, side) in [64, 32].enumerated() {
+        let picture = buffer(width: side, height: side)
+        #expect(!stream.picture(picture))
+        #expect(stream.tick(now: 1 + Double(at) / 100) == nil)
+        #expect(encoders.count == at + 1 && encoders.last?.pictures.last === picture)
+    }
 }
 
 /// A film: each picture is replaced before it is whole. However many bytes that takes, video still
@@ -492,6 +595,60 @@ func aPictureThatReturnsToWhatTheReceiverHasIsWholeAtOnce(first: Bool) {
     #expect(changes.last == "capture 1512x982 of 1512x982")
     #expect(changes.count == 3)
     try await scrolls(2)
+    await session.stop()
+}
+
+/// A mode of smaller pictures is video, captured at its own size. The others bring the lossless stream back, but only to
+/// a controller that reads it.
+@Test @MainActor func aModeOfSmallerPicturesIsVideo() async throws {
+    let session = MediaSession(
+        displays: VirtualDisplayManager(helperURL: URL(fileURLWithPath: "/unused")),
+        windows: AXWindowManager(), injector: InputInjector { _ in },
+        power: PowerAssertions(create: { _ in nil }, release: { _ in }, declareUserActivity: { $0 }),
+        sound: noSound(), onVideoFrame: { _, _, _ in }, onError: { _ in })
+    session.waitForDisplayAwake = { _ in true }
+    session.captureRunningForTests = true
+    var captured: (width: Int, height: Int)?
+    var video: (width: Int, height: Int)?
+    var stream: MediaBridge?
+    let capture: @MainActor (MediaBridge, Int, Int) -> Void = { bridge, width, height in
+        stream = bridge
+        video = (width, height)
+        captured = bridge.fullSize ?? (width, height)
+    }
+    session.startStream = { bridge, _, width, height, _, _, _ in capture(bridge, width, height) }
+    session.reconfigureStream = { bridge, _, width, height, _, _, _ in capture(bridge, width, height) }
+    session.resizeStreamVideo = { _, width, height, _ in video = (width, height) }
+    session.streamSizes = { _ in (captured, video) }
+    func shows(_ expected: String) async throws {
+        func now() -> String {
+            "\(stream?.screenCodec == true ? "lossless" : "video") \(captured!.width)x\(captured!.height)"
+        }
+        for _ in 0..<4000 where now() != expected { try await Task.sleep(for: .milliseconds(5)) }
+        #expect(now() == expected)
+    }
+
+    try await session.startDesktop(reconfigure: false, displayID: 1, encodeWidth: 3024,
+                                   encodeHeight: 1964, bitrateBps: 8_000_000)
+    session.setScreenCodec(true)
+    try await shows("lossless 3024x1964")
+    session.setVideoMode(.smooth)
+    try await shows("video 1512x982")
+    session.setVideoMode(.sharp)
+    try await shows("lossless 3024x1964")
+    session.setVideoMode(.standard)
+    try await shows("video 2268x1472")
+    session.setVideoMode(.auto)
+    try await shows("lossless 3024x1964")
+    // The mode was chosen before the controller said what it reads, as it is when a session begins.
+    session.resetVideo()
+    session.setVideoMode(.smooth)
+    session.setScreenCodec(true)
+    try await shows("video 1512x982")
+    // This one reads video only.
+    session.resetVideo()
+    session.setVideoMode(.sharp)
+    try await shows("video 3024x1964")
     await session.stop()
 }
 

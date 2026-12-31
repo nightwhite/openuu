@@ -85,10 +85,12 @@ public final class MediaSession {
     private let onVideoFrame: @Sendable (String, Data, Int64) -> Void
     private let onError: @Sendable (Error) -> Void
     private let onScreenFrame: @Sendable (Data, Int64) -> Void
-    /// Whether the controller reads the lossless screen stream. The desktop is then captured at full
-    /// size, as that stream shows it exactly, and only the video gives way in size on a short link.
+    /// Whether the controller reads the lossless screen stream.
+    private var readsLossless = false
+    /// Whether the desktop goes as that stream. It is then captured at full size, as the stream shows it
+    /// exactly, and only the video gives way in size on a short link.
     private var screenCodec = false
-    /// How often that was asked for.
+    /// How often that was chosen.
     private var codecRequests = 0
     private var delivery: MediaDelivery?
     private var streams: [MediaBridge] = []
@@ -230,7 +232,7 @@ public final class MediaSession {
     public func setVideoMode(_ mode: VideoMode) {
         ladder.choose(mode)
         stepLadder()
-        applySoon()
+        chooseCodec()
     }
 
     /// A new controller: it starts on auto and on video only, and nothing is known about the link to it.
@@ -244,7 +246,14 @@ public final class MediaSession {
 
     /// The controller reads the lossless screen stream, or no longer does.
     public func setScreenCodec(_ enabled: Bool) {
-        screenCodec = enabled
+        readsLossless = enabled
+        chooseCodec()
+    }
+
+    /// The desktop goes without loss to a controller that reads it so, unless the person there chose a mode of
+    /// smaller pictures: those are video.
+    private func chooseCodec() {
+        screenCodec = readsLossless && ladder.mode.isLossless
         codecRequests += 1
         let request = codecRequests
         Task {

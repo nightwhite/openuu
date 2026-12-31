@@ -85,8 +85,10 @@ final class ScreenEncoder: ScreenEncoding {
 /// Sends the pictures of a desktop capture through the lossless codec. They are the only picture the
 /// receiver gets: video carries one only once the codec has failed. A change too large for one frame
 /// goes in several steps, and until the last of them the receiver shows the whole picture before it.
-/// A step is made only when the link has room, and always of the newest picture, so that no old ones
-/// queue up. Used on the capture queue only.
+/// A step is made only when the link has room, and a picture is begun only when it is the newest, so
+/// that no old ones queue up. While the screen moves, one that was begun is sent to its end: begun
+/// anew with every picture of a film, none would be whole before the film ends, and until then the
+/// receiver's picture would stand still. Used on the capture queue only.
 final class ScreenStream {
     /// Frames without a change go out this long after a frame, twice as long after that and twice
     /// again, so that a lost last frame soon shows as a gap.
@@ -94,6 +96,12 @@ final class ScreenStream {
     static let quickBeats = 3
     /// And then this often, so that an idle screen is told apart from a dead path.
     static let beat = 2.0
+    /// The screen moves while the newest picture is no older than this.
+    static let moving = 0.05
+    /// It may move more slowly, as long as this from one picture to the next, once the receiver has
+    /// waited so long for a whole one.
+    static let movingSlowly = 0.25
+    static let longWait = 0.3
 
     private let makeEncoder: (Int, Int) -> ScreenEncoding?
     private let send: (Data) -> Void
@@ -101,6 +109,12 @@ final class ScreenStream {
     private var latest: CVPixelBuffer?
     /// The stream has yet to take the latest picture, or the rest of it.
     private var pending = false
+    /// The picture of the last step, until it is whole.
+    private var begun: CVPixelBuffer?
+    /// When the latest picture came. Nil until the tick after it.
+    private var cameAt: Double?
+    /// Since when the receiver lacks something of the latest picture.
+    private var lacksSince: Double?
     /// The receiver has a whole lossless picture to show, the latest or one before it.
     private(set) var showsLossless = false
     /// The last frame said that more of its picture was to come.
@@ -132,6 +146,7 @@ final class ScreenStream {
         }
         latest = image
         pending = true
+        cameAt = nil
         return false
     }
 
@@ -141,6 +156,10 @@ final class ScreenStream {
         guard !failed else {
             defer { latest = nil }
             return latest
+        }
+        if pending {
+            cameAt = cameAt ?? now
+            lacksSince = lacksSince ?? now
         }
         // While a step waits for room, a lost frame before it would not show without a beat.
         if pending, step(now) != .waiting { return nil }
@@ -169,25 +188,49 @@ final class ScreenStream {
     func refresh() {
         encoder?.refresh()
         showsLossless = false
+        begun = nil
         pending = latest != nil
     }
 
     /// The retained picture is of an earlier size or filter and is never sent again.
     func forget() {
         latest = nil
+        begun = nil
         pending = false
+        lacksSince = nil
     }
 
     /// `waiting`: the link is busy.
     private enum Step { case complete, partial, unchanged, waiting, failed }
 
-    /// Sends one frame of what the receiver lacks of the latest picture, if the link has room.
+    /// The picture to go on with: the one that was begun while the screen moves, and otherwise the
+    /// latest.
+    private func next(_ latest: CVPixelBuffer, _ now: Double) -> CVPixelBuffer {
+        guard let begun, let cameAt, let lacksSince else { return latest }
+        let rests = now - cameAt
+        let moves = rests < Self.moving || (rests < Self.movingSlowly && now - lacksSince > Self.longWait)
+        return moves ? begun : latest
+    }
+
+    /// The receiver has all of `picture`.
+    private func isWhole(_ picture: CVPixelBuffer, _ now: Double) {
+        begun = nil
+        pending = picture !== latest
+        lacksSince = pending ? now : nil
+    }
+
+    /// Sends one frame of what the receiver lacks of a picture, if the link has room.
     private func step(_ now: Double) -> Step {
-        guard let latest, let encoder = encoder(for: latest) else { return .failed }
+        guard let latest else { return .failed }
+        // The encoder of another size knows nothing of the picture that was begun.
+        let known = encoder
+        guard let encoder = encoder(for: latest) else { return .failed }
+        if encoder !== known { begun = nil }
         guard encoder.ready(at: now) else { return .waiting }
-        switch encoder.encode(latest, at: now) {
+        let picture = next(latest, now)
+        switch encoder.encode(picture, at: now) {
         case .unchanged:
-            pending = false
+            isWhole(picture, now)
             // The picture has returned to what the receiver has by now, which it does not show until
             // a frame says that it is whole.
             if unfinished || !showsLossless, let frame = encoder.heartbeat(at: now) {
@@ -198,13 +241,18 @@ final class ScreenStream {
             return .unchanged
         case let .frame(data, complete):
             beats = 0
-            pending = !complete
             unfinished = !complete
             emit(data, now)
-            if complete { showsLossless = true }
+            if complete {
+                showsLossless = true
+                isWhole(picture, now)
+            } else {
+                begun = picture
+            }
             return complete ? .complete : .partial
         case .failed:
             failed = true
+            begun = nil
             return .failed
         }
     }

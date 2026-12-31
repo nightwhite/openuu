@@ -44,10 +44,10 @@ const modes: Array<{ mode: PointerMode; title: string; detail: string }> = [
 ];
 
 const videoModes: Array<{ mode: VideoMode; title: string; detail: string }> = [
-  { mode: "auto", title: "自动", detail: "网速慢时缩小画面保持流畅，好转后恢复" },
+  { mode: "auto", title: "自动", detail: "能传无损就传无损，不能时随网速缩放" },
   { mode: "sharp", title: "高清", detail: "画面不缩小，网速慢时帧数会变少" },
-  { mode: "standard", title: "标准", detail: "画面缩到四分之三，更省流量" },
-  { mode: "smooth", title: "流畅", detail: "画面缩小一半，优先跟手" },
+  { mode: "standard", title: "标准", detail: "画面缩到四分之三，最多占 3 Mbps" },
+  { mode: "smooth", title: "流畅", detail: "画面缩小一半，放视频和动画更流畅" },
 ];
 
 /** What gives way when the network is slow. */
